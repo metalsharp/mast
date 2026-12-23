@@ -1,0 +1,648 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! fusion.dll: the assembly cache of .NET Framework, from Microsoft's pages on the unmanaged Fusion API, and the names of
+//! assemblies, which are in their files by ECMA-335. The cache is C:\Windows\assembly with the folders that Windows has
+//! there. Mono looks in one of its own form, so each file is linked into one below it too, unless Mono brings an assembly of
+//! that name along, which is then the one that programs get.
+//!
+//! Partial: an assembly is its one file, without the modules that others are made of; references to an installed assembly
+//! aren't kept, so the first to uninstall it takes it away; policies of publishers aren't looked at.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::infrun::{copy_plain, make_folders};
+use crate::k_files as files;
+use crate::msi_db::NOTHING;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep_wide, scratch};
+use crate::shellapi::join;
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const FILE_MISSING: u64 = 0x80070002;
+const TOO_SMALL: u64 = 0x8007007A;
+/// COR_E_ASSEMBLYEXPECTED, FUSION_E_PRIVATE_ASM_DISALLOWED and FUSION_E_INVALID_NAME.
+const NO_ASSEMBLY: u64 = 0x80131018;
+const PRIVATE: u64 = 0x80131044;
+const BAD_NAME: u64 = 0x80131047;
+
+const fn g(a: u64, b: u64, c: u64) -> u64 { a | b << 32 | c << 48 }
+const IID_CACHE: (u64, u64) = (g(0xE707DCDE, 0xD1CD, 0x11D2), 0xAECE8E4FC000B9BA);
+const IID_ITEM: (u64, u64) = (g(0x9E3AAEB4, 0xD1CD, 0x11D2), 0xAECE8E4FC000B9BA);
+const IID_NAME: (u64, u64) = (g(0xCD193BC0, 0xB4BC, 0x11D2), 0x2E1DC34FC0003398);
+const IID_ENUM: (u64, u64) = (g(0x21B8916C, 0xF28E, 0x11D2), 0x48F48E4FC00073A4);
+const IID_REFERENCES: (u64, u64) = (g(0x56B1A988, 0x7C0C, 0x4AA2), 0x6F22905AEBC33986);
+const WITH_ONE: u64 = 32;
+
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    let is = match class { FUSION_CACHE => IID_CACHE, FUSION_NAME => IID_NAME, FUSION_ENUM => IID_ENUM, FUSION_REFERENCES => IID_REFERENCES, _ => IID_ITEM };
+    if iid == is { class } else { NO_CLASS }
+}
+
+/// What an assembly is called. A version of `ANY` in a part isn't said, nor is a token without `signed`: 0 unknown, 1 none, 2 it is.
+#[derive(Clone, Copy)]
+pub struct Name { pub name: Wide, pub version: [u64; 4], pub culture: Wide, pub signed: u64, pub token: u64, pub machine: u64 }
+const ANY: u64 = 0xFFFFFFFF;
+fn unnamed() -> Name { Name { name: NOTHING, version: [ANY; 4], culture: NOTHING, signed: 0, token: 0, machine: 0 } }
+
+// The tables of ECMA-335, partition II, 22, as far as the one of the assembly itself: 2 and 4 are numbers of that size, S, G
+// and B places in the heaps of strings, GUIDs and blobs, t and two digits a row of another table, and small letters one of
+// several tables, by the bits it takes and the tables, which `CODED` has.
+const TABLES: [&[u8]; 32] = [
+    b"2SGGG", b"aSS", b"4SSbt04t06", b"t04", b"2SB", b"t06", b"422SBt08", b"t08", b"22S", b"t02b", b"cSB", b"2dB", b"efB", b"gB", b"2hB", b"24t02",
+    b"4t04", b"B", b"t02t14", b"t14", b"2Sb", b"t02t17", b"t17", b"2SB", b"2t06i", b"t02jj", b"S", b"B", b"2kSt1a", b"4t04", b"44", b"4",
+];
+const CODED: [(u64, &[u8]); 11] = [
+    (2, b"001a2301"), (2, b"02011b"), (3, b"02011a061b"), (2, b"040817"), (5, b"0604010208090a000e1714111a1b20232627282a2c2b"), (3, b"060a"), (1, b"0408"), (2, b"020620"),
+    (1, b"1417"), (1, b"060a"), (1, b"0406"),
+];
+fn hex(c: u8) -> u64 { let c = c as u64; if c >= 97 { c - 87 } else { c - 48 } }
+/// How long a row of a table is, by the numbers of rows and the sizes of the heaps' places.
+fn row_size(rows: &[u64; 64], heaps: u64, form: &[u8]) -> u64 {
+    let (mut size, mut i) = (0u64, 0usize);
+    while i < form.len() {
+        let c = form[i];
+        i += 1;
+        size += match c {
+            50 => 2,
+            52 => 4,
+            83 => if heaps & 1 != 0 { 4 } else { 2 },
+            71 => if heaps & 2 != 0 { 4 } else { 2 },
+            66 => if heaps & 4 != 0 { 4 } else { 2 },
+            116 => { let t = hex(form[i]) * 16 + hex(form[i + 1]); i += 2; if rows[t as usize] > 0xFFFF { 4 } else { 2 } }
+            _ => {
+                let (bits, list) = CODED[(c - 97) as usize];
+                let (mut most, mut k) = (0u64, 0usize);
+                while k + 1 < list.len() {
+                    let t = hex(list[k]) * 16 + hex(list[k + 1]);
+                    if rows[t as usize] > most { most = rows[t as usize]; }
+                    k += 2;
+                }
+                if most >= 1 << (16 - bits) { 4 } else { 2 }
+            }
+        };
+    }
+    size
+}
+/// The name in an assembly's bytes, all of which are Mast's own memory.
+fn name_in<S: Sys>(s: &S, at: u64, size: u64) -> Option<Name> {
+    let two = |i: u64| -> u64 { if i + 2 <= size { peek16(at + i) } else { 0 } };
+    let four = |i: u64| -> u64 { if i + 4 <= size { peek32(at + i) } else { 0 } };
+    if two(0) != 0x5A4D { return None; }
+    let pe = four(60);
+    if four(pe) != 0x4550 { return None; }
+    let machine = two(pe + 4);
+    let sections = pe + 24 + two(pe + 20);
+    let place = |a: u64| -> u64 {
+        for i in 0..two(pe + 6) {
+            let h = sections + 40 * i;
+            let (from, long) = (four(h + 12), four(h + 16));
+            if a >= from && a < from + long { return four(h + 20) + a - from; }
+        }
+        0
+    };
+    let net = place(four(pe + 24 + if two(pe + 24) == 0x20B { 224 } else { 208 }));
+    if net == 0 { return None; }
+    let flags = four(net + 16);
+    let root = place(four(net + 8));
+    if root == 0 || four(root) != 0x424A5342 { return None; }
+    let list = root + 16 + four(root + 12);
+    let (mut tables, mut strings, mut blobs) = (0u64, 0u64, 0u64);
+    let mut e = list + 4;
+    for _ in 0..two(list + 2) {
+        let from = root + four(e);
+        match four(e + 8) {
+            // #~ and #-, then #Strings and #Blob.
+            0x7E23 | 0x2D23 => tables = from,
+            0x72745323 => strings = from,
+            0x6F6C4223 => blobs = from,
+            _ => {}
+        }
+        let mut n = e + 8;
+        while n < size && peek8(at + n) != 0 { n += 1; }
+        e = e + 8 + round_up(n - e - 7, 4);
+    }
+    if tables == 0 || strings == 0 { return None; }
+    let heaps = two(tables + 6) & 0xFF;
+    let there = four(tables + 8) | four(tables + 12) << 32;
+    if there >> 32 & 1 == 0 { return None; }
+    let mut rows = [0u64; 64];
+    let mut p = tables + 24;
+    for i in 0..64usize { if there >> i & 1 != 0 { rows[i] = four(p); p += 4; } }
+    for i in 0..32usize { if rows[i] != 0 { p += rows[i] * row_size(&rows, heaps, TABLES[i]); } }
+    // Assembly: the hash's algorithm, four parts of the version, flags, the public key, the name and the culture.
+    let index = |q: u64, wide: u64| -> (u64, u64) { if heaps & wide != 0 { (four(q), q + 4) } else { (two(q), q + 2) } };
+    let (key, q) = index(p + 16, 4);
+    let (name, q) = index(q, 1);
+    let (culture, _) = index(q, 1);
+    let string = |i: u64| -> Wide {
+        let from = strings + i;
+        let mut n = from;
+        while n < size && peek8(at + n) != 0 { n += 1; }
+        if from >= size { NOTHING } else { text::widen(s, text::UTF8, at + from, n - from).0 }
+    };
+    let mut r = unnamed();
+    r.name = string(name);
+    r.culture = string(culture);
+    for i in 0..4usize { r.version[i] = two(p + 4 + 2 * i as u64); }
+    r.signed = 1;
+    if key != 0 && blobs != 0 {
+        let b = blobs + key;
+        let c = two(b) & 0xFF;
+        let (long, from) = if c < 128 { (c, b + 1) } else if c < 192 { ((c & 63) << 8 | two(b) >> 8, b + 2) } else { ((c & 31) << 24 | (two(b) >> 8) << 16 | (two(b + 2) & 0xFF) << 8 | two(b + 2) >> 8, b + 4) };
+        if long != 0 && from + long <= size {
+            let h = scratch(s, 64);
+            s.digest(2, 0, 0, at + from, long, h);
+            // The token is the hash's last eight bytes, the last first.
+            for i in 0..8u64 { r.token |= peek8(h + 19 - i) << (8 * i); }
+            r.signed = 2;
+        }
+    }
+    r.machine = if machine == 0x8664 { 2 } else if flags & 1 == 0 || flags & 2 != 0 { 1 } else { 0 };
+    Some(r)
+}
+/// The name of an assembly's file, whose texts are the call's.
+pub fn name_of_file<S: Sys>(s: &S, path: Wide) -> Result<Name, u64> {
+    let Ok((at, size)) = crate::k_volumes::whole_file(s, path) else { return Err(FILE_MISSING); };
+    let r = name_in(s, at, size);
+    give_back(at);
+    match r { Some(n) => Ok(n), None => Err(NO_ASSEMBLY) }
+}
+
+fn trimmed(w: Wide) -> Wide {
+    let mut w = w;
+    while w.count != 0 && w.get(0) == 32 { w = w.from(1); }
+    while w.count != 0 && w.get(w.count - 1) == 32 { w = w.first(w.count - 1); }
+    if w.count > 1 && w.get(0) == 34 && w.get(w.count - 1) == 34 { w.from(1).first(w.count - 2) } else { w }
+}
+fn same(w: Wide, t: &[u8]) -> bool { let mut ok = w.count == t.len() as u64; for i in 0..t.len() { if text::lower(w.get(i as u64)) != t[i] as u64 { ok = false; } } ok }
+fn version_of(w: Wide) -> [u64; 4] {
+    let mut v = [ANY; 4];
+    let (mut rest, mut i) = (w, 0usize);
+    while i < 4 && rest.count != 0 {
+        let (n, used) = text::number(rest, 10);
+        if used == 0 { break; }
+        v[i] = n & 0xFFFF;
+        i += 1;
+        if rest.get(used) != 46 { break; }
+        rest = rest.from(used + 1);
+    }
+    v
+}
+/// The token in text of sixteen digits, or none for `null`.
+fn token_of(w: Wide) -> (u64, u64) {
+    if w.count != 16 { return (if same(w, b"null") || w.count == 0 { 1 } else { 0 }, 0); }
+    let mut t = 0u64;
+    for i in 0..8u64 { t |= text::number(w.from(2 * i).first(2), 16).0 << (8 * i); }
+    (2, t)
+}
+/// An assembly's name from its text: the name, and then fields with their values after commas.
+pub fn parse(w: Wide) -> Name {
+    let mut r = unnamed();
+    let n = w.find(44);
+    r.name = trimmed(w.first(n));
+    let mut rest = w.from(n + 1);
+    while rest.count != 0 {
+        let n = rest.find(44);
+        let one = rest.first(n);
+        rest = rest.from(n + 1);
+        let k = one.find(61);
+        let (field, value) = (trimmed(one.first(k)), trimmed(one.from(k + 1)));
+        if same(field, b"version") { r.version = version_of(value); }
+        else if same(field, b"culture") || same(field, b"language") { r.culture = if same(value, b"neutral") { NOTHING } else { value }; }
+        else if same(field, b"publickeytoken") { let (signed, t) = token_of(value); r.signed = signed; r.token = t; }
+        else if same(field, b"processorarchitecture") { r.machine = if same(value, b"x86") { 1 } else if same(value, b"amd64") { 2 } else { 0 }; }
+    }
+    r
+}
+fn put_version<S: Sys>(b: &mut Buffer<S>, v: [u64; 4]) { for i in 0..4usize { if v[i] == ANY { break; } if i != 0 { b.unit(46); } b.number(v[i], true); } }
+fn put_token<S: Sys>(b: &mut Buffer<S>, t: u64) { for i in 0..8u64 { b.hex(t >> (8 * i) & 0xFF, 2, true); } }
+fn small<S: Sys>(s: &S, w: Wide) -> Wide { let mut b = Buffer::new(s); for i in 0..w.count { b.unit(text::lower(w.get(i))); } b.done() }
+/// The folder of an assembly below its name's: its version, culture and token.
+fn own_folder<S: Sys>(s: &S, n: &Name) -> Wide {
+    let mut b = Buffer::new(s);
+    put_version(&mut b, n.version);
+    b.unit(95);
+    b.wide(n.culture);
+    b.unit(95);
+    if n.signed == 2 { let mut t = Buffer::new(s); put_token(&mut t, n.token); b.wide(small(s, t.done())); }
+    b.done()
+}
+
+const ROOT: &[u8] = b"C:\\Windows\\assembly\\";
+const OF_MONO: &[u8] = b"C:\\Windows\\Mono\\lib\\mono\\gac";
+fn kind_folder(machine: u64) -> &'static [u8] { match machine { 1 => b"GAC_32", 2 => b"GAC_64", _ => b"GAC_MSIL" } }
+/// A folder of the cache, of one kind of processor: 3 is what Mono brings.
+fn cache<S: Sys>(s: &S, kind: u64) -> Wide { if kind == 3 { return ascii(s, OF_MONO); } let mut b = Buffer::new(s); b.ascii(ROOT); b.ascii(kind_folder(kind)); b.done() }
+/// What Mono is told to look below, by the same number.
+pub fn prefix<S: Sys>(s: &S, kind: u64) -> Wide { let mut b = Buffer::new(s); b.ascii(ROOT); b.ascii(b"Mono\\"); b.ascii(kind_folder(kind)); b.done() }
+fn linked<S: Sys>(s: &S, kind: u64) -> Wide { join(s, prefix(s, kind), ascii(s, b"lib\\mono\\gac")) }
+/// The prefixes that there are for this process, as MONO_GAC_PREFIX has them; nothing if none.
+pub fn prefixes<S: Sys>(s: &S) -> Wide {
+    let mut b = Buffer::new(s);
+    for kind in [0u64, if s.narrow() { 1 } else { 2 }].iter() {
+        let w = prefix(s, *kind);
+        if files::folder_exists(s, w) { if b.size != 0 { b.unit(59); } b.wide(w); }
+    }
+    b.done()
+}
+fn file_in<S: Sys>(s: &S, folder: Wide, n: &Name, file: Wide) -> Wide { join(s, join(s, join(s, folder, n.name), own_folder(s, n)), file) }
+fn file_name<S: Sys>(s: &S, n: &Name) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(n.name);
+    b.ascii(b".dll");
+    b.done()
+}
+
+/// Puts an assembly into the cache. One that is there stays, with S_FALSE, unless IASSEMBLYCACHE_INSTALL_FLAG_REFRESH 1 is given
+/// for a file that is no older by its version, or _FORCE_REFRESH 2.
+pub fn install<S: Sys>(s: &S, path: Wide, flags: u64) -> Answer {
+    let path = crate::path::full(s, path);
+    let n = match name_of_file(s, path) { Ok(n) => n, Err(e) => return Ok(e) };
+    if n.signed != 2 { return Ok(PRIVATE); }
+    let file = path.from(path.after_last(92));
+    let to = file_in(s, cache(s, n.machine), &n, file);
+    let folder = to.first(to.after_last(92) - 1);
+    if files::found(s, to).is_ok() && flags & 2 == 0 {
+        let version = |w: Wide| -> u64 { match crate::k_reg::fixed_version(s, w) { Some((v, _)) => v, None => 0 } };
+        if flags & 1 == 0 || version(path) < version(to) { return Ok(S_FALSE); }
+    }
+    if !make_folders(s, folder) { return Ok(0x80070000 | crate::rtl::last_error(s)); }
+    let _ = files::set_attributes(s, to, 0x80);
+    let _ = files::delete_file(s, to);
+    let e = copy_plain(s, path.first(path.count - file.count), file, to)?;
+    if e != 0 { return Ok(0x80070000 | e & 0xFFFF); }
+    let _ = files::set_attributes(s, to, 0x80);
+    if !files::folder_exists(s, join(s, ascii(s, OF_MONO), n.name)) {
+        let link = file_in(s, linked(s, n.machine), &n, file);
+        if make_folders(s, link.first(link.after_last(92) - 1)) { let _ = files::delete_file(s, link); files::linked(s, link, to)?; }
+    }
+    Ok(S_OK)
+}
+/// The folders of the cache that a name fits, each as a whole path and the kind it is of.
+fn matches<S: Sys>(s: &S, wanted: &Name, own_only: bool) -> Result<(u64, u64), Fault> {
+    let mut list = Buffer::new(s);
+    let mut count = 0u64;
+    let last = if own_only { 3u64 } else { 4 };
+    for kind in 0..last {
+        if kind < 3 && wanted.machine != 0 && wanted.machine != kind { continue; }
+        let base = cache(s, kind);
+        let (names, n) = crate::shellapi::names(s, base, if wanted.name.count != 0 { wanted.name } else { ascii(s, b"*") })?;
+        for i in 0..n {
+            let name = Wide { at: peek(names + 24 * i), count: peek(names + 24 * i + 8) };
+            let below = join(s, base, name);
+            let (versions, m) = crate::shellapi::names(s, below, ascii(s, b"*"))?;
+            for k in 0..m {
+                let v = Wide { at: peek(versions + 24 * k), count: peek(versions + 24 * k + 8) };
+                let one = of_folder(name, v, kind);
+                if fits(wanted, &one) { let p = keep_wide(join(s, below, v)); list.u64(p.at); list.u64(p.count); list.u64(kind); count += 1; }
+                give_back(v.at);
+            }
+            give_back(name.at);
+        }
+    }
+    Ok((list.at, count))
+}
+/// The name that a folder of the cache stands for.
+fn of_folder(name: Wide, v: Wide, kind: u64) -> Name {
+    let mut r = unnamed();
+    r.name = name;
+    let a = v.find(95);
+    r.version = version_of(v.first(a));
+    let rest = v.from(a + 1);
+    let b = rest.find(95);
+    r.culture = rest.first(b);
+    let (signed, t) = token_of(rest.from(b + 1));
+    r.signed = signed;
+    r.token = t;
+    r.machine = if kind == 3 { 0 } else { kind };
+    r
+}
+/// Whether an assembly is one that a name, which may say less, stands for.
+fn fits(wanted: &Name, one: &Name) -> bool {
+    if wanted.name.count != 0 && !text::same(wanted.name, one.name) { return false; }
+    for i in 0..4usize { if wanted.version[i] != ANY && wanted.version[i] != one.version[i] { return false; } }
+    if wanted.signed == 2 && (one.signed != 2 || wanted.token != one.token) { return false; }
+    wanted.name.count == 0 || text::same(wanted.culture, one.culture)
+}
+fn number_at(list: u64, i: u64) -> Wide { Wide { at: peek(list + 24 * i), count: peek(list + 24 * i + 8) } }
+fn drop_list(list: u64, n: u64) { for i in 0..n { give_back(peek(list + 24 * i)); } }
+/// Takes what a name stands for out of the cache: how many there were.
+pub fn uninstall<S: Sys>(s: &S, n: &Name) -> Answer {
+    if n.name.count == 0 { return Ok(0); }
+    let (list, count) = matches(s, n, true)?;
+    for i in 0..count {
+        let folder = number_at(list, i);
+        let k = folder.after_last(92);
+        let up = folder.first(k - 1);
+        let link = join(s, linked(s, peek(list + 24 * i + 16)), folder.from(up.after_last(92)));
+        for w in [folder, link].iter() {
+            if !files::folder_exists(s, *w) { continue; }
+            crate::shellapi::empty_folder(s, *w, false)?;
+            let _ = files::remove_folder(s, *w);
+            // The name's own folder goes with its last version.
+            let _ = files::remove_folder(s, w.first(w.after_last(92) - 1));
+        }
+    }
+    drop_list(list, count);
+    Ok(count)
+}
+
+// The objects. A name's fields: what is said of it, one bit for each property, its texts, the version and the token.
+const N_NAME: u64 = 16;
+const N_CULTURE: u64 = 32;
+const N_VERSION: u64 = 48;
+const N_SIGNED: u64 = 80;
+const N_TOKEN: u64 = 88;
+const N_MACHINE: u64 = 96;
+const N_CULTURED: u64 = 104;
+const N_SIZE: u64 = 112;
+// An enumeration's: the list, how many, and the next.
+const E_LIST: u64 = 16;
+const E_COUNT: u64 = 24;
+const E_NEXT: u64 = 32;
+// An item's: where its files are put together, a kept path.
+const T_FOLDER: u64 = 16;
+
+pub const CACHE_METHODS: [&[u8]; 5] = [b"MastFusion_Uninstall", b"MastFusion_Query", b"MastFusion_CreateItem", b"MastFusion_CreateScavenger", b"MastFusion_Install"];
+pub const NAME_METHODS: [&[u8]; 9] = [b"MastFusionName_SetProperty", b"MastFusionName_GetProperty", b"MastFusionName_Finalize", b"MastFusionName_GetDisplayName", b"MastFusionName_Reserved",
+    b"MastFusionName_GetName", b"MastFusionName_GetVersion", b"MastFusionName_IsEqual", b"MastFusionName_Clone"];
+pub const ENUM_METHODS: [&[u8]; 3] = [b"MastFusionEnum_Next", b"MastFusionEnum_Reset", b"MastFusionEnum_Clone"];
+pub const REFERENCES_METHODS: [&[u8]; 1] = [b"MastFusionReferences_Next"];
+pub const ITEM_METHODS: [&[u8]; 3] = [b"MastFusionItem_CreateStream", b"MastFusionItem_Commit", b"MastFusionItem_Abort"];
+
+pub fn gone<S: Sys>(_s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class == FUSION_NAME { for at in [N_NAME, N_CULTURE].iter() { if peek(o + *at) != 0 { give_back(peek(o + *at)); } } }
+    if class == FUSION_ENUM && peek(o + E_LIST) != 0 { drop_list(peek(o + E_LIST), peek(o + E_COUNT)); give_back(peek(o + E_LIST)); }
+    if class == FUSION_ITEM && peek(o + T_FOLDER) != 0 { give_back(peek(o + T_FOLDER)); }
+    Ok(())
+}
+fn put_text(at: u64, w: Wide) { if peek(at) != 0 { give_back(peek(at)); } poke(at, 0); poke(at + 8, 0); if w.count != 0 { let k = keep_wide(w); poke(at, k.at); poke(at + 8, k.count); } }
+fn text_at(at: u64) -> Wide { Wide { at: peek(at), count: peek(at + 8) } }
+fn new_name<S: Sys>(s: &S, n: &Name) -> u64 {
+    let o = new(s, FUSION_NAME, N_SIZE);
+    if o == 0 { return 0; }
+    put_text(o + N_NAME, n.name);
+    put_text(o + N_CULTURE, n.culture);
+    for i in 0..4usize { poke(o + N_VERSION + 8 * i as u64, n.version[i]); }
+    poke(o + N_SIGNED, n.signed);
+    poke(o + N_TOKEN, n.token);
+    poke(o + N_MACHINE, n.machine);
+    poke(o + N_CULTURED, if n.culture.count != 0 || n.version[0] != ANY { 1 } else { 0 });
+    o
+}
+fn name_at(o: u64) -> Name {
+    let mut r = unnamed();
+    r.name = text_at(o + N_NAME);
+    r.culture = text_at(o + N_CULTURE);
+    for i in 0..4usize { r.version[i] = peek(o + N_VERSION + 8 * i as u64); }
+    r.signed = peek(o + N_SIGNED);
+    r.token = peek(o + N_TOKEN);
+    r.machine = peek(o + N_MACHINE);
+    r
+}
+fn out<S: Sys>(s: &S, to: u64, o: u64) -> Answer { s.wp(to, o)?; Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK }) }
+
+pub fn CreateAssemblyCache<S: Sys>(s: &S, to: u64, _reserved: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } let o = new(s, FUSION_CACHE, WITH_ONE); out(s, to, o) }
+/// CANOF_PARSE_DISPLAY_NAME 1; without it the text is the name alone.
+pub fn CreateAssemblyNameObject<S: Sys>(s: &S, to: u64, name: u64, flags: u64, _reserved: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let mut n = unnamed();
+    if name != 0 { let w = s.wide(name)?; if flags & 1 != 0 { n = parse(w); if n.name.count == 0 { return Ok(BAD_NAME); } } else { n.name = w; } }
+    else if flags & 1 != 0 { return Ok(E_INVALIDARG); }
+    let o = new_name(s, &n);
+    out(s, to, o)
+}
+/// ASM_CACHE_GAC 2 is the one cache that has anything.
+pub fn CreateAssemblyEnum<S: Sys>(s: &S, to: u64, _reserved: u64, name: u64, flags: u64, _more: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    if name != 0 && class_of(s, name)? != FUSION_NAME { return Ok(E_INVALIDARG); }
+    let wanted = if name == 0 { unnamed() } else { name_at(name) };
+    let (list, n) = if flags & 2 != 0 { matches(s, &wanted, false)? } else { (0, 0) };
+    let o = new(s, FUSION_ENUM, 48);
+    if o != 0 && n != 0 {
+        let k = crate::own::keep(24 * n);
+        copy(k, list, 24 * n);
+        poke(o + E_LIST, k);
+        poke(o + E_COUNT, n);
+    }
+    out(s, to, o)
+}
+/// Partial: no references are kept, so none are told.
+pub fn CreateInstallReferenceEnum<S: Sys>(s: &S, to: u64, name: u64, _flags: u64, _reserved: u64) -> Answer {
+    if to == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let o = new(s, FUSION_REFERENCES, WITH_ONE);
+    out(s, to, o)
+}
+/// GetCachePath. Partial: other caches have no place: ASM_CACHE_GAC 2, ASM_CACHE_ROOT 8 and ASM_CACHE_ROOT_EX 0x80.
+pub fn GetCachePath<S: Sys>(s: &S, flags: u64, to: u64, size: u64) -> Answer {
+    if size == 0 { return Ok(E_INVALIDARG); }
+    let w = match flags & 0xFFFFFFFF { 2 => cache(s, 0), 8 | 0x80 => ascii(s, b"C:\\Windows\\assembly"), _ => return Ok(E_INVALIDARG) };
+    give(s, w, to, size)
+}
+fn give<S: Sys>(s: &S, w: Wide, to: u64, size: u64) -> Answer {
+    let room = s.r32(size)?;
+    s.w32(size, w.count + 1)?;
+    if to == 0 || room <= w.count { return Ok(TOO_SMALL); }
+    s.give_wide(to, w)?;
+    Ok(S_OK)
+}
+
+/// UninstallAssembly. Partial: whose references it has isn't asked. IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED 1 and _ALREADY_UNINSTALLED 3.
+pub fn MastFusion_Uninstall<S: Sys>(s: &S, _o: u64, _flags: u64, name: u64, _reference: u64, to: u64) -> Answer {
+    if name == 0 { return Ok(E_INVALIDARG); }
+    let n = parse(s.wide(name)?);
+    let count = uninstall(s, &n)?;
+    s.want32(to, if count == 0 { 3 } else { 1 })?;
+    Ok(if count == 0 { S_FALSE } else { S_OK })
+}
+/// QueryAssemblyInfo, with an ASSEMBLY_INFO: its size, the flags, of which 1 is installed, the size in KB, and room for the path.
+pub fn MastFusion_Query<S: Sys>(s: &S, _o: u64, _flags: u64, name: u64, info: u64) -> Answer {
+    if name == 0 { return Ok(E_INVALIDARG); }
+    let n = parse(s.wide(name)?);
+    let (list, count) = matches(s, &n, false)?;
+    if count == 0 { return Ok(FILE_MISSING); }
+    // The newest of those that fit.
+    let mut best = 0u64;
+    let rank = |i: u64| -> u64 { let w = number_at(list, i); let v = version_of(w.from(w.after_last(92))); v[0] << 48 | (v[1] & 0xFFFF) << 32 | (v[2] & 0xFFFF) << 16 | v[3] & 0xFFFF };
+    for i in 1..count { if rank(i) > rank(best) { best = i; } }
+    let folder = keep_wide(number_at(list, best));
+    drop_list(list, count);
+    let mut path = join(s, folder, file_name(s, &n));
+    if files::found(s, path).is_err() {
+        let (names, m) = crate::shellapi::names(s, folder, ascii(s, b"*"))?;
+        if m != 0 { path = join(s, folder, Wide { at: peek(names), count: peek(names + 8) }); }
+        for i in 0..m { give_back(peek(names + 24 * i)); }
+    }
+    give_back(folder.at);
+    if info == 0 { return Ok(S_OK); }
+    let narrow = thin(s, info);
+    let long = match files::found(s, path) { Ok(f) => f.stat.size, Err(_) => 0 };
+    s.w32(info + 4, 1)?;
+    s.w64(info + 8, (long + 1023) / 1024)?;
+    let (to, size) = (word(s, info + 16)?, info + if narrow { 20 } else { 24 });
+    if to == 0 && s.r32(size)? == 0 { s.w32(size, path.count + 1)?; return Ok(S_OK); }
+    give(s, path, to, size)
+}
+/// Partial: there is no scavenger, as there is nothing to clean up.
+pub fn MastFusion_CreateScavenger<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to != 0 { s.wp(to, 0)?; } Ok(E_NOTIMPL) }
+/// Partial: the reference isn't kept.
+pub fn MastFusion_Install<S: Sys>(s: &S, _o: u64, flags: u64, path: u64, _reference: u64) -> Answer { if path == 0 { return Ok(E_INVALIDARG); } let w = s.wide(path)?; install(s, w, flags) }
+
+/// CreateAssemblyCacheItem: what is written into its streams is put together in a folder of its own until it is committed.
+pub fn MastFusion_CreateItem<S: Sys>(s: &S, _o: u64, _flags: u64, _reserved: u64, to: u64, _name: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let r = scratch(s, 8);
+    s.random(r, 8);
+    let mut b = Buffer::new(s);
+    b.ascii(ROOT);
+    b.ascii(b"tmp\\");
+    b.hex(peek32(r), 8, true);
+    let folder = b.done();
+    if !make_folders(s, folder) { return Ok(0x80070000 | crate::rtl::last_error(s)); }
+    let o = new(s, FUSION_ITEM, 40);
+    if o != 0 { put_text(o + T_FOLDER, folder); }
+    out(s, to, o)
+}
+pub fn MastFusionItem_CreateStream<S: Sys>(s: &S, o: u64, _flags: u64, name: u64, _format: u64, _more: u64, to: u64, _most: u64) -> Answer {
+    if to == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let w = s.wide(name)?;
+    let path = join(s, text_at(o + T_FOLDER), w.from(w.after_last(92)));
+    let g = crate::shellapi::guest_text(s, path);
+    // STGM_CREATE, _READWRITE and _SHARE_EXCLUSIVE.
+    let r = crate::shell_com::SHCreateStreamOnFileW(s, g, 0x1012, to);
+    crate::shellapi::guest_free(s, g);
+    r
+}
+/// Commit: IASSEMBLYCACHEITEM_COMMIT_DISPOSITION_INSTALLED 1, _REFRESHED 2, _ALREADY_INSTALLED 3.
+pub fn MastFusionItem_Commit<S: Sys>(s: &S, o: u64, flags: u64, to: u64) -> Answer {
+    let folder = text_at(o + T_FOLDER);
+    let (names, n) = crate::shellapi::names(s, folder, ascii(s, b"*"))?;
+    let mut r = NO_ASSEMBLY;
+    for i in 0..n {
+        let w = Wide { at: peek(names + 24 * i), count: peek(names + 24 * i + 8) };
+        if r != S_OK && r != S_FALSE { r = install(s, join(s, folder, w), flags)?; }
+        give_back(w.at);
+    }
+    MastFusionItem_Abort(s, o)?;
+    if r == S_OK || r == S_FALSE { s.want32(to, if r == S_OK { 1 } else { 3 })?; }
+    Ok(if r == S_FALSE { S_OK } else { r })
+}
+pub fn MastFusionItem_Abort<S: Sys>(s: &S, o: u64) -> Answer {
+    let folder = text_at(o + T_FOLDER);
+    if files::folder_exists(s, folder) { crate::shellapi::empty_folder(s, folder, false)?; let _ = files::remove_folder(s, folder); }
+    Ok(S_OK)
+}
+
+/// GetNextAssembly: S_FALSE after the last.
+pub fn MastFusionEnum_Next<S: Sys>(s: &S, o: u64, _reserved: u64, to: u64, _flags: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let i = peek(o + E_NEXT);
+    if i >= peek(o + E_COUNT) { return Ok(S_FALSE); }
+    poke(o + E_NEXT, i + 1);
+    let e = peek(o + E_LIST) + 24 * i;
+    let path = Wide { at: peek(e), count: peek(e + 8) };
+    let k = path.after_last(92);
+    let up = path.first(k - 1);
+    let n = new_name(s, &of_folder(up.from(up.after_last(92)), path.from(k), peek(e + 16)));
+    out(s, to, n)
+}
+pub fn MastFusionEnum_Reset<S: Sys>(_s: &S, o: u64) -> Answer { poke(o + E_NEXT, 0); Ok(S_OK) }
+pub fn MastFusionEnum_Clone<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let c = new(s, FUSION_ENUM, 48);
+    let n = peek(o + E_COUNT);
+    if c != 0 && n != 0 {
+        let k = crate::own::keep(24 * n);
+        for i in 0..n { let e = peek(o + E_LIST) + 24 * i; let w = keep_wide(Wide { at: peek(e), count: peek(e + 8) }); poke(k + 24 * i, w.at); poke(k + 24 * i + 8, w.count); poke(k + 24 * i + 16, peek(e + 16)); }
+        poke(c + E_LIST, k);
+        poke(c + E_COUNT, n);
+        poke(c + E_NEXT, peek(o + E_NEXT));
+    }
+    out(s, to, c)
+}
+/// Partial: none are kept.
+pub fn MastFusionReferences_Next<S: Sys>(s: &S, _o: u64, to: u64, _flags: u64, _reserved: u64) -> Answer { if to != 0 { s.wp(to, 0)?; } Ok(S_FALSE) }
+
+// A name's properties: ASM_NAME_PUBLIC_KEY_TOKEN 1, _NAME 3, _MAJOR_VERSION 4 to _REVISION_NUMBER 7, and _CULTURE 8.
+/// Partial: other properties are refused.
+pub fn MastFusionName_SetProperty<S: Sys>(s: &S, o: u64, id: u64, from: u64, size: u64) -> Answer {
+    let (id, size) = (id & 0xFFFFFFFF, size & 0xFFFFFFFF);
+    let empty = from == 0 || size == 0;
+    match id {
+        1 => { if empty { poke(o + N_SIGNED, 0); } else { if size != 8 { return Ok(E_INVALIDARG); } poke(o + N_TOKEN, s.r64(from)?); poke(o + N_SIGNED, 2); } }
+        3 | 8 => {
+            let w = if empty { NOTHING } else { Wide { at: s.span(from, size & !1, READ)?, count: size / 2 }.trim() };
+            put_text(o + if id == 3 { N_NAME } else { N_CULTURE }, w);
+            if id == 8 { poke(o + N_CULTURED, if empty { 0 } else { 1 }); }
+        }
+        4 | 5 | 6 | 7 => poke(o + N_VERSION + 8 * (id - 4), if empty { ANY } else { s.r16(from)? }),
+        16 => poke(o + N_SIGNED, 1),
+        _ => return Ok(E_INVALIDARG),
+    }
+    Ok(S_OK)
+}
+pub fn MastFusionName_GetProperty<S: Sys>(s: &S, o: u64, id: u64, to: u64, size: u64) -> Answer {
+    if size == 0 { return Ok(E_INVALIDARG); }
+    let id = id & 0xFFFFFFFF;
+    let room = s.r32(size)?;
+    let r = scratch(s, 8);
+    let (at, long) = match id {
+        1 => { poke(r, peek(o + N_TOKEN)); (r, if peek(o + N_SIGNED) == 2 { 8 } else { 0 }) }
+        3 | 8 => {
+            let w = text_at(o + if id == 3 { N_NAME } else { N_CULTURE });
+            if w.count == 0 && (id == 3 || peek(o + N_CULTURED) == 0) { (r, 0) } else { let mut b = Buffer::new(s); b.wide(w); b.unit(0); (b.at, b.size) }
+        }
+        4 | 5 | 6 | 7 => { let v = peek(o + N_VERSION + 8 * (id - 4)); poke(r, v); (r, if v == ANY { 0 } else { 2 }) }
+        0 | 2 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 => (r, 0),
+        _ => return Ok(E_INVALIDARG),
+    };
+    s.w32(size, long)?;
+    if long == 0 { return Ok(S_OK); }
+    if to == 0 || room < long { return Ok(TOO_SMALL); }
+    copy(s.span(to, long, WRITE)?, at, long);
+    Ok(S_OK)
+}
+pub fn MastFusionName_Finalize<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+/// GetDisplayName: ASM_DISPLAYF_VERSION 1, _CULTURE 2, _PUBLIC_KEY_TOKEN 4 and _PROCESSORARCHITECTURE 0x20, and all with 0.
+pub fn MastFusionName_GetDisplayName<S: Sys>(s: &S, o: u64, to: u64, size: u64, flags: u64) -> Answer {
+    if size == 0 { return Ok(E_INVALIDARG); }
+    let n = name_at(o);
+    let flags = if flags & 0xFFFFFFFF == 0 { 7 } else { flags };
+    let mut b = Buffer::new(s);
+    b.wide(n.name);
+    if flags & 1 != 0 && n.version[0] != ANY { b.ascii(b", Version="); put_version(&mut b, n.version); }
+    if flags & 2 != 0 && peek(o + N_CULTURED) != 0 { b.ascii(b", Culture="); if n.culture.count == 0 { b.ascii(b"neutral"); } else { b.wide(n.culture); } }
+    if flags & 4 != 0 && n.signed != 0 { b.ascii(b", PublicKeyToken="); if n.signed == 1 { b.ascii(b"null"); } else { let mut t = Buffer::new(s); put_token(&mut t, n.token); b.wide(small(s, t.done())); } }
+    if flags & 0x20 != 0 && n.signed != 0 { b.ascii(b", processorArchitecture="); b.ascii(match n.machine { 1 => b"x86", 2 => b"AMD64", _ => b"MSIL" }); }
+    let w = b.done();
+    give(s, w, to, size)
+}
+/// Partial: a method that Microsoft doesn't describe.
+pub fn MastFusionName_Reserved<S: Sys>(s: &S, _o: u64, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, _g: u64, to: u64) -> Answer { if to != 0 { s.wp(to, 0)?; } Ok(E_NOTIMPL) }
+pub fn MastFusionName_GetName<S: Sys>(s: &S, o: u64, size: u64, to: u64) -> Answer { if size == 0 { return Ok(E_INVALIDARG); } give(s, text_at(o + N_NAME), to, size) }
+pub fn MastFusionName_GetVersion<S: Sys>(s: &S, o: u64, high: u64, low: u64) -> Answer {
+    let n = name_at(o);
+    if n.version[0] == ANY { return Ok(0x80070490); }
+    s.want32(high, n.version[0] << 16 | n.version[1] & 0xFFFF)?;
+    s.want32(low, (n.version[2] & 0xFFFF) << 16 | n.version[3] & 0xFFFF)?;
+    Ok(S_OK)
+}
+/// IsEqual: ASM_CMPF_NAME 1, the version's parts 2 to 0x10, _PUBLIC_KEY_TOKEN 0x20, _CULTURE 0x40; ASM_CMPF_DEFAULT 0x100 is all.
+pub fn MastFusionName_IsEqual<S: Sys>(s: &S, o: u64, other: u64, flags: u64) -> Answer {
+    if other == 0 { return Ok(E_INVALIDARG); }
+    if class_of(s, other)? != FUSION_NAME { return Ok(S_FALSE); }
+    let flags = if flags & 0x100 != 0 || flags & 0xFFFFFFFF == 0 { 0xFF } else { flags };
+    let (a, b) = (name_at(o), name_at(other));
+    let mut same = flags & 1 == 0 || text::same(a.name, b.name);
+    for i in 0..4usize { if flags & 2 << i != 0 && a.version[i] != b.version[i] { same = false; } }
+    if flags & 0x20 != 0 && (a.signed != b.signed || (a.signed == 2 && a.token != b.token)) { same = false; }
+    if flags & 0x40 != 0 && !text::same(a.culture, b.culture) { same = false; }
+    Ok(if same { S_OK } else { S_FALSE })
+}
+pub fn MastFusionName_Clone<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } let c = new_name(s, &name_at(o)); out(s, to, c) }

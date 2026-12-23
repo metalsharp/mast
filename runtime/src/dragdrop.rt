@@ -15,7 +15,7 @@
 //! Keys as drop targets see them: the Mac's Option is MK_CONTROL, which copies, and Command is MK_ALT.
 
 use crate::effects::*;
-use crate::narrow_tables::{CALL_DATA_GET, CALL_DROP_ENTER, CALL_DROP_OVER};
+use crate::narrow_tables::{CALL_DATA_GET, CALL_DATA_QUERY, CALL_DROP_ENTER, CALL_DROP_OVER};
 use crate::own::{Buffer, Wide, keep};
 use crate::state::*;
 use crate::window;
@@ -211,7 +211,60 @@ const O_FILES: u64 = 16;
 const O_FILES_SIZE: u64 = 24;
 const O_TEXT: u64 = 32;
 const O_TEXT_UNITS: u64 = 40;
-const O_SIZE: u64 = 48;
+/// What SetData left, a list in the runtime's memory, and an object that is asked for what this one hasn't.
+const O_MORE: u64 = 48;
+const O_INNER: u64 = 56;
+const O_SIZE: u64 = 64;
+// One of the list: a FORMATETC's format, aspect, index and medium, then the STGMEDIUM.
+const X_NEXT: u64 = 0;
+const X_FORMAT: u64 = 8;
+const X_ASPECT: u64 = 16;
+const X_INDEX: u64 = 24;
+const X_KIND: u64 = 32;
+const X_HANDLE: u64 = 40;
+const X_OWNER: u64 = 48;
+
+/// The one that has what a FORMATETC asks for, whatever the medium.
+fn more_of<S: Sys>(s: &S, o: u64, f: u64) -> Result<u64, Fault> {
+    let (format, aspect, index) = (s.r16(f)?, s.r32(f + 16)?, s.r32(f + 20)?);
+    let mut x = s.r64(o + O_MORE)?;
+    while x != 0 && !(peek(x + X_FORMAT) == format && peek(x + X_ASPECT) == aspect && (peek(x + X_INDEX) == index || index == 0xFFFFFFFF)) { x = peek(x + X_NEXT); }
+    Ok(x)
+}
+/// A copy of a global block.
+fn copy_block<S: Sys>(s: &S, h: u64) -> Answer {
+    let size = crate::k_base::LocalSize(s, h)?;
+    let at = crate::k_base::block(s, h)?;
+    let new = crate::k_base::LocalAlloc(s, 0x40, size)?;
+    if new != 0 && size != 0 { let from = s.span(at, size, READ)?; s.give(new, from, size)?; }
+    Ok(new)
+}
+/// Adds a medium to an object: its own from now on.
+pub fn add_medium<S: Sys>(s: &S, o: u64, format: u64, aspect: u64, index: u64, kind: u64, h: u64, owner: u64) -> Result<(), Fault> {
+    let x = keep(56);
+    for (at, v) in [(X_NEXT, s.r64(o + O_MORE)?), (X_FORMAT, format), (X_ASPECT, aspect), (X_INDEX, index), (X_KIND, kind), (X_HANDLE, h), (X_OWNER, owner)].iter() { poke(x + *at, *v); }
+    s.w64(o + O_MORE, x)
+}
+/// Takes one off the list and frees what it holds.
+fn drop_medium<S: Sys>(s: &S, o: u64, x: u64) -> Result<(), Fault> {
+    if s.r64(o + O_MORE)? == x { s.w64(o + O_MORE, peek(x + X_NEXT))?; }
+    else {
+        let mut p = s.r64(o + O_MORE)?;
+        while p != 0 && peek(p + X_NEXT) != x { p = peek(p + X_NEXT); }
+        if p != 0 { poke(p + X_NEXT, peek(x + X_NEXT)); }
+    }
+    let (kind, h, owner) = (peek(x + X_KIND), peek(x + X_HANDLE), peek(x + X_OWNER));
+    crate::own::give_back(x);
+    free_medium(s, kind, h, owner)
+}
+/// A data object with these files, each path with a zero after it and one more at the end, which asks another for the rest.
+pub fn with_files<S: Sys>(s: &S, files: u64, size: u64, inner: u64) -> u64 {
+    let o = new_object(s, DATA_OBJECT, O_SIZE);
+    if o == 0 { return 0; }
+    if size != 0 { let _ = s.w64(o + O_FILES, guest_copy(s, files, size)); let _ = s.w64(o + O_FILES_SIZE, size); }
+    if inner != 0 && guest_add_ref(s, inner).is_ok() { let _ = s.w64(o + O_INNER, inner); }
+    o
+}
 
 pub fn MastDataObject_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_POINTER); }
@@ -227,6 +280,8 @@ pub fn MastDataObject_Release<S: Sys>(s: &S, o: u64) -> Answer {
         if f != 0 { guest_free(s, f); }
         let t = s.r64(o + O_TEXT)?;
         if t != 0 { guest_free(s, t); }
+        loop { let x = s.r64(o + O_MORE)?; if x == 0 { break; } drop_medium(s, o, x)?; }
+        guest_release(s, s.r64(o + O_INNER)?)?;
         guest_free(s, o);
     }
     Ok(n)
@@ -242,6 +297,8 @@ fn has<S: Sys>(s: &S, o: u64, format: u64) -> Result<bool, Fault> {
 /// FORMATETC: cfFormat 0, ptd 8, dwAspect 16, lindex 20, tymed 24. DVASPECT_CONTENT 1, in an HGLOBAL.
 fn check<S: Sys>(s: &S, o: u64, f: u64) -> Answer {
     if f == 0 { return Ok(E_INVALIDARG); }
+    let x = more_of(s, o, f)?;
+    if x != 0 { return Ok(if s.r32(f + 24)? & peek(x + X_KIND) != 0 { S_OK } else { DV_E_TYMED }); }
     if !has(s, o, s.r16(f)? as u64)? { return Ok(DV_E_FORMATETC); }
     if s.r32(f + 16)? as u64 != 1 { return Ok(DV_E_DVASPECT); }
     if s.r32(f + 24)? as u64 & TYMED_HGLOBAL == 0 { return Ok(DV_E_TYMED); }
@@ -249,9 +306,26 @@ fn check<S: Sys>(s: &S, o: u64, f: u64) -> Answer {
 }
 /// GetData: a new HGLOBAL that the caller frees with ReleaseStgMedium. STGMEDIUM: tymed 0, hGlobal 8, pUnkForRelease 16.
 pub fn MastDataObject_GetData<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Answer {
-    let r = check(s, o, f)?;
-    if r != S_OK { return Ok(r); }
     if medium == 0 { return Ok(E_INVALIDARG); }
+    let r = check(s, o, f)?;
+    if r != S_OK {
+        let inner = s.r64(o + O_INNER)?;
+        return if inner != 0 && f != 0 { crate::comobj::invoke_as(s, inner, 3, &[f, medium], CALL_DATA_GET) } else { Ok(r) };
+    }
+    let x = more_of(s, o, f)?;
+    if x != 0 {
+        let (kind, h) = (peek(x + X_KIND), peek(x + X_HANDLE));
+        // Blocks are copied, objects shared, and whatever else is ours until the caller lets the object go.
+        let (h, owner) = match kind {
+            1 => { let c = copy_block(s, h)?; if c == 0 { return Ok(E_OUTOFMEMORY); } (c, 0) }
+            4 | 8 => { guest_add_ref(s, h)?; (h, 0) }
+            _ => { add_ref(s, o)?; (h, o) }
+        };
+        s.w32(medium, kind)?;
+        s.w64(medium + 8, h)?;
+        s.w64(medium + 16, owner)?;
+        return Ok(S_OK);
+    }
     let format = s.r16(f)? as u64;
     let h = match format {
         CF_HDROP => {
@@ -288,14 +362,33 @@ pub fn MastDataObject_GetData<S: Sys>(s: &S, o: u64, f: u64, medium: u64) -> Ans
     Ok(S_OK)
 }
 pub fn MastDataObject_GetDataHere<S: Sys>(_s: &S, _o: u64, _f: u64, _medium: u64) -> Answer { Ok(E_NOTIMPL) }
-pub fn MastDataObject_QueryGetData<S: Sys>(s: &S, o: u64, f: u64) -> Answer { check(s, o, f) }
+pub fn MastDataObject_QueryGetData<S: Sys>(s: &S, o: u64, f: u64) -> Answer {
+    let r = check(s, o, f)?;
+    let inner = s.r64(o + O_INNER)?;
+    if r != S_OK && inner != 0 && f != 0 { crate::comobj::invoke_as(s, inner, 5, &[f], CALL_DATA_QUERY) } else { Ok(r) }
+}
 pub fn MastDataObject_GetCanonicalFormatEtc<S: Sys>(s: &S, _o: u64, f: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
     if f != 0 { let b = s.span(f, 32, READ)?; s.give(to, b, 32)?; }
     s.w64(to + 8, 0)?;
     Ok(DATA_S_SAMEFORMATETC)
 }
-pub fn MastDataObject_SetData<S: Sys>(_s: &S, _o: u64, _f: u64, _medium: u64, _release: u64) -> Answer { Ok(E_NOTIMPL) }
+/// SetData: the object takes the medium itself, or a copy of a block and a reference to a stream or storage.
+pub fn MastDataObject_SetData<S: Sys>(s: &S, o: u64, f: u64, medium: u64, take: u64) -> Answer {
+    if f == 0 || medium == 0 { return Ok(E_INVALIDARG); }
+    let (kind, h, owner) = (s.r32(medium)?, s.r64(medium + 8)?, s.r64(medium + 16)?);
+    if s.r32(f + 24)? & kind == 0 { return Ok(DV_E_TYMED); }
+    let (h, owner) = if take & 0xFFFFFFFF != 0 { (h, owner) } else { match kind {
+        1 => { let c = copy_block(s, h)?; if c == 0 { return Ok(E_OUTOFMEMORY); } (c, 0) }
+        4 | 8 => { guest_add_ref(s, h)?; (h, 0) }
+        _ => return Ok(DV_E_TYMED),
+    } };
+    let (format, aspect, index) = (s.r16(f)?, s.r32(f + 16)?, s.r32(f + 20)?);
+    let old = more_of(s, o, f)?;
+    if old != 0 { drop_medium(s, o, old)?; }
+    add_medium(s, o, format, aspect, index, kind, h, owner)?;
+    Ok(S_OK)
+}
 /// EnumFormatEtc for DATADIR_GET 1: an enumerator of the formats there are.
 pub fn MastDataObject_EnumFormatEtc<S: Sys>(s: &S, o: u64, direction: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
@@ -317,7 +410,7 @@ const E_DATA: u64 = 16;
 const E_NEXT: u64 = 24;
 const E_SIZE: u64 = 32;
 
-/// The data object's formats, in order: CF_HDROP, CF_UNICODETEXT, CF_TEXT, those it has.
+/// The data object's formats, in order: CF_HDROP, CF_UNICODETEXT, CF_TEXT, those it has, then what SetData left, by its place.
 fn nth_format<S: Sys>(s: &S, o: u64, n: u64) -> Result<u64, Fault> {
     let all = [CF_HDROP, CF_UNICODETEXT, CF_TEXT];
     let mut seen = 0u64;
@@ -326,6 +419,8 @@ fn nth_format<S: Sys>(s: &S, o: u64, n: u64) -> Result<u64, Fault> {
         if has(s, o, all[i])? { if seen == n { return Ok(all[i]); } seen += 1; }
         i += 1;
     }
+    let mut x = s.r64(o + O_MORE)?;
+    while x != 0 { if seen == n { return Ok(x); } seen += 1; x = peek(x + X_NEXT); }
     Ok(0)
 }
 pub fn MastEnumFormats_QueryInterface<S: Sys>(s: &S, e: u64, iid: u64, to: u64) -> Answer {
@@ -350,10 +445,12 @@ pub fn MastEnumFormats_Next<S: Sys>(s: &S, e: u64, count: u64, to: u64, fetched:
         if format == 0 { break; }
         let f = to + 32 * n;
         s.clear(f, 32)?;
+        // A small number is one of the usual formats, and else it is one of the list's.
+        let (format, aspect, index, kind) = if format < 0x10000 { (format, 1, 0xFFFFFFFF, TYMED_HGLOBAL) } else { (peek(format + X_FORMAT), peek(format + X_ASPECT), peek(format + X_INDEX), peek(format + X_KIND)) };
         s.w16(f, format)?;
-        s.w32(f + 16, 1)?;
-        s.w32(f + 20, 0xFFFFFFFF)?;
-        s.w32(f + 24, TYMED_HGLOBAL)?;
+        s.w32(f + 16, aspect)?;
+        s.w32(f + 20, index)?;
+        s.w32(f + 24, kind)?;
         s.w64(e + E_NEXT, s.r64(e + E_NEXT)? + 1)?;
         n += 1;
     }
@@ -644,6 +741,11 @@ pub fn ReleaseStgMedium<S: Sys>(s: &S, medium: u64) -> Answer {
     let kind = s.r32(medium)? as u64;
     let h = s.r64(medium + 8)?;
     let owner = s.r64(medium + 16)?;
+    free_medium(s, kind, h, owner)?;
+    s.clear(medium, 24)?;
+    Ok(0)
+}
+fn free_medium<S: Sys>(s: &S, kind: u64, h: u64, owner: u64) -> Result<(), Fault> {
     if owner != 0 {
         guest_release(s, owner)?;
     } else if h != 0 {
@@ -655,8 +757,7 @@ pub fn ReleaseStgMedium<S: Sys>(s: &S, medium: u64) -> Answer {
             _ => {}
         }
     }
-    s.clear(medium, 24)?;
-    Ok(0)
+    Ok(())
 }
 
 // GUIDs as text: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}.

@@ -75,7 +75,7 @@ SharpZipLib is only there as reference assemblies for compilers; no program load
 
 | Part | Licence | Copyright |
 |---|---|---|
-| `mono-*.exe` and `monow-*.exe` (`third_party/wine-mono/mono.c`), D3DX for WPF inside `wpfgfx_cor3.dll` (`third_party/wine-mono/d3dx9.c`) | AGPL-3.0-only | 2026 MetalSharp |
+| `mono-*.exe` and `monow-*.exe` (`third_party/wine-mono/mono.c`), D3DX for WPF inside `wpfgfx_cor3.dll` and for monoDX as `lib/x86*/monodx_d3dx9.dll` (`third_party/wine-mono/d3dx9.c`), `Microsoft.DirectX.dll.config` | AGPL-3.0-only | 2026 MetalSharp |
 
 ## Used for the build, not in the image
 

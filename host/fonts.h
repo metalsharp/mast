@@ -48,4 +48,23 @@ static inline void mast_fonts(void) {
     static dispatch_once_t once;
     dispatch_once_f(&once, NULL, mast_register_fonts);
 }
+
+// Programs add fonts and take them away again, see host/added-fonts.h, which posts this in the process's own center. What
+// was made of the list of fonts is out of date once mast_fonts_version gives another number.
+#define MAST_FONTS_CHANGED CFSTR("mast.fonts-changed")
+static unsigned long mast_fonts_changes;
+static void mast_fonts_heard(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object, CFDictionaryRef info) {
+    (void)center; (void)observer; (void)name; (void)object; (void)info;
+    __atomic_add_fetch(&mast_fonts_changes, 1, __ATOMIC_SEQ_CST);
+}
+static void mast_fonts_listen(void *unused) {
+    (void)unused;
+    CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), &mast_fonts_changes, mast_fonts_heard, MAST_FONTS_CHANGED, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+static inline unsigned long mast_fonts_version(void) {
+    static dispatch_once_t once;
+    mast_fonts();
+    dispatch_once_f(&once, NULL, mast_fonts_listen);
+    return __atomic_load_n(&mast_fonts_changes, __ATOMIC_SEQ_CST);
+}
 #endif

@@ -5,13 +5,15 @@ their x86-64 code to arm64, and answers their Windows API calls with arm64 code 
 and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code and never Rosetta.
 
 The [specification](https://claude.ai/artifact/SQuGD4Nhe9jnYtd3TM2hGS) is the plan. This repository has milestones
-M0 to M4 of it: the foundations; console programs for x86-64 run in containers;
+M0 to M4 of it, and most of M5: the foundations; console programs for x86-64 run in containers;
 a translator, ahead of time and just in time, with a simulation theorem for its register templates, that runs a
 Windows build of Clang, 7-Zip's command line and zstd; and threads, processes, pipes, sockets and guest JIT engines,
 which run Node.js with worker threads, LuaJIT and PyPy; and windows, dialogs, the shell and Mac apps for installed
-programs, with which Notepad++, PuTTY and 7-Zip open, edit and save. [What M0 showed](docs/m0.md),
+programs, with which Notepad++, PuTTY and 7-Zip open, edit and save. Of M5 there are 32-bit programs, Direct3D 8 to 12, OpenGL, Vulkan
+and OpenCL through bridges to Metal, audio, controllers, video, .NET, Windows Installer, and Steam and four other launchers.
+[What M0 showed](docs/m0.md),
 [what M1 has and lacks](docs/m1.md), [what M2 has and lacks](docs/m2.md), [what M3 has and lacks](docs/m3.md),
-[what M4 has and lacks](docs/m4.md), [where windows differ](docs/deviations.md).
+[what M4 has and lacks](docs/m4.md), [what M5 has and lacks so far](docs/m5.md), [where windows differ](docs/deviations.md).
 
 ```sh
 build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
@@ -21,13 +23,16 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, con
 | --- | --- |
 | `runtime/` | The loader, the NT layer and the Windows API of Tiers 0 and 1, in Rattle, and its tests under fake effects |
 | `cpu/` | The interpreter of x86-64 code and the translator to arm64, in Rattle, the decode tables from Rattle's x86 model, the tests, and the simulation theorem in Lean (`cpu/proof`) |
-| `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; and how the framework is put together |
-| `include/` | `mast.h`, the framework's C API |
+| `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; the C and Objective-C that faces the Mac; and how the framework is put together |
+| `bridges/` | Native libraries that implement DLLs on the Mac's own frameworks: audio, input, network, drawing, media, services |
+| `third_party/` | The libraries, fonts and Mono that come along: their pinned sources, builds and licences, see [third_party_licensing.md](third_party_licensing.md) |
+| `include/` | `mast.h`, the framework's C API, and `mbi.h`, the interface of bridges |
 | `signatures/` | The signature table: one row for each export of each DLL. See its [README](signatures/README.md) |
 | `resources/` | The system layer's registry and files |
 | `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, the translator's programs, the exit tests of M1, M2 and M3 (`tests/corpus` and `tests/stress`, with programs downloaded to `build/corpus` and `build/downloads`), and the speed budgets (`tests/speed`) |
 | `api-layer/` | How Rattle code is compiled, and M0's test of it |
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
+| `src/` | Also the graphics engines, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
 | `tools/` | Scripts to set up |
 | `docs/` | What each milestone showed, and what was measured or looked up |
 | `build/` | All that is generated |
@@ -66,6 +71,15 @@ tests/stress/run.sh 3             # M3's exit test: Node.js, LuaJIT and PyPy, th
 tests/gui/run.sh                  # windows, controls, dialogs, the shell, embedding, Mac apps for programs
 tests/cxx/run.sh                  # C++ of every Visual C++ runtime from 2005 on
 tests/sandbox/run.sh              # an app in the App Sandbox that runs a program
+tests/narrow/run.sh               # 32-bit programs: structures and functions against the compiler; both.sh, cxx.sh, crt.sh and patched.c run them
+tests/graphics/run.sh             # a program with each graphics engine
+tests/audio/run.sh                # also tests/input, media, services, net, drawing, gdiplus: a bridge each; BITS=32 for 32-bit programs
+tests/msi/run.sh                  # Windows Installer
+tests/setups/run.sh               # what redistributables need: INF files, the assembly cache, reg, regsvr32 and the other small programs
+tests/ole/run.sh                  # COM, documents, XML; also tests/system, tests/display, tests/urls
+tests/dotnet/build.sh && tests/dotnet/run.sh   # .NET programs on Mono
+tests/locale/run.sh               # the user's locale and languages, and the keyboard's layout
+tests/exit/m5.sh                  # M5's exit test, with a game of your own
 tests/exit/m4.sh                  # M4's exit test: Notepad++, PuTTY and 7-Zip through Mast.app
 tests/speed/budgets.sh            # the speed budgets, measured
 api-layer/build.sh api-layer/m0   # a Windows API function in Rattle, to build/m0.o

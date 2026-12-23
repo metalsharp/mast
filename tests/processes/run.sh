@@ -16,4 +16,10 @@ echo "translated:"
 (cd "$out" && "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))
 echo "interpreted:"
 (cd "$out" && MAST_INTERPRET=1 "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))
+if [ $# = 0 ]; then
+  for c in x86_64 i686; do
+    $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/pseudo.c -o "$out/pseudo-$c.exe"
+    (cd "$out" && "$mast" run "pseudo-$c.exe") || failed=$((failed + 1))
+  done
+fi
 [ "$failed" = 0 ] && echo "processes: passed" || { echo "processes: $failed runs failed"; exit 1; }

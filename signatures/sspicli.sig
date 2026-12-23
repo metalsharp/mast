@@ -47,3 +47,5 @@ LsaLogonUser = secur32.LsaLogonUser
 LsaFreeReturnBuffer = secur32.LsaFreeReturnBuffer
 GetUserNameExW = secur32.GetUserNameExW
 GetUserNameExA = secur32.GetUserNameExA
+GetComputerObjectNameW = secur32.GetComputerObjectNameW
+GetComputerObjectNameA = secur32.GetComputerObjectNameA

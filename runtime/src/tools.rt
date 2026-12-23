@@ -1,0 +1,564 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Programs of Windows that installers, games and batch files start, by Microsoft's pages on its commands: regsvr32, rundll32,
+//! sc, net, netsh, timeout, choice, ping, tasklist, whoami, hostname and chcp. Those for the registry are in regtools.rt, those
+//! for files and text in filetools.rt. As with cmd.exe an image has only an entry point, and the runtime is the program.
+
+use crate::comobj::call_as;
+use crate::effects::*;
+use crate::k_base as base;
+use crate::k_files as files;
+use crate::k_memory::{free_guest, guest_narrow, guest_wide};
+use crate::msi_db::NOTHING;
+use crate::msi_main::{command_line, word};
+use crate::own::{Buffer, Wide, ascii, keep_wide, scratch};
+use crate::services;
+use crate::shellapi::{guest_alloc, guest_free, join};
+use crate::state::*;
+use crate::text;
+
+/// Prints on the standard output 1 or the error output 2.
+pub fn print<S: Sys>(s: &S, which: u64, w: Wide) { crate::cmd::say(s, s.p(STANDARD + 8 * which), w); }
+pub fn tell<S: Sys>(s: &S, which: u64, words: &[u8]) { print(s, which, ascii(s, words)); }
+/// Prints and ends the program.
+pub fn end<S: Sys>(s: &S, which: u64, words: &[u8], code: u64) -> Answer { tell(s, which, words); crate::process::exit(s, code) }
+pub fn is(w: Wide, t: &[u8]) -> bool { let mut same = w.count == t.len() as u64; for i in 0..t.len() { if text::lower(w.get(i as u64)) != t[i] as u64 { same = false; } } same }
+/// Whether a word begins so, in any case.
+pub fn begins(w: Wide, t: &[u8]) -> bool { is(w.first(t.len() as u64), t) }
+
+/// The arguments, each without its quotes.
+#[derive(Clone, Copy)]
+pub struct Words { at: u64, pub n: u64 }
+impl Words { pub fn get(self, i: u64) -> Wide { if i < self.n { Wide { at: peek(self.at + 16 * i), count: peek(self.at + 16 * i + 8) } } else { NOTHING } } }
+pub fn words<S: Sys>(s: &S) -> Words {
+    let mut list = Buffer::new(s);
+    let mut rest = keep_wide(command_line(s));
+    let mut n = 0u64;
+    loop {
+        while rest.count != 0 && rest.get(0) <= 32 { rest = rest.from(1); }
+        if rest.count == 0 { break; }
+        let (w, more) = word(s, rest);
+        let k = keep_wide(w);
+        list.u64(k.at);
+        list.u64(k.count);
+        n += 1;
+        rest = more;
+    }
+    Words { at: list.at, n }
+}
+/// Runs a program of the other width with this one's arguments, and gives what it ends with.
+fn hand_over<S: Sys>(s: &S, name: &[u8]) -> Answer {
+    let mut b = Buffer::new(s);
+    b.ascii(if s.narrow() { b"C:\\Windows\\Sysnative\\" } else { b"C:\\Windows\\SysWOW64\\" });
+    b.ascii(name);
+    b.unit(32);
+    b.wide(command_line(s));
+    let (e, _) = crate::advpack::command(s, b.done(), NOTHING, false, false)?;
+    crate::process::exit(s, e)
+}
+/// Where a DLL that a program is given is: as it is written, or in the system's folder.
+fn library<S: Sys>(s: &S, w: Wide) -> Wide {
+    let full = crate::path::full(s, w);
+    if files::found(s, full).is_ok() { return full; }
+    let there = join(s, crate::path::system_folder(s), w);
+    if w.find(92) == w.count && files::found(s, there).is_ok() { there } else { w }
+}
+/// Whether a file is for the other width than this process.
+fn other_width<S: Sys>(s: &S, w: Wide) -> bool { files::found(s, w).is_ok() && crate::msi_custom::is_narrow_file(s, w) != s.narrow() }
+fn message<S: Sys>(s: &S, title: &[u8], w: Wide, kind: u64) -> Answer {
+    let (t, c) = (guest_wide(s, w)?, guest_wide(s, ascii(s, title))?);
+    let r = crate::user::MessageBoxW(s, 0, t, c, kind)?;
+    free_guest(s, t);
+    free_guest(s, c);
+    Ok(r)
+}
+pub fn ask<S: Sys>(s: &S, title: &[u8], w: Wide, kind: u64) -> Answer { message(s, title, w, kind) }
+
+/// regsvr32.exe: /s says nothing, /u unregisters, /i[:words] calls DllInstall too, and /n only that. It ends with 3 if a DLL
+/// can't be loaded, 4 if it has no such function, and 5 if the function failed.
+pub fn RegsvrStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut quiet, mut make, mut flags, mut given) = (false, true, 1u64, NOTHING);
+    let (mut any, mut code) = (false, 0u64);
+    for i in 0..a.n {
+        let w = a.get(i);
+        if (w.get(0) == 47 || w.get(0) == 45) && w.count > 1 {
+            let c = text::lower(w.get(1));
+            if c == 115 { quiet = true; } else if c == 117 { make = false; } else if c == 110 { flags &= 2; } else if c == 105 { flags |= 2; if w.get(2) == 58 { given = w.from(3); } }
+            continue;
+        }
+        any = true;
+        let path = library(s, w);
+        if other_width(s, path) { return hand_over(s, b"regsvr32.exe"); }
+        let e = crate::infrun::register(s, path, flags, given, make)?;
+        if e != 0 && code == 0 { code = if e == 127 { 4 } else if e & 0x80000000 != 0 { 5 } else { 3 }; }
+        if quiet { continue; }
+        let mut b = Buffer::new(s);
+        let name: &[u8] = if flags & 1 == 0 { b"DllInstall" } else if make { b"DllRegisterServer" } else { b"DllUnregisterServer" };
+        if e == 0 { b.ascii(name); b.ascii(b" in "); b.wide(w); b.ascii(b" succeeded."); }
+        else if e == 127 { b.ascii(b"The module \""); b.wide(w); b.ascii(b"\" was loaded but the entry-point "); b.ascii(name); b.ascii(b" was not found."); }
+        else if e & 0x80000000 != 0 { b.ascii(b"The module \""); b.wide(w); b.ascii(b"\" was loaded but the call to "); b.ascii(name); b.ascii(b" failed with error code 0x"); b.hex(e, 8, true); b.unit(46); }
+        else { b.ascii(b"The module \""); b.wide(w); b.ascii(b"\" failed to load.\n\nError "); b.number(e, true); b.unit(46); }
+        message(s, b"RegSvr32", b.done(), if e == 0 { 0x40 } else { 0x10 })?;
+    }
+    if !any {
+        if !quiet { message(s, b"RegSvr32", ascii(s, b"To register a module, you must provide a binary name."), 0x30)?; }
+        code = 1;
+    }
+    crate::process::exit(s, code)
+}
+
+/// rundll32.exe FILE,FUNCTION ARGUMENTS. The function gets no window, its module, the arguments' text and SW_SHOWDEFAULT.
+/// One named with W gets them in UTF-16.
+pub fn RundllStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let line = keep_wide(command_line(s));
+    let mut rest = line;
+    while rest.count != 0 && rest.get(0) <= 32 { rest = rest.from(1); }
+    while (rest.get(0) == 47 || rest.get(0) == 45) && rest.count != 0 { rest = word(s, rest).1; while rest.get(0) == 32 { rest = rest.from(1); } }
+    let file = if rest.get(0) == 34 { let w = rest.from(1); let n = w.find(34); rest = w.from(n + 1); w.first(n) } else { let mut n = 0u64; while n < rest.count && rest.get(n) != 44 && rest.get(n) > 32 { n += 1; } let w = rest.first(n); rest = rest.from(n); w };
+    while rest.count != 0 && (rest.get(0) == 44 || rest.get(0) <= 32) { rest = rest.from(1); }
+    let mut n = 0u64;
+    while n < rest.count && rest.get(n) > 32 && rest.get(n) != 44 { n += 1; }
+    let (name, given) = (rest.first(n), rest.from(n + 1));
+    if file.count == 0 || name.count == 0 { return crate::process::exit(s, 1); }
+    let path = library(s, if file.from(file.after_last(92)).find(46) == file.from(file.after_last(92)).count { let mut b = Buffer::new(s); b.wide(file); b.ascii(b".dll"); b.done() } else { file });
+    if other_width(s, path) { return hand_over(s, b"rundll32.exe"); }
+    crate::apartment::OleInitialize(s, 0)?;
+    let at = base::load_library(s, path, 8)?;
+    let mut b = Buffer::new(s);
+    let Some(m) = crate::module::at_base(s, at) else {
+        b.ascii(b"There was a problem starting "); b.wide(file); b.ascii(b"\n\nThe specified module could not be found.");
+        message(s, b"RunDLL", b.done(), 0x10)?;
+        return crate::process::exit(s, 1);
+    };
+    let plain = { let (from, size, _) = text::narrow(s, text::UTF8, name, 63); let mut t = Buffer::new(s); t.bytes(from, size); t.ended() };
+    let (mut f, mut wide) = (0u64, false);
+    if name.get(0) == 35 { f = crate::module::by_number(s, m, text::number(name.from(1), 10).0, 0).unwrap_or(0); }
+    else {
+        for last in [87u64, 65, 0].iter() {
+            if f != 0 { break; }
+            let mut t = Buffer::new(s);
+            t.bytes(plain, name.count);
+            if *last != 0 { t.byte(*last); }
+            let size = t.size;
+            f = crate::module::by_name(s, m, t.ended(), size, 0).unwrap_or(0);
+            wide = *last == 87;
+        }
+        if f != 0 && !wide && name.get(name.count - 1) == 87 { wide = true; }
+    }
+    if f == 0 {
+        b.ascii(b"Error in "); b.wide(file); b.ascii(b"\nMissing entry: "); b.wide(name);
+        message(s, b"RunDLL", b.done(), 0x10)?;
+        return crate::process::exit(s, 1);
+    }
+    let g = if wide { guest_wide(s, given)? } else { guest_narrow(s, given)? };
+    call_as(s, f, &[0, at, g, 10], 0, 0)?;
+    crate::process::exit(s, 0)
+}
+
+// Services.
+
+fn service_error<S: Sys>(s: &S, what: &[u8], e: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    b.ascii(b"[SC] "); b.ascii(what); b.ascii(b" FAILED "); b.number(e, true); b.ascii(b":\r\n\r\n");
+    // FORMAT_MESSAGE_FROM_SYSTEM and _IGNORE_INSERTS; the text ends its line.
+    let g = guest_alloc(s, 1024);
+    if base::FormatMessageW(s, 0x1200, 0, e, 0, g, 500, 0)? != 0 { b.wide(s.wide(g)?); }
+    guest_free(s, g);
+    b.ascii(b"\r\n");
+    print(s, 1, b.done());
+    Ok(e)
+}
+fn state_name(n: u64) -> &'static [u8] { match n { 1 => b"STOPPED", 2 => b"START_PENDING", 3 => b"STOP_PENDING", 4 => b"RUNNING", 5 => b"CONTINUE_PENDING", 6 => b"PAUSE_PENDING", _ => b"PAUSED" } }
+fn row<S: Sys>(b: &mut Buffer<S>, name: &[u8]) { b.ascii(b"        "); b.ascii(name); for _ in name.len()..19 { b.unit(32); } b.ascii(b": "); }
+fn show_status<S: Sys>(s: &S, name: Wide, more: bool) {
+    let r = scratch(s, 40);
+    services::status_of(s, name, r);
+    let mut b = Buffer::new(s);
+    b.ascii(b"\r\nSERVICE_NAME: "); b.wide(name); b.ascii(b" \r\n");
+    row(&mut b, b"TYPE"); let kind = peek32(r); b.hex(kind, if kind > 15 { 2 } else { 1 }, true); b.ascii(b"  ");
+    b.ascii(match kind & 0x33 { 1 => b"KERNEL_DRIVER", 2 => b"FILE_SYSTEM_DRIVER", 0x20 => b"WIN32_SHARE_PROCESS", _ => b"WIN32_OWN_PROCESS" }); b.ascii(b"  \r\n");
+    let state = peek32(r + 4);
+    row(&mut b, b"STATE"); b.number(state, true); b.ascii(b"  "); b.ascii(state_name(state)); b.ascii(b" \r\n");
+    let may = peek32(r + 8);
+    b.ascii(b"                                (");
+    b.ascii(if may & 1 != 0 { b"STOPPABLE" } else { b"NOT_STOPPABLE" }); b.ascii(if may & 2 != 0 { b", PAUSABLE" } else { b", NOT_PAUSABLE" }); b.ascii(if may & 4 != 0 { b", ACCEPTS_SHUTDOWN" } else { b", IGNORES_SHUTDOWN" });
+    b.ascii(b")\r\n");
+    for (name, at) in [(&b"WIN32_EXIT_CODE"[..], 12u64), (&b"SERVICE_EXIT_CODE"[..], 16)].iter() { row(&mut b, name); let v = peek32(r + *at); b.number(v, true); b.ascii(b"  (0x"); b.hex(v, digits(v), true); b.ascii(b")\r\n"); }
+    for (name, at) in [(&b"CHECKPOINT"[..], 20u64), (&b"WAIT_HINT"[..], 24)].iter() { row(&mut b, name); b.ascii(b"0x"); let v = peek32(r + *at); b.hex(v, digits(v), true); b.ascii(b"\r\n"); }
+    if more { row(&mut b, b"PID"); b.number(peek32(r + 28), true); b.ascii(b"\r\n"); row(&mut b, b"FLAGS"); b.ascii(b"\r\n"); }
+    print(s, 1, b.done());
+}
+/// How many digits of base 16 a number has.
+pub fn digits(v: u64) -> u64 { let (mut n, mut v) = (1u64, v >> 4); while v != 0 { n += 1; v >>= 4; } n }
+fn start_kind(w: Wide) -> u64 { if is(w, b"boot") { 0 } else if is(w, b"system") { 1 } else if is(w, b"auto") || is(w, b"delayed-auto") { 2 } else if is(w, b"disabled") { 4 } else { 3 } }
+/// sc.exe: create, config, description, delete, start, stop, pause, continue, query, queryex and qc. Partial: failure, sdset,
+/// sidtype, privs and the like are taken and change nothing; other computers aren't reached.
+pub fn ScStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let first = if a.get(0).starts(b"\\\\") { 1u64 } else { 0 };
+    let (what, name) = (a.get(first), a.get(first + 1));
+    if what.count == 0 { return end(s, 1, b"DESCRIPTION:\r\n        SC is a command line program used for communicating with the\r\n        Service Control Manager and services.\r\nUSAGE:\r\n        sc <server> [command] [service name] <option1> <option2>...\r\n", 87); }
+    let scm = services::OpenSCManagerW(s, 0, 0, 0xF003F)?;
+    if is(what, b"query") || is(what, b"queryex") {
+        let more = is(what, b"queryex");
+        let mut plain = name.count != 0;
+        for word in [&b"type="[..], &b"state="[..], &b"bufsize="[..], &b"ri="[..], &b"group="[..]].iter() { if begins(name, word) { plain = false; } }
+        if plain {
+            if !services::known(s, name) { let e = query_error(s, 1060)?; return crate::process::exit(s, e); }
+            show_status(s, name, more);
+        } else {
+            let mut active = true;
+            for i in 0..a.n { if is(a.get(i), b"state=") { active = !is(a.get(i + 1), b"all"); } if begins(a.get(i), b"state=") && a.get(i).count > 6 { active = !is(a.get(i).from(6), b"all"); } }
+            let list = guest_wide(s, ascii(s, b"SYSTEM\\CurrentControlSet\\Services"))?;
+            let key = guest_alloc(s, 8);
+            if crate::k_reg::RegOpenKeyExW(s, 0x80000002, list, 0, 0x20019, key)? == 0 {
+                let h = s.rp(key)?;
+                let name = guest_alloc(s, 520);
+                let mut i = 0u64;
+                while crate::k_reg::RegEnumKeyW(s, h, i, name, 260)? == 0 {
+                    i += 1;
+                    let w = keep_wide(s.wide(name)?);
+                    let r = scratch(s, 40);
+                    services::status_of(s, w, r);
+                    if peek32(r) & 0x30 != 0 && (!active || peek32(r + 4) != 1) { show_status(s, w, more); }
+                }
+            }
+        }
+        return crate::process::exit(s, 0);
+    }
+    let g = guest_wide(s, name)?;
+    if is(what, b"create") {
+        let (mut path, mut kind, mut start, mut severity, mut shown, mut needs, mut account) = (0u64, 0x10u64, 3u64, 1u64, 0u64, 0u64, 0u64);
+        let mut i = first + 2;
+        while i < a.n {
+            // An option and its value are two words, but `start=auto` in one is taken too.
+            let w = a.get(i);
+            let k = w.find(61);
+            let (field, value) = if k + 1 < w.count { (w.first(k), w.from(k + 1)) } else { i += 1; (w.first(k), a.get(i)) };
+            i += 1;
+            if is(field, b"binpath") { path = guest_wide(s, value)?; }
+            else if is(field, b"type") { if is(value, b"share") { kind = 0x20; } else if is(value, b"kernel") { kind = 1; } else if is(value, b"filesys") { kind = 2; } else if is(value, b"interact") { kind |= 0x100; } }
+            else if is(field, b"start") { start = start_kind(value); }
+            else if is(field, b"error") { severity = if is(value, b"ignore") { 0 } else if is(value, b"severe") { 2 } else if is(value, b"critical") { 3 } else { 1 }; }
+            else if is(field, b"displayname") { shown = guest_wide(s, value)?; }
+            else if is(field, b"obj") { account = guest_wide(s, value)?; }
+            else if is(field, b"depend") {
+                // Its names have / between them, and two zeros after the last.
+                let mut b = Buffer::new(s);
+                for k in 0..value.count { b.unit(if value.get(k) == 47 { 0 } else { value.get(k) }); }
+                b.unit(0);
+                needs = guest_wide(s, b.done())?;
+            }
+        }
+        if services::CreateServiceW(s, scm, g, shown, 0xF01FF, kind, start, severity, path, 0, 0, needs, account, 0)? == 0 { let e = service_error(s, b"CreateService", crate::rtl::last_error(s))?; return crate::process::exit(s, e); }
+        return end(s, 1, b"[SC] CreateService SUCCESS\r\n", 0);
+    }
+    let h = services::OpenServiceW(s, scm, g, 0xF01FF)?;
+    if h == 0 { let e = service_error(s, b"OpenService", crate::rtl::last_error(s))?; return crate::process::exit(s, e); }
+    let status = guest_alloc(s, 40);
+    let (did, ok): (&[u8], bool) = if is(what, b"delete") { (b"DeleteService", services::DeleteService(s, h)? != 0) }
+        else if is(what, b"start") { (b"StartService", services::StartServiceW(s, h, 0, 0)? != 0) }
+        else if is(what, b"stop") { (b"ControlService", services::ControlService(s, h, 1, status)? != 0) }
+        else if is(what, b"pause") { (b"ControlService", services::ControlService(s, h, 2, status)? != 0) }
+        else if is(what, b"continue") { (b"ControlService", services::ControlService(s, h, 3, status)? != 0) }
+        else if is(what, b"description") { if let Ok(k) = services::key_of(s, name) { services::set_text(s, k, b"Description", 1, a.get(first + 2)); } (b"ChangeServiceConfig2", true) }
+        else if is(what, b"config") { change(s, h, a, first + 2)? }
+        else if is(what, b"qc") { show_config(s, name); return crate::process::exit(s, 0); }
+        else { (b"ChangeServiceConfig2", true) };
+    if !ok { let e = service_error(s, did, crate::rtl::last_error(s))?; return crate::process::exit(s, e); }
+    if is(what, b"start") || is(what, b"stop") || is(what, b"pause") || is(what, b"continue") { show_status(s, name, is(what, b"start")); return crate::process::exit(s, 0); }
+    let mut b = Buffer::new(s);
+    b.ascii(b"[SC] "); b.ascii(did); b.ascii(b" SUCCESS\r\n");
+    print(s, 1, b.done());
+    crate::process::exit(s, 0)
+}
+fn query_error<S: Sys>(s: &S, e: u64) -> Answer { service_error(s, b"EnumQueryServicesStatus:OpenService", e) }
+fn change<S: Sys>(s: &S, h: u64, a: Words, first: u64) -> Result<(&'static [u8], bool), Fault> {
+    let none = 0xFFFFFFFFu64;
+    let (mut start, mut path, mut shown) = (none, 0u64, 0u64);
+    let mut i = first;
+    while i < a.n {
+        let w = a.get(i);
+        let k = w.find(61);
+        let (field, value) = if k + 1 < w.count { (w.first(k), w.from(k + 1)) } else { i += 1; (w.first(k), a.get(i)) };
+        i += 1;
+        if is(field, b"start") { start = start_kind(value); } else if is(field, b"binpath") { path = guest_wide(s, value)?; } else if is(field, b"displayname") { shown = guest_wide(s, value)?; }
+    }
+    Ok((b"ChangeServiceConfig", services::ChangeServiceConfigW(s, h, none, start, none, path, 0, 0, 0, 0, 0, shown)? != 0))
+}
+fn show_config<S: Sys>(s: &S, name: Wide) {
+    let Ok(k) = services::key_of(s, name) else { return; };
+    let mut b = Buffer::new(s);
+    b.ascii(b"[SC] QueryServiceConfig SUCCESS\r\n\r\nSERVICE_NAME: "); b.wide(name); b.ascii(b"\r\n");
+    row(&mut b, b"TYPE"); let v = services::number_of(s, k, b"Type"); b.hex(v, digits(v), true); b.ascii(b"\r\n");
+    let start = services::number_of(s, k, b"Start");
+    row(&mut b, b"START_TYPE"); b.number(start, true); b.ascii(b"   "); b.ascii(match start { 0 => b"BOOT_START", 1 => b"SYSTEM_START", 2 => b"AUTO_START", 3 => b"DEMAND_START", _ => b"DISABLED" }); b.ascii(b"\r\n");
+    row(&mut b, b"ERROR_CONTROL"); b.number(services::number_of(s, k, b"ErrorControl"), true); b.ascii(b"\r\n");
+    row(&mut b, b"BINARY_PATH_NAME"); b.wide(services::text_of(s, k, b"ImagePath")); b.ascii(b"\r\n");
+    row(&mut b, b"DISPLAY_NAME"); b.wide(services::text_of(s, k, b"DisplayName")); b.ascii(b"\r\n");
+    row(&mut b, b"SERVICE_START_NAME"); b.wide(services::text_of(s, k, b"ObjectName")); b.ascii(b"\r\n");
+    print(s, 1, b.done());
+}
+
+/// net.exe: start and stop of a service, and `session`, by which batch files ask whether they run as an administrator.
+/// Partial: shares, users and groups are of the Mac, and what is asked of them is taken and changes nothing.
+pub fn NetStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (what, name) = (a.get(0), a.get(1));
+    if is(what, b"session") || is(what, b"file") {
+        if !crate::token::elevated(crate::token::own(s)) { return end(s, 2, b"System error 5 has occurred.\r\n\r\nAccess is denied.\r\n\r\n", 2); }
+        return end(s, 1, b"There are no entries in the list.\r\n\r\n", 0);
+    }
+    if (is(what, b"start") || is(what, b"stop")) && name.count != 0 {
+        let make = is(what, b"start");
+        let scm = services::OpenSCManagerW(s, 0, 0, 1)?;
+        let h = { let g = guest_wide(s, name)?; services::OpenServiceW(s, scm, g, 0xF01FF)? };
+        if h == 0 { return end(s, 2, b"The service name is invalid.\r\n\r\n", 2); }
+        let r = guest_alloc(s, 40);
+        let ok = if make { services::StartServiceW(s, h, 0, 0)? } else { services::ControlService(s, h, 1, r)? } != 0;
+        let mut b = Buffer::new(s);
+        b.ascii(b"The "); b.wide(name); b.ascii(b" service ");
+        if !ok {
+            let e = crate::rtl::last_error(s);
+            if e == 1056 { return end(s, 2, b"The requested service has already been started.\r\n\r\n", 2); }
+            if e == 1062 { b.ascii(b"is not started.\r\n\r\n"); } else { b.ascii(b"could not be "); b.ascii(if make { b"started" } else { b"stopped" }); b.ascii(b".\r\n\r\n"); }
+            print(s, 2, b.done());
+            return crate::process::exit(s, 2);
+        }
+        // Until it runs, or has ended, for up to a minute.
+        for _ in 0..600u64 {
+            if services::QueryServiceStatus(s, h, r)? == 0 { break; }
+            let state = s.r32(r + 4)?;
+            if state == 1 || (make && state == 4) { break; }
+            base::Sleep(s, 100)?;
+        }
+        b.ascii(if make { b"was started successfully.\r\n\r\n" } else { b"was stopped successfully.\r\n\r\n" });
+        print(s, 1, b.done());
+        return crate::process::exit(s, 0);
+    }
+    if what.count == 0 { return end(s, 2, b"The syntax of this command is:\r\n\r\nNET\r\n    [ ACCOUNTS | COMPUTER | CONFIG | CONTINUE | FILE | GROUP | HELP |\r\n      HELPMSG | LOCALGROUP | PAUSE | SESSION | SHARE | START |\r\n      STATISTICS | STOP | TIME | USE | USER | VIEW ]\r\n", 1); }
+    end(s, 1, b"The command completed successfully.\r\n\r\n", 0)
+}
+/// netsh.exe. Partial: rules for the firewall and settings of the network are the Mac's. What would change one is taken, as
+/// what asks for it goes on well without, and what asks to see a rule finds none.
+pub fn NetshStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    for i in 0..a.n { let w = a.get(i); if is(w, b"show") { return end(s, 1, b"\r\nNo rules match the specified criteria.\r\n\r\n", 1); } }
+    end(s, 1, if a.n == 0 { b"" } else { b"Ok.\r\n\r\n" }, 0)
+}
+
+/// timeout.exe: /t and the seconds, /nobreak. Partial: a key doesn't end the wait, and one without an end lasts until a line is
+/// read. Windows refuses to wait where the input isn't a console, which batch files that no one sees would stop at.
+pub fn TimeoutStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut time, mut quiet) = (NOTHING, false);
+    for i in 0..a.n { let w = a.get(i); if is(w, b"/t") || is(w, b"-t") { time = a.get(i + 1); } else if is(w, b"/nobreak") { quiet = true; } else if time.count == 0 && w.get(0) != 47 { time = w; } }
+    let below = time.get(0) == 45;
+    let (n, used) = text::number(if below { time.from(1) } else { time }, 10);
+    if used == 0 || n > 99999 { return end(s, 2, b"ERROR: Invalid value for timeout (/T) specified. Valid range is -1 to 99999 seconds.\r\n", 1); }
+    if below { tell(s, 1, b"\r\nPress any key to continue ...\r\n"); let _ = crate::cmd::read_line(s, s.p(STANDARD)); return crate::process::exit(s, 0); }
+    let mut b = Buffer::new(s);
+    b.ascii(b"\r\nWaiting for "); b.number(n, true); b.ascii(if quiet { b" seconds, press CTRL+C to quit ...\r\n" } else { b" seconds, press a key to continue ...\r\n" });
+    print(s, 1, b.done());
+    base::Sleep(s, n * 1000)?;
+    crate::process::exit(s, 0)
+}
+/// choice.exe: /c and the letters, /n, /cs, /t and the seconds with /d and the one they mean, /m and a text. It ends with the
+/// place of the letter. Partial: a letter counts once its line is entered; with /t the default is taken after the time.
+pub fn ChoiceStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut letters, mut shown, mut exact, mut time, mut own, mut words) = (ascii(s, b"YN"), true, false, NOTHING, NOTHING, NOTHING);
+    let mut i = 0u64;
+    while i < a.n {
+        let w = a.get(i);
+        // A value may follow a colon too.
+        let k = w.find(58);
+        let (field, value) = (w.first(k), if k < w.count { w.from(k + 1) } else { a.get(i + 1) });
+        let mut takes = true;
+        if is(field, b"/c") { letters = value; } else if is(field, b"/t") { time = value; } else if is(field, b"/d") { own = value; } else if is(field, b"/m") { words = value; }
+        else { takes = false; if is(field, b"/n") { shown = false; } else if is(field, b"/cs") { exact = true; } }
+        i += if takes && k == w.count { 2 } else { 1 };
+    }
+    let place = |c: u64| -> u64 { let mut n = 0u64; while n < letters.count { if letters.get(n) == c || (!exact && text::lower(letters.get(n)) == text::lower(c)) { return n + 1; } n += 1; } 0 };
+    let mut b = Buffer::new(s);
+    b.wide(words);
+    if shown { b.ascii(if words.count == 0 { b"[" } else { b" [" }); for k in 0..letters.count { if k != 0 { b.unit(44); } b.unit(letters.get(k)); } b.ascii(b"]?"); }
+    print(s, 1, b.done());
+    if time.count != 0 {
+        base::Sleep(s, text::number(time, 10).0 * 1000)?;
+        let mut b = Buffer::new(s);
+        b.unit(own.get(0)); b.ascii(b"\r\n");
+        print(s, 1, b.done());
+        return crate::process::exit(s, place(own.get(0)));
+    }
+    loop {
+        let Some(w) = crate::cmd::read_line(s, s.p(STANDARD)) else { return crate::process::exit(s, 255); };
+        let n = place(w.get(0));
+        if w.count != 0 && n != 0 { return crate::process::exit(s, n); }
+    }
+}
+
+/// The IPv4 address of a name, as it is in memory, or 0.
+fn address_of<S: Sys>(s: &S, name: Wide) -> Answer {
+    let g = guest_alloc(s, 512);
+    crate::winsock::WSAStartup(s, 0x202, g)?;
+    guest_free(s, g);
+    let n = guest_narrow(s, name)?;
+    let h = crate::winsock::gethostbyname(s, n)?;
+    free_guest(s, n);
+    if h == 0 { return Ok(0); }
+    let list = s.rp(h + if s.narrow() { 12 } else { 24 })?;
+    let first = s.rp(list)?;
+    if first == 0 { Ok(0) } else { s.r32(first) }
+}
+/// ping.exe: -n, -t, -w and -l. Partial: IPv4 only; the other options are taken and change nothing.
+pub fn PingStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut count, mut time, mut size, mut host) = (4u64, 4000u64, 32u64, NOTHING);
+    let mut i = 0u64;
+    while i < a.n {
+        let w = a.get(i);
+        if w.get(0) == 45 || w.get(0) == 47 {
+            let c = text::lower(w.get(1));
+            let takes = c == 110 || c == 119 || c == 108 || c == 105 || c == 118 || c == 114 || c == 115;
+            let v = text::number(a.get(i + 1), 10).0;
+            if c == 110 { count = v; } else if c == 119 { time = v; } else if c == 108 { size = least(v, 65500); } else if c == 116 { count = 0xFFFFFFFF; }
+            i += if takes { 2 } else { 1 };
+            continue;
+        }
+        host = w;
+        i += 1;
+    }
+    if host.count == 0 { return end(s, 1, b"\r\nUsage: ping [-t] [-a] [-n count] [-l size] [-w timeout] target_name\r\n", 1); }
+    let address = address_of(s, host)?;
+    let mut b = Buffer::new(s);
+    if address == 0 { b.ascii(b"Ping request could not find host "); b.wide(host); b.ascii(b". Please check the name and try again.\r\n"); print(s, 1, b.done()); return crate::process::exit(s, 1); }
+    let mut dotted = Buffer::new(s);
+    for k in 0..4u64 { if k != 0 { dotted.unit(46); } dotted.number(address >> (8 * k) & 0xFF, true); }
+    let dotted = dotted.done();
+    b.ascii(b"\r\nPinging "); b.wide(host); if !text::same(host, dotted) { b.ascii(b" ["); b.wide(dotted); b.unit(93); } b.ascii(b" with "); b.number(size, true); b.ascii(b" bytes of data:\r\n");
+    print(s, 1, b.done());
+    let h = crate::net_more::IcmpCreateFile(s)?;
+    let (data, reply) = (guest_alloc(s, size + 8), guest_alloc(s, size + 256));
+    for k in 0..size { s.w8(data + k, 97 + k % 23)?; }
+    let mut good = 0u64;
+    for k in 0..count {
+        if k != 0 { base::Sleep(s, 1000)?; }
+        let mut b = Buffer::new(s);
+        let n = crate::net_more::IcmpSendEcho(s, h, address, data, size, 0, reply, size + 256, time)?;
+        if n != 0 && s.r32(reply + 4)? == 0 {
+            good += 1;
+            let t = s.r32(reply + 8)?;
+            b.ascii(b"Reply from "); b.wide(dotted); b.ascii(b": bytes="); b.number(size, true); b.ascii(if t == 0 { b" time<1" } else { b" time=" }); if t != 0 { b.number(t, true); } b.ascii(b"ms TTL=128\r\n");
+        } else { b.ascii(b"Request timed out.\r\n"); }
+        print(s, 1, b.done());
+    }
+    let mut b = Buffer::new(s);
+    b.ascii(b"\r\nPing statistics for "); b.wide(dotted); b.ascii(b":\r\n    Packets: Sent = "); b.number(count, true); b.ascii(b", Received = "); b.number(good, true); b.ascii(b", Lost = "); b.number(count - good, true);
+    b.ascii(b" ("); b.number(if count == 0 { 0 } else { (count - good) * 100 / count }, true); b.ascii(b"% loss),\r\n");
+    print(s, 1, b.done());
+    guest_free(s, data);
+    guest_free(s, reply);
+    crate::process::exit(s, if good == 0 { 1 } else { 0 })
+}
+
+/// tasklist.exe: /fo table, csv or list, /nh, and /fi with IMAGENAME, PID or STATUS and eq or ne. Partial: how much memory a
+/// process uses is told of none, and /m, /svc and /v add nothing.
+pub fn TasklistStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut form, mut head) = (0u64, true);
+    let mut filters = Buffer::new(s);
+    let mut i = 0u64;
+    while i < a.n {
+        let w = a.get(i);
+        i += 1;
+        if is(w, b"/nh") { head = false; }
+        else if is(w, b"/fo") { form = if is(a.get(i), b"csv") { 1 } else if is(a.get(i), b"list") { 2 } else { 0 }; i += 1; }
+        else if is(w, b"/fi") { let f = a.get(i); filters.u64(f.at); filters.u64(f.count); i += 1; }
+    }
+    let entry = guest_alloc(s, 568);
+    let h = crate::peers::CreateToolhelp32Snapshot(s, 2, 0)?;
+    s.w32(entry, 568)?;
+    let mut on = crate::peers::Process32FirstW(s, h, entry)? != 0;
+    let mut n = 0u64;
+    let mut b = Buffer::new(s);
+    let pad = |b: &mut Buffer<S>, w: Wide, size: u64, right: bool| { let w = w.first(size); if right { for _ in w.count..size { b.unit(32); } } b.wide(w); if !right { for _ in w.count..size { b.unit(32); } } };
+    while on {
+        let id = s.r32(entry + 8)?;
+        let name = keep_wide(s.wide(entry + 44)?);
+        let mut fits = true;
+        for k in 0..filters.size / 16 {
+            let f = Wide { at: peek(filters.at + 16 * k), count: peek(filters.at + 16 * k + 8) };
+            let (field, rest) = word(s, f);
+            let (how, rest) = word(s, rest);
+            let (value, _) = word(s, rest);
+            let same = if is(field, b"imagename") { if value.find(42) < value.count { crate::path::fits(name, value) } else { text::same(name, value) } } else if is(field, b"pid") { text::number(value, 10).0 == id } else { true };
+            if same == is(how, b"ne") { fits = false; }
+        }
+        if fits {
+            let mut t = Buffer::new(s);
+            t.number(id, true);
+            let id = t.done();
+            if n == 0 && head && form == 0 { b.ascii(b"\r\nImage Name                     PID Session Name        Session#    Mem Usage\r\n========================= ======== ================ =========== ============\r\n"); }
+            if n == 0 && head && form == 1 { b.ascii(b"\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\r\n"); }
+            if form == 0 { pad(&mut b, name, 25, false); b.unit(32); pad(&mut b, id, 8, true); b.ascii(b" Console                    1          0 K\r\n"); }
+            else if form == 1 { b.unit(34); b.wide(name); b.ascii(b"\",\""); b.wide(id); b.ascii(b"\",\"Console\",\"1\",\"0 K\"\r\n"); }
+            else { b.ascii(b"\r\nImage Name:   "); b.wide(name); b.ascii(b"\r\nPID:          "); b.wide(id); b.ascii(b"\r\nSession Name: Console\r\nSession#:     1\r\nMem Usage:    0 K\r\n"); }
+            n += 1;
+        }
+        on = crate::peers::Process32NextW(s, h, entry)? != 0;
+    }
+    files::CloseHandle(s, h)?;
+    guest_free(s, entry);
+    if n == 0 { return end(s, 1, b"INFO: No tasks are running which match the specified criteria.\r\n", 0); }
+    print(s, 1, b.done());
+    crate::process::exit(s, 0)
+}
+
+fn computer<S: Sys>(s: &S) -> Result<Wide, Fault> {
+    let g = guest_alloc(s, 136);
+    s.w32(g, 64)?;
+    crate::k_base::GetComputerNameW(s, g + 8, g)?;
+    let w = keep_wide(s.wide(g + 8)?);
+    guest_free(s, g);
+    Ok(w)
+}
+pub fn HostnameStart<S: Sys>(s: &S, _peb: u64) -> Answer { let w = computer(s)?; let mut b = Buffer::new(s); b.wide(w); b.ascii(b"\r\n"); print(s, 1, b.done()); crate::process::exit(s, 0) }
+/// whoami.exe: the user, and with /groups the token's groups, by which batch files know an administrator's: S-1-16-12288.
+/// Partial: /user, /priv and /all print no more than that.
+pub fn WhoamiStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let mut b = Buffer::new(s);
+    let w = computer(s)?;
+    let name = { let g = guest_alloc(s, 520); s.w32(g, 250)?; crate::k_reg::GetUserNameW(s, g + 8, g)?; let w = keep_wide(s.wide(g + 8)?); guest_free(s, g); w };
+    let own = crate::token::own(s);
+    if is(a.get(0), b"/groups") || is(a.get(0), b"/all") {
+        b.ascii(b"\r\nGROUP INFORMATION\r\n-----------------\r\n\r\n");
+        for (sid, bits) in crate::token::groups(s, own).iter() {
+            if *sid == 0 { continue; }
+            b.wide(crate::security::sid_text(s, *sid));
+            b.ascii(if *bits & 0x10 != 0 { b" Group used for deny only\r\n" } else { b" Mandatory group, Enabled by default, Enabled group\r\n" });
+        }
+        b.ascii(if crate::token::elevated(own) { b"Mandatory Label\\High Mandatory Level   Label   S-1-16-12288\r\n" } else { b"Mandatory Label\\Medium Mandatory Level Label   S-1-16-8192\r\n" });
+    } else {
+        for i in 0..w.count { b.unit(text::lower(w.get(i))); }
+        b.unit(92);
+        for i in 0..name.count { b.unit(text::lower(name.get(i))); }
+        b.ascii(b"\r\n");
+    }
+    print(s, 1, b.done());
+    crate::process::exit(s, 0)
+}
+/// chcp.com, which Mast has as a program of the usual kind. Partial: the page is this process's, so the one that started it
+/// keeps its own; UTF-8 is what a program with a Mac terminal prints in the end.
+pub fn ChcpStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let page = if a.n == 0 { s.p(OUTPUT_PAGE) } else { text::number(a.get(0), 10).0 };
+    if !text::known(page) { return end(s, 2, b"Invalid code page\r\n", 1); }
+    let mut b = Buffer::new(s);
+    b.ascii(b"Active code page: "); b.number(page, true); b.ascii(b"\r\n");
+    print(s, 1, b.done());
+    crate::process::exit(s, 0)
+}

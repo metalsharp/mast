@@ -1,0 +1,33 @@
+# srvcli.dll: the part of netapi32.dll about the server, which programs also import from here.
+dll srvcli.dll 0x18E400000
+
+NetShareEnum = netapi32.NetShareEnum
+NetShareGetInfo = netapi32.NetShareGetInfo
+NetServerGetInfo = netapi32.NetServerGetInfo
+NetServerSetInfo = netapi32.NetServerSetInfo
+NetServerEnum = netapi32.NetServerEnum
+NetServerDiskEnum = netapi32.NetServerDiskEnum
+NetServerTransportAdd = netapi32.NetServerTransportAdd
+NetServerTransportAddEx = netapi32.NetServerTransportAddEx
+NetServerTransportDel = netapi32.NetServerTransportDel
+NetServerTransportEnum = netapi32.NetServerTransportEnum
+NetServerComputerNameAdd = netapi32.NetServerComputerNameAdd
+NetServerComputerNameDel = netapi32.NetServerComputerNameDel
+NetShareAdd = netapi32.NetShareAdd
+NetShareDel = netapi32.NetShareDel
+NetShareCheck = netapi32.NetShareCheck
+NetShareSetInfo = netapi32.NetShareSetInfo
+NetSessionEnum = netapi32.NetSessionEnum
+NetSessionDel = netapi32.NetSessionDel
+NetSessionGetInfo = netapi32.NetSessionGetInfo
+NetConnectionEnum = netapi32.NetConnectionEnum
+NetFileEnum = netapi32.NetFileEnum
+NetFileClose = netapi32.NetFileClose
+NetFileGetInfo = netapi32.NetFileGetInfo
+NetRemoteTOD = netapi32.NetRemoteTOD
+NetServerAliasAdd = netapi32.NetServerAliasAdd
+NetServerAliasDel = netapi32.NetServerAliasDel
+NetServerAliasEnum = netapi32.NetServerAliasEnum
+NetShareDelEx = netapi32.NetShareDelEx
+NetShareDelSticky = netapi32.NetShareDelSticky
+NetShareEnumSticky = netapi32.NetShareEnumSticky

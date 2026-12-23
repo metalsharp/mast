@@ -1,0 +1,317 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Consoles that a program makes: a pseudo-console, with which it is the terminal of programs that it starts, and the console
+//! that a program with windows asks for. A pseudo-console is a terminal of the Mac's. Two threads of the host carry what
+//! the program writes to its input to it, and what it shows to the program's output. Its programs lead a session on it, so
+//! Control-C, a change of its size and its end reach them as in every terminal. Also the aliases that consoles keep.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_process::kept;
+use crate::mac::Mac;
+use crate::object;
+use crate::own::{Buffer, Wide, copy, give_back, keep, scratch};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+/// Settings of `k_process`: the pseudo-consoles, whether the process has a console, and its aliases.
+const CONSOLES: u64 = 1688;
+const OWN: u64 = 1696;
+const ALIASES: u64 = 1704;
+
+const E_INVALID: u64 = 0x80070057;
+const E_HANDLE: u64 = 0x80070006;
+
+// A pseudo-console: the next, what the program knows it by, the terminal's two sides, the pipe whose end wakes the threads, how
+// many use the record (the program and both threads), and the terminal's path.
+const P_NEXT: u64 = 0;
+const P_NAME: u64 = 8;
+const P_MASTER: u64 = 16;
+const P_OTHER: u64 = 24;
+const P_WAKE: u64 = 32;
+const P_WAKER: u64 = 40;
+const P_USERS: u64 = 48;
+const P_PATH: u64 = 56;
+const P_SIZE: u64 = 56 + 128;
+const GONE: u64 = 0xFFFFFFFF;
+
+/// A record for `child::watch` of this kind carries bytes: the console at 0, from at 8, to at 16, the thread at 24, the kind,
+/// the process at 40, and at 48 whether it is the output.
+pub const PUMP: u64 = 11;
+
+fn find<S: Sys>(s: &S, name: u64) -> u64 {
+    let mut p = peek(kept(s, CONSOLES));
+    while p != 0 && peek(p + P_NAME) != name { p = peek(p + P_NEXT); }
+    p
+}
+/// The path of a pseudo-console's terminal, or 0.
+pub fn path_of<S: Sys>(s: &S, name: u64) -> u64 { let p = find(s, name); if p == 0 { 0 } else { p + P_PATH } }
+
+fn close<S: Sys>(s: &S, fd: u64) { if fd != GONE { s.close(fd); } }
+fn leave<S: Sys>(s: &S, p: u64) {
+    let left = peek(p + P_USERS) - 1;
+    poke(p + P_USERS, left);
+    if left == 0 {
+        close(s, peek(p + P_MASTER));
+        close(s, peek(p + P_OTHER));
+        close(s, peek(p + P_WAKE));
+        give_back(p);
+    }
+}
+/// Another descriptor of the same file.
+fn again<S: Sys>(s: &S, fd: u64) -> u64 { match s.net(crate::winsock::NET_FLAGS, fd, 67, 3, 0, 0, 0) { Ok(n) => n, Err(_) => GONE } }
+
+fn pump<S: Sys>(s: &S, p: u64, from: u64, to: u64, output: bool) -> bool {
+    let w = s.new_thread();
+    if w == 0 || from == GONE || to == GONE { close(s, from); close(s, to); return false; }
+    poke(w + LOCKS, 0);
+    let r = keep(56);
+    poke(r, p);
+    poke(r + 8, from);
+    poke(r + 16, to);
+    poke(r + 24, w);
+    poke(r + 32, PUMP);
+    poke(r + 40, s.t(PROCESS));
+    poke(r + 48, if output { 1 } else { 0 });
+    poke(p + P_USERS, peek(p + P_USERS) + 1);
+    if s.watch(r) { return true; }
+    poke(p + P_USERS, peek(p + P_USERS) - 1);
+    close(s, from);
+    close(s, to);
+    give_back(r);
+    false
+}
+/// What such a thread runs, without the runtime's lock until its end.
+pub fn work(r: u64) -> u64 {
+    let s = Mac { thread: peek(r + 24) };
+    s.set_t(PROCESS, peek(r + 40));
+    let (p, from, to) = (peek(r), peek(r + 8), peek(r + 16));
+    let b = keep(4096 + 16);
+    let polls = b + 4096;
+    let (mut open, mut last) = (true, 0u64);
+    loop {
+        poke32(polls, from);
+        poke32(polls + 4, 1);
+        poke32(polls + 8, peek(p + P_WAKE));
+        poke32(polls + 12, 1);
+        // Once the console is closed, what is left goes out, though no more than a screen's fill of a program that never stops.
+        match s.net(crate::winsock::NET_POLL, polls, 2, if last != 0 { 0 } else { 0xFFFFFFFF }, 0, 0, 0) { Err(4) => continue, Err(_) => break, Ok(_) => {} }
+        if peek16(polls + 6) != 0 {
+            let n = match s.read(from, b, 4096, None) { Ok(0) => break, Ok(n) => n, Err(4) => continue, Err(_) => break };
+            let mut done = 0u64;
+            while open && done < n { match s.write(to, b + done, n - done, None) { Ok(k) => done += k, Err(4) => {} Err(_) => open = false } }
+            // A terminal that nobody reads goes on, but nothing types into one that is gone.
+            if !open && peek(r + 48) == 0 { break; }
+            if last != 0 { last += 1; if last > 64 { break; } }
+        } else if last != 0 || peek16(polls + 14) != 0 {
+            if peek(r + 48) == 0 || last != 0 { break; }
+            last = 1;
+        }
+    }
+    give_back(b);
+    s.take_lock();
+    s.close(from);
+    s.close(to);
+    leave(&s, p);
+    s.let_lock_go();
+    s.drop_scratch();
+    give_back(s.thread);
+    give_back(r);
+    0
+}
+
+fn bad_size(size: u64) -> bool { size & 0xFFFF == 0 || size & 0xFFFF0000 == 0 || size & 0x80008000 != 0 }
+/// CreatePseudoConsole. The handles stay the program's, which closes them. PSEUDOCONSOLE_INHERIT_CURSOR needs no question to
+/// the terminal, as the cursor's place is never assumed.
+pub fn CreatePseudoConsole<S: Sys>(s: &S, size: u64, input: u64, output: u64, _flags: u64, to: u64) -> Answer {
+    if to == 0 || bad_size(size) { return Ok(E_INVALID); }
+    s.wp(to, 0)?;
+    let of = |h: u64| -> u64 { match crate::child::descriptor(s, h) { Some((fd, 0, _)) => fd, _ => GONE } };
+    let (a, b) = (of(input), of(output));
+    if a == GONE || b == GONE { return Ok(E_HANDLE); }
+    let p = keep(P_SIZE);
+    let (master, other) = match s.new_terminal(size & 0xFFFFFFFF, p + P_PATH) { Ok(t) => t, Err(_) => { give_back(p); return Ok(0x8007000E); } };
+    let (wake, waker) = match s.pipe() { Ok(t) => t, Err(_) => { s.close(master); s.close(other); give_back(p); return Ok(0x8007000E); } };
+    poke(p + P_MASTER, master);
+    poke(p + P_OTHER, other);
+    poke(p + P_WAKE, wake);
+    poke(p + P_WAKER, waker);
+    poke(p + P_USERS, 1);
+    if !pump(s, p, again(s, a), again(s, master), false) || !pump(s, p, again(s, master), again(s, b), true) {
+        s.close(waker);
+        leave(s, p);
+        return Ok(0x8007000E);
+    }
+    // A place in the program's memory, which no other console's name is while this one is there.
+    let name = crate::shellapi::guest_alloc(s, 16);
+    poke(p + P_NAME, name);
+    poke(p + P_NEXT, peek(kept(s, CONSOLES)));
+    poke(kept(s, CONSOLES), p);
+    s.wp(to, name)?;
+    Ok(0)
+}
+pub fn ResizePseudoConsole<S: Sys>(s: &S, name: u64, size: u64) -> Answer {
+    let p = find(s, name);
+    if p == 0 { return Ok(E_HANDLE); }
+    if bad_size(size) { return Ok(E_INVALID); }
+    s.size_terminal(peek(p + P_MASTER), size & 0xFFFFFFFF);
+    Ok(0)
+}
+/// ReleasePseudoConsole: the output ends with the last program in it.
+pub fn ReleasePseudoConsole<S: Sys>(s: &S, name: u64) -> Answer {
+    let p = find(s, name);
+    if p == 0 { return Ok(E_HANDLE); }
+    close(s, peek(p + P_OTHER));
+    poke(p + P_OTHER, GONE);
+    Ok(0)
+}
+/// ClosePseudoConsole: its programs hear of its end, and it doesn't wait for them.
+pub fn ClosePseudoConsole<S: Sys>(s: &S, name: u64) -> Answer {
+    let p = find(s, name);
+    if p == 0 { return Ok(0); }
+    let mut at = kept(s, CONSOLES);
+    while peek(at) != p { at = peek(at) + P_NEXT; }
+    poke(at, peek(p + P_NEXT));
+    crate::shellapi::guest_free(s, name);
+    s.signal_terminal(peek(p + P_MASTER), 1);
+    s.close(peek(p + P_WAKER));
+    leave(s, p);
+    Ok(0)
+}
+
+// The console of the process.
+
+const HAS: u64 = 1;
+const FREED: u64 = 2;
+/// Whether the process has a console: a console program from its start, and one with windows when it asked for it.
+pub fn has_console<S: Sys>(s: &S) -> bool {
+    match peek(kept(s, OWN)) {
+        HAS => true,
+        FREED => false,
+        _ => {
+            let image = crate::module::image(crate::module::nth(s, 0));
+            let nt = image.field(s, 60).unwrap_or(0);
+            image.field(s, nt + 24 + 68).unwrap_or(0) & 0xFFFF != 2
+        }
+    }
+}
+/// It has one from now on.
+pub fn attached<S: Sys>(s: &S) { poke(kept(s, OWN), HAS); }
+/// AllocConsole. Partial: the console is the terminal that Mast was started from. Without one it is there, and shows nothing.
+pub fn AllocConsole<S: Sys>(s: &S) -> Answer {
+    if has_console(s) { return fail(s, ERROR_DENIED); }
+    attached(s);
+    let names: [&[u8]; 3] = [b"CONIN$", b"CONOUT$", b"CONOUT$"];
+    for i in 0..3u64 {
+        let name = crate::shellapi::guest_text(s, crate::own::ascii(s, names[i as usize]));
+        let h = crate::k_files::CreateFileW(s, name, 0xC0000000 & if i == 0 { 0x80000000 } else { 0xFFFFFFFF }, 3, 0, 3, 0, 0)?;
+        crate::shellapi::guest_free(s, name);
+        crate::k_files::SetStdHandle(s, 0xFFFFFFF6 - i, h)?;
+    }
+    Ok(1)
+}
+/// AllocConsoleWithOptions: ALLOC_CONSOLE_OPTIONS' mode is the default, 1 for a new window and 2 for none. What it says: 0
+/// there is no console, 1 a new one, 2 the one it had.
+pub fn AllocConsoleWithOptions<S: Sys>(s: &S, options: u64, result: u64) -> Answer {
+    let mode = if options == 0 { 0 } else { s.r32(options)? };
+    if mode > 2 { return Ok(E_INVALID); }
+    let said = if has_console(s) { 2 } else if mode == 1 { AllocConsole(s)?; 1 } else { 0 };
+    s.want32(result, said)?;
+    Ok(0)
+}
+/// FreeConsole. The terminal stays; the process may ask for one again.
+pub fn FreeConsole<S: Sys>(s: &S) -> Answer {
+    if !has_console(s) { return fail(s, ERROR_BAD_PARAMETER); }
+    poke(kept(s, OWN), FREED);
+    Ok(1)
+}
+
+// Aliases, which a program sets for the lines that others read. They are kept, and as the terminal's lines are the Mac's, no
+// line is changed by them. Each is a record: the next, and three texts, the program, the word and what it stands for.
+
+fn alias_text(a: u64, i: u64) -> Wide { Wide { at: peek(a + 8 + 16 * i), count: peek(a + 16 + 16 * i) } }
+fn given<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
+    if narrow { crate::k_base::maybe_narrow(s, at) } else { crate::k_base::maybe_wide(s, at) }
+}
+fn drop_alias<S: Sys>(s: &S, a: u64) {
+    let mut at = kept(s, ALIASES);
+    while peek(at) != a { at = peek(at); }
+    poke(at, peek(a));
+    for i in 0..3u64 { give_back(peek(a + 8 + 16 * i)); }
+    give_back(a);
+}
+fn alias<S: Sys>(s: &S, exe: Wide, word: Wide) -> u64 {
+    let mut a = peek(kept(s, ALIASES));
+    while a != 0 && !(text::same(alias_text(a, 0), exe) && text::same(alias_text(a, 1), word)) { a = peek(a); }
+    a
+}
+fn add<S: Sys>(s: &S, word: u64, stands: u64, exe: u64, narrow: bool) -> Answer {
+    let (w, t, e) = (given(s, word, narrow)?, given(s, stands, narrow)?, given(s, exe, narrow)?);
+    if w.count == 0 || e.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let old = alias(s, e, w);
+    if old != 0 { drop_alias(s, old); }
+    // No text takes an alias away.
+    if t.count == 0 { return Ok(1); }
+    let a = keep(56);
+    let all = [e, w, t];
+    for i in 0..3u64 { let k = crate::own::keep_wide(all[i as usize]); poke(a + 8 + 16 * i, k.at); poke(a + 16 + 16 * i, k.count); }
+    let mut at = kept(s, ALIASES);
+    while peek(at) != 0 { at = peek(at); }
+    poke(at, a);
+    Ok(1)
+}
+/// A text with its zero into the program's buffer of so many bytes, and how many bytes it took.
+fn put<S: Sys>(s: &S, w: Wide, to: u64, room: u64, narrow: bool) -> Answer {
+    let (at, size) = if narrow { let (p, n, _) = text::narrow(s, text::ANSI, w, 63); (p, n) } else { (w.at, 2 * w.count) };
+    if size == 0 { return Ok(0); }
+    if room & 0xFFFFFFFF < size { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    copy(s.span(to, size, WRITE)?, at, size);
+    Ok(size)
+}
+fn get<S: Sys>(s: &S, word: u64, to: u64, room: u64, exe: u64, narrow: bool) -> Answer {
+    let (w, e) = (given(s, word, narrow)?, given(s, exe, narrow)?);
+    let a = alias(s, e, w);
+    if a == 0 { return fail(s, 31); }
+    let mut b = Buffer::new(s);
+    b.wide(alias_text(a, 2));
+    b.unit(0);
+    put(s, b.done(), to, room, narrow)
+}
+/// All of a program's as `word=text`, each with its zero.
+fn list<S: Sys>(s: &S, exe: u64, narrow: bool) -> Result<Wide, Fault> {
+    let e = given(s, exe, narrow)?;
+    let mut b = Buffer::new(s);
+    let mut a = peek(kept(s, ALIASES));
+    while a != 0 {
+        if text::same(alias_text(a, 0), e) { b.wide(alias_text(a, 1)); b.unit(61); b.wide(alias_text(a, 2)); b.unit(0); }
+        a = peek(a);
+    }
+    Ok(b.done())
+}
+/// The programs that have some, each with its zero.
+fn programs<S: Sys>(s: &S) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut a = peek(kept(s, ALIASES));
+    while a != 0 {
+        let mut first = peek(kept(s, ALIASES));
+        while first != a && !text::same(alias_text(first, 0), alias_text(a, 0)) { first = peek(first); }
+        if first == a { b.wide(alias_text(a, 0)); b.unit(0); }
+        a = peek(a);
+    }
+    b.done()
+}
+fn bytes_of<S: Sys>(s: &S, w: Wide, narrow: bool) -> u64 { if w.count == 0 { 0 } else if narrow { text::narrow(s, text::ANSI, w, 63).1 } else { 2 * w.count } }
+pub fn AddConsoleAliasW<S: Sys>(s: &S, word: u64, stands: u64, exe: u64) -> Answer { add(s, word, stands, exe, false) }
+pub fn AddConsoleAliasA<S: Sys>(s: &S, word: u64, stands: u64, exe: u64) -> Answer { add(s, word, stands, exe, true) }
+pub fn GetConsoleAliasW<S: Sys>(s: &S, word: u64, to: u64, room: u64, exe: u64) -> Answer { get(s, word, to, room, exe, false) }
+pub fn GetConsoleAliasA<S: Sys>(s: &S, word: u64, to: u64, room: u64, exe: u64) -> Answer { get(s, word, to, room, exe, true) }
+pub fn GetConsoleAliasesW<S: Sys>(s: &S, to: u64, room: u64, exe: u64) -> Answer { let w = list(s, exe, false)?; put(s, w, to, room, false) }
+pub fn GetConsoleAliasesA<S: Sys>(s: &S, to: u64, room: u64, exe: u64) -> Answer { let w = list(s, exe, true)?; put(s, w, to, room, true) }
+pub fn GetConsoleAliasesLengthW<S: Sys>(s: &S, exe: u64) -> Answer { let w = list(s, exe, false)?; Ok(bytes_of(s, w, false)) }
+pub fn GetConsoleAliasesLengthA<S: Sys>(s: &S, exe: u64) -> Answer { let w = list(s, exe, true)?; Ok(bytes_of(s, w, true)) }
+pub fn GetConsoleAliasExesW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { let w = programs(s); put(s, w, to, room, false) }
+pub fn GetConsoleAliasExesA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { let w = programs(s); put(s, w, to, room, true) }
+pub fn GetConsoleAliasExesLengthW<S: Sys>(s: &S) -> Answer { let w = programs(s); Ok(bytes_of(s, w, false)) }
+pub fn GetConsoleAliasExesLengthA<S: Sys>(s: &S) -> Answer { let w = programs(s); Ok(bytes_of(s, w, true)) }

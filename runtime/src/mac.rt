@@ -357,6 +357,14 @@ impl Machine for Mac {
         if apart { host::mast_runtime_lock(); }
         r
     }
+    fn locale(&self, what: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+        // The first question about layouts waits for the main thread, which may want the lock.
+        let apart = what >= crate::locale::LAYOUT && self.t(LOCKS) != 0;
+        if apart { host::mast_runtime_unlock(); }
+        let r = host::mast_locale(what, a, b, c, d, e);
+        if apart { host::mast_runtime_lock(); }
+        r
+    }
     fn cipher(&self, how: u64, key: u64, key_size: u64, vector: u64, from: u64, size: u64, to: u64) -> bool {
         let r = scratch(self, 16);
         poke(r, 0);
@@ -425,6 +433,39 @@ impl Machine for Mac {
         }
         (if old & 0x100 != 0 { 1 } else { 0 }) | if old & 8 != 0 { 2 } else { 0 }
     }
+    fn network_news(&self) -> Option<u64> {
+        let n = scratch(self, 16);
+        for i in 0..12 { poke8(n + i as u64, b"MAST_ROUTES\0"[i] as u64); }
+        let place = host::getenv(n);
+        // PF_ROUTE and SOCK_RAW; a FIFO is opened for both ways, so that it has no end.
+        let fd = if place != 0 { host::open(place, 2, 0) } else { host::socket(17, 3, 0) };
+        if fd & 0x80000000 != 0 { None } else { Some(fd & 0xFFFFFFFF) }
+    }
+    fn new_terminal(&self, size: u64, path: u64) -> Result<(u64, u64), u64> {
+        let (b, window) = (scratch(self, 8), scratch(self, 8));
+        poke(window, 0);
+        poke16(window, size >> 16);
+        poke16(window + 2, size & 0xFFFF);
+        if host::openpty(b, b + 4, path, 0, window) & 0xFFFFFFFF != 0 { return Err(number()); }
+        for end in [peek32(b), peek32(b + 4)].iter() { host::fcntl(*end, 2, 1); } // F_SETFD, FD_CLOEXEC
+        Ok((peek32(b), peek32(b + 4)))
+    }
+    fn lead_terminal(&self) {
+        let taken = host::ioctl(0, 0x20007461, 0) & 0xFFFFFFFF == 0; // TIOCSCTTY
+        // One whose other side is gone can still be taken, but has POLLHUP. One that goes from here on sends its signal.
+        let p = scratch(self, 8);
+        poke(p, 1 << 32);
+        host::poll(p, 1, 0);
+        if !taken || peek16(p + 6) & 0x10 != 0 { host::kill(host::getpid() & 0xFFFFFFFF, 1); }
+    }
+    fn size_terminal(&self, file: u64, size: u64) {
+        let window = scratch(self, 8);
+        poke(window, 0);
+        poke16(window, size >> 16);
+        poke16(window + 2, size & 0xFFFF);
+        host::ioctl(file, 0x80087467, window); // TIOCSWINSZ
+    }
+    fn signal_terminal(&self, file: u64, number: u64) { host::ioctl(file, 0x2000745F, number); } // TIOCSIG
 }
 
 fn system(s: &Mac, name: &[u8]) -> u64 {
@@ -531,6 +572,14 @@ impl Children for Mac {
         let moved = scratch(self, 8 * most(count, 1));
         let mut i = 0u64;
         while i < count {
+            // A terminal, which it opens itself, as the leader of a session. `child::born` makes it that session's.
+            if peek(fds + 16 * i + 8) >> 32 != 0 {
+                host::posix_spawnattr_setflags(attributes, 0x440C); // and POSIX_SPAWN_SETSID
+                host::posix_spawn_file_actions_addopen(actions, peek(fds + 16 * i + 8) & 0xFFFFFFFF, peek(fds + 16 * i), 2, 0);
+                poke(moved + 8 * i, 0xFFFFFFFF);
+                i += 1;
+                continue;
+            }
             // F_DUPFD_CLOEXEC from 256.
             let copy = host::fcntl(peek(fds + 16 * i), 67, 256) & 0xFFFFFFFF;
             poke(moved + 8 * i, copy);

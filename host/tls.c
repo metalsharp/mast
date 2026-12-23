@@ -3,17 +3,19 @@
 
 // TLS 1.0 to 1.3 by GnuTLS, whose library is in the framework and loaded at the first connection. The program carries the
 // bytes itself, as with Schannel: what came is given to a call, and what is to be sent waits until it is asked for.
-// `host/secure.c` hands the numbers 1 to 11 of its call to here.
+// `host/secure.c` hands the numbers 1 to 12 of its call to here.
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <gnutls/gnutls.h>
+#include <gnutls/x509.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
+#include <Security/Security.h>
 #include "tls.h"
 
 #define P(x) ((void *)(uintptr_t)(x))
@@ -25,7 +27,9 @@
     F(gnutls_server_name_set) F(gnutls_handshake) F(gnutls_record_recv) F(gnutls_record_send) F(gnutls_bye) F(gnutls_error_is_fatal) \
     F(gnutls_alert_send_appropriate) F(gnutls_protocol_get_version) F(gnutls_kx_get) F(gnutls_cipher_get) F(gnutls_mac_get) \
     F(gnutls_cipher_suite_info) F(gnutls_certificate_get_peers) F(gnutls_certificate_client_get_request_status) \
-    F(gnutls_alpn_set_protocols) F(gnutls_alpn_get_selected_protocol)
+    F(gnutls_alpn_set_protocols) F(gnutls_alpn_get_selected_protocol) \
+    F(gnutls_x509_crt_init) F(gnutls_x509_crt_import) F(gnutls_x509_crt_deinit) F(gnutls_x509_privkey_init) F(gnutls_x509_privkey_import) \
+    F(gnutls_x509_privkey_import_ecc_raw) F(gnutls_x509_privkey_deinit) F(gnutls_certificate_set_x509_key) F(gnutls_certificate_server_set_request)
 #define DECLARE(f) static __typeof__(&f) p_##f;
 FUNCTIONS(DECLARE)
 
@@ -50,7 +54,8 @@ typedef struct {
     size_t in_size;
     uint8_t *out;            // what the peer shall get
     size_t out_size, out_room;
-    int shown, waiting;      // the server's certificates were told of, and the handshake's result waits
+    int shown, waiting;      // the peer's certificates were told of, and the handshake's result waits
+    int server;
     uint64_t result;
 } session;
 
@@ -89,13 +94,15 @@ static uint64_t error(int r) {
     case GNUTLS_E_NO_CIPHER_SUITES: case GNUTLS_E_INSUFFICIENT_SECURITY: case GNUTLS_E_FATAL_ALERT_RECEIVED: case GNUTLS_E_NO_COMMON_KEY_SHARE: e = -9801; break;
     case GNUTLS_E_UNSUPPORTED_VERSION_PACKET: e = -9836; break;
     case GNUTLS_E_DECRYPTION_FAILED: case GNUTLS_E_INVALID_SESSION: e = -9846; break;
+    case GNUTLS_E_NO_APPLICATION_PROTOCOL: e = -9900; break;     // which Secure Transport has no number for
     case GNUTLS_E_INTERNAL_ERROR: case GNUTLS_E_MEMORY_ERROR: e = -9810; break;
     default: e = -9800;
     }
     return (uint32_t)e;
 }
-// A client's connection to the host of that name, with the versions 4, 7, 8 and 10 for TLS 1.0 to 1.3.
-static session *begin(const char *host, size_t size, uint64_t least, uint64_t most) {
+// A client's connection to the host of that name, with the versions 4, 7, 8 and 10 for TLS 1.0 to 1.3. As a server: 1, and 2
+// too if it asks the client for a certificate, which the client needn't have.
+static session *begin(const char *host, size_t size, uint64_t least, uint64_t most, uint64_t server) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, load);
     session *s = there ? calloc(1, sizeof *s) : NULL;
@@ -109,8 +116,11 @@ static session *begin(const char *host, size_t size, uint64_t least, uint64_t mo
     // Servers of old versions sign with SHA-1.
     if (least < 8) strcat(how, ":+SIGN-RSA-SHA1:%VERIFY_ALLOW_SIGN_WITH_SHA1");
     const char *wrong;
-    if (p_gnutls_init(&s->tls, GNUTLS_CLIENT | GNUTLS_NONBLOCK | GNUTLS_NO_SIGNAL) || p_gnutls_priority_set_direct(s->tls, how, &wrong)
+    s->server = server & 1;
+    // The program chose its certificate, so it is sent whichever authorities the server names.
+    if (p_gnutls_init(&s->tls, (server & 1 ? GNUTLS_SERVER : GNUTLS_CLIENT | GNUTLS_FORCE_CLIENT_CERT) | GNUTLS_NONBLOCK | GNUTLS_NO_SIGNAL) || p_gnutls_priority_set_direct(s->tls, how, &wrong)
         || p_gnutls_certificate_allocate_credentials(&s->own) || p_gnutls_credentials_set(s->tls, GNUTLS_CRD_CERTIFICATE, s->own)) { end(s); return NULL; }
+    if (server & 2) p_gnutls_certificate_server_set_request(s->tls, GNUTLS_CERT_REQUEST);
     p_gnutls_transport_set_ptr(s->tls, s);
     p_gnutls_transport_set_pull_function(s->tls, take);
     p_gnutls_transport_set_push_function(s->tls, hand);
@@ -124,7 +134,39 @@ static session *begin(const char *host, size_t size, uint64_t least, uint64_t mo
     }
     return s;
 }
-// Goes on with the handshake: 0 when it is done, 1 when more must come from the server, 2 when the server's certificates
+// The connection's own certificate and those above it, each in DER with its size before it in 4 bytes, and its private key, which
+// is a SecKeyRef. 0, or an error.
+static uint64_t identify(session *s, const uint8_t *all, size_t size, SecKeyRef key) {
+    gnutls_x509_crt_t list[16];
+    unsigned count = 0;
+    gnutls_x509_privkey_t own = NULL;
+    int r = 0;
+    for (size_t i = 0; !r && i + 4 <= size && count < 16;) {
+        uint32_t n;
+        memcpy(&n, all + i, 4);
+        i += 4;
+        if (n > size - i || (r = p_gnutls_x509_crt_init(&list[count]))) break;
+        r = p_gnutls_x509_crt_import(list[count++], &(gnutls_datum_t){ (unsigned char *)all + i, n }, GNUTLS_X509_FMT_DER);
+        i += n;
+    }
+    CFDataRef bytes = key ? SecKeyCopyExternalRepresentation(key, NULL) : NULL;
+    if (!r) r = bytes ? p_gnutls_x509_privkey_init(&own) : GNUTLS_E_INVALID_REQUEST;
+    if (!r) {
+        uint8_t *p = (uint8_t *)CFDataGetBytePtr(bytes);
+        size_t n = (size_t)CFDataGetLength(bytes);
+        if (n && *p == 4) {                                     // 4, x, y and the private number
+            unsigned k = (unsigned)(n - 1) / 3;
+            gnutls_datum_t x = { p + 1, k }, y = { p + 1 + k, k }, d = { p + 1 + 2 * k, k };
+            r = p_gnutls_x509_privkey_import_ecc_raw(own, k == 32 ? GNUTLS_ECC_CURVE_SECP256R1 : k == 48 ? GNUTLS_ECC_CURVE_SECP384R1 : GNUTLS_ECC_CURVE_SECP521R1, &x, &y, &d);
+        } else r = p_gnutls_x509_privkey_import(own, &(gnutls_datum_t){ p, (unsigned)n }, GNUTLS_X509_FMT_DER);
+    }
+    if (!r) r = p_gnutls_certificate_set_x509_key(s->own, list, (int)count, own);
+    if (own) p_gnutls_x509_privkey_deinit(own);
+    if (bytes) CFRelease(bytes);
+    while (count) p_gnutls_x509_crt_deinit(list[--count]);
+    return r < 0 ? error(r) : 0;
+}
+// Goes on with the handshake: 0 when it is done, 1 when more must come from the peer, 2 when the peer's certificates
 // are there to be looked at, after which the next call goes on, or the error as 32 bits. `used` gets what was read. What
 // there is to be sent by then isn't sent before the runtime has judged them.
 static uint64_t step(session *s, const uint8_t *in, size_t size, uint64_t *used) {
@@ -182,7 +224,7 @@ static uint64_t suite(session *s) {
 uint64_t mast_tls(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     session *s = P(a);
     switch (what) {
-    case 1: return N(begin(P(a), b, c, d));
+    case 1: return N(begin(P(a), b, c, d, e));
     case 2: end(s); return 0;
     case 3: return step(s, P(b), c, P(d));
     case 4: {
@@ -201,13 +243,13 @@ uint64_t mast_tls(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
         if (c && list[b].size <= d) memcpy(P(c), list[b].data, list[b].size);
         return list[b].size;
     }
-    // The protocols above TLS that the client speaks, each with its length before it, as the extension has them.
+    // The protocols above TLS that this side speaks, each with its length before it, as the extension has them.
     case 10: {
         gnutls_datum_t names[32];
         unsigned count = 0;
         uint8_t *p = P(b);
         for (uint64_t i = 0; i < c && i + 1 + p[i] <= c && count < 32; i += 1 + p[i]) names[count++] = (gnutls_datum_t){ p + i + 1, p[i] };
-        int r = p_gnutls_alpn_set_protocols(s->tls, names, count, 0);
+        int r = p_gnutls_alpn_set_protocols(s->tls, names, count, s->server ? GNUTLS_ALPN_MANDATORY | GNUTLS_ALPN_SERVER_PRECEDENCE : 0);
         return r < 0 ? error(r) : 0;
     }
     case 11: {
@@ -216,6 +258,7 @@ uint64_t mast_tls(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
         if (name.size <= c) memcpy(P(b), name.data, name.size);
         return name.size;
     }
+    case 12: return identify(s, P(b), c, P(d));
     }
     return 0;
 }

@@ -14,6 +14,7 @@ FreeContextBuffer i32(ptr) implemented
 AcquireCredentialsHandleW i32(wstr,wstr,u32,ptr,ptr,ptr,ptr,ptr,ptr) partial
 AcquireCredentialsHandleA i32(str,str,u32,ptr,ptr,ptr,ptr,ptr,ptr) partial
 FreeCredentialsHandle i32(ptr) implemented
+AcceptSecurityContext i32(ptr,ptr,ptr,u32,u32,ptr,ptr,ptr,ptr) implemented
 InitializeSecurityContextW i32(ptr,ptr,wstr,u32,u32,u32,ptr,u32,ptr,ptr,ptr,ptr) partial
 InitializeSecurityContextA i32(ptr,ptr,str,u32,u32,u32,ptr,u32,ptr,ptr,ptr,ptr) partial
 DeleteSecurityContext i32(ptr) implemented
@@ -27,7 +28,6 @@ QueryCredentialsAttributesW i32(ptr,u32,ptr) partial
 QueryCredentialsAttributesA = secur32.QueryCredentialsAttributesW
 InitSecurityInterfaceW ptr() implemented
 InitSecurityInterfaceA ptr() implemented
-AcceptSecurityContext i32(ptr,ptr,ptr,u32,u32,ptr,ptr,ptr,ptr) stub 0x80090302 -
 ImpersonateSecurityContext i32(ptr) stub 0x80090302 -
 RevertSecurityContext i32(ptr) stub 0x80090302 -
 MakeSignature i32(ptr,u32,ptr,u32) stub 0x80090302 -

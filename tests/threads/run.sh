@@ -19,6 +19,13 @@ done
 echo "interpreted:"
 (cd "$out" && MAST_INTERPRET=1 "$mast" run stress.exe) || failed=$((failed + 1))
 
+# Threads that ended give their memory back, which a 32-bit program would run out of first.
+for compiler in x86_64 i686; do
+  $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/many.c -o "$out/many-$compiler.exe"
+  echo "many threads, $compiler:"
+  (cd "$out" && "$mast" run "many-$compiler.exe") || failed=$((failed + 1))
+done
+
 # The code cache under pressure: a budget of 4 MB, which the program's code fills many times over while four
 # threads run it. Generations are dropped and the answers are the interpreter's.
 python3 tests/threads/cache.py "$out/cache.c"

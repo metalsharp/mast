@@ -142,7 +142,8 @@ struct Families {
     std::map<std::u16string, UINT> places;              // by the name in small letters
     void add(FamilyPtr f);
     FamilyPtr find(const WCHAR *name, UINT *index = nullptr);
-    static std::shared_ptr<Families> system();
+    bool mac = false;                                   // all of the Mac's, as `system` gives them
+    static std::shared_ptr<Families> system();          // made anew when the program adds fonts
     static std::shared_ptr<Families> of(const std::vector<EntryPtr> &fonts);
 };
 using FamiliesPtr = std::shared_ptr<Families>;

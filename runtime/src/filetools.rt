@@ -1,0 +1,416 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! where, xcopy, attrib, find and findstr, by Microsoft's pages on Windows' commands.
+
+use crate::effects::*;
+use crate::k_files as files;
+use crate::msi_db::NOTHING;
+use crate::own::{Buffer, Wide, ascii, give_back, keep_wide};
+use crate::shellapi::{join, names};
+use crate::state::*;
+use crate::text;
+use crate::tools::{Words, begins, end, is, print, tell, words};
+
+fn is_folder<S: Sys>(s: &S, w: Wide) -> bool { files::folder_exists(s, w) }
+fn wild(w: Wide) -> bool { w.find(42) < w.count || w.find(63) < w.count }
+fn line<S: Sys>(s: &S, which: u64, w: Wide) { let mut b = Buffer::new(s); b.wide(w); b.ascii(b"\r\n"); print(s, which, b.done()); }
+
+/// where.exe: a name, with or without an extension, or a pattern, in the current folder and those of PATH; /r and a folder looks
+/// through that and all below it; /q prints nothing.
+pub fn WhereStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut quiet, mut root, mut found) = (false, NOTHING, 0u64);
+    let mut i = 0u64;
+    while i < a.n {
+        let w = a.get(i);
+        i += 1;
+        if is(w, b"/q") { quiet = true; continue; }
+        if is(w, b"/r") { root = crate::path::full(s, a.get(i)); i += 1; continue; }
+        if is(w, b"/f") || is(w, b"/t") { continue; }
+        if root.count != 0 { found += below(s, root, w, quiet)?; continue; }
+        // `$VARIABLE:pattern` looks in that variable's folders.
+        let (list, pattern) = if w.get(0) == 36 && w.find(58) < w.count { (crate::process::variable(s, w.from(1).first(w.find(58) - 1)).unwrap_or(NOTHING), w.from(w.find(58) + 1)) }
+            else { let mut b = Buffer::new(s); b.wide(files::current(s)); b.unit(59); b.wide(crate::process::variable(s, ascii(s, b"PATH")).unwrap_or(NOTHING)); (keep_wide(b.done()), w) };
+        let mut rest = list;
+        while rest.count != 0 {
+            let folder = rest.first(rest.find(59));
+            rest = rest.from(folder.count + 1);
+            if folder.count == 0 || !is_folder(s, folder) { continue; }
+            found += in_folder(s, folder, pattern, quiet)?;
+        }
+    }
+    if a.n == 0 { return end(s, 2, b"The syntax of this command is:\r\n\r\nWHERE [/R dir] [/Q] [/F] [/T] pattern...\r\n", 2); }
+    if found == 0 { return end(s, 2, if quiet { b"" } else { b"INFO: Could not find files for the given pattern(s).\r\n" }, 1); }
+    crate::process::exit(s, 0)
+}
+fn in_folder<S: Sys>(s: &S, folder: Wide, pattern: Wide, quiet: bool) -> Answer {
+    let mut found = 0u64;
+    let extensions = crate::process::variable(s, ascii(s, b"PATHEXT")).unwrap_or(ascii(s, b".COM;.EXE;.BAT;.CMD"));
+    let mut rest = extensions;
+    let mut one = pattern;
+    loop {
+        let (list, n) = names(s, folder, one)?;
+        for k in 0..n {
+            let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+            if peek(list + 24 * k + 16) & 0x10 == 0 { found += 1; if !quiet { line(s, 1, join(s, folder, w)); } }
+            give_back(w.at);
+        }
+        if rest.count == 0 { return Ok(found); }
+        let e = rest.first(rest.find(59));
+        rest = rest.from(e.count + 1);
+        let mut b = Buffer::new(s);
+        b.wide(pattern);
+        b.wide(e);
+        one = b.done();
+    }
+}
+fn below<S: Sys>(s: &S, folder: Wide, pattern: Wide, quiet: bool) -> Answer {
+    let mut found = in_folder(s, folder, pattern, quiet)?;
+    let (list, n) = names(s, folder, ascii(s, b"*"))?;
+    for k in 0..n {
+        let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+        if peek(list + 24 * k + 16) & 0x410 == 0x10 { found += below(s, join(s, folder, w), pattern, quiet)?; }
+        give_back(w.at);
+    }
+    Ok(found)
+}
+
+/// What xcopy is told: its letters, one bit each from a on, and how many files it copied, or that one failed.
+struct Copying { bits: u64, copied: u64, failed: bool, base: u64, typed: Wide }
+fn has(c: &Copying, letter: u64) -> bool { c.bits >> (letter - 97) & 1 != 0 }
+/// xcopy.exe: /s, /e, /y, /i, /q, /f, /l, /h, /r, /d, /k, /c, /t and /u. Partial: /exclude, /a, /m, /p and those for owners and
+/// links change nothing. Without an answer to read, a place that isn't there is a folder for several files, and a file for one.
+pub fn XcopyStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let mut c = Copying { bits: 0, copied: 0, failed: false, base: 0, typed: NOTHING };
+    let (mut from, mut to) = (NOTHING, NOTHING);
+    for i in 0..a.n {
+        let w = a.get(i);
+        if w.get(0) == 47 {
+            if begins(w, b"/exclude") { continue; }
+            // Several may be in one word, as /s/e/y.
+            let mut k = 0u64;
+            while k < w.count { let l = text::lower(w.get(k + 1)); if w.get(k) == 47 && l >= 97 && l < 123 { c.bits |= 1 << (l - 97); } k += 1; }
+            continue;
+        }
+        if from.count == 0 { from = w; } else { to = w; }
+    }
+    if from.count == 0 { return end(s, 2, b"Invalid number of parameters\r\n0 File(s) copied\r\n", 4); }
+    let ends = to.count != 0 && (to.get(to.count - 1) == 92 || to.get(to.count - 1) == 47);
+    let whole = keep_wide(crate::path::full(s, if to.count == 0 { ascii(s, b".") } else { to }));
+    let source = keep_wide(crate::path::full(s, from));
+    let all = is_folder(s, source);
+    let k = source.after_last(92);
+    let (folder, pattern) = if all { (source, ascii(s, b"*")) } else { (source.first(if k > 3 { k - 1 } else { k }), source.from(k)) };
+    if !all && !wild(pattern) && files::found(s, source).is_err() { let mut b = Buffer::new(s); b.ascii(b"File not found - "); b.wide(pattern); b.ascii(b"\r\n0 File(s) copied\r\n"); print(s, 2, b.done()); return crate::process::exit(s, 4); }
+    let mut is_place = is_folder(s, whole) || ends || has(&c, 105);
+    if !is_place && files::found(s, whole).is_err() {
+        is_place = all || wild(pattern);
+        if !has(&c, 121) || !is_place {
+            let mut b = Buffer::new(s);
+            b.ascii(b"Does "); b.wide(to); b.ascii(b" specify a file name\r\nor directory name on the target\r\n(F = file, D = directory)?");
+            print(s, 1, b.done());
+            if let Some(w) = crate::cmd::read_line(s, s.p(STANDARD)) { let l = text::lower(w.get(0)); if l == 100 { is_place = true; } else if l == 102 { is_place = false; } }
+        }
+    }
+    // A file is told as it was asked for: its folder as typed, and what is below that.
+    c.base = if all { source.count } else { k };
+    c.typed = keep_wide(if all { from } else { from.first(from.after_last(92)) });
+    if is_place { copy_folder(s, &mut c, folder, pattern, whole)?; } else { copy_file(s, &mut c, source, whole)?; }
+    let mut b = Buffer::new(s);
+    b.number(c.copied, true);
+    b.ascii(if has(&c, 108) { b" File(s)\r\n" } else { b" File(s) copied\r\n" });
+    print(s, 1, b.done());
+    crate::process::exit(s, if c.failed { 4 } else if c.copied == 0 && !has(&c, 100) && !has(&c, 116) { 1 } else { 0 })
+}
+fn copy_file<S: Sys>(s: &S, c: &mut Copying, from: Wide, to: Wide) -> Result<(), Fault> {
+    let Ok(f) = files::found(s, from) else { return Ok(()); };
+    let bits = files::get_attributes(s, from)?;
+    if bits & 6 != 0 && !has(c, 104) { return Ok(()); }
+    let there = files::found(s, to);
+    // /d copies only what is newer, and /u only what is there.
+    if let Ok(t) = &there { if has(c, 100) && f.stat.written <= t.stat.written { return Ok(()); } } else if has(c, 117) { return Ok(()); }
+    if has(c, 116) { return Ok(()); }
+    if !has(c, 113) { let mut b = Buffer::new(s); b.wide(c.typed); b.wide(from.from(c.base)); if has(c, 102) { b.ascii(b" -> "); b.wide(to); } b.ascii(b"\r\n"); print(s, 1, b.done()); }
+    if has(c, 108) { c.copied += 1; return Ok(()); }
+    if there.is_ok() && has(c, 114) { files::set_attributes(s, to, 0x80)?; }
+    crate::infrun::make_folders(s, to.first(to.after_last(92)));
+    if files::copied(s, from, to, false)? == 0 { tell(s, 2, b"Access denied\r\n"); c.failed = true; return Ok(()); }
+    // Read-only isn't kept without /k.
+    if bits & 1 != 0 && !has(c, 107) { files::set_attributes(s, to, bits & !1 | 0x20)?; }
+    c.copied += 1;
+    Ok(())
+}
+fn copy_folder<S: Sys>(s: &S, c: &mut Copying, from: Wide, pattern: Wide, to: Wide) -> Result<(), Fault> {
+    let (list, n) = names(s, from, pattern)?;
+    for k in 0..n {
+        let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+        if peek(list + 24 * k + 16) & 0x10 == 0 && !(c.failed && !has(c, 99)) { copy_file(s, c, join(s, from, w), join(s, to, w))?; }
+        give_back(w.at);
+    }
+    if !has(c, 115) && !has(c, 101) { return Ok(()); }
+    let (list, n) = names(s, from, ascii(s, b"*"))?;
+    for k in 0..n {
+        let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+        let (a, b) = (keep_wide(join(s, from, w)), keep_wide(join(s, to, w)));
+        // A place inside what is copied isn't copied into itself.
+        if peek(list + 24 * k + 16) & 0x10 != 0 && !(c.failed && !has(c, 99)) && !text::same(a, to) {
+            if has(c, 101) && !has(c, 108) { crate::infrun::make_folders(s, b); }
+            copy_folder(s, c, a, pattern, b)?;
+        }
+        for x in [w.at, a.at, b.at].iter() { give_back(*x); }
+    }
+    Ok(())
+}
+
+/// attrib.exe: +r, -r and the like for a, h, s and i, /s for all below, /d for folders too; without a letter the attributes are printed.
+pub fn AttribStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut add, mut take, mut deep, mut folders, mut name) = (0u64, 0u64, false, false, NOTHING);
+    for i in 0..a.n {
+        let w = a.get(i);
+        let c = w.get(0);
+        if (c == 43 || c == 45) && w.count == 2 {
+            let bit = match text::lower(w.get(1)) { 114 => 1u64, 104 => 2, 115 => 4, 97 => 0x20, 105 => 0x2000, _ => 0 };
+            if c == 43 { add |= bit; } else { take |= bit; }
+        } else if is(w, b"/s") { deep = true; } else if is(w, b"/d") { folders = true; } else if is(w, b"/l") {} else { name = w; }
+    }
+    let full = keep_wide(crate::path::full(s, if name.count == 0 { ascii(s, b"*") } else { name }));
+    let k = full.after_last(92);
+    let n = change_all(s, full.first(if k > 3 { k - 1 } else { k }), full.from(k), add, take, deep, folders || !wild(full))?;
+    if n == 0 { let mut b = Buffer::new(s); b.ascii(b"File not found - "); b.wide(full); b.ascii(b"\r\n"); print(s, 1, b.done()); }
+    crate::process::exit(s, 0)
+}
+fn change_all<S: Sys>(s: &S, folder: Wide, pattern: Wide, add: u64, take: u64, deep: bool, folders: bool) -> Answer {
+    let mut found = 0u64;
+    let (list, n) = names(s, folder, pattern)?;
+    for k in 0..n {
+        let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+        let bits = peek(list + 24 * k + 16);
+        if bits & 0x10 == 0 || folders {
+            found += 1;
+            let path = join(s, folder, w);
+            if add | take != 0 { files::set_attributes(s, path, (bits | add) & !take & 0x2127)?; }
+            else {
+                let mut b = Buffer::new(s);
+                for (bit, letter, after) in [(0x20u64, 65u64, 2u64), (4, 83, 0), (2, 72, 0), (1, 82, 4), (0x2000, 73, 11)].iter() { b.unit(if bits & *bit != 0 { *letter } else { 32 }); for _ in 0..*after { b.unit(32); } }
+                b.wide(path);
+                b.ascii(b"\r\n");
+                print(s, 1, b.done());
+            }
+        }
+        give_back(w.at);
+    }
+    if deep {
+        let (list, n) = names(s, folder, ascii(s, b"*"))?;
+        for k in 0..n {
+            let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+            if peek(list + 24 * k + 16) & 0x410 == 0x10 { let path = keep_wide(join(s, folder, w)); found += change_all(s, path, pattern, add, take, true, folders)?; give_back(path.at); }
+            give_back(w.at);
+        }
+    }
+    Ok(found)
+}
+
+/// The lines of a file, or of the standard input for no name, one after the other.
+struct Lines { rest: Wide, input: bool }
+fn lines<S: Sys>(s: &S, name: Wide) -> Option<Lines> {
+    if name.count == 0 { return Some(Lines { rest: NOTHING, input: true }); }
+    match crate::cmd::read_all(s, name) { Some(w) => Some(Lines { rest: w, input: false }), None => None }
+}
+fn next<S: Sys>(s: &S, l: &mut Lines) -> Option<Wide> {
+    if l.input { return crate::cmd::read_line(s, s.p(STANDARD)); }
+    if l.rest.count == 0 { return None; }
+    let n = l.rest.find(10);
+    let w = l.rest.first(n);
+    l.rest = l.rest.from(n + 1);
+    Some(if w.count != 0 && w.get(w.count - 1) == 13 { w.first(w.count - 1) } else { w })
+}
+/// Whether a text is in a line from a place on: where it starts, or none.
+fn inside(l: Wide, w: Wide, fold: bool) -> bool {
+    let mut i = 0u64;
+    while i + w.count <= l.count {
+        let mut k = 0u64;
+        while k < w.count && (l.get(i + k) == w.get(k) || (fold && text::upper(l.get(i + k)) == text::upper(w.get(k)))) { k += 1; }
+        if k == w.count { return true; }
+        i += 1;
+    }
+    false
+}
+/// The files that names with * and ? stand for, each kept.
+fn spread<S: Sys>(s: &S, a: Words, from: u64, deep: bool) -> Result<(u64, u64), Fault> {
+    let mut b = Buffer::new(s);
+    let mut n = 0u64;
+    for i in from..a.n {
+        let w = a.get(i);
+        if w.get(0) == 47 && w.count > 1 { continue; }
+        if !wild(w) && !deep { b.u64(w.at); b.u64(w.count); n += 1; continue; }
+        let full = keep_wide(crate::path::full(s, w));
+        let k = full.after_last(92);
+        n += gather(s, &mut b, full.first(if k > 3 { k - 1 } else { k }), full.from(k), deep, w.first(w.after_last(92)))?;
+    }
+    Ok((b.at, n))
+}
+/// `typed` is what the names begin with as they were asked for.
+fn gather<S: Sys>(s: &S, b: &mut Buffer<S>, folder: Wide, pattern: Wide, deep: bool, typed: Wide) -> Answer {
+    let mut found = 0u64;
+    let (list, n) = names(s, folder, pattern)?;
+    for k in 0..n {
+        let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+        if peek(list + 24 * k + 16) & 0x10 == 0 { let mut t = Buffer::new(s); t.wide(typed); t.wide(w); let p = keep_wide(t.done()); b.u64(p.at); b.u64(p.count); found += 1; }
+        give_back(w.at);
+    }
+    if deep {
+        let (list, n) = names(s, folder, ascii(s, b"*"))?;
+        for k in 0..n {
+            let w = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+            if peek(list + 24 * k + 16) & 0x410 == 0x10 { let p = keep_wide(join(s, folder, w)); let mut t = Buffer::new(s); t.wide(typed); t.wide(w); t.unit(92); let below = keep_wide(t.done()); found += gather(s, b, p, pattern, true, below)?; }
+            give_back(w.at);
+        }
+    }
+    Ok(found)
+}
+/// find.exe: a text in quotes, and files or the input. /v the lines without it, /c how many, /n their numbers, /i in any case.
+pub fn FindStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut not, mut count, mut number, mut fold, mut at) = (false, false, false, false, a.n);
+    for i in 0..a.n {
+        let w = a.get(i);
+        if is(w, b"/v") { not = true; } else if is(w, b"/c") { count = true; } else if is(w, b"/n") { number = true; } else if is(w, b"/i") { fold = true; }
+        else if begins(w, b"/off") {} else if at == a.n { at = i; }
+    }
+    if at == a.n { return end(s, 2, b"FIND: Parameter format not correct\r\n", 2); }
+    let what = a.get(at);
+    let (list, n) = spread(s, a, at + 1, false)?;
+    let mut any = false;
+    for f in 0..if n == 0 { 1 } else { n } {
+        let name = if n == 0 { NOTHING } else { Wide { at: peek(list + 16 * f), count: peek(list + 16 * f + 8) } };
+        let mut head = Buffer::new(s);
+        if n != 0 { head.ascii(b"\r\n---------- "); for k in 0..name.count { head.unit(text::upper(name.get(k))); } }
+        let Some(mut l) = lines(s, name) else { let mut b = Buffer::new(s); b.ascii(b"File not found - "); b.wide(name); b.ascii(b"\r\n"); print(s, 2, b.done()); continue; };
+        if !count && n != 0 { head.ascii(b"\r\n"); print(s, 1, head.done()); }
+        let (mut hits, mut i) = (0u64, 0u64);
+        while let Some(w) = next(s, &mut l) {
+            i += 1;
+            // Nothing is in no line.
+            if (what.count != 0 && inside(w, what, fold)) == not { continue; }
+            hits += 1;
+            any = true;
+            if count { continue; }
+            let mut b = Buffer::new(s);
+            if number { b.unit(91); b.number(i, true); b.unit(93); }
+            b.wide(w);
+            b.ascii(b"\r\n");
+            print(s, 1, b.done());
+        }
+        if count { if n != 0 { head.ascii(b": "); } head.number(hits, true); head.ascii(b"\r\n"); print(s, 1, head.done()); }
+    }
+    crate::process::exit(s, if any { 0 } else { 1 })
+}
+
+/// Whether a pattern of findstr's fits a line from a place on: how far it goes, or none. `.` any one, `*` any number of the one
+/// before, `^` and `$` the line's ends, `[a-z]` and `[^a]` one of several, `\<` and `\>` a word's ends, `\c` the letter itself.
+fn fits(p: Wide, l: Wide, at: u64, fold: bool) -> Option<u64> {
+    if p.count == 0 { return Some(at); }
+    if p.get(0) == 36 && p.count == 1 { return if at == l.count { Some(at) } else { None }; }
+    let letter = |i: u64| -> bool { let c = text::lower(l.get(i)); i < l.count && (c == 95 || c >= 48 && c < 58 || c >= 97 && c < 123 || c > 127) };
+    if p.get(0) == 92 && (p.get(1) == 60 || p.get(1) == 62) {
+        let edge = if p.get(1) == 60 { letter(at) && (at == 0 || !letter(at - 1)) } else { at != 0 && letter(at - 1) && !letter(at) };
+        return if edge { fits(p.from(2), l, at, fold) } else { None };
+    }
+    // How long the first element is.
+    let long = if p.get(0) == 92 && p.count > 1 { 2 } else if p.get(0) == 91 { let mut n = 2u64; while n < p.count && p.get(n) != 93 { n += 1; } least(n + 1, p.count) } else { 1 };
+    let one = |i: u64| -> bool {
+        if i >= l.count { return false; }
+        let same = |a: u64, b: u64| -> bool { a == b || (fold && text::upper(a) == text::upper(b)) };
+        let c = l.get(i);
+        if p.get(0) == 92 && long == 2 { return same(p.get(1), c); }
+        if p.get(0) == 46 { return true; }
+        if p.get(0) != 91 { return same(p.get(0), c); }
+        let not = p.get(1) == 94;
+        let mut k = if not { 2u64 } else { 1 };
+        let mut hit = false;
+        while k + 1 < long {
+            if p.get(k + 1) == 45 && k + 3 < long {
+                let (a, b) = (p.get(k), p.get(k + 2));
+                if c >= a && c <= b || (fold && (text::lower(c) >= a && text::lower(c) <= b || text::upper(c) >= a && text::upper(c) <= b)) { hit = true; }
+                k += 3;
+            } else { if same(p.get(k), c) { hit = true; } k += 1; }
+        }
+        hit != not
+    };
+    if p.get(long) == 42 {
+        let mut n = at;
+        while one(n) { n += 1; }
+        loop {
+            if let Some(e) = fits(p.from(long + 1), l, n, fold) { return Some(e); }
+            if n == at { return None; }
+            n -= 1;
+        }
+    }
+    if one(at) { fits(p.from(long), l, at + 1, fold) } else { None }
+}
+/// findstr.exe: words or /c: with one text, as patterns (/r) or as they are (/l); /i, /v, /n, /m, /x, /b, /e, /s, /g: with a file of them.
+pub fn FindstrStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let (mut bits, mut at, mut plain, mut n) = (0u64, a.n, false, 0u64);
+    let mut list = Buffer::new(s);
+    let mut given = false;
+    let bit = |c: u64| -> u64 { 1 << (c - 97) };
+    for i in 0..a.n {
+        let w = a.get(i);
+        if w.get(0) == 47 && w.count > 1 {
+            if begins(w, b"/c:") { let t = w.from(3); list.u64(t.at); list.u64(t.count); n += 1; given = true; if bits & bit(114) == 0 { plain = true; } continue; }
+            if begins(w, b"/g:") { given = true; if let Some(t) = crate::cmd::read_all(s, w.from(3)) { let mut l = Lines { rest: t, input: false }; while let Some(x) = next(s, &mut l) { if x.count != 0 { list.u64(x.at); list.u64(x.count); n += 1; } } } continue; }
+            let mut k = 1u64;
+            while k < w.count { let l = text::lower(w.get(k)); if l >= 97 && l < 123 { bits |= bit(l); } k += 1; }
+            continue;
+        }
+        if at == a.n { at = i; }
+    }
+    if !given {
+        if at == a.n { return end(s, 2, b"FINDSTR: Bad command line\r\n", 2); }
+        let mut rest = a.get(at);
+        while rest.count != 0 { let w = rest.first(rest.find(32)); rest = rest.from(w.count + 1); if w.count != 0 { list.u64(w.at); list.u64(w.count); n += 1; } }
+        at += 1;
+    }
+    if bits & bit(114) != 0 { plain = false; }
+    if bits & bit(108) != 0 { plain = true; }
+    let (fold, not) = (bits & bit(105) != 0, bits & bit(118) != 0);
+    let (names, m) = spread(s, a, at, bits & bit(115) != 0)?;
+    let mut any = false;
+    for f in 0..if m == 0 { 1 } else { m } {
+        let name = if m == 0 { NOTHING } else { Wide { at: peek(names + 16 * f), count: peek(names + 16 * f + 8) } };
+        let Some(mut l) = lines(s, name) else { let mut b = Buffer::new(s); b.ascii(b"FINDSTR: Cannot open "); b.wide(name); b.ascii(b"\r\n"); print(s, 2, b.done()); continue; };
+        let mut i = 0u64;
+        while let Some(w) = next(s, &mut l) {
+            i += 1;
+            let mut hit = false;
+            for k in 0..n {
+                let p = Wide { at: peek(list.at + 16 * k), count: peek(list.at + 16 * k + 8) };
+                if hit { break; }
+                let start = bits & (bit(98) | bit(120)) != 0 || (!plain && p.get(0) == 94);
+                let ends = bits & (bit(101) | bit(120)) != 0;
+                let p = if !plain && p.get(0) == 94 { p.from(1) } else { p };
+                let mut from = 0u64;
+                while from <= w.count {
+                    let e = if plain { let part = w.from(from).first(p.count); if part.count == p.count && (if fold { text::same(part, p) } else { inside(part, p, false) || p.count == 0 }) { Some(from + p.count) } else { None } } else { fits(p, w, from, fold) };
+                    if let Some(e) = e { if !ends || e == w.count { hit = true; break; } }
+                    if start { break; }
+                    from += 1;
+                }
+            }
+            if hit == not { continue; }
+            any = true;
+            let mut b = Buffer::new(s);
+            if bits & bit(109) != 0 { b.wide(name); b.ascii(b"\r\n"); print(s, 1, b.done()); break; }
+            if m > 1 { b.wide(name); b.unit(58); }
+            if bits & bit(110) != 0 { b.number(i, true); b.unit(58); }
+            b.wide(w);
+            b.ascii(b"\r\n");
+            print(s, 1, b.done());
+        }
+    }
+    crate::process::exit(s, if any { 0 } else { 1 })
+}

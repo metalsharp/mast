@@ -579,6 +579,6 @@ def headers(library, number, code_size, sections, directories, end, entry, progr
     head = b'MZ' + b'\0' * 58 + struct.pack('<I', 64) + b'PE\0\0'
     head += struct.pack('<HHIIIHH', 0x14C, len(sections), 0, 0, 0, 224, 0x0102 if program else 0x2102)
     head += struct.pack('<HBBIIIIII', 0x10B, 14, 0, code_size, 0, 0, entry, 0x1000, 0)
-    head += struct.pack('<IIIHHHHHHIIIIHHIIIIII', base(number), 4096, 512, 10, 0, 10, 0, 10, 0, 0, end, 1024, 0, 3, 0x140,
+    head += struct.pack('<IIIHHHHHHIIIIHHIIIIII', base(number), 4096, 512, 10, 0, 10, 0, 10, 0, 0, end, 1024, 0, 2 if library.name in ("regsvr32.exe", "rundll32.exe", "regedit.exe") else 3, 0x140,
                         0x40000, 0x1000, 0x100000, 0x1000, 0, 16)
     return head + b''.join(struct.pack('<II', *d) for d in directories)

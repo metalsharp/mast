@@ -414,7 +414,7 @@ static void add_interface(const mbi_interface *of) {
 // Whether an address is in memory that the guest got from Mast: the runtime keeps these places for it, see
 // PLACES in runtime/src/vm.rt.
 static int guests(uint64_t at) {
-    return (at >= 0x10000 && at < 0xFFFF0000) || (at >= 0x140000000 && at < 0x150000000) || (at >= 0x10000000000 && at < 0x20000000000)
+    return (at >= 0x10000 && at < 0xFFFF0000) || (at >= 0x140000000 && at < 0x150000000) || (at >= 0x100000000 && at < 0x110000000) || (at >= 0x10000000000 && at < 0x20000000000)
         || (at >= 0x7FF600000000 && at < 0x7FFF00000000);
 }
 static uint8_t page_of(uint64_t at) {
@@ -820,7 +820,8 @@ static void detached(void *value) {
 // The records of this thread. A native thread gets some, a stack for the runtime, and x86's memory ordering.
 static uint64_t attach(void) {
     if (bridge_current) return bridge_current;
-    void *stack = mmap(NULL, BIG_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    // Marked as a stack: a bridge that is called on it lends the guest what it has there, see touch().
+    void *stack = mmap(NULL, BIG_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, VM_MAKE_TAG(VM_MEMORY_STACK), 0);
     if (stack == MAP_FAILED) return 0;
     if (thread_set_x86_64_compat(1)) { munmap(stack, BIG_STACK); bridge_say("a native thread can't have the memory ordering of x86"); return 0; }
     mast_runtime_lock();
@@ -1270,6 +1271,7 @@ static size_t version_resource(uint8_t *out, uint32_t rva, const mbi_module *m) 
     put32(out + 76, size);
     return 88 + size;
 }
+static int forwards(const mbi_export *x) { return !x->function && x->types && x->types[0] == '='; }
 static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
     size_t n = m->export_count, names = 0, letters = strlen(m->name) + 1;
     Row *rows = calloc(n + 1, sizeof *rows);
@@ -1280,6 +1282,7 @@ static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
         rows[i].ordinal = m->exports[i].ordinal;
         if (rows[i].ordinal > most) most = rows[i].ordinal;
         if (m->exports[i].name) { names++; letters += strlen(m->exports[i].name) + 1; }
+        if (forwards(&m->exports[i])) letters += strlen(m->exports[i].types);
     }
     qsort(rows, n, sizeof *rows, by_name);
     // From 3000, where Windows has none: a number that the bridge doesn't give must not lead to another function.
@@ -1313,6 +1316,7 @@ static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
     os_unfair_lock_lock(&tables);
     for (size_t i = 0; i < n; i++) {
         const mbi_export *x = &m->exports[i];
+        if (forwards(x)) continue;
         const Types *types = types_of(x->types, x->refs, scope);
         uint32_t number = x->function ? bridge_native(x->function, types, m->name, x->name, 0) : 0;
         uint8_t *stub = b + 0x1000 + 16 * i;
@@ -1330,6 +1334,12 @@ static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
     strcpy((char *)e + s, m->name);
     s += strlen(m->name) + 1;
     for (size_t i = 0; i < n; i++) {
+        // An address in the export directory itself is that of the name of another DLL's function.
+        if (forwards(rows[i].of)) {
+            rows[i].rva = at + s;
+            strcpy((char *)e + s, rows[i].of->types + 1);
+            s += strlen(rows[i].of->types);
+        }
         put32(e + 40 + 4 * (rows[i].ordinal - 1), rows[i].rva);
         if (!rows[i].of->name) continue;
         put32(e + 40 + 4 * most + 4 * i, at + s);

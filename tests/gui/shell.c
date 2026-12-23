@@ -590,6 +590,15 @@ static void test_shortcuts(void) {
     CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\.msttest", NULL, REG_SZ, L"MastTest.Document", 36) == 0, ".msttest");
     CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\MastTest.Document\\shell\\open\\command", NULL, REG_SZ, command,
         (DWORD)(2 * wcslen(command) + 2)) == 0, "its command");
+    // A scheme of links that it opens, with arguments of its own, and one that the Mac has a program for.
+    swprintf(command, MAX_PATH + 16, L"\"%ls\" child -- \"%%1\"", self);
+    for (int i = 0; i < 2; i++) {
+        const wchar_t *key = i ? L"Software\\Classes\\facetime" : L"Software\\Classes\\masttestlink";
+        wchar_t sub[80];
+        swprintf(sub, 80, L"%ls\\shell\\open\\command", key);
+        CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, key, L"URL Protocol", REG_SZ, L"", 2) == 0
+            && RegSetKeyValueW(HKEY_CURRENT_USER, sub, NULL, REG_SZ, command, (DWORD)(2 * wcslen(command) + 2)) == 0, "a scheme");
+    }
     swprintf(command, MAX_PATH + 16, L"\"%ls\",0", gui);
     CHECK(RegSetKeyValueW(HKEY_LOCAL_MACHINE, UNINSTALL_ENTRY, L"DisplayName", REG_SZ, L"Mast GUI Tool", 28) == 0
         && RegSetKeyValueW(HKEY_LOCAL_MACHINE, UNINSTALL_ENTRY, L"DisplayIcon", REG_SZ, command, (DWORD)(2 * wcslen(command) + 2)) == 0, "the uninstall entry");

@@ -17,6 +17,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <dlfcn.h>
+#import <AppKit/AppKit.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -119,8 +120,20 @@ static NSDictionary *info_for(const entry *e, NSString *name, NSString *containe
     // The extensions the registry opens with the program: Finder offers the app for those files, below their
     // usual apps, and the files reach the program as grants, see host/app.m.
     NSMutableArray *types = [NSMutableArray array];
+    NSMutableDictionary *links = [NSMutableDictionary dictionary];
     for (const char *const *x = e->types; x && *x; x++) {
         NSString *extension = [[NSString stringWithUTF8String:*x] lowercaseString];
+        NSRange colon = [extension rangeOfString:@":"];
+        if (colon.location != NSNotFound) {
+            // The scheme of a link and its command's arguments. A scheme that a program of the Mac's has stays that one's.
+            NSString *scheme = [extension substringToIndex:colon.location];
+            NSURL *example = [NSURL URLWithString:[scheme stringByAppendingString:@":x"]];
+            NSURL *other = example ? [[NSWorkspace sharedWorkspace] URLForApplicationToOpenURL:example] : nil;
+            NSString *its = other ? [[NSBundle bundleWithURL:other] bundleIdentifier] : nil;
+            if (!example || links[scheme] || (other && ![its hasPrefix:@"framework.mast.program."])) continue;
+            links[scheme] = [[NSString stringWithUTF8String:*x] substringFromIndex:colon.location + 1];
+            continue;
+        }
         UTType *type = [UTType typeWithFilenameExtension:extension];
         NSMutableDictionary *t = [NSMutableDictionary dictionaryWithDictionary:@{
             @"CFBundleTypeName": [NSString stringWithFormat:@"%@ document (.%@)", name, extension],
@@ -132,6 +145,11 @@ static NSDictionary *info_for(const entry *e, NSString *name, NSString *containe
         [types addObject:t];
     }
     if (types.count) d[@"CFBundleDocumentTypes"] = types;
+    if (links.count) {
+        NSArray *schemes = [[links allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        d[@"CFBundleURLTypes"] = @[@{@"CFBundleURLName": name, @"CFBundleTypeRole": @"Viewer", @"CFBundleURLSchemes": schemes}];
+        d[@"MastLinks"] = links;
+    }
     if (e->flags & 1) {
         d[@"LSApplicationCategoryType"] = @"public.app-category.games";
         d[@"LSSupportsGameMode"] = @YES;

@@ -5,6 +5,7 @@
 //! policies, sets of processors, packages, error reports, debugging, contexts with extended state, firmware, and
 //! programs started by WinExec.
 
+use crate::locale;
 use crate::effects::*;
 use crate::k_base::{bool_of, fail, maybe_wide, narrow_in, refuse};
 use crate::k_memory::free_guest;
@@ -285,7 +286,7 @@ pub fn SetThreadSelectedCpuSets<S: Sys>(s: &S, h: u64, ids: u64, count: u64) -> 
 pub fn GetProcessDefaultCpuSets<S: Sys>(s: &S, h: u64, _ids: u64, _count: u64, need: u64) -> Answer { if let Err(e) = process_of(s, h) { return refuse(s, e); } s.w32(need, 0)?; Ok(1) }
 pub fn GetThreadSelectedCpuSets<S: Sys>(s: &S, h: u64, _ids: u64, _count: u64, need: u64) -> Answer { if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); } s.w32(need, 0)?; Ok(1) }
 
-// Languages. Mast's is en-US, see `k_text`; a program may prefer others for its resources.
+// Languages. The system's is en-US and the user's the Mac's, see `locale`; a program may prefer others for its resources.
 
 /// A list of languages, each with a zero after it and one at the end: by name, or by number with MUI_LANGUAGE_ID 4.
 fn give_languages<S: Sys>(s: &S, list: Wide, languages: u64, count: u64, to: u64, size: u64) -> Answer {
@@ -297,81 +298,117 @@ fn give_languages<S: Sys>(s: &S, list: Wide, languages: u64, count: u64, to: u64
     s.give(to, list.at, 2 * list.count)?;
     Ok(1)
 }
-fn own_languages<S: Sys>(s: &S, flags: u64) -> Wide {
-    let mut b = Buffer::new(s);
-    b.ascii(if flags & 4 != 0 { b"0409" } else { b"en-US" });
+fn add_language<S: Sys>(s: &S, b: &mut Buffer<S>, flags: u64, v: u64) {
+    if flags & 4 != 0 { b.hex(locale::id(v), 4, true); } else { b.wide(locale::name(s, v)); }
     b.unit(0);
-    b.unit(0);
-    Wide { at: b.at, count: b.size / 2 }
 }
 fn languages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
     if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    give_languages(s, own_languages(s, flags), 1, count, to, size)
-}
-pub fn GetUserPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
-pub fn GetSystemPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
-pub fn GetProcessPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
-    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    // A process has none until it sets some.
-    let none = Wide { at: scratch(s, 4), count: 2 };
-    poke32(none.at, 0);
-    give_languages(s, none, 0, count, to, size)
-}
-/// GetThreadPreferredUILanguages: those the thread set, then the user's unless MUI_THREAD_LANGUAGES 0x40 asks for the
-/// first alone. Partial: those it set are told by name.
-pub fn GetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
-    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    let set = Wide { at: s.t(THREAD_LANGUAGES), count: s.t(THREAD_LANGUAGES + 8) };
-    if set.count == 0 && flags & 0x40 == 0 { return languages(s, flags, count, to, size); }
     let mut b = Buffer::new(s);
-    let (mut i, mut n, mut english) = (0u64, 0u64, false);
+    add_language(s, &mut b, flags, locale::ENGLISH);
+    b.unit(0);
+    give_languages(s, Wide { at: b.at, count: b.size / 2 }, 1, count, to, size)
+}
+/// The languages of a list that was set, then the user's if `flags` lets them, and en-US where MUI_MERGE_SYSTEM_FALLBACK 0x10
+/// asks for the system's; each once.
+fn listed<S: Sys>(s: &S, set: Wide, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    let mut seen = [0u64; 16];
+    let (mut i, mut n) = (0u64, 0u64);
     while i < set.count && set.get(i) != 0 {
         let one = set.from(i).first(set.from(i).find(0));
-        b.wide(one);
-        b.unit(0);
-        if one.is(b"en-US") { english = true; }
+        let v = locale::named(one);
+        if v == locale::NONE { b.wide(one); b.unit(0); } else { add_language(s, &mut b, flags, v); }
+        if n < 16 { seen[n as usize] = v + 1; }
         n += 1;
         i += one.count + 1;
     }
-    if !english && flags & 0x40 == 0 { b.ascii(b"en-US"); b.unit(0); n += 1; }
+    let mut k = 0u64;
+    // MUI_THREAD_LANGUAGES 0x40 is what was set alone.
+    while k < 5 && flags & 0x40 == 0 {
+        let v = if k < 4 { locale::language(s, k) } else if flags & 0x10 != 0 { locale::ENGLISH } else { locale::NONE };
+        k += 1;
+        if v == locale::NONE { continue; }
+        let mut j = 0usize;
+        while j < 16 && seen[j] != v + 1 { j += 1; }
+        if j < 16 { continue; }
+        add_language(s, &mut b, flags, v);
+        if n < 16 { seen[n as usize] = v + 1; }
+        n += 1;
+    }
     b.unit(0);
     if n == 0 { b.unit(0); }
     give_languages(s, Wide { at: b.at, count: b.size / 2 }, n, count, to, size)
 }
+const NO_LANGUAGES: Wide = Wide { at: 0, count: 0 };
+pub fn GetUserPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    listed(s, NO_LANGUAGES, flags & 12, count, to, size)
+}
+pub fn GetSystemPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
+pub fn GetProcessPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    // A process has none until it sets some.
+    listed(s, process_set(s), flags & 12 | 0x40, count, to, size)
+}
+fn process_set<S: Sys>(s: &S) -> Wide { Wide { at: peek(kept(s, locale::PROCESS_LANGUAGES)), count: peek(kept(s, locale::PROCESS_LANGUAGES + 8)) } }
+/// GetThreadPreferredUILanguages: those the thread set, then the user's unless MUI_THREAD_LANGUAGES 0x40 asks for the
+/// first alone.
+pub fn GetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    let set = Wide { at: s.t(THREAD_LANGUAGES), count: s.t(THREAD_LANGUAGES + 8) };
+    // en-US comes last after what a program set, as the system's language.
+    let set = if set.count == 0 && flags & 0x40 == 0 { process_set(s) } else { set };
+    listed(s, set, if set.count != 0 { flags | 0x10 } else { flags }, count, to, size)
+}
 /// SetThreadPreferredUILanguages: a list of names, or null for none.
 pub fn SetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, from: u64, count: u64) -> Answer {
     if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    let (mut i, mut n) = (0u64, 0u64);
-    if from != 0 {
-        loop {
-            let one = s.wide(from + 2 * i)?;
-            if one.count == 0 { break; }
-            if n == 5 { break; }
-            n += 1;
-            i += one.count + 1;
-        }
-    }
+    let (at, units, n) = locale::keep_languages(s, flags, from)?;
     s.want32(count, n)?;
     // MUI_CONSOLE_FILTER and MUI_COMPLEX_SCRIPT_FILTER change what a console shows, and no list.
     if flags & 0x300 != 0 && from == 0 { return Ok(1); }
     if s.t(THREAD_LANGUAGES) != 0 { give_back(s.t(THREAD_LANGUAGES)); }
-    s.set_t(THREAD_LANGUAGES, 0);
-    s.set_t(THREAD_LANGUAGES + 8, 0);
-    if n != 0 {
-        let at = keep(2 * i + 2);
-        copy(at, s.span(from, 2 * i, READ)?, 2 * i);
-        s.set_t(THREAD_LANGUAGES, at);
-        s.set_t(THREAD_LANGUAGES + 8, i);
-    }
+    s.set_t(THREAD_LANGUAGES, at);
+    s.set_t(THREAD_LANGUAGES + 8, units);
     Ok(1)
 }
-pub fn SetProcessPreferredUILanguages<S: Sys>(s: &S, _flags: u64, _from: u64, count: u64) -> Answer { s.want32(count, 0)?; Ok(1) }
-pub fn GetThreadUILanguage<S: Sys>(_s: &S) -> Answer { Ok(0x409) }
-/// SetThreadUILanguage: the language that the thread's resources are in, which is en-US.
-pub fn SetThreadUILanguage<S: Sys>(_s: &S, language: u64) -> Answer { Ok(if language & 0xFFFF == 0 { 0x409 } else { language & 0xFFFF }) }
+/// SetProcessPreferredUILanguages: the same for all threads that set none.
+pub fn SetProcessPreferredUILanguages<S: Sys>(s: &S, flags: u64, from: u64, count: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (at, units, n) = locale::keep_languages(s, flags, from)?;
+    s.want32(count, n)?;
+    let place = kept(s, locale::PROCESS_LANGUAGES);
+    if peek(place) != 0 { give_back(peek(place)); }
+    poke(place, at);
+    poke(place + 8, units);
+    Ok(1)
+}
+pub fn GetThreadUILanguage<S: Sys>(s: &S) -> Answer { Ok(locale::id(locale::of_thread(s))) }
+/// SetThreadUILanguage: the language that the thread's resources are in; 0 is the user's, which a console can show.
+pub fn SetThreadUILanguage<S: Sys>(s: &S, language: u64) -> Answer {
+    let language = language & 0xFFFF;
+    let v = if language == 0 { locale::NONE } else { locale::of_id(s, language) };
+    if language != 0 && v == locale::NONE { return Ok(language); }
+    if s.t(THREAD_LANGUAGES) != 0 { give_back(s.t(THREAD_LANGUAGES)); }
+    s.set_t(THREAD_LANGUAGES, 0);
+    s.set_t(THREAD_LANGUAGES + 8, 0);
+    if v != locale::NONE {
+        // The name, its zero and the list's.
+        let w = locale::name(s, v);
+        let at = keep(2 * w.count + 4);
+        copy(at, w.at, 2 * w.count);
+        poke32(at + 2 * w.count, 0);
+        s.set_t(THREAD_LANGUAGES, at);
+        s.set_t(THREAD_LANGUAGES + 8, w.count + 1);
+    }
+    GetThreadUILanguage(s)
+}
 
-/// VerLanguageName: a language's name in English, for the commonest ones.
+/// VerLanguageName: a language's name in English.
 fn language_name<S: Sys>(s: &S, language: u64) -> Wide {
+    let v = locale::of_id(s, language);
+    if v != locale::NONE && !locale::neutral(v) && match language & 0xFFFF { 0 | 0x400 | 0x404 | 0x40A | 0xC0A | 0x41F | 0x804 => false, _ => true } { if let Some(w) = locale::fact(s, v, 0x72, false) { return w; } }
     ascii(s, match language & 0xFFFF {
         0 => b"Language Neutral", 0x400 => b"Process Default Language", 0x404 => b"Chinese (Traditional, Taiwan)", 0x407 => b"German (Germany)",
         0x409 => b"English (United States)", 0x809 => b"English (United Kingdom)", 0x40A => b"Spanish (Spain, Traditional Sort)",
@@ -516,16 +553,8 @@ pub fn EnumSystemFirmwareTables<S: Sys>(s: &S, provider: u64, to: u64, size: u64
 pub fn GetFirmwareEnvironmentVariableW<S: Sys>(s: &S, _name: u64, _guid: u64, _to: u64, _size: u64) -> Answer { fail(s, 1314) }
 pub fn GetFirmwareEnvironmentVariableA<S: Sys>(s: &S, _name: u64, _guid: u64, _to: u64, _size: u64) -> Answer { fail(s, 1314) }
 
-/// EnumSystemLocalesA: the one locale's number in hexadecimal, as the function for UTF-16 gives it.
-pub fn EnumSystemLocalesA<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer {
-    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    let place = crate::k_memory::guest_narrow(s, ascii(s, b"00000409"))?;
-    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
-    let r = s.call(function, &[place]);
-    free_guest(s, place);
-    r?;
-    Ok(1)
-}
+/// EnumSystemLocalesA: the locales' numbers in hexadecimal, as the function for UTF-16 gives them.
+pub fn EnumSystemLocalesA<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer { crate::system::system_locales(s, function, true) }
 /// GetGeoInfoA, by way of the function for UTF-16.
 pub fn GetGeoInfoA<S: Sys>(s: &S, id: u64, kind: u64, to: u64, room: u64, language: u64) -> Answer {
     let place = process::guest_keep(s, 256);

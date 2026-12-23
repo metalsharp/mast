@@ -11,7 +11,7 @@ mkdir -p "$out" "$work"
 # The headers of what third_party/build.sh made. The bridges open the libraries themselves, from Libraries/Bundled.
 third=${MAST_THIRD_PARTY:-$PWD/build/third_party}
 # Those whose types say which way each pointer goes, as 32-bit programs need it, see include/mbi.hpp.
-strict="input audio net gdiplus drawing"
+strict="input audio net gdiplus drawing services media"
 build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/common
   local name=$1 library=$2; shift 2
   local objects=() f o frameworks=()
@@ -19,7 +19,7 @@ build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/
   for f in bridges/common/*.cpp "bridges/$name"/*.cpp "bridges/$name"/*.mm; do
     [ -e "$f" ] || continue
     o="$work/$name-$(basename "$f").o"
-    if [ ! -e "$o" ] || [ -n "$(find include bridges/common "bridges/$name" -newer "$o" \( -name '*.h*' -o -path "$f" \) | head -1)" ]; then
+    if [ ! -e "$o" ] || [ -n "$(find include bridges/common "bridges/$name" $([[ $name != media ]] || echo bridges/audio) -newer "$o" \( -name '*.h*' -o -path "$f" -o -name format.cpp \) | head -1)" ]; then
       clang++ -target arm64-apple-macos27.0 -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fvisibility=hidden -isystem "$third/native/include" $([[ " $strict " != *" $name "* ]] || echo -DMBI_STRICT) $([[ $f != *.mm ]] || echo -fobjc-arc) -c "$f" -o "$o"
     fi
     objects+=("$o")
@@ -28,8 +28,10 @@ build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/
   clang++ -target arm64-apple-macos27.0 -dynamiclib -Wl,-no_deduplicate "${objects[@]}" "${frameworks[@]}" -o "$out/$name/$library"
   cp "bridges/$name/bridge.conf" LICENSE "$out/$name/"
 }
-build audio libmast-audio.dylib CoreAudio AudioToolbox CoreFoundation
+build audio libmast-audio.dylib CoreAudio AudioToolbox CoreFoundation CoreMIDI
 build input libmast-input.dylib Foundation GameController CoreHaptics IOKit Metal CoreFoundation
 build net libmast-net.dylib Foundation Network Security CFNetwork
 build gdiplus libmast-gdiplus.dylib CoreFoundation CoreGraphics CoreText ImageIO
 build drawing libmast-drawing.dylib CoreFoundation CoreGraphics CoreText ImageIO Metal QuartzCore Foundation
+build services libmast-services.dylib Foundation CoreFoundation AudioToolbox CoreAudio
+build media libmast-media.dylib CoreFoundation

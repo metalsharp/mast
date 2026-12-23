@@ -27,7 +27,11 @@ compile -c build/tables.s -o build/host/tables.o
 compile -c build/text.s -o build/host/text.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/ui.m -o build/host/ui.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I . -c host/input.m -o build/host/input.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/tray.m -o build/host/tray.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/dock.m -o build/host/dock.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/panel.m -o build/host/panel.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/bundles.m -o build/host/bundles.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/locale.m -o build/host/locale.o
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
 compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
@@ -50,13 +54,14 @@ compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/r
   -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip \
   -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
   -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework CoreServices -framework Metal \
-  -framework IOKit -framework IOSurface
+  -framework IOKit -framework IOSurface -framework Carbon
 compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
   -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
 # The kernel sets the __GUEST segment aside before anything else gets memory, so that programs find their usual
-# place at 5 GB free, see docs/platform-facts.md.
+# place at 5 GB free, see docs/platform-facts.md. The part up to 0x110000000 is left to them too, for programs at 4 GB.
 compile -o "$app/Contents/MacOS/mast-host" host/guest-space.s "$version/Libraries/libmast.dylib" \
-  -Wl,-segaddr,__GUEST,0x13a000000 -Wl,-segprot,__GUEST,-,- -Wl,-rpath,@executable_path/../../../../Libraries
+  -Wl,-segaddr,__GUEST,0x12a000000 -Wl,-segprot,__GUEST,-,- -Wl,-rpath,@executable_path/../../../../Libraries
+python3 tools/move_program.py "$app/Contents/MacOS/mast-host" 0x10000000
 compile -o "$version/Helpers/mast" host/mast.s "$version/Libraries/libmast.dylib" -Wl,-rpath,@executable_path/../Libraries
 # Each app in ~/Applications/Mast is a copy of this, see host/bundles.m. It loads the framework that its Info.plist names.
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include -DMAST_APP_STUB host/app.m -o "$version/Helpers/mast-stub" \

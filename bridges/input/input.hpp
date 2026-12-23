@@ -32,6 +32,10 @@ public:
     int number = -1;                    // a pad's place, for DIPROP_JOYSTICKID
     std::string path;                   // of its HID interface, if it has one
     std::vector<Control> controls;
+    bool rumbles = false;               // it has motors, which take 0 to 0xFFFF: the heavy one and the light one
+    virtual void rumble(uint16_t, uint16_t) {}
+    // For DirectInput, the forces of such a pad are on its first two axes, as a joystick's are.
+    bool takes_force(uint32_t control) const { return rumbles && control < 2; }
     virtual ~Source() = default;
 
     // A change of a control: for a relative one, by how much. Changes of one `turn` came together.

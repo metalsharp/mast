@@ -855,11 +855,79 @@ pub fn SetDoubleClickTime<S: Sys>(_s: &S, _ms: u64) -> Answer { Ok(1) }
 pub fn GetDpiForWindow<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(96) }
 pub fn GetDpiForSystem<S: Sys>(_s: &S) -> Answer { Ok(96) }
 pub fn GetSystemMetricsForDpi<S: Sys>(s: &S, index: u64, _dpi: u64) -> Answer { crate::user::GetSystemMetrics(s, index) }
-pub fn SetProcessDPIAware<S: Sys>(_s: &S) -> Answer { Ok(1) }
-pub fn SetProcessDpiAwarenessContext<S: Sys>(_s: &S, _v: u64) -> Answer { Ok(1) }
-pub fn SetThreadDpiAwarenessContext<S: Sys>(_s: &S, _v: u64) -> Answer { Ok(0xFFFFFFFFFFFFFFFF) }
-pub fn GetThreadDpiAwarenessContext<S: Sys>(_s: &S) -> Answer { Ok(0xFFFFFFFFFFFFFFFF) }
-pub fn GetWindowDpiAwarenessContext<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(0xFFFFFFFFFFFFFFFF) }
+// A program says how it copes with displays of several scales: once for the process, in its manifest or by a call, then for
+// a thread, whose windows keep what the thread had. It is kept as the context's number, 1 to 5 for -1 to -5.
+/// The process's, or 0 if neither it nor its manifest has said any.
+fn process_said<S: Sys>(s: &S) -> u64 {
+    let at = crate::k_process::kept(s, crate::k_process::MORE);
+    if peek(at) == 0 { poke(at, from_manifest(s) | 0x100); }
+    peek(at) & 0xFF
+}
+/// dpiAwareness is a list, of which the first that Windows knows counts, and goes before dpiAware.
+fn from_manifest<S: Sys>(s: &S) -> u64 {
+    let (p, n) = crate::k_actctx::own_manifest(s);
+    let mut old = 0u64;
+    let mut i = 0u64;
+    while i < n {
+        if starts(p + i, n - i, b"dpiawareness>") {
+            let mut j = i + 13;
+            while j < n && peek8(p + j) != 60 {
+                for (name, v) in [(&b"permonitorv2"[..], 4u64), (&b"permonitor"[..], 3), (&b"system"[..], 2), (&b"unaware"[..], 1)].iter() { if starts(p + j, n - j, name) { return *v; } }
+                while j < n && peek8(p + j) != 60 && peek8(p + j) != 44 { j += 1; }
+                while j < n && (peek8(p + j) == 44 || peek8(p + j) <= 32) { j += 1; }
+            }
+        }
+        if old == 0 && starts(p + i, n - i, b"dpiaware>") {
+            let mut j = i + 9;
+            while j < n && peek8(p + j) <= 32 { j += 1; }
+            for (name, v) in [(&b"true/pm"[..], 3u64), (&b"per monitor"[..], 3), (&b"true"[..], 2), (&b"false"[..], 1)].iter() { if old == 0 && starts(p + j, n - j, name) { old = *v; } }
+        }
+        i += 1;
+    }
+    old
+}
+fn starts(p: u64, n: u64, words: &[u8]) -> bool {
+    if n < words.len() as u64 { return false; }
+    let mut i = 0usize;
+    while i < words.len() {
+        let c = peek8(p + i as u64);
+        if (if c >= 65 && c <= 90 { c + 32 } else { c }) != words[i] as u64 { return false; }
+        i += 1;
+    }
+    true
+}
+/// Keeps a context for the process: once only, and not if the manifest has said it.
+pub fn say_process<S: Sys>(s: &S, number: u64) -> bool {
+    if process_said(s) != 0 { return false; }
+    poke(crate::k_process::kept(s, crate::k_process::MORE), number | 0x100);
+    true
+}
+pub fn process_context<S: Sys>(s: &S) -> u64 { let v = process_said(s); if v == 0 { 1 } else { v } }
+pub fn thread_context<S: Sys>(s: &S) -> u64 { let v = s.t(THREAD_DPI); if v == 0 { process_context(s) } else { v } }
+/// DPI_AWARENESS of a context's number.
+pub fn awareness(number: u64) -> u64 { match number { 2 => 1, 3 | 4 => 2, _ => 0 } }
+fn number_of(context: u64) -> u64 { let n = 0u64.wrapping_sub(context | 0xFFFFFFFF00000000); if n >= 1 && n <= 5 { n } else { 0 } }
+fn context_of(number: u64) -> u64 { 0u64.wrapping_sub(number) }
+pub fn SetProcessDPIAware<S: Sys>(s: &S) -> Answer { say_process(s, 2); Ok(1) }
+pub fn SetProcessDpiAwarenessContext<S: Sys>(s: &S, v: u64) -> Answer {
+    let n = number_of(v);
+    if n == 0 { return crate::k_base::fail(s, 87); }
+    if say_process(s, n) { Ok(1) } else { crate::k_base::fail(s, 5) }
+}
+/// SetThreadDpiAwarenessContext: the one before, or 0 for what is no context.
+pub fn SetThreadDpiAwarenessContext<S: Sys>(s: &S, v: u64) -> Answer {
+    let n = number_of(v);
+    if n == 0 { return crate::k_base::fail(s, 87); }
+    let old = thread_context(s);
+    s.set_t(THREAD_DPI, n);
+    Ok(context_of(old))
+}
+pub fn GetThreadDpiAwarenessContext<S: Sys>(s: &S) -> Answer { Ok(context_of(thread_context(s))) }
+pub fn GetWindowDpiAwarenessContext<S: Sys>(s: &S, h: u64) -> Answer {
+    if window::IsWindow(s, h)? == 0 { return crate::k_base::fail(s, 1400); }
+    let n = window::dpi_of(s, h);
+    Ok(context_of(if n == 0 { process_context(s) } else { n }))
+}
 /// DPI_AWARENESS of a context: DPI_AWARENESS_INVALID for what is none. The contexts are -1 unaware, -2 system aware, -3 and
 /// -4 per monitor, -5 unaware and scaled by GDI.
 pub fn GetAwarenessFromDpiAwarenessContext<S: Sys>(_s: &S, v: u64) -> Answer {
@@ -867,7 +935,7 @@ pub fn GetAwarenessFromDpiAwarenessContext<S: Sys>(_s: &S, v: u64) -> Answer {
 }
 pub fn IsValidDpiAwarenessContext<S: Sys>(s: &S, v: u64) -> Answer { Ok(if GetAwarenessFromDpiAwarenessContext(s, v)? != 0xFFFFFFFF { 1 } else { 0 }) }
 pub fn AreDpiAwarenessContextsEqual<S: Sys>(_s: &S, a: u64, b: u64) -> Answer { Ok(if a == b { 1 } else { 0 }) }
-pub fn IsProcessDPIAware<S: Sys>(_s: &S) -> Answer { Ok(0) }
+pub fn IsProcessDPIAware<S: Sys>(s: &S) -> Answer { Ok(if awareness(process_context(s)) != 0 { 1 } else { 0 }) }
 pub fn EnableNonClientDpiScaling<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
 pub fn AdjustWindowRectExForDpi<S: Sys>(s: &S, at: u64, style: u64, menu: u64, ex: u64, _dpi: u64) -> Answer { window::AdjustWindowRectEx(s, at, style, menu, ex) }
 pub fn LogicalToPhysicalPoint<S: Sys>(_s: &S, _h: u64, _at: u64) -> Answer { Ok(1) }

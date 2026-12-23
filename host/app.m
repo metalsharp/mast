@@ -69,6 +69,28 @@ static BOOL load_framework(void) {
         && mast.container_free && mast.container_grant && mast.container_path;
 }
 
+#ifdef MAST_APP_STUB
+// A command's arguments as a list, which spaces are between but for those in quotes, with the link for %1.
+static NSArray *arguments_of(NSString *command, NSString *link) {
+    NSMutableArray *all = [NSMutableArray array];
+    NSMutableString *one = [NSMutableString string];
+    BOOL quoted = NO, some = NO;
+    for (NSUInteger i = 0; i <= [command length]; i++) {
+        unichar c = i < [command length] ? [command characterAtIndex:i] : ' ';
+        if (c == '"') { quoted = !quoted; some = YES; }
+        else if (c == ' ' && (!quoted || i == [command length])) {
+            if (some || [one length]) {
+                for (NSString *place in @[@"%1", @"%l", @"%L"]) [one replaceOccurrencesOfString:place withString:link options:0 range:NSMakeRange(0, [one length])];
+                if (![one isEqualToString:@"%*"]) [all addObject:[[one copy] autorelease]];
+            }
+            [one setString:@""];
+            some = NO;
+        } else [one appendFormat:@"%C", c];
+    }
+    return all;
+}
+#endif
+
 @interface MastAppDelegate : NSObject <NSApplicationDelegate> {
     NSUInteger running;
     BOOL opened_something;
@@ -131,6 +153,9 @@ static BOOL load_framework(void) {
     }
     NSMutableArray *arguments = [NSMutableArray arrayWithArray:info[@"MastArguments"] ?: @[]];
     for (NSURL *u in documents) {
+        // A link: with the arguments that the program registered for its scheme, instead of the shortcut's.
+        NSString *command = [u isFileURL] ? nil : info[@"MastLinks"][[[u scheme] lowercaseString]];
+        if (command) { [arguments setArray:arguments_of(command, [u absoluteString])]; break; }
         if (![u isFileURL]) { [arguments addObject:[u absoluteString]]; continue; }
         char seen[4096];
         if (mast.container_grant(container, [[u path] fileSystemRepresentation], MAST_ACCESS_READ_WRITE, seen, sizeof seen) == MAST_OK)
@@ -221,7 +246,11 @@ static BOOL load_framework(void) {
     // Documents given at the launch arrive before this goes on; with none, the program starts, or Mast asks for one.
     const char *given = getenv("MAST_APP_OPEN");
 #ifdef MAST_APP_STUB
-    if (given && *given) { [self startWithDocuments:@[[NSURL fileURLWithPath:[NSString stringWithUTF8String:given]]]]; return; }
+    if (given && *given) {
+        NSString *what = [NSString stringWithUTF8String:given];
+        [self startWithDocuments:@[[what hasPrefix:@"/"] ? [NSURL fileURLWithPath:what] : [NSURL URLWithString:what]]];
+        return;
+    }
 #else
     if (given && *given) { [self start:[NSString stringWithUTF8String:given] arguments:@[] container:NULL]; return; }
 #endif

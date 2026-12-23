@@ -1,0 +1,1025 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What an INF file says is to be done: queues of files, and sections with files, registry entries, .ini files, DLLs that
+//! register themselves and services, as the pages of the SetupAPI's functions and of the INF directives have them.
+//! A file is written beside its place first and then moved there, so a program that has the old one mapped keeps it.
+
+use crate::comobj::call_as;
+use crate::effects::*;
+use crate::inf::{self, NOTHING, NO_LINE, NO_SECTION, for_this, inf_of, joined, next, number, section};
+use crate::k_base::{fail, maybe_narrow, maybe_wide};
+use crate::k_files as files;
+use crate::k_memory::{free_guest, guest_narrow, guest_wide};
+use crate::k_reg;
+use crate::own::{Buffer, SCRATCH, Wide, ascii, fill, give_back, keep, keep_wide, scratch};
+use crate::process::guest_keep;
+use crate::registry;
+use crate::rtl::{last_error, set_last_error};
+use crate::status::win32;
+use crate::state::*;
+use crate::text;
+
+const ERROR_BAD_HANDLE: u64 = 6;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const CANCELLED: u64 = 995;
+const NOT_FOUND: u64 = 2;
+
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+fn guest_of<S: Sys>(s: &S, w: Wide, narrow: bool) -> Result<u64, Fault> { if narrow { guest_narrow(s, w) } else { guest_wide(s, w) } }
+
+// The routine that a program gives, which is told of each thing, and its answers.
+
+#[derive(Clone, Copy)]
+pub struct Told { pub f: u64, pub data: u64, pub narrow: bool }
+const ABORT: u64 = 0;
+const DOIT: u64 = 1;
+const SKIP: u64 = 2;
+const NEWPATH: u64 = 4;
+const START_QUEUE: u64 = 1;
+const END_QUEUE: u64 = 2;
+const START_SUBQUEUE: u64 = 3;
+const END_SUBQUEUE: u64 = 4;
+/// Of deleting: those of renaming are 3 more, and of copying 6: start, end, and error.
+const START_DELETE: u64 = 5;
+const NEED_MEDIA: u64 = 14;
+const CABINET_INFO: u64 = 16;
+const FILE_IN_CABINET: u64 = 17;
+const NEED_CABINET: u64 = 18;
+const EXTRACTED: u64 = 19;
+const DELAYED: u64 = 20;
+const TARGET_NEWER: u64 = 0x40000;
+/// MAX_PATH, in bytes of UTF-16.
+const PATH_ROOM: u64 = 520;
+
+fn tell<S: Sys>(s: &S, t: Told, what: u64, a: u64, b: u64) -> Answer { if t.f == 0 { Ok(DOIT) } else { call_as(s, t.f, &[t.data, what, a, b], 0, 0) } }
+/// Tells of one file with a FILEPATHS. The second answer is the path that the program gave.
+fn tell_paths<S: Sys>(s: &S, t: Told, what: u64, target: Wide, source: Wide, error: u64, flags: u64, second: u64, path: bool) -> Result<(u64, Wide), Fault> {
+    if t.f == 0 { return Ok((DOIT, NOTHING)); }
+    let g = guest_keep(s, 32 + PATH_ROOM);
+    let (a, b) = (guest_of(s, target, t.narrow)?, if source.count == 0 { 0 } else { guest_of(s, source, t.narrow)? });
+    s.clear(g, 32 + PATH_ROOM)?;
+    s.wp(g, a)?;
+    s.wp(s.part(g, 8, 4), b)?;
+    s.w32(s.part(g, 16, 8), error)?;
+    s.w32(s.part(g, 20, 12), flags)?;
+    let r = tell(s, t, what, g, if path { g + 32 } else { second })?;
+    let new = if path && r == NEWPATH { let w = text_in(s, g + 32, t.narrow)?; let mut c = Buffer::new(s); c.wide(w); c.done() } else { NOTHING };
+    for at in [a, b, g].iter() { free_guest(s, *at); }
+    Ok((r, new))
+}
+
+// The default routine. Its context is Mast's own: the window, that of the progress, and the message.
+
+pub fn SetupInitDefaultQueueCallbackEx<S: Sys>(s: &S, owner: u64, window: u64, message: u64, _a: u64, _b: u64) -> Answer {
+    let g = guest_keep(s, 24);
+    if g == 0 { return Ok(0); }
+    s.w64(g, owner)?;
+    s.w64(g + 8, window)?;
+    s.w64(g + 16, message)?;
+    Ok(g)
+}
+pub fn SetupInitDefaultQueueCallback<S: Sys>(s: &S, owner: u64) -> Answer { SetupInitDefaultQueueCallbackEx(s, owner, 0, 0, 0, 0) }
+pub fn SetupTermDefaultQueueCallback<S: Sys>(s: &S, context: u64) -> Answer { free_guest(s, context); Ok(0) }
+/// Partial: it shows no window of its own and asks nothing. What can't be copied ends the queue, and a newer file stays.
+fn by_default<S: Sys>(s: &S, context: u64, what: u64, a: u64, b: u64) -> Answer {
+    let what = what & 0xFFFFFFFF;
+    if context != 0 {
+        let window = s.r64(context + 8)?;
+        // INVALID_HANDLE_VALUE: nothing is to be shown.
+        if window != 0 && window & 0xFFFFFFFF != 0xFFFFFFFF {
+            let message = s.r64(context + 16)?;
+            if what == START_SUBQUEUE { crate::window::SendMessageW(s, window, message, 0, b)?; }
+            if what == START_DELETE + 1 || what == START_DELETE + 4 || what == START_DELETE + 7 { crate::window::SendMessageW(s, window, message, 1, 0)?; }
+        }
+    }
+    let _ = a;
+    if what & 0x70000 != 0 { return Ok(0); }
+    Ok(match what { 7 | 10 => SKIP, 13 => ABORT, FILE_IN_CABINET => SKIP, CABINET_INFO | NEED_CABINET | EXTRACTED => 0, _ => DOIT })
+}
+pub fn SetupDefaultQueueCallbackW<S: Sys>(s: &S, context: u64, what: u64, a: u64, b: u64) -> Answer { by_default(s, context, what, a, b) }
+pub fn SetupDefaultQueueCallbackA<S: Sys>(s: &S, context: u64, what: u64, a: u64, b: u64) -> Answer { by_default(s, context, what, a, b) }
+
+// Files.
+
+/// Makes a folder and those that it is in.
+pub fn make_folders<S: Sys>(s: &S, w: Wide) -> bool {
+    let w = if w.count > 3 && w.get(w.count - 1) == 92 { w.first(w.count - 1) } else { w };
+    if w.count == 0 || files::folder_exists(s, w) { return true; }
+    let k = w.after_last(92);
+    if k > 1 && k < w.count && !make_folders(s, w.first(k)) { return false; }
+    files::create_folder(s, w) == Ok(1) || files::folder_exists(s, w)
+}
+fn exists<S: Sys>(s: &S, w: Wide) -> bool { files::found(s, w).is_ok() }
+/// Another name in the folder of a file, that nothing has.
+fn beside<S: Sys>(s: &S, to: Wide) -> Wide {
+    let k = to.after_last(92);
+    loop {
+        let r = scratch(s, 8);
+        s.random(r, 8);
+        let mut b = Buffer::new(s);
+        b.wide(to.first(k));
+        b.ascii(b"SET");
+        b.hex(peek32(r), 5, true);
+        b.ascii(b".tmp");
+        let w = b.done();
+        if !exists(s, w) { return w; }
+    }
+}
+/// Takes out one file of a cabinet, by its name, or the first if there is none: the error, or 0.
+fn from_cabinet<S: Sys>(s: &S, cabinet: Wide, name: Wide, to: Wide) -> Answer {
+    let h = match crate::k_volumes::open_to_read(s, cabinet) { Ok(h) => h, Err(_) => return Ok(NOT_FOUND) };
+    let reader = scratch(s, 96);
+    if let Ok((o, stat)) = files::stat_of(s, h) { crate::msi_db::file_reader(reader, o, stat.size); }
+    let c = crate::cab::open(s, reader);
+    // ERROR_BAD_FORMAT
+    let mut r = if c == 0 { 11 } else { NOT_FOUND };
+    if c != 0 {
+        let mut i = 0u64;
+        while i < peek(c + crate::cab::C_FILES) {
+            let w = crate::cab::name(s, c, i);
+            if name.count == 0 || text::same(w, name) || text::same(w.from(w.after_last(92)), name) { r = taken_out(s, c, i, to)?; break; }
+            i += 1;
+        }
+        crate::cab::close(c);
+    }
+    crate::object::close(s, h);
+    Ok(r)
+}
+pub fn taken_out<S: Sys>(s: &S, c: u64, i: u64, to: Wide) -> Answer {
+    let h = files::create_file(s, to, 0xC0000000, 0, 2, 0x80)?;
+    if h == inf::NO_HANDLE { return Ok(last_error(s)); }
+    let Ok(o) = files::file_of(s, h) else { return Ok(ERROR_BAD_HANDLE); };
+    let good = crate::cab::extract(s, c, i, o);
+    let time = crate::msi_script::dos_time(crate::cab::time(c, i));
+    files::set_open_times(s, h, time, time)?;
+    crate::object::close(s, h);
+    if !good { let _ = files::delete_file(s, to); }
+    // ERROR_CRC
+    Ok(if good { 0 } else { 23 })
+}
+/// Copies a file, and unpacks it if it is one packed file, as `compress` and `makecab` make them.
+fn plain<S: Sys>(s: &S, from: Wide, to: Wide, unpack: bool) -> Answer {
+    if unpack {
+        let h = match crate::k_volumes::open_to_read(s, from) { Ok(h) => h, Err(e) => return Ok(win32(e)) };
+        let m = scratch(s, 8);
+        fill(m, 0, 8);
+        if let Ok(o) = files::file_of(s, h) { let _ = crate::file::read(s, o, m, 4, Some(0)); }
+        crate::object::close(s, h);
+        if peek32(m) == 0x4643534D { return from_cabinet(s, from, NOTHING, to); }
+        if peek32(m) == 0x44445A53 {
+            let a = files::create_file(s, from, 0x80000000, 1, 3, 0x80)?;
+            let b = files::create_file(s, to, 0x40000000, 0, 2, 0x80)?;
+            let r = if a == inf::NO_HANDLE || b == inf::NO_HANDLE { 0xFFFFFFFF } else { let l = crate::k_more_files::LZInit(s, a)?; let r = crate::k_more_files::LZCopy(s, l, b)?; crate::k_more_files::LZClose(s, l)?; r };
+            if b != inf::NO_HANDLE { crate::object::close(s, b); }
+            return Ok(if r & 0x80000000 != 0 { 23 } else { 0 });
+        }
+    }
+    Ok(if files::copied(s, from, to, false)? != 0 { 0 } else { last_error(s) })
+}
+const NEWER_OR_SAME: u64 = 4;
+const NEWER_ONLY: u64 = 0x10000;
+/// Where a file of the queue comes from.
+#[derive(Clone, Copy)]
+struct From { folder: Wide, name: Wide, tag: Wide }
+/// Copies one file: the error, or 0, and whether it waits for the next start.
+fn copy_one<S: Sys>(s: &S, x: From, to: Wide, style: u64, t: Told) -> Result<(u64, bool), Fault> {
+    let there = exists(s, to);
+    // SP_COPY_REPLACEONLY, SP_COPY_NOOVERWRITE and SP_COPY_FORCE_NOOVERWRITE.
+    if style & 2 != 0 && !there || style & 0x1008 != 0 && there { return Ok((0, false)); }
+    let k = to.after_last(92);
+    if !make_folders(s, to.first(k)) { return Ok((3, false)); }
+    let new = beside(s, to);
+    let from = joined(s, x.folder, x.name);
+    let mut r = NOT_FOUND;
+    if exists(s, from) { r = plain(s, from, new, false)?; }
+    else {
+        // The packed form has `_` for the last letter, and else the file is in the cabinet that is the disk's tag.
+        let mut b = Buffer::new(s);
+        b.wide(from.first(if from.count == 0 { 0 } else { from.count - 1 }));
+        b.unit(95);
+        let packed = b.done();
+        let cabinet = joined(s, x.folder, x.tag);
+        if exists(s, packed) { r = plain(s, packed, new, true)?; }
+        else if x.tag.count != 0 && exists(s, cabinet) { r = from_cabinet(s, cabinet, x.name, new)?; }
+    }
+    if r != 0 { let _ = files::delete_file(s, new); return Ok((r, false)); }
+    if there {
+        if let (Some((a, _)), Some((b, _))) = (k_reg::fixed_version(s, new), k_reg::fixed_version(s, to)) {
+            let older = a < b || a == b && style & NEWER_ONLY != 0;
+            if older && (style & (NEWER_OR_SAME | NEWER_ONLY | 0x2000) != 0 || tell_paths(s, t, TARGET_NEWER, to, from, 0, 0, 0, false)?.0 == 0) { let _ = files::delete_file(s, new); return Ok((0, false)); }
+        }
+        let _ = files::set_attributes(s, to, 0x80);
+    }
+    if files::moved(s, new, to, 3)? == 0 {
+        // It is in use: the new one takes its place when the container starts next.
+        if !there || !files::at_next_start(s, new, to) { let e = last_error(s); let _ = files::delete_file(s, new); return Ok((e, false)); }
+        return Ok((0, true));
+    }
+    if style & 1 != 0 { let _ = files::delete_file(s, from); }
+    Ok((0, false))
+}
+
+// A queue: the first and the last of what is to be done, and whether something waits for the next start. Each: the next,
+// what it is, 0 for copying, 1 for renaming, 2 for deleting, the style, and six texts.
+
+const MARK: u64 = 0x455545555154534D;
+const Q_FIRST: u64 = 0;
+const Q_LAST: u64 = 8;
+const Q_WAITS: u64 = 16;
+const Q_FLAGS: u64 = 24;
+const O_KIND: u64 = 8;
+const O_STYLE: u64 = 16;
+const O_TEXTS: u64 = 24;
+const FROM_FOLDER: u64 = 0;
+const FROM_NAME: u64 = 1;
+const TO_FOLDER: u64 = 2;
+const TO_NAME: u64 = 3;
+const TAG: u64 = 4;
+const DISK: u64 = 5;
+const O_SIZE: u64 = O_TEXTS + 96;
+const COPY: u64 = 0;
+const RENAME: u64 = 1;
+const DELETE: u64 = 2;
+
+fn said(o: u64, i: u64) -> Wide { Wide { at: peek(o + O_TEXTS + 16 * i), count: peek(o + O_TEXTS + 16 * i + 8) } }
+fn put(q: u64, kind: u64, style: u64, texts: &[Wide]) {
+    let o = keep(O_SIZE);
+    poke(o + O_KIND, kind);
+    poke(o + O_STYLE, style & 0xFFFFFFFF);
+    for i in 0..texts.len() { let w = keep_wide(texts[i]); poke(o + O_TEXTS + 16 * i as u64, w.at); poke(o + O_TEXTS + 16 * i as u64 + 8, w.count); }
+    if peek(q + Q_LAST) == 0 { poke(q + Q_FIRST, o); } else { poke(peek(q + Q_LAST), o); }
+    poke(q + Q_LAST, o);
+}
+fn queue_of<S: Sys>(s: &S, h: u64) -> Answer { if h == 0 || h & 0xFFFFFFFF == 0xFFFFFFFF || s.r64(h)? != MARK { return Ok(0); } s.r64(h + 8) }
+fn clear_queue(q: u64) {
+    let mut o = peek(q + Q_FIRST);
+    while o != 0 {
+        let n = peek(o);
+        for i in 0..6u64 { if peek(o + O_TEXTS + 16 * i) != 0 { give_back(peek(o + O_TEXTS + 16 * i)); } }
+        give_back(o);
+        o = n;
+    }
+    give_back(q);
+}
+pub fn SetupOpenFileQueue<S: Sys>(s: &S) -> Answer {
+    let g = guest_keep(s, 16);
+    if g == 0 { fail(s, 8)?; return Ok(inf::NO_HANDLE); }
+    s.w64(g, MARK)?;
+    s.w64(g + 8, keep(32))?;
+    Ok(g)
+}
+pub fn SetupCloseFileQueue<S: Sys>(s: &S, h: u64) -> Answer {
+    let q = queue_of(s, h)?;
+    if q == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    s.w64(h, 0)?;
+    clear_queue(q);
+    free_guest(s, h);
+    Ok(1)
+}
+fn count_of(q: u64, kind: u64) -> u64 { let (mut o, mut n) = (peek(q + Q_FIRST), 0u64); while o != 0 { if peek(o + O_KIND) == kind { n += 1; } o = peek(o); } n }
+/// Does what is in a queue. The error, or 0.
+fn run<S: Sys>(s: &S, q: u64, owner: u64, t: Told) -> Answer {
+    if tell(s, t, START_QUEUE, owner, 0)? == ABORT { return Ok(CANCELLED); }
+    let mut error = 0u64;
+    let mut media = NOTHING;
+    for kind in [DELETE, RENAME, COPY].iter() {
+        let kind = *kind;
+        let n = count_of(q, kind);
+        if n == 0 || error != 0 { continue; }
+        if tell(s, t, START_SUBQUEUE, kind, n)? == ABORT { error = CANCELLED; break; }
+        let start = START_DELETE + 3 * (2 - kind);
+        let mut o = peek(q + Q_FIRST);
+        while o != 0 && error == 0 {
+            if peek(o + O_KIND) != kind { o = peek(o); continue; }
+            let mark = s.t(SCRATCH);
+            let to = joined(s, said(o, TO_FOLDER), said(o, TO_NAME));
+            let mut x = From { folder: said(o, FROM_FOLDER), name: said(o, FROM_NAME), tag: said(o, TAG) };
+            // The disk is asked for once for the files that are on it.
+            if kind == COPY && !(media.at != 0 && text::same(media, x.folder)) {
+                let (r, new) = need_media(s, t, o)?;
+                if r == ABORT { error = CANCELLED; break; }
+                if r == SKIP { o = peek(o); s.set_t(SCRATCH, mark); continue; }
+                if new.count != 0 { put_folder(q, x.folder, new); x.folder = said(o, FROM_FOLDER); }
+                media = said(o, FROM_FOLDER);
+            }
+            let from = if kind == DELETE { NOTHING } else { joined(s, x.folder, x.name) };
+            let r = tell_paths(s, t, start, to, from, 0, 0, kind, false)?.0;
+            if r == ABORT { error = CANCELLED; break; }
+            if r != SKIP { error = one(s, q, o, kind, start, x, from, to, t)?; }
+            s.set_t(SCRATCH, mark);
+            o = peek(o);
+        }
+        tell(s, t, END_SUBQUEUE, kind, 0)?;
+    }
+    tell(s, t, END_QUEUE, if error == 0 { 1 } else { 0 }, 0)?;
+    Ok(error)
+}
+fn one<S: Sys>(s: &S, q: u64, o: u64, kind: u64, start: u64, x: From, from: Wide, to: Wide, t: Told) -> Answer {
+    let mut x = x;
+    let mut tries = 0u64;
+    loop {
+        let (e, waits) = match kind {
+            COPY => copy_one(s, x, to, peek(o + O_STYLE), t)?,
+            RENAME => (if files::moved(s, from, to, 3)? != 0 { 0 } else { last_error(s) }, false),
+            _ => {
+                let _ = files::set_attributes(s, to, 0x80);
+                if files::delete_file(s, to)? != 0 { (0, false) } else { let e = last_error(s); if e == NOT_FOUND || e == 3 { (0, false) } else if files::at_next_start(s, to, NOTHING) { (0, true) } else { (e, false) } }
+            }
+        };
+        if waits { poke(q + Q_WAITS, 1); tell_paths(s, t, DELAYED, to, from, 0, 0, 0, false)?; }
+        if e == 0 { tell_paths(s, t, start + 1, to, from, 0, 0, 0, false)?; return Ok(0); }
+        let (r, new) = tell_paths(s, t, start + 2, to, from, e, 0, 0, kind == COPY)?;
+        if t.f == 0 || r == ABORT { return Ok(e); }
+        if r == SKIP { return Ok(0); }
+        if new.count != 0 { x.folder = new; }
+        tries += 1;
+        if tries == 16 { return Ok(e); }
+    }
+}
+/// The files of one folder come from another now.
+fn put_folder(q: u64, old: Wide, new: Wide) {
+    let old = keep_wide(old);
+    let mut o = peek(q + Q_FIRST);
+    while o != 0 {
+        if peek(o + O_KIND) == COPY && text::same(said(o, FROM_FOLDER), old) { let w = keep_wide(new); give_back(peek(o + O_TEXTS)); poke(o + O_TEXTS, w.at); poke(o + O_TEXTS + 8, w.count); }
+        o = peek(o);
+    }
+    give_back(old.at);
+}
+/// SPFILENOTIFY_NEEDMEDIA, with a SOURCE_MEDIA: nothing, the tag, the disk's name, the path, the file and flags.
+fn need_media<S: Sys>(s: &S, t: Told, o: u64) -> Result<(u64, Wide), Fault> {
+    if t.f == 0 { return Ok((DOIT, NOTHING)); }
+    let g = guest_keep(s, 48 + PATH_ROOM);
+    s.clear(g, 48 + PATH_ROOM)?;
+    let w = s.word(g);
+    let list = [guest_of(s, said(o, TAG), t.narrow)?, guest_of(s, said(o, DISK), t.narrow)?, guest_of(s, said(o, FROM_FOLDER), t.narrow)?, guest_of(s, said(o, FROM_NAME), t.narrow)?];
+    for i in 0..4usize { s.wp(g + w * (i as u64 + 1), list[i])?; }
+    let r = tell(s, t, NEED_MEDIA, g, g + 48)?;
+    let new = if r == NEWPATH { let w = text_in(s, g + 48, t.narrow)?; let mut c = Buffer::new(s); c.wide(w); c.done() } else { NOTHING };
+    for at in list.iter() { free_guest(s, *at); }
+    free_guest(s, g);
+    Ok((r, new))
+}
+fn commit<S: Sys>(s: &S, owner: u64, h: u64, t: Told) -> Answer {
+    let q = queue_of(s, h)?;
+    if q == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let e = run(s, q, owner, t)?;
+    if e == 0 { set_last_error(s, 0); Ok(1) } else { fail(s, e) }
+}
+pub fn SetupCommitFileQueueW<S: Sys>(s: &S, owner: u64, h: u64, f: u64, data: u64) -> Answer { commit(s, owner, h, Told { f, data, narrow: false }) }
+pub fn SetupCommitFileQueueA<S: Sys>(s: &S, owner: u64, h: u64, f: u64, data: u64) -> Answer { commit(s, owner, h, Told { f, data, narrow: true }) }
+fn queue_copy<S: Sys>(s: &S, h: u64, a: [u64; 7], style: u64, narrow: bool) -> Answer {
+    let q = queue_of(s, h)?;
+    if q == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    // The root, the path, the file, the disk's name, its tag, and the folder and name that it gets.
+    let mut w = [NOTHING; 7];
+    let mut i = 0usize;
+    while i < 7 { w[i] = text_in(s, a[i], narrow)?; i += 1; }
+    if w[2].count == 0 || w[5].count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    put(q, COPY, style, &[joined(s, w[0], w[1]), w[2], w[5], if w[6].count == 0 { w[2] } else { w[6] }, w[4], w[3]]);
+    Ok(1)
+}
+pub fn SetupQueueCopyW<S: Sys>(s: &S, h: u64, root: u64, path: u64, file: u64, disk: u64, tag: u64, folder: u64, name: u64, style: u64) -> Answer { queue_copy(s, h, [root, path, file, disk, tag, folder, name], style, false) }
+pub fn SetupQueueCopyA<S: Sys>(s: &S, h: u64, root: u64, path: u64, file: u64, disk: u64, tag: u64, folder: u64, name: u64, style: u64) -> Answer { queue_copy(s, h, [root, path, file, disk, tag, folder, name], style, true) }
+fn queue_two<S: Sys>(s: &S, h: u64, kind: u64, a: [u64; 4], narrow: bool) -> Answer {
+    let q = queue_of(s, h)?;
+    if q == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let w = [text_in(s, a[0], narrow)?, text_in(s, a[1], narrow)?, text_in(s, a[2], narrow)?, text_in(s, a[3], narrow)?];
+    put(q, kind, 0, &[w[0], w[1], w[2], w[3]]);
+    Ok(1)
+}
+pub fn SetupQueueDeleteW<S: Sys>(s: &S, h: u64, folder: u64, name: u64) -> Answer { queue_two(s, h, DELETE, [0, 0, folder, name], false) }
+pub fn SetupQueueDeleteA<S: Sys>(s: &S, h: u64, folder: u64, name: u64) -> Answer { queue_two(s, h, DELETE, [0, 0, folder, name], true) }
+/// The target's folder may be missing: it is the source's then.
+pub fn SetupQueueRenameW<S: Sys>(s: &S, h: u64, folder: u64, name: u64, to: u64, new: u64) -> Answer { queue_two(s, h, RENAME, [folder, name, if to == 0 { folder } else { to }, new], false) }
+pub fn SetupQueueRenameA<S: Sys>(s: &S, h: u64, folder: u64, name: u64, to: u64, new: u64) -> Answer { queue_two(s, h, RENAME, [folder, name, if to == 0 { folder } else { to }, new], true) }
+/// SetupScanFileQueue. With SPQ_SCAN_USE_CALLBACK 4 and _CALLBACKEX 8 the routine hears of each file that is to be copied. Every
+/// other way has nothing to find: the files are taken as they are.
+fn scan<S: Sys>(s: &S, h: u64, flags: u64, t: Told, result: u64) -> Answer {
+    let q = queue_of(s, h)?;
+    if q == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    s.want32(result, 1)?;
+    if flags & 12 == 0 { return Ok(1); }
+    let mut o = peek(q + Q_FIRST);
+    while o != 0 {
+        if peek(o + O_KIND) == COPY {
+            let to = joined(s, said(o, TO_FOLDER), said(o, TO_NAME));
+            let r = if flags & 8 != 0 {
+                // SPFILENOTIFY_QUEUESCAN_EX
+                tell_paths(s, t, 21, to, joined(s, said(o, FROM_FOLDER), said(o, FROM_NAME)), 0, 0, 0, false)?.0
+            } else { let g = guest_of(s, to, t.narrow)?; let r = tell(s, t, 15, g, 0)?; free_guest(s, g); r };
+            if r != 0 { s.want32(result, 0)?; return fail(s, r); }
+        }
+        o = peek(o);
+    }
+    Ok(1)
+}
+pub fn SetupScanFileQueueW<S: Sys>(s: &S, h: u64, flags: u64, _window: u64, f: u64, data: u64, result: u64) -> Answer { scan(s, h, flags, Told { f, data, narrow: false }, result) }
+pub fn SetupScanFileQueueA<S: Sys>(s: &S, h: u64, flags: u64, _window: u64, f: u64, data: u64, result: u64) -> Answer { scan(s, h, flags, Told { f, data, narrow: true }, result) }
+pub fn SetupGetFileQueueCount<S: Sys>(s: &S, h: u64, kind: u64, to: u64) -> Answer { let q = queue_of(s, h)?; if q == 0 { return fail(s, ERROR_BAD_HANDLE); } s.w32(to, count_of(q, kind & 0xFFFFFFFF))?; Ok(1) }
+pub fn SetupGetFileQueueFlags<S: Sys>(s: &S, h: u64, to: u64) -> Answer { let q = queue_of(s, h)?; if q == 0 { return fail(s, ERROR_BAD_HANDLE); } s.w32(to, peek(q + Q_FLAGS))?; Ok(1) }
+pub fn SetupSetFileQueueFlags<S: Sys>(s: &S, h: u64, mask: u64, flags: u64) -> Answer { let q = queue_of(s, h)?; if q == 0 { return fail(s, ERROR_BAD_HANDLE); } poke(q + Q_FLAGS, peek(q + Q_FLAGS) & !mask & 0xFFFFFFFF | flags & mask & 0xFFFFFFFF); Ok(1) }
+/// Partial: it asks nothing. SPFILEQ_FILE_IN_USE 1 and _REBOOT_RECOMMENDED 2 if something waits for the next start.
+pub fn SetupPromptReboot<S: Sys>(s: &S, h: u64, _owner: u64, _only: u64) -> Answer { let q = if h == 0 { 0 } else { queue_of(s, h)? }; Ok(if q != 0 && peek(q + Q_WAITS) != 0 { 3 } else { 0 }) }
+
+// The sections of an INF that name files.
+
+/// The first line of a section with a key, among a file and those appended to it.
+fn line_of<S: Sys>(s: &S, f: u64, name: Wide, key: Wide) -> Option<(u64, u64)> {
+    let mut f = f;
+    while f != 0 {
+        if let Some(k) = section(f, name) { if let Some(i) = next(s, f, k, 0, Some(key)) { return Some((f, i)); } }
+        f = peek(f + inf::I_MORE);
+    }
+    None
+}
+/// The folder of [DestinationDirs] for a section.
+fn target_of<S: Sys>(s: &S, f: u64, name: Wide) -> Wide {
+    let dirs = ascii(s, b"DestinationDirs");
+    let line = match line_of(s, f, dirs, name) { Some(l) => Some(l), None => line_of(s, f, dirs, ascii(s, b"DefaultDestDir")) };
+    let Some((g, i)) = line else { return inf::place(s, f, 11); };
+    let w = inf::place(s, f, number(inf::field(s, g, i, 1)).unwrap_or(11));
+    joined(s, w, inf::field(s, g, i, 2))
+}
+/// A line of [SourceDisksNames] or [SourceDisksFiles], that of this kind of computer first.
+fn disk_line<S: Sys>(s: &S, f: u64, name: &[u8], key: Wide) -> Option<(u64, u64)> {
+    let mut b = Buffer::new(s);
+    b.ascii(name);
+    b.ascii(if s.narrow() { b".x86" } else { b".amd64" });
+    match line_of(s, f, b.done(), key) { Some(l) => Some(l), None => line_of(s, f, ascii(s, name), key) }
+}
+/// Where a file comes from: the folder, the tag or cabinet, and the disk's name.
+fn source_of<S: Sys>(s: &S, f: u64, name: Wide, root: Wide) -> (Wide, Wide, Wide) {
+    let root = if root.count == 0 { inf::folder(f) } else { root };
+    let Some((g, i)) = disk_line(s, f, b"SourceDisksFiles", name) else { return (root, NOTHING, NOTHING); };
+    let below = inf::field(s, g, i, 2);
+    let Some((g, i)) = disk_line(s, f, b"SourceDisksNames", inf::field(s, g, i, 1)) else { return (joined(s, root, below), NOTHING, NOTHING); };
+    let path = joined(s, root, inf::field(s, g, i, 4));
+    (joined(s, path, below), inf::field(s, g, i, 2), inf::field(s, g, i, 1))
+}
+/// The flags of a line of a CopyFiles section as SP_COPY_*.
+fn style_of(flags: u64) -> u64 {
+    let mut r = 0u64;
+    for (a, b) in [(1u64, 0x4000u64), (2, 0x400), (4, 0), (8, 0x200), (0x10, 0x1000), (0x20, 0x2000), (0x40, NEWER_ONLY), (0x400, 2), (0x800, 0x10)].iter() { if flags & *a != 0 { r |= *b; } }
+    r
+}
+/// Puts the files of a section into a queue: the error, or 0.
+fn queue_section<S: Sys>(s: &S, q: u64, layout: u64, f: u64, name: Wide, root: Wide, style: u64, kind: u64) -> Answer {
+    let folder = target_of(s, f, name);
+    let (mut g, mut there) = (f, false);
+    while g != 0 {
+        if let Some(k) = section(g, name) {
+            there = true;
+            let mut i = 0u64;
+            while let Some(j) = next(s, g, k, i, None) {
+                let w = inf::field(s, g, j, 1);
+                let other = inf::field(s, g, j, 2);
+                if w.count != 0 {
+                    match kind {
+                        COPY => {
+                            let from = if other.count == 0 { w } else { other };
+                            let (path, tag, disk) = source_of(s, layout, from, root);
+                            put(q, COPY, style | style_of(number(inf::field(s, g, j, 4)).unwrap_or(0)), &[path, from, folder, w, tag, disk]);
+                        }
+                        RENAME => put(q, RENAME, 0, &[folder, other, folder, w]),
+                        _ => put(q, DELETE, 0, &[NOTHING, NOTHING, folder, w]),
+                    }
+                }
+                i = j + 1;
+            }
+        }
+        g = peek(g + inf::I_MORE);
+    }
+    Ok(if there { 0 } else { NO_SECTION })
+}
+/// The files that a section to install names: CopyFiles, DelFiles and RenFiles.
+fn queue_files<S: Sys>(s: &S, q: u64, layout: u64, f: u64, name: Wide, root: Wide, style: u64) -> Answer {
+    let keys: [(&[u8], u64); 3] = [(b"DelFiles", DELETE), (b"RenFiles", RENAME), (b"CopyFiles", COPY)];
+    for (key, kind) in keys.iter() {
+        let key = ascii(s, key);
+        let mut g = f;
+        while g != 0 {
+            if let Some(k) = section(g, name) {
+                let mut i = 0u64;
+                while let Some(j) = next(s, g, k, i, Some(key)) {
+                    let mut n = 1u64;
+                    while n <= inf::count_fields(g, j) {
+                        let w = inf::field(s, g, j, n);
+                        n += 1;
+                        if w.count == 0 { continue; }
+                        if w.get(0) == 64 && *kind == COPY {
+                            let w = w.from(1);
+                            let (path, tag, disk) = source_of(s, layout, w, root);
+                            put(q, COPY, style, &[path, w, target_of(s, f, NOTHING), w, tag, disk]);
+                            continue;
+                        }
+                        let e = queue_section(s, q, layout, f, w, root, style, *kind)?;
+                        if e != 0 { return Ok(e); }
+                    }
+                    i = j + 1;
+                }
+            }
+            g = peek(g + inf::I_MORE);
+        }
+    }
+    Ok(0)
+}
+fn by_section<S: Sys>(s: &S, h: u64, root: u64, layout: u64, list: u64, name: u64, style: u64, kind: u64, narrow: bool) -> Answer {
+    let (q, f) = (queue_of(s, h)?, inf_of(s, if layout == 0 { list } else { layout })?);
+    let g = if list == 0 { f } else { inf_of(s, list)? };
+    if q == 0 || f == 0 || g == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let (root, name) = (text_in(s, root, narrow)?, text_in(s, name, narrow)?);
+    let e = queue_section(s, q, f, g, name, root, style, kind)?;
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+pub fn SetupQueueCopySectionW<S: Sys>(s: &S, h: u64, root: u64, layout: u64, list: u64, name: u64, style: u64) -> Answer { by_section(s, h, root, layout, list, name, style, COPY, false) }
+pub fn SetupQueueCopySectionA<S: Sys>(s: &S, h: u64, root: u64, layout: u64, list: u64, name: u64, style: u64) -> Answer { by_section(s, h, root, layout, list, name, style, COPY, true) }
+pub fn SetupQueueDeleteSectionW<S: Sys>(s: &S, h: u64, layout: u64, list: u64, name: u64) -> Answer { by_section(s, h, 0, layout, list, name, 0, DELETE, false) }
+pub fn SetupQueueDeleteSectionA<S: Sys>(s: &S, h: u64, layout: u64, list: u64, name: u64) -> Answer { by_section(s, h, 0, layout, list, name, 0, DELETE, true) }
+pub fn SetupQueueRenameSectionW<S: Sys>(s: &S, h: u64, layout: u64, list: u64, name: u64) -> Answer { by_section(s, h, 0, layout, list, name, 0, RENAME, false) }
+pub fn SetupQueueRenameSectionA<S: Sys>(s: &S, h: u64, layout: u64, list: u64, name: u64) -> Answer { by_section(s, h, 0, layout, list, name, 0, RENAME, true) }
+fn default_copy<S: Sys>(s: &S, h: u64, layout: u64, root: u64, from: u64, to: u64, style: u64, narrow: bool) -> Answer {
+    let (q, f) = (queue_of(s, h)?, inf_of(s, layout)?);
+    if q == 0 || f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let (root, from, to) = (text_in(s, root, narrow)?, text_in(s, from, narrow)?, text_in(s, to, narrow)?);
+    let (path, tag, disk) = source_of(s, f, from, root);
+    put(q, COPY, style, &[path, from, target_of(s, f, NOTHING), if to.count == 0 { from } else { to }, tag, disk]);
+    Ok(1)
+}
+pub fn SetupQueueDefaultCopyW<S: Sys>(s: &S, h: u64, layout: u64, root: u64, from: u64, to: u64, style: u64) -> Answer { default_copy(s, h, layout, root, from, to, style, false) }
+pub fn SetupQueueDefaultCopyA<S: Sys>(s: &S, h: u64, layout: u64, root: u64, from: u64, to: u64, style: u64) -> Answer { default_copy(s, h, layout, root, from, to, style, true) }
+fn install_files<S: Sys>(s: &S, h: u64, layout: u64, queue: u64, name: u64, root: u64, style: u64, narrow: bool) -> Answer {
+    let (q, f) = (queue_of(s, queue)?, inf_of(s, h)?);
+    if q == 0 || f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let l = if layout == 0 { f } else { inf_of(s, layout)? };
+    let (name, root) = (text_in(s, name, narrow)?, text_in(s, root, narrow)?);
+    let e = queue_files(s, q, if l == 0 { f } else { l }, f, name, root, style)?;
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+pub fn SetupInstallFilesFromInfSectionW<S: Sys>(s: &S, h: u64, layout: u64, queue: u64, name: u64, root: u64, style: u64) -> Answer { install_files(s, h, layout, queue, name, root, style, false) }
+pub fn SetupInstallFilesFromInfSectionA<S: Sys>(s: &S, h: u64, layout: u64, queue: u64, name: u64, root: u64, style: u64) -> Answer { install_files(s, h, layout, queue, name, root, style, true) }
+fn target_path<S: Sys>(s: &S, h: u64, context: u64, name: u64, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    let f = inf_of(s, if h == 0 && context != 0 { s.rp(context)? } else { h })?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let w = if context != 0 { inf::section_name(f, s.r32(s.part(context, 16, 8))?) } else { text_in(s, name, narrow)? };
+    inf::give(s, target_of(s, f, w), to, room, needed, narrow)
+}
+pub fn SetupGetTargetPathW<S: Sys>(s: &S, h: u64, context: u64, name: u64, to: u64, room: u64, needed: u64) -> Answer { target_path(s, h, context, name, to, room, needed, false) }
+pub fn SetupGetTargetPathA<S: Sys>(s: &S, h: u64, context: u64, name: u64, to: u64, room: u64, needed: u64) -> Answer { target_path(s, h, context, name, to, room, needed, true) }
+fn location<S: Sys>(s: &S, h: u64, context: u64, name: u64, id: u64, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    let f = inf_of(s, if h == 0 && context != 0 { s.rp(context)? } else { h })?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let w = if context != 0 { inf::field(s, f, s.r32(s.part(context, 20, 12))?, 1) } else { text_in(s, name, narrow)? };
+    let Some((g, i)) = disk_line(s, f, b"SourceDisksFiles", w) else { return fail(s, NO_LINE); };
+    s.want32(id, number(inf::field(s, g, i, 1)).unwrap_or(0))?;
+    inf::give(s, inf::field(s, g, i, 2), to, room, needed, narrow)
+}
+pub fn SetupGetSourceFileLocationW<S: Sys>(s: &S, h: u64, context: u64, name: u64, id: u64, to: u64, room: u64, needed: u64) -> Answer { location(s, h, context, name, id, to, room, needed, false) }
+pub fn SetupGetSourceFileLocationA<S: Sys>(s: &S, h: u64, context: u64, name: u64, id: u64, to: u64, room: u64, needed: u64) -> Answer { location(s, h, context, name, id, to, room, needed, true) }
+/// SRCINFO_PATH 1, _TAGFILE 2, _DESCRIPTION 3 and _FLAGS 4.
+fn source_info<S: Sys>(s: &S, h: u64, id: u64, what: u64, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    let f = inf_of(s, h)?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let what = what & 0xFFFFFFFF;
+    if what == 0 || what > 4 { return fail(s, ERROR_BAD_PARAMETER); }
+    let Some((g, i)) = disk_line(s, f, b"SourceDisksNames", crate::k_memory::decimal(s, id & 0xFFFFFFFF)) else { return fail(s, NO_LINE); };
+    inf::give(s, inf::field(s, g, i, match what { 1 => 4, 2 => 2, 3 => 1, _ => 5 }), to, room, needed, narrow)
+}
+pub fn SetupGetSourceInfoW<S: Sys>(s: &S, h: u64, id: u64, what: u64, to: u64, room: u64, needed: u64) -> Answer { source_info(s, h, id, what, to, room, needed, false) }
+pub fn SetupGetSourceInfoA<S: Sys>(s: &S, h: u64, id: u64, what: u64, to: u64, room: u64, needed: u64) -> Answer { source_info(s, h, id, what, to, room, needed, true) }
+
+// Single files.
+
+fn install_file<S: Sys>(s: &S, context: u64, h: u64, from: u64, root: u64, to: u64, style: u64, t: Told, in_use: u64) -> Answer {
+    let (from, root, to) = (text_in(s, from, t.narrow)?, text_in(s, root, t.narrow)?, text_in(s, to, t.narrow)?);
+    let mut x = From { folder: root, name: from, tag: NOTHING };
+    let mut to = to;
+    if context != 0 || h != 0 {
+        let f = inf_of(s, if h == 0 { s.rp(context)? } else { h })?;
+        if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+        if context != 0 {
+            let i = s.r32(s.part(context, 20, 12))?;
+            let (a, b) = (inf::field(s, f, i, 1), inf::field(s, f, i, 2));
+            if to.count == 0 { to = joined(s, target_of(s, f, inf::section_name(f, inf::section_of(f, i))), a); }
+            x.name = if b.count == 0 { a } else { b };
+        }
+        // SP_COPY_SOURCE_ABSOLUTE and SP_COPY_SOURCEPATH_ABSOLUTE: the path given is the whole one.
+        if style & 0xC0 == 0 { let (path, tag, _) = source_of(s, f, x.name, root); x.folder = path; x.tag = tag; }
+    }
+    if x.name.count == 0 || to.count == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (e, waits) = copy_one(s, x, crate::path::full(s, to), style, t)?;
+    if in_use != 0 { s.w32(in_use, if waits { 1 } else { 0 })?; }
+    if e == 0 { Ok(1) } else { fail(s, e) }
+}
+pub fn SetupInstallFileW<S: Sys>(s: &S, context: u64, h: u64, from: u64, root: u64, to: u64, style: u64, f: u64, data: u64) -> Answer { install_file(s, context, h, from, root, to, style, Told { f, data, narrow: false }, 0) }
+pub fn SetupInstallFileA<S: Sys>(s: &S, context: u64, h: u64, from: u64, root: u64, to: u64, style: u64, f: u64, data: u64) -> Answer { install_file(s, context, h, from, root, to, style, Told { f, data, narrow: true }, 0) }
+pub fn SetupInstallFileExW<S: Sys>(s: &S, context: u64, h: u64, from: u64, root: u64, to: u64, style: u64, f: u64, data: u64, in_use: u64) -> Answer { install_file(s, context, h, from, root, to, style, Told { f, data, narrow: false }, in_use) }
+pub fn SetupInstallFileExA<S: Sys>(s: &S, context: u64, h: u64, from: u64, root: u64, to: u64, style: u64, f: u64, data: u64, in_use: u64) -> Answer { install_file(s, context, h, from, root, to, style, Told { f, data, narrow: true }, in_use) }
+pub fn copy_plain<S: Sys>(s: &S, folder: Wide, name: Wide, to: Wide) -> Answer { Ok(copy_one(s, From { folder, name, tag: NOTHING }, to, 0, Told { f: 0, data: 0, narrow: false })?.0) }
+/// SetupDecompressOrCopyFile, whose answer is the error. FILE_COMPRESSION_NONE 0 copies the file as it is.
+fn unpack_one<S: Sys>(s: &S, from: Wide, to: Wide, how: u64) -> Answer {
+    let unpack = if how == 0 { true } else { s.r32(how)? != 0 };
+    let (from, to) = (crate::path::full(s, from), crate::path::full(s, to));
+    let new = beside(s, to);
+    let e = plain(s, from, new, unpack)?;
+    if e == 0 && files::moved(s, new, to, 3)? != 0 { return Ok(0); }
+    let e = if e == 0 { last_error(s) } else { e };
+    let _ = files::delete_file(s, new);
+    Ok(e)
+}
+pub fn SetupDecompressOrCopyFileW<S: Sys>(s: &S, from: u64, to: u64, how: u64) -> Answer { let (a, b) = (text_in(s, from, false)?, text_in(s, to, false)?); unpack_one(s, a, b, how) }
+pub fn SetupDecompressOrCopyFileA<S: Sys>(s: &S, from: u64, to: u64, how: u64) -> Answer { let (a, b) = (text_in(s, from, true)?, text_in(s, to, true)?); unpack_one(s, a, b, how) }
+
+// Cabinets.
+
+/// CABINET_INFO: the folder, the cabinet, the disk's name, its set and its number.
+fn cabinet_info<S: Sys>(s: &S, t: Told, what: u64, folder: Wide, name: Wide, disk: Wide, set: u64, count: u64) -> Result<(u64, Wide), Fault> {
+    let g = guest_keep(s, 32 + PATH_ROOM);
+    s.clear(g, 32 + PATH_ROOM)?;
+    let list = [guest_of(s, folder, t.narrow)?, guest_of(s, name, t.narrow)?, guest_of(s, disk, t.narrow)?];
+    let w = s.word(g);
+    for i in 0..3usize { s.wp(g + w * i as u64, list[i])?; }
+    s.w16(g + 3 * w, set)?;
+    s.w16(g + 3 * w + 2, count)?;
+    let r = tell(s, t, what, g, if what == NEED_CABINET { g + 32 } else { 0 })?;
+    let new = if what == NEED_CABINET { let w = text_in(s, g + 32, t.narrow)?; let mut c = Buffer::new(s); c.wide(w); c.done() } else { NOTHING };
+    for at in list.iter() { free_guest(s, *at); }
+    free_guest(s, g);
+    Ok((r, new))
+}
+/// SetupIterateCabinet: the routine says of each file whether it is taken out, and where to. Partial: a file that goes on in
+/// the next cabinet of a set ends it with ERROR_NOT_SUPPORTED.
+fn iterate<S: Sys>(s: &S, path: Wide, t: Told) -> Answer {
+    if t.f == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let path = keep_wide(crate::path::full(s, path));
+    let h = match crate::k_volumes::open_to_read(s, path) { Ok(h) => h, Err(e) => { give_back(path.at); return crate::k_base::refuse(s, e); } };
+    let reader = keep(96);
+    if let Ok((o, stat)) = files::stat_of(s, h) { crate::msi_db::file_reader(reader, o, stat.size); }
+    let c = crate::cab::open(s, reader);
+    let r = if c == 0 { Ok(11) } else { each_file(s, c, path, t) };
+    if c != 0 { crate::cab::close(c); }
+    crate::object::close(s, h);
+    give_back(reader);
+    give_back(path.at);
+    let e = r?;
+    if e == 0 { set_last_error(s, 0); Ok(1) } else { fail(s, e) }
+}
+fn each_file<S: Sys>(s: &S, c: u64, path: Wide, t: Told) -> Answer {
+    let k = path.after_last(92);
+    let (folder, file) = (path.first(k), path.from(k));
+    let (r, _) = cabinet_info(s, t, CABINET_INFO, folder, file, NOTHING, peek(c + crate::cab::C_SET), peek(c + crate::cab::C_NUMBER))?;
+    if r != 0 { return Ok(r); }
+    let g = guest_keep(s, 24 + PATH_ROOM);
+    let cabinet = guest_of(s, path, t.narrow)?;
+    let mut e = 0u64;
+    let mut i = 0u64;
+    while i < peek(c + crate::cab::C_FILES) && e == 0 {
+        let mark = s.t(SCRATCH);
+        let name = guest_of(s, crate::cab::name(s, c, i), t.narrow)?;
+        // FILE_IN_CABINET_INFO: the name, the size, an error, the date, the time, the attributes, and the path to give it.
+        s.clear(g, 24 + PATH_ROOM)?;
+        s.wp(g, name)?;
+        s.w32(s.part(g, 8, 4), crate::cab::size(c, i))?;
+        let at = s.part(g, 16, 12);
+        s.w16(at, crate::cab::time(c, i))?;
+        s.w16(at + 2, crate::cab::time(c, i) >> 16)?;
+        s.w16(at + 4, crate::cab::attributes(c, i))?;
+        let r = tell(s, t, FILE_IN_CABINET, g, cabinet)?;
+        if r == ABORT { let e = last_error(s); return Ok(if e == 0 { CANCELLED } else { e }); }
+        if r == DOIT {
+            let to = crate::path::full(s, text_in(s, at + 6, t.narrow)?);
+            let _ = files::set_attributes(s, to, 0x80);
+            // ERROR_NOT_SUPPORTED
+            let error = if crate::cab::goes_on(c, i) { 50 } else { taken_out(s, c, i, to)? };
+            e = tell_paths(s, t, EXTRACTED, to, path, error, 0, 0, false)?.0;
+            if e == 0 { e = error; }
+        }
+        free_guest(s, name);
+        s.set_t(SCRATCH, mark);
+        i += 1;
+    }
+    free_guest(s, cabinet);
+    free_guest(s, g);
+    Ok(e)
+}
+pub fn SetupIterateCabinetW<S: Sys>(s: &S, path: u64, _zero: u64, f: u64, data: u64) -> Answer { let w = text_in(s, path, false)?; iterate(s, w, Told { f, data, narrow: false }) }
+pub fn SetupIterateCabinetA<S: Sys>(s: &S, path: u64, _zero: u64, f: u64, data: u64) -> Answer { let w = text_in(s, path, true)?; iterate(s, w, Told { f, data, narrow: true }) }
+
+// The registry.
+
+/// The key that a line's root and subkey name: made if `make`.
+fn key_of<S: Sys>(s: &S, root: Wide, path: Wide, relative: u64, view: u64, make: bool) -> Result<u64, u64> {
+    let names: [(&[u8], u64); 5] = [(b"HKCR", 0x80000000), (b"HKCU", 0x80000001), (b"HKLM", 0x80000002), (b"HKU", 0x80000003), (b"HKR", relative)];
+    let mut h = 0u64;
+    for (name, value) in names.iter() { if root.is(name) { h = *value; } }
+    if h == 0 { return Err(crate::status::OBJECT_NAME_NOT_FOUND); }
+    let path = if path.count != 0 && path.get(path.count - 1) == 92 { path.first(path.count - 1) } else { path };
+    let base = k_reg::node(s, h, path, 0)?;
+    s.set_t(KEY_VIEW, view);
+    let r = if make { registry::create(s, base, path, false).map(|(k, _)| k) } else { registry::open(s, base, path) };
+    s.set_t(KEY_VIEW, 0);
+    r
+}
+fn view_of(flags: u64) -> u64 { if flags & 0x1000 != 0 { 0x100 } else if flags & 0x4000 != 0 { 0x200 } else { 0 } }
+/// The data that a line has from its fifth field on, by its flags.
+fn data_of<S: Sys>(s: &S, f: u64, i: u64, flags: u64) -> (u64, u64, u64) {
+    let n = inf::count_fields(f, i);
+    let mut b = Buffer::new(s);
+    let high = flags >> 16 & 0xFFFF;
+    if flags & 1 != 0 {
+        let kind = match high { 0 => 3, 1 => 4, 2 => 0, other => other };
+        // A number as one field, or by its bytes.
+        if high == 1 && n == 5 { b.u32(number(inf::field(s, f, i, 5)).unwrap_or(0)); }
+        else { let mut j = 5u64; while j <= n { b.byte(text::number(inf::field(s, f, i, j), 16).0 & 0xFF); j += 1; } }
+        if high == 1 { while b.size < 4 { b.byte(0); } }
+        return (kind, b.at, b.size);
+    }
+    if high == 1 {
+        let mut j = 5u64;
+        while j <= n { let w = inf::field(s, f, i, j); b.wide(w); if w.count != 0 { b.unit(0); } j += 1; }
+        b.unit(0);
+        return (7, b.at, b.size);
+    }
+    b.wide(inf::field(s, f, i, 5));
+    b.unit(0);
+    (if high == 2 { 2 } else { 1 }, b.at, b.size)
+}
+fn in_list(list: Wide, w: Wide) -> bool { let mut l = list; while l.count != 0 && l.get(0) != 0 { let a = l.first(l.find(0)); if text::same(a, w) { return true; } l = l.from(a.count + 1); } false }
+/// A list of texts with others after it that aren't in it, or without one.
+fn changed<S: Sys>(s: &S, old: Wide, w: Wide, with: bool) -> (u64, u64) {
+    let mut b = Buffer::new(s);
+    let mut l = old;
+    while l.count != 0 && l.get(0) != 0 { let a = l.first(l.find(0)); if with || !text::same(a, w) { b.wide(a); b.unit(0); } l = l.from(a.count + 1); }
+    if with { let mut l = w; while l.count != 0 && l.get(0) != 0 { let a = l.first(l.find(0)); if !in_list(old, a) { b.wide(a); b.unit(0); } l = l.from(a.count + 1); } }
+    b.unit(0);
+    (b.at, b.size)
+}
+fn old_list(k: u64, name: Wide) -> Wide { match registry::get(k, name) { Ok(v) => if peek(v + registry::KIND) == 7 { Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 } } else { NOTHING }, Err(_) => NOTHING } }
+/// A line of an AddReg section: the error, or 0.
+fn add_line<S: Sys>(s: &S, f: u64, i: u64, relative: u64) -> Answer {
+    let flags = number(inf::field(s, f, i, 4)).unwrap_or(0) & 0xFFFFFFFF;
+    let name = inf::field(s, f, i, 3);
+    // FLG_ADDREG_DELVAL 4, _OVERWRITEONLY 0x20, _KEYONLY 0x10, _NOCLOBBER 2 and _APPEND 8.
+    let make = flags & 0x24 == 0;
+    let k = match key_of(s, inf::field(s, f, i, 1), inf::field(s, f, i, 2), relative, view_of(flags), make) { Ok(k) => k, Err(e) => return Ok(if make { k_reg::code(e) } else { 0 }) };
+    if flags & 4 != 0 { let _ = registry::unset(s, k, name); return Ok(0); }
+    if flags & 0x2010 != 0 || name.count == 0 && inf::count_fields(f, i) < 5 { return Ok(0); }
+    let there = registry::get(k, name).is_ok();
+    if flags & 2 != 0 && there || flags & 0x20 != 0 && !there { return Ok(0); }
+    let (kind, mut at, mut n) = data_of(s, f, i, flags);
+    if flags & 8 != 0 && kind == 7 { let r = changed(s, old_list(k, name), Wide { at, count: n / 2 }, true); at = r.0; n = r.1; }
+    Ok(match registry::set(s, k, name, kind, at, n) { Ok(()) => 0, Err(e) => k_reg::code(e) })
+}
+fn delete_line<S: Sys>(s: &S, f: u64, i: u64, relative: u64) -> Answer {
+    let flags = number(inf::field(s, f, i, 4)).unwrap_or(0) & 0xFFFFFFFF;
+    let (path, name) = (inf::field(s, f, i, 2), inf::field(s, f, i, 3));
+    let Ok(k) = key_of(s, inf::field(s, f, i, 1), path, relative, view_of(flags), false) else { return Ok(0); };
+    // FLG_DELREG_MULTI_SZ_DELSTRING: one text of a list.
+    if flags & 0xFFFF8FFF == 0x18002 {
+        let old = old_list(k, name);
+        if old.count != 0 { let (at, n) = changed(s, old, inf::field(s, f, i, 5), false); let _ = registry::set(s, k, name, 7, at, n); }
+        return Ok(0);
+    }
+    if inf::count_fields(f, i) > 2 && flags & 0x2000 == 0 { let _ = registry::unset(s, k, name); return Ok(0); }
+    if path.count == 0 { return Ok(0); }
+    let _ = k_reg::clear(s, k);
+    let _ = registry::delete(s, k);
+    Ok(0)
+}
+/// UpdateInis: a file, a section, the old and the new line, and flags.
+fn ini_line<S: Sys>(s: &S, f: u64, i: u64) -> Answer {
+    let part = |w: Wide| -> (Wide, Option<Wide>) { let k = w.find(61); if k == w.count { (inf::trimmed(w), None) } else { (inf::trimmed(w.first(k)), Some(inf::trimmed(w.from(k + 1)))) } };
+    let (file, name) = (inf::field(s, f, i, 1), inf::field(s, f, i, 2));
+    let (old, new) = (inf::field(s, f, i, 3), inf::field(s, f, i, 4));
+    if old.count != 0 { let (key, _) = part(old); if !(new.count != 0 && text::same(part(new).0, key)) { crate::profile::change(s, file, name, Some(key), None, None)?; } }
+    if new.count != 0 { let (key, value) = part(new); if !crate::profile::change(s, file, name, Some(key), Some(value.unwrap_or(NOTHING)), None)? { return Ok(5); } }
+    Ok(0)
+}
+/// RegisterDlls: a folder's number, a path below it, the file, FLG_REGSVR_DLLREGISTER 1 and _DLLINSTALL 2, a time and an argument.
+fn dll_line<S: Sys>(s: &S, f: u64, i: u64, make: bool) -> Answer {
+    let folder = joined(s, inf::place(s, f, number(inf::field(s, f, i, 1)).unwrap_or(11)), inf::field(s, f, i, 2));
+    let path = joined(s, folder, inf::field(s, f, i, 3));
+    register(s, path, number(inf::field(s, f, i, 4)).unwrap_or(1), inf::field(s, f, i, 6), make)
+}
+/// Has a DLL register itself: the error, or 0.
+pub fn register<S: Sys>(s: &S, path: Wide, flags: u64, words: Wide, make: bool) -> Answer {
+    let made = crate::apartment::CoInitializeEx(s, 0, 2)?;
+    // LOAD_WITH_ALTERED_SEARCH_PATH
+    let base = crate::k_base::load_library(s, path, 8)?;
+    if base == 0 { return Ok(last_error(s)); }
+    let mut r = 0u64;
+    if let Some(m) = crate::module::at_base(s, base) {
+        // Mast's own DLLs are there without being registered, and need no functions for it.
+        let own = peek(m + crate::module::STATE) & crate::module::SYSTEM != 0;
+        let none = if own { 0 } else { 127 };
+        let named = |name: &[u8]| -> Option<u64> { let mut b = Buffer::new(s); b.text(name); let at = b.ended(); match crate::module::by_name(s, m, at, name.len() as u64, 0) { Ok(f) => Some(f), Err(_) => None } };
+        if flags & 1 != 0 { r = match named(if make { b"DllRegisterServer" } else { b"DllUnregisterServer" }) { Some(f) => call_as(s, f, &[], 0, 0)?, None => none }; }
+        if flags & 2 != 0 && r & 0x80000000 == 0 && r != 127 {
+            let g = guest_wide(s, words)?;
+            r = match named(b"DllInstall") { Some(f) => call_as(s, f, &[if make { 1 } else { 0 }, g], 0, 0)?, None => none };
+            free_guest(s, g);
+        }
+        crate::k_base::FreeLibrary(s, base)?;
+    }
+    if made & 0x80000000 == 0 { crate::apartment::CoUninitialize(s)?; }
+    Ok(if r == 127 || r & 0x80000000 != 0 { r } else { 0 })
+}
+/// Does each line of the sections that a directive names.
+fn sections<S: Sys>(s: &S, f: u64, name: Wide, key: &[u8], what: u64, relative: u64) -> Answer {
+    let key = ascii(s, key);
+    let mut g = f;
+    while g != 0 {
+        if let Some(k) = section(g, name) {
+            let mut i = 0u64;
+            while let Some(j) = next(s, g, k, i, Some(key)) {
+                let mut n = 1u64;
+                while n <= inf::count_fields(g, j) {
+                    let w = inf::field(s, g, j, n);
+                    n += 1;
+                    if w.count == 0 { continue; }
+                    let (mut d, mut there) = (f, false);
+                    while d != 0 {
+                        if let Some(k) = section(d, w) {
+                            there = true;
+                            let mut i = 0u64;
+                            while let Some(l) = next(s, d, k, i, None) {
+                                let mark = s.t(SCRATCH);
+                                let e = match what { 0 => add_line(s, d, l, relative)?, 1 => delete_line(s, d, l, relative)?, 2 => ini_line(s, d, l)?, 3 => dll_line(s, d, l, true)?, _ => dll_line(s, d, l, false)? };
+                                s.set_t(SCRATCH, mark);
+                                if e != 0 && what != 4 { return Ok(e); }
+                                i = l + 1;
+                            }
+                        }
+                        d = peek(d + inf::I_MORE);
+                    }
+                    if !there { return Ok(NO_SECTION); }
+                }
+                i = j + 1;
+            }
+        }
+        g = peek(g + inf::I_MORE);
+    }
+    Ok(0)
+}
+/// The sections that a section needs, and then it: Include and Needs. Partial: BitReg, Ini2Reg, UpdateIniFields, ProfileItems,
+/// LogConfig and AddProperty do nothing.
+pub fn install<S: Sys>(s: &S, f: u64, name: Wide, flags: u64, relative: u64, root: Wide, style: u64, owner: u64, t: Told, depth: u64) -> Answer {
+    if section(f, name).is_none() { let mut g = peek(f + inf::I_MORE); while g != 0 && section(g, name).is_none() { g = peek(g + inf::I_MORE); } if g == 0 { return Ok(NO_SECTION); } }
+    // SPINST_SINGLESECTION 0x10000
+    if flags & 0x10000 == 0 && depth < 8 {
+        if let Some((g, i)) = line_of(s, f, name, ascii(s, b"Include")) {
+            let mut n = 1u64;
+            while n <= inf::count_fields(g, i) {
+                if let Ok(more) = inf::open(s, inf::field(s, g, i, n))? { let mut l = f; while peek(l + inf::I_MORE) != 0 { l = peek(l + inf::I_MORE); } poke(l + inf::I_MORE, more); }
+                n += 1;
+            }
+        }
+        if let Some((g, i)) = line_of(s, f, name, ascii(s, b"Needs")) {
+            let mut n = 1u64;
+            while n <= inf::count_fields(g, i) { let w = inf::field(s, g, i, n); if section(f, w).is_some() { let e = install(s, f, w, flags, relative, root, style, owner, t, depth + 1)?; if e != 0 { return Ok(e); } } n += 1; }
+        }
+    }
+    // SPINST_FILES 0x10, _REGISTRY 4, _INIFILES 2, _REGSVR 0x40 and _UNREGSVR 0x80.
+    if flags & 0x10 != 0 {
+        let q = keep(32);
+        let mut e = queue_files(s, q, f, f, name, root, style)?;
+        if e == 0 && peek(q + Q_FIRST) != 0 { e = run(s, q, owner, t)?; }
+        clear_queue(q);
+        if e != 0 { return Ok(e); }
+    }
+    let list: [(u64, &[u8], u64); 5] = [(0x80, b"UnregisterDlls", 4), (4, b"DelReg", 1), (4, b"AddReg", 0), (2, b"UpdateInis", 2), (0x40, b"RegisterDlls", 3)];
+    for (flag, key, what) in list.iter() { if flags & *flag != 0 { let e = sections(s, f, name, key, *what, relative)?; if e != 0 { return Ok(e); } } }
+    Ok(0)
+}
+pub fn SetupInstallFromInfSectionW<S: Sys>(s: &S, owner: u64, h: u64, name: u64, flags: u64, relative: u64, root: u64, style: u64, f: u64, data: u64, set: u64, device: u64) -> Answer { from_section(s, owner, h, name, flags, relative, root, style, Told { f, data, narrow: false }, set, device) }
+pub fn SetupInstallFromInfSectionA<S: Sys>(s: &S, owner: u64, h: u64, name: u64, flags: u64, relative: u64, root: u64, style: u64, f: u64, data: u64, set: u64, device: u64) -> Answer { from_section(s, owner, h, name, flags, relative, root, style, Told { f, data, narrow: true }, set, device) }
+fn from_section<S: Sys>(s: &S, owner: u64, h: u64, name: u64, flags: u64, relative: u64, root: u64, style: u64, t: Told, _set: u64, _device: u64) -> Answer {
+    let i = inf_of(s, h)?;
+    if i == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let (name, root) = (text_in(s, name, t.narrow)?, text_in(s, root, t.narrow)?);
+    // HKR is HKEY_CURRENT_USER unless another is given.
+    let e = install(s, i, name, flags, if relative == 0 { 0x80000001 } else { relative }, root, style, owner, t, 0)?;
+    if e == 0 { set_last_error(s, 0); Ok(1) } else { fail(s, e) }
+}
+
+// Services. Partial: AddService's flags and its section for the event log do nothing.
+
+fn services<S: Sys>(s: &S, f: u64, name: Wide) -> Answer {
+    if section(f, name).is_none() { return Ok(NO_SECTION); }
+    let manager = crate::services::OpenSCManagerW(s, 0, 0, 0xF003F)?;
+    let mut e = 0u64;
+    if let Some(k) = section(f, name) {
+        let mut i = 0u64;
+        while let Some(j) = next(s, f, k, i, None) {
+            let key = inf::key_of(s, f, j);
+            if key.is(b"AddService") && e == 0 { e = add_service(s, f, j, manager)?; }
+            if key.is(b"DelService") {
+                let g = guest_wide(s, inf::field(s, f, j, 1))?;
+                let service = crate::services::OpenServiceW(s, manager, g, 0xF01FF)?;
+                if service != 0 { crate::services::DeleteService(s, service)?; crate::services::CloseServiceHandle(s, service)?; }
+                free_guest(s, g);
+            }
+            i = j + 1;
+        }
+    }
+    crate::services::CloseServiceHandle(s, manager)?;
+    Ok(e)
+}
+fn add_service<S: Sys>(s: &S, f: u64, j: u64, manager: u64) -> Answer {
+    let name = inf::field(s, f, j, 1);
+    let part = inf::field(s, f, j, 3);
+    if name.count == 0 { return Ok(0); }
+    if section(f, part).is_none() { return Ok(NO_SECTION); }
+    let value = |key: &[u8]| -> Wide { match line_of(s, f, part, ascii(s, key)) { Some((g, i)) => inf::field(s, g, i, 1), None => NOTHING } };
+    let n = |key: &[u8], other: u64| -> u64 { number(value(key)).unwrap_or(other) };
+    let text_of = |w: Wide| -> Result<u64, Fault> { if w.count == 0 { Ok(0) } else { guest_wide(s, w) } };
+    let mut needs = Buffer::new(s);
+    if let Some((g, i)) = line_of(s, f, part, ascii(s, b"Dependencies")) { let mut c = 1u64; while c <= inf::count_fields(g, i) { let w = inf::field(s, g, i, c); if w.count != 0 { needs.wide(w); needs.unit(0); } c += 1; } }
+    needs.unit(0);
+    let g = [guest_wide(s, name)?, text_of(value(b"DisplayName"))?, guest_wide(s, value(b"ServiceBinary"))?, text_of(value(b"LoadOrderGroup"))?, if needs.size > 2 { guest_wide(s, Wide { at: needs.at, count: needs.size / 2 })? } else { 0 }, text_of(value(b"StartName"))?];
+    let (kind, start, severity) = (n(b"ServiceType", 0x10), n(b"StartType", 3), n(b"ErrorControl", 1));
+    let mut h = crate::services::CreateServiceW(s, manager, g[0], g[1], 0xF01FF, kind, start, severity, g[2], g[3], 0, g[4], g[5], 0)?;
+    let mut e = if h == 0 { last_error(s) } else { 0 };
+    // ERROR_SERVICE_EXISTS: it gets what the file says.
+    if e == 1073 {
+        h = crate::services::OpenServiceW(s, manager, g[0], 0xF01FF)?;
+        e = if h != 0 && crate::services::ChangeServiceConfigW(s, h, kind, start, severity, g[2], g[3], 0, g[4], g[5], 0, g[1])? != 0 { 0 } else { last_error(s) };
+    }
+    if h != 0 { crate::services::CloseServiceHandle(s, h)?; }
+    for at in g.iter() { free_guest(s, *at); }
+    if e != 0 { return Ok(e); }
+    // HKR in its AddReg is the service's own key.
+    let mut b = Buffer::new(s);
+    b.ascii(b"System\\CurrentControlSet\\Services\\");
+    b.wide(name);
+    let path = b.done();
+    if let Ok(base) = k_reg::node(s, 0x80000002, path, 0) {
+        if let Ok(k) = registry::open(s, base, path) {
+            let about = value(b"Description");
+            if about.count != 0 { let mut b = Buffer::new(s); b.wide(about); b.unit(0); let _ = registry::set(s, k, ascii(s, b"Description"), 1, b.at, b.size); }
+            let own = registry::handle(s, k, 0xF003F)?;
+            for (key, what) in [(b"DelReg", 1u64), (b"AddReg", 0u64)].iter() { let r = sections(s, f, part, *key, *what, own)?; if e == 0 { e = r; } }
+            crate::object::close(s, own);
+        }
+    }
+    Ok(e)
+}
+fn install_services<S: Sys>(s: &S, h: u64, name: Wide) -> Answer {
+    let f = inf_of(s, h)?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let e = services(s, f, name)?;
+    if e == 0 { set_last_error(s, 0); Ok(1) } else { fail(s, e) }
+}
+pub fn SetupInstallServicesFromInfSectionW<S: Sys>(s: &S, h: u64, name: u64, _flags: u64) -> Answer { let w = text_in(s, name, false)?; install_services(s, h, w) }
+pub fn SetupInstallServicesFromInfSectionA<S: Sys>(s: &S, h: u64, name: u64, _flags: u64) -> Answer { let w = text_in(s, name, true)?; install_services(s, h, w) }
+pub fn SetupInstallServicesFromInfSectionExW<S: Sys>(s: &S, h: u64, name: u64, flags: u64, _set: u64, _device: u64, _a: u64, _b: u64) -> Answer { SetupInstallServicesFromInfSectionW(s, h, name, flags) }
+pub fn SetupInstallServicesFromInfSectionExA<S: Sys>(s: &S, h: u64, name: u64, flags: u64, _set: u64, _device: u64, _a: u64, _b: u64) -> Answer { SetupInstallServicesFromInfSectionA(s, h, name, flags) }
+
+/// Opens a file, does all of one section and the services of the one with .Services after its name: the error, or 0.
+pub fn whole<S: Sys>(s: &S, path: Wide, name: Wide, owner: u64) -> Answer {
+    let f = match inf::open(s, path)? { Ok(f) => f, Err((e, _)) => return Ok(e) };
+    let r = whole_of(s, f, name, owner);
+    inf::close(f);
+    r
+}
+pub fn whole_of<S: Sys>(s: &S, f: u64, name: Wide, owner: u64) -> Answer {
+    let name = for_this(s, f, if name.count == 0 { ascii(s, b"DefaultInstall") } else { name });
+    let e = crate::advpack::with(s, f, name, owner)?;
+    if e != 0 { return Ok(e); }
+    let mut b = Buffer::new(s);
+    b.wide(name);
+    b.ascii(b".Services");
+    let more = b.done();
+    if section(f, more).is_some() { services(s, f, more) } else { Ok(0) }
+}
+/// InstallHinfSection, for rundll32: the section, how to start again, and the file's path. Partial as `install` is, and nothing
+/// starts again.
+pub fn InstallHinfSectionW<S: Sys>(s: &S, window: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, false)?; hinf(s, window, w) }
+pub fn InstallHinfSectionA<S: Sys>(s: &S, window: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, true)?; hinf(s, window, w) }
+fn hinf<S: Sys>(s: &S, window: u64, line: Wide) -> Answer {
+    let w = inf::trimmed(line);
+    let name = w.first(w.find(32));
+    let w = inf::trimmed(w.from(name.count));
+    let path = inf::trimmed(w.from(w.find(32)));
+    let path = if path.get(0) == 34 { let p = path.from(1); p.first(p.find(34)) } else { path };
+    let e = whole(s, path, name, window)?;
+    set_last_error(s, e);
+    Ok(0)
+}
+
+// The log, C:\Windows\setupapi.log, which SetupOpenLog opens for the process.
+
+pub fn SetupOpenLog<S: Sys>(_s: &S, _erase: u64) -> Answer { Ok(1) }
+pub fn SetupCloseLog<S: Sys>(_s: &S) -> Answer { Ok(0) }
+fn log_line<S: Sys>(s: &S, w: Wide) -> Answer {
+    let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+    let h = files::create_file(s, ascii(s, b"C:\\Windows\\setupapi.log"), 4, 3, 4, 0x80)?;
+    if h == inf::NO_HANDLE { return Ok(0); }
+    let mut good = false;
+    if let Ok((o, stat)) = files::stat_of(s, h) { good = crate::file::write(s, o, at, n, Some(stat.size)).is_ok(); }
+    crate::object::close(s, h);
+    Ok(if good { 1 } else { 0 })
+}
+pub fn SetupLogErrorW<S: Sys>(s: &S, words: u64, _severity: u64) -> Answer { let w = text_in(s, words, false)?; log_line(s, w) }
+pub fn SetupLogErrorA<S: Sys>(s: &S, words: u64, _severity: u64) -> Answer { let w = text_in(s, words, true)?; log_line(s, w) }

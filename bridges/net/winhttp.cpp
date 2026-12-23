@@ -7,6 +7,7 @@
 // The Mac's proxy settings stand for Windows'. What a program sets as the default proxy holds in its own process only.
 #include <algorithm>
 #include <cstring>
+#include <notify.h>
 #include "handles.hpp"
 #include "socket.hpp"
 
@@ -20,6 +21,9 @@ struct AutoProxy { DWORD flags, detect; const WCHAR *script; void *reserved; DWO
 struct IeProxy { BOOL detect; WCHAR *script, *proxy, *bypass; };
 struct ResultEntry { BOOL proxy, bypass; int32_t scheme; WCHAR *name; WORD port; };
 struct ProxyResult { DWORD count; void *entries; };
+struct ConnectionGroup { DWORD connections; GUID group; };
+struct HostGroups { const WCHAR *host; DWORD count; void *groups; };
+struct GroupsResult { DWORD hosts; void *list; };
 } // namespace net
 // Their names tell them from wininet.dll's.
 using WinHttpExtendedHeader = net::ExtendedHeader;
@@ -29,6 +33,8 @@ using WinHttpAutoProxy = net::AutoProxy;
 using WinHttpIeProxy = net::IeProxy;
 using WinHttpResultEntry = net::ResultEntry;
 using WinHttpProxyResult = net::ProxyResult;
+using WinHttpHostGroups = net::HostGroups;
+using WinHttpGroupsResult = net::GroupsResult;
 MBI_STRUCTURE(WinHttpExtendedHeader, "name:ptr value:ptr")
 MBI_STRUCTURE(WinHttpProxyInfo, "access:u32 proxy:ptr bypass:ptr")
 MBI_STRUCTURE(WinHttpCertificateInfo, "times:u32*4 subject:ptr issuer:ptr protocol:ptr signature:ptr cipher:ptr bits:u32")
@@ -36,6 +42,8 @@ MBI_STRUCTURE(WinHttpAutoProxy, "flags:u32 detect:u32 script:ptr reserved:ptr re
 MBI_STRUCTURE(WinHttpIeProxy, "detect:i32 script:ptr proxy:ptr bypass:ptr")
 MBI_STRUCTURE(WinHttpResultEntry, "proxy:i32 bypass:i32 scheme:i32 name:ptr port:u16")
 MBI_STRUCTURE(WinHttpProxyResult, "count:u32 entries:ptr")
+MBI_STRUCTURE(WinHttpHostGroups, "host:ptr count:u32 groups:ptr")
+MBI_STRUCTURE(WinHttpGroupsResult, "hosts:u32 list:ptr")
 
 namespace net {
 namespace {
@@ -51,7 +59,18 @@ struct SocketStatus { DWORD n; int32_t kind; };
 static_assert(sizeof(AsyncResult) == 16 && sizeof(SocketResult) == 24);
 constexpr uint64_t INVALID_CALLBACK = ~0ull;
 
+// Options' numbers.
+enum : DWORD { O_CALLBACK = 1, O_RESOLVE_TIMEOUT = 2, O_CONNECT_TIMEOUT = 3, O_CONNECT_RETRIES = 4, O_SEND_TIMEOUT = 5, O_RECEIVE_TIMEOUT = 6, O_RESPONSE_TIMEOUT = 7, O_HANDLE_TYPE = 9, O_READ_BUFFER = 12, O_WRITE_BUFFER = 13,
+    O_PARENT = 21, O_EXTENDED_ERROR = 24, O_SECURITY_FLAGS = 31, O_CERTIFICATE_STRUCT = 32, O_URL = 34, O_KEY_BITS = 36, O_PROXY = 38, O_USER_AGENT = 41, O_CONTEXT = 45, O_CLIENT_CERT = 47, O_PRIORITY = 58,
+    O_HTTP_VERSION = 59, O_DISABLE = 63, O_CODEPAGE = 68, O_MAX_CONNECTIONS = 73, O_MAX_CONNECTIONS_1_0 = 74, O_AUTOLOGON = 77, O_CERTIFICATE_CONTEXT = 78, O_ENABLE = 79, O_THREADS = 80, O_PASSPORT = 83,
+    O_PROTOCOLS = 84, O_TRACING = 85, O_REDIRECT_POLICY = 88, O_MOST_REDIRECTS = 89, O_MOST_CONTINUES = 90, O_MOST_HEAD = 91, O_MOST_DRAINED = 92, O_CONNECTION_INFO = 93, O_ISSUERS = 94, O_SPN = 96, O_UNLOAD_EVENT = 99,
+    O_REJECT_USERPWD = 100, O_GLOBAL_CREDENTIALS = 101, O_RECEIVE_CONNECT_RESPONSE = 103, O_IS_CONNECT_RESPONSE = 104, O_SERVER_SPN = 106, O_PROXY_SPN = 107, O_UNSAFE_HEADERS = 110, O_NON_BLOCKING = 111, O_UPGRADE = 114, O_CLOSE_TIMEOUT = 115,
+    O_KEEP_ALIVE = 116, O_DECOMPRESSION = 118, O_SOCKET_IN = 122, O_SOCKET_OUT = 123, O_ENABLE_PROTOCOL = 133, O_PROTOCOL_USED = 134, O_ENCODE_EXTRA = 138, O_DISABLE_STREAM_QUEUE = 139, O_FAST_FALLBACK = 140,
+    O_EXPIRE = 143, O_NO_FALLBACK = 144, O_PROTOCOL_REQUIRED = 145, O_FAST_OPEN = 153, O_FALSE_START = 154, O_REVOCATION_OFFLINE = 155, O_RESET_CODE = 159, O_STREAM_END = 160, O_HTTP2_CERTIFICATE = 161, O_HTTP2_KEEP_ALIVE = 164, O_GROUP = 178, O_MATCH_GROUP = 179,
+    O_USERNAME = 0x1000, O_PASSWORD = 0x1001, O_PROXY_USERNAME = 0x1002, O_PROXY_PASSWORD = 0x1003 };
+
 Table table(0x1DD0000);
+struct Context { DWORD encoding; void *bytes; DWORD size; void *facts, *store; };       // CERT_CONTEXT
 
 struct Options {
     Settings s;
@@ -111,19 +130,13 @@ public:
     Url url;
     Headers headers;                                            // with `lock`
     std::shared_ptr<Exchange> exchange;                         // with `lock`
-    std::shared_ptr<Socket> socket;                             // with `lock`
 
     std::shared_ptr<Exchange> current() { std::lock_guard g(lock); return exchange; }
     void stop() override {
-        std::shared_ptr<Exchange> e;
-        std::shared_ptr<Socket> s;
-        { std::lock_guard g(lock); e = exchange; s = socket; }
-        if (e) e->cancel();
-        if (s) s->cancel();
+        if (auto e = current()) e->cancel();
     }
     DWORD send(const void *data, DWORD n, uint64_t total) {
         std::shared_ptr<Exchange> e;
-        std::shared_ptr<Socket> s;
         {
             std::lock_guard g(lock);
             auto &o = options;
@@ -134,6 +147,15 @@ public:
             set.authenticate = set.authenticate_proxy = !(o.disabled & 4);
             if (o.disabled & 1) set.jar = nullptr;
             set.revocation = o.enabled & 1;
+            auto plain = [&](DWORD option) { auto i = o.plain.find(option); return i == o.plain.end() ? 0 : i->second; };
+            set.port_in_service = plain(O_SPN) & 1;
+            // Of HTTP/2 and 3 the first alone is there.
+            set.http2 = plain(O_ENABLE_PROTOCOL) & 1;
+            set.http2_required = plain(O_ENABLE_PROTOCOL) && plain(O_PROTOCOL_REQUIRED);
+            set.http2_with_certificate = plain(O_HTTP2_CERTIFICATE);
+            set.http2_queue = !plain(O_DISABLE_STREAM_QUEUE);
+            set.http2_to_end = plain(O_STREAM_END);
+            set.http2_keep_alive = plain(O_HTTP2_KEEP_ALIVE);
             e = std::make_shared<Exchange>(*this, set);
             e->method = method;
             e->version = version;
@@ -143,19 +165,19 @@ public:
             if (once) { o.s.has_user = false; o.s.scheme = 0; }
             if (once_proxy) { o.s.has_proxy_user = false; o.s.proxy_scheme = 0; }
             once = once_proxy = false;
+            if (exchange) e->go_on(*exchange);
             exchange = e;
-            socket = s = upgrade ? Socket::make() : nullptr;
-            if (s) s->keep_alive = o.keep_alive;
+            if (upgrade) e->upgrade = Socket::new_key();
         }
         answered = false;
         sent_once = true;
         if (is_closed()) return CANCELLED;
-        return s ? s->open(*e, *this) : e->send(data, n, total);
+        return e->send(data, n, total);
     }
     DWORD receive() {
         auto e = current();
         if (!e) return WRONG_STATE;
-        DWORD r = upgrade ? e->response ? OK : static_cast<DWORD>(WRONG_STATE) : e->receive();
+        DWORD r = e->receive();
         if (!r) answered = true;
         return r;
     }
@@ -459,8 +481,9 @@ BOOL WinHttpSetCredentials(HANDLE request, DWORD target, DWORD scheme, const WCH
     if (r->pending) return fail(WRONG_STATE);
     std::lock_guard g(r->lock);
     auto &s = r->options.s;
-    if (target) { s.proxy_user = bytes(user); s.proxy_pass = bytes(pass); s.has_proxy_user = true; s.proxy_scheme = scheme; r->once_proxy = true; }
-    else { s.user = bytes(user); s.pass = bytes(pass); s.has_user = true; s.scheme = scheme; r->once = true; }
+    // Without a name the login would be that of the Mac's user, which no program gets.
+    if (target) { s.proxy_user = bytes(user); s.proxy_pass = bytes(pass); s.has_proxy_user = user; s.proxy_scheme = scheme; r->once_proxy = true; }
+    else { s.user = bytes(user); s.pass = bytes(pass); s.has_user = user; s.scheme = scheme; r->once = true; }
     return 1;
 }
 BOOL WinHttpQueryAuthSchemes(HANDLE request, DWORD *supported, DWORD *first, DWORD *target) {
@@ -484,19 +507,12 @@ BOOL WinHttpQueryAuthSchemes(HANDLE request, DWORD *supported, DWORD *first, DWO
 BOOL WinHttpCheckPlatform() { return 1; }
 
 // Options.
-enum : DWORD { O_CALLBACK = 1, O_RESOLVE_TIMEOUT = 2, O_CONNECT_TIMEOUT = 3, O_CONNECT_RETRIES = 4, O_SEND_TIMEOUT = 5, O_RECEIVE_TIMEOUT = 6, O_RESPONSE_TIMEOUT = 7, O_HANDLE_TYPE = 9, O_READ_BUFFER = 12, O_WRITE_BUFFER = 13,
-    O_PARENT = 21, O_EXTENDED_ERROR = 24, O_SECURITY_FLAGS = 31, O_CERTIFICATE_STRUCT = 32, O_URL = 34, O_KEY_BITS = 36, O_PROXY = 38, O_USER_AGENT = 41, O_CONTEXT = 45, O_CLIENT_CERT = 47, O_PRIORITY = 58,
-    O_HTTP_VERSION = 59, O_DISABLE = 63, O_CODEPAGE = 68, O_MAX_CONNECTIONS = 73, O_MAX_CONNECTIONS_1_0 = 74, O_AUTOLOGON = 77, O_CERTIFICATE_CONTEXT = 78, O_ENABLE = 79, O_THREADS = 80, O_PASSPORT = 83,
-    O_PROTOCOLS = 84, O_TRACING = 85, O_REDIRECT_POLICY = 88, O_MOST_REDIRECTS = 89, O_MOST_CONTINUES = 90, O_MOST_HEAD = 91, O_MOST_DRAINED = 92, O_CONNECTION_INFO = 93, O_SPN = 96, O_UNLOAD_EVENT = 99,
-    O_REJECT_USERPWD = 100, O_GLOBAL_CREDENTIALS = 101, O_RECEIVE_CONNECT_RESPONSE = 103, O_IS_CONNECT_RESPONSE = 104, O_UNSAFE_HEADERS = 110, O_NON_BLOCKING = 111, O_UPGRADE = 114, O_CLOSE_TIMEOUT = 115,
-    O_KEEP_ALIVE = 116, O_DECOMPRESSION = 118, O_SOCKET_IN = 122, O_SOCKET_OUT = 123, O_ENABLE_PROTOCOL = 133, O_PROTOCOL_USED = 134, O_ENCODE_EXTRA = 138, O_DISABLE_STREAM_QUEUE = 139, O_FAST_FALLBACK = 140,
-    O_EXPIRE = 143, O_NO_FALLBACK = 144, O_PROTOCOL_REQUIRED = 145, O_FAST_OPEN = 153, O_FALSE_START = 154, O_REVOCATION_OFFLINE = 155,
-    O_USERNAME = 0x1000, O_PASSWORD = 0x1001, O_PROXY_USERNAME = 0x1002, O_PROXY_PASSWORD = 0x1003 };
 // Numbers that are kept and given back, and what they are at first.
 const std::map<DWORD, DWORD> PLAIN = { { O_CONNECT_RETRIES, 5 }, { O_READ_BUFFER, 8192 }, { O_WRITE_BUFFER, 8192 }, { O_PRIORITY, 0 }, { O_CODEPAGE, 65001 }, { O_MAX_CONNECTIONS, 0xFFFFFFFF }, { O_MAX_CONNECTIONS_1_0, 0xFFFFFFFF },
     { O_AUTOLOGON, 0 }, { O_THREADS, 0 }, { O_PASSPORT, 0 }, { O_TRACING, 0 }, { O_MOST_CONTINUES, 10 }, { O_MOST_DRAINED, 1 << 20 }, { O_SPN, 0 }, { O_REJECT_USERPWD, 0 }, { O_GLOBAL_CREDENTIALS, 0 }, { O_RECEIVE_CONNECT_RESPONSE, 0 },
     { O_UNSAFE_HEADERS, 0 }, { O_NON_BLOCKING, 0 }, { O_SOCKET_IN, 32768 }, { O_SOCKET_OUT, 32768 }, { O_ENABLE_PROTOCOL, 0 }, { O_ENCODE_EXTRA, 0 }, { O_DISABLE_STREAM_QUEUE, 0 }, { O_FAST_FALLBACK, 0 },
-    { O_NO_FALLBACK, 0 }, { O_PROTOCOL_REQUIRED, 0 }, { O_FAST_OPEN, 0 }, { O_FALSE_START, 0 }, { O_REVOCATION_OFFLINE, 0 } };
+    { O_NO_FALLBACK, 0 }, { O_PROTOCOL_REQUIRED, 0 }, { O_FAST_OPEN, 0 }, { O_FALSE_START, 0 }, { O_REVOCATION_OFFLINE, 0 }, { O_STREAM_END, 0 }, { O_HTTP2_CERTIFICATE, 0 },
+    { O_HTTP2_KEEP_ALIVE, 0 } };
 // 32-bit programs have it with its addresses at 4 or at 8, as their compiler packs it.
 struct ConnectionInfo { DWORD size; alignas(8) uint8_t local[128], remote[128]; };
 static_assert(sizeof(ProxyInfo) == 24 && sizeof(CertificateInfo) == 64 && sizeof(ConnectionInfo) == 264);
@@ -608,11 +624,51 @@ DWORD query_option(uint64_t handle, DWORD option, void *to, DWORD *size) {
             return put_value(i, to, size);
         }
         case O_IS_CONNECT_RESPONSE: { if (!r) return WRONG_TYPE; if (!e) return number(0); std::lock_guard g(e->lock); return number(e->url.secure() && e->response && e->response->status == 407); }
+        case O_SERVER_SPN: case O_PROXY_SPN: {
+            if (!r) return WRONG_TYPE;
+            if (!e) return WRONG_STATE;
+            std::lock_guard g(e->lock);
+            auto &t = option == O_SERVER_SPN ? e->service : e->proxy_service;
+            return t.empty() ? static_cast<DWORD>(WRONG_STATE) : text(t);
+        }
+        case O_ISSUERS: {
+            if (!r) return WRONG_TYPE;
+            if (!e) return WRONG_STATE;
+            if (!to || *size < pointer_size()) { *size = pointer_size(); return SMALL; }
+            std::lock_guard g(e->lock);
+            if (!e->security.client_cert_asked) return WRONG_STATE;
+            // SecPkgContext_IssuerListInfoEx: the place of a list and its length; the list has sizes and places. All in one piece.
+            auto &all = e->security.issuers;
+            size_t p = pointer_size(), n = 0;
+            for (auto &i : all) n += i.size();
+            auto *b = static_cast<char *>(program_memory(2 * p + 2 * p * all.size() + n));
+            if (!b) return NO_MEMORY;
+            auto *entry = b + 2 * p, *bytes = entry + 2 * p * all.size();
+            put_pointer(reinterpret_cast<uint64_t>(entry), b);
+            DWORD count = static_cast<DWORD>(all.size());
+            memcpy(b + p, &count, 4);
+            for (auto &i : all) {
+                DWORD k = static_cast<DWORD>(i.size());
+                memcpy(entry, &k, 4);
+                put_pointer(reinterpret_cast<uint64_t>(bytes), entry + p);
+                memcpy(bytes, i.data(), k);
+                entry += 2 * p;
+                bytes += k;
+            }
+            put_pointer(reinterpret_cast<uint64_t>(b), to);
+            *size = pointer_size();
+            return OK;
+        }
         case O_CLOSE_TIMEOUT: return number(now.close_timeout);
         case O_KEEP_ALIVE: return number(now.keep_alive);
         case O_DECOMPRESSION: return number(now.s.decode == Settings::winhttp ? now.s.decode_kinds : 0);
-        case O_PROTOCOL_USED: return r ? number(0) : static_cast<DWORD>(WRONG_TYPE);          // HTTP/1
-        case O_CLIENT_CERT: case O_UPGRADE: case O_EXPIRE: case O_UNLOAD_EVENT: return BAD_PARAMETER;
+        case O_PROTOCOL_USED: case O_RESET_CODE: {
+            if (!r) return WRONG_TYPE;
+            if (!e) return option == O_RESET_CODE ? WRONG_STATE : number(0);
+            std::lock_guard g(e->lock);
+            return number(option == O_RESET_CODE ? e->reset_code : e->http2 ? 1 : 0);
+        }
+        case O_CLIENT_CERT: case O_UPGRADE: case O_EXPIRE: case O_GROUP: case O_MATCH_GROUP: case O_UNLOAD_EVENT: return BAD_PARAMETER;
         default: {
             auto i = PLAIN.find(option);
             if (i == PLAIN.end()) return INVALID_OPTION;
@@ -685,19 +741,38 @@ DWORD set_option(uint64_t handle, DWORD option, const void *from, DWORD size) {
         case O_REDIRECT_POLICY: if ((error = number(v))) return error; if (v > 2) return BAD_PARAMETER; now.policy = v; return OK;
         case O_MOST_REDIRECTS: if ((error = number(v))) return error; now.s.most_redirects = static_cast<int>(std::min(v, 1000u)); return OK;
         case O_MOST_HEAD: if ((error = number(v))) return error; now.s.most_head = v; return OK;
-        case O_CLIENT_CERT: if (!r) return WRONG_TYPE; return from ? NOT_SUPPORTED : static_cast<DWORD>(OK);
+        case O_CLIENT_CERT:
+            if (!r) return WRONG_TYPE;
+            now.s.client = {};
+            if (!from) now.s.client.none = true;                // WINHTTP_NO_CLIENT_CERT_CONTEXT
+            else if (size != size_in_program<Context>(20)) return BAD_PARAMETER;
+            else now.s.client = client_certificate(from);
+            return OK;
         case O_UPGRADE: if (!r) return WRONG_TYPE; if (from || size) return BAD_PARAMETER; if (!idle) return WRONG_STATE; r->upgrade = true; return OK;
         case O_CLOSE_TIMEOUT: return number(now.close_timeout);
         case O_KEEP_ALIVE: if ((error = number(v))) return error; if (v < 15000) return BAD_PARAMETER; now.keep_alive = v; return OK;
         case O_DECOMPRESSION: if ((error = number(v))) return error; if (v & ~3u) return BAD_PARAMETER; if (!idle) return WRONG_STATE; now.s.decode = v ? Settings::winhttp : Settings::no; now.s.decode_kinds = v; return OK;
         case O_EXPIRE: if (!r) return WRONG_TYPE; now.disabled |= 8; return OK;
+        case O_GROUP: if (!r) return WRONG_TYPE; if (!from || size != sizeof(GUID)) return BAD_PARAMETER; now.s.group.assign(static_cast<const char *>(from), size); return OK;
+        case O_MATCH_GROUP: {
+            if (!r) return WRONG_TYPE;
+            // 32-bit programs have it with its flags at 16 too.
+            if (!from || size != 24) return BAD_PARAMETER;
+            uint64_t flags;
+            memcpy(&flags, static_cast<const char *>(from) + 16, 8);
+            if (flags & ~1ull) return BAD_PARAMETER;
+            now.s.match.assign(static_cast<const char *>(from), 16);
+            now.s.marked = flags & 1;
+            return OK;
+        }
         case O_UNLOAD_EVENT: return h->type == SESSION ? NOT_SUPPORTED : static_cast<DWORD>(WRONG_TYPE);
         case O_CALLBACK: case O_HANDLE_TYPE: case O_PARENT: case O_EXTENDED_ERROR: case O_CERTIFICATE_STRUCT: case O_URL: case O_KEY_BITS: case O_CERTIFICATE_CONTEXT: case O_CONNECTION_INFO: case O_IS_CONNECT_RESPONSE:
-        case O_PROTOCOL_USED: return NOT_SETTABLE;
+        case O_SERVER_SPN: case O_PROXY_SPN: case O_ISSUERS: case O_PROTOCOL_USED: case O_RESET_CODE: return NOT_SETTABLE;
         case O_HTTP_VERSION: return BAD_PARAMETER;
         default:
             if (!PLAIN.count(option)) return INVALID_OPTION;
             if ((error = number(v))) return error;
+            if ((option == O_ENABLE_PROTOCOL && v & ~3u) || (option == O_HTTP2_KEEP_ALIVE && v < 5000)) return BAD_PARAMETER;
             now.plain[option] = v;
             return OK;
     }
@@ -841,30 +916,108 @@ BOOL WinHttpSetDefaultProxyConfiguration(const ProxyInfo *p) {
     return 1;
 }
 
+// Connections. A program may mark them, and ask for how many there are.
+struct MatchGroup { GUID group; uint64_t flags; };              // 1: no connection that isn't marked
+static_assert(sizeof(ConnectionGroup) == 20 && sizeof(MatchGroup) == 24 && sizeof(HostGroups) == 24 && sizeof(GroupsResult) == 16);
+DWORD WinHttpQueryConnectionGroup(HANDLE handle, const GUID *group, uint64_t flags, mbi::out<void *> out) {
+    DWORD e;
+    auto h = table.use<Object>(handle, e);
+    if (!h) return e;
+    if (!out || flags & ~1ull) return BAD_PARAMETER;
+    *out = nullptr;
+    std::string name;
+    uint16_t port;
+    bool secure;
+    if (auto *r = dynamic_cast<Request *>(&*h)) { std::lock_guard g(r->lock); name = r->url.host; port = r->url.port; secure = r->url.secure(); }
+    else if (auto *c = dynamic_cast<Connection *>(&*h)) { name = c->server; secure = !(flags & 1); port = c->port ? c->port : secure ? 443 : 80; }
+    else return WRONG_TYPE;
+    std::vector<ConnectionGroup> list;
+    for (auto &[id, n] : groups(name, port, secure)) {
+        ConnectionGroup one = { n, {} };
+        if (!id.empty()) memcpy(&one.group, id.data(), sizeof one.group);
+        if (!group || one.group == *group) list.push_back(one);
+    }
+    // One block, that WinHttpFreeQueryConnectionGroupResult frees: the result, the host, its groups and its name.
+    size_t head = size_in_program<GroupsResult>(8), host_n = size_in_program<HostGroups>(12), groups_n = list.size() * sizeof(ConnectionGroup);
+    auto w = as<WCHAR>(name);
+    auto *block = static_cast<uint8_t *>(program_memory(head + host_n + groups_n + (w.size() + 1) * 2));
+    if (!block) return NO_MEMORY;
+    auto *at_groups = block + head + host_n;
+    if (!list.empty()) memcpy(at_groups, list.data(), groups_n);
+    memcpy(at_groups + groups_n, w.c_str(), (w.size() + 1) * 2);
+    HostGroups one = { reinterpret_cast<WCHAR *>(at_groups + groups_n), static_cast<DWORD>(list.size()), at_groups };
+    put_structures(&one, block + head);
+    GroupsResult r = { list.empty() ? 0u : 1u, list.empty() ? nullptr : block + head };
+    put_structures(&r, block);
+    *out = block;
+    return OK;
+}
+void WinHttpFreeQueryConnectionGroupResult(void *r) { free_program_memory(r); }
+
+// Changes of the Mac's proxies. The version is another after each.
+std::atomic<DWORD> proxy_version{1};
+struct Registration { uint64_t function, context, flags; };
+std::map<uint64_t, Registration> &registrations() { static auto *r = new std::map<uint64_t, Registration>; return *r; }    // with common_lock
+void watch_proxies() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        int token;
+        notify_register_dispatch("com.apple.system.config.proxy_change", &token, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(int) {
+            proxy_version++;
+            run([] {
+                std::vector<Registration> all;
+                { std::lock_guard g(common_lock); for (auto &[id, r] : registrations()) all.push_back(r); }
+                for (auto &r : all) { uint64_t v[] = { r.flags, r.context }; host->call_program(r.function, "vLZ", v); }
+            });
+        });
+    });
+}
+DWORD WinHttpGetProxySettingsVersion(HANDLE session, DWORD *version) {
+    DWORD e;
+    auto s = table.use<Session>(session, e);
+    if (!s) return e;
+    if (!version) return BAD_PARAMETER;
+    watch_proxies();
+    *version = proxy_version;
+    return OK;
+}
+DWORD WinHttpRegisterProxyChangeNotification(uint64_t flags, uintptr_t function, uintptr_t context, mbi::out<HANDLE> out) {
+    if (!function || !out || !flags || flags & ~1ull) return BAD_PARAMETER;
+    watch_proxies();
+    static uint64_t next = 0x1DE0000;
+    std::lock_guard g(common_lock);
+    registrations()[next += 4] = { function, context, flags };
+    *out = next;
+    return OK;
+}
+DWORD WinHttpUnregisterProxyChangeNotification(HANDLE registration) {
+    std::lock_guard g(common_lock);
+    return registrations().erase(registration) ? OK : BAD_PARAMETER;
+}
+
 // WebSockets. These functions give their error instead of setting it.
 HANDLE WinHttpWebSocketCompleteUpgrade(HANDLE request, uintptr_t context) {
     auto r = find_handle<Request>(request);
     if (!r) return 0;
-    std::shared_ptr<Socket> s;
-    bool good = false;
-    {
-        std::lock_guard g(r->lock);
-        if (r->upgrade && r->answered && r->exchange && r->exchange->response->status == 101) { s = std::move(r->socket); r->socket = nullptr; good = s != nullptr; }
-    }
-    if (!good) { fail(WRONG_STATE); return 0; }
+    auto e = r->current();
+    std::shared_ptr<Wire> wire;
+    if (r->upgrade && r->answered && e && e->response->status == 101) wire = e->take_wire();
+    if (!wire) { fail(WRONG_STATE); return 0; }
     auto w = std::make_shared<SocketHandle>();
     w->take_over(r.shared());
     w->type = WEBSOCKET;
     w->context = context;
-    w->socket = s;
+    w->socket = std::make_shared<Socket>(wire, w->options.keep_alive);
+    w->socket->start();
     return created(w);
 }
+// As documented a shutdown or a close fails while a send is pending.
 enum Operation : int32_t { SEND_OPERATION, RECEIVE_OPERATION, CLOSE_OPERATION, SHUTDOWN_OPERATION };
 // `what` says also what is told of its success.
 struct Told { DWORD status; SocketStatus info; bool has_info; };
 DWORD perform(Use<SocketHandle> &w, std::atomic<bool> SocketHandle::*busy, Operation operation, uint64_t function, std::function<DWORD(SocketHandle &, Told &)> what) {
     if (!w->async) { Told t = {}; return what(*w, t); }
-    if (busy && ((*w).*busy).exchange(true)) return INVALID_OPERATION;
+    if (busy ? ((*w).*busy).exchange(true) : w->sends.load()) return INVALID_OPERATION;
     auto kept = std::make_shared<Use<SocketHandle>>(std::move(w));
     run([=] {
         auto &q = **kept;
@@ -950,16 +1103,16 @@ std::vector<mbi_export> winhttp_exports() {
         ONE(WinHttpTimeFromSystemTime), ONE(WinHttpTimeToSystemTime), ONE(WinHttpGetProxyForUrl), ONE(WinHttpCreateProxyResolver), ONE(WinHttpGetProxyForUrlEx), ONE(WinHttpGetProxyResult), ONE(WinHttpFreeProxyResult),
         ONE(WinHttpResetAutoProxy), ONE(WinHttpDetectAutoProxyConfigUrl), ONE(WinHttpGetIEProxyConfigForCurrentUser), ONE(WinHttpGetDefaultProxyConfiguration), ONE(WinHttpSetDefaultProxyConfiguration),
         ONE(WinHttpWebSocketCompleteUpgrade), ONE(WinHttpWebSocketSend), ONE(WinHttpWebSocketReceive), ONE(WinHttpWebSocketShutdown), ONE(WinHttpWebSocketClose), ONE(WinHttpWebSocketQueryCloseStatus),
-        NOTHING(WinHttpGetProxyForUrlEx2, HANDLE, P, P, DWORD, P, uintptr_t), NOTHING(WinHttpGetProxyResultEx, HANDLE, P), NOTHING(WinHttpGetProxySettingsEx, HANDLE, int32_t, P, uintptr_t), NOTHING(WinHttpGetProxySettingsResultEx, HANDLE, P), NOTHING(WinHttpGetProxySettingsVersion, HANDLE, P), NOTHING(WinHttpReadProxySettings, HANDLE, P, BOOL, BOOL, P, P, P),
-        NOTHING(WinHttpWriteProxySettings, HANDLE, BOOL, P), NOTHING(WinHttpSetProxySettingsPerUser, BOOL), NOTHING(WinHttpRegisterProxyChangeNotification, uint64_t, P, P, P), NOTHING(WinHttpUnregisterProxyChangeNotification, P), NOTHING(WinHttpQueryConnectionGroup, HANDLE, P, uint64_t, P),
+        NOTHING(WinHttpGetProxyForUrlEx2, HANDLE, P, P, DWORD, P, uintptr_t), NOTHING(WinHttpGetProxyResultEx, HANDLE, P), NOTHING(WinHttpGetProxySettingsEx, HANDLE, int32_t, P, uintptr_t), NOTHING(WinHttpGetProxySettingsResultEx, HANDLE, P), NOTHING(WinHttpReadProxySettings, HANDLE, P, BOOL, BOOL, P, P, P),
+        NOTHING(WinHttpWriteProxySettings, HANDLE, BOOL, P), NOTHING(WinHttpSetProxySettingsPerUser, BOOL), ONE(WinHttpGetProxySettingsVersion), ONE(WinHttpRegisterProxyChangeNotification), ONE(WinHttpUnregisterProxyChangeNotification), ONE(WinHttpQueryConnectionGroup),
         NOTHING(WinHttpConnectionDeletePolicyEntries, HANDLE, int32_t), NOTHING(WinHttpConnectionDeletePolicyEntriesByAppSid, HANDLE, DWORD, P), NOTHING(WinHttpConnectionDeleteProxyInfo, P, int32_t), NOTHING(WinHttpConnectionSetPolicyEntries, HANDLE, int32_t, P),
         NOTHING(WinHttpConnectionSetProxyInfo, P, int32_t, P), NOTHING(WinHttpConnectionUpdateIfIndexTable, HANDLE, P),
-        MBI_EXPORT(WinHttpFreeProxyResultEx, free_nothing), MBI_EXPORT(WinHttpFreeProxySettings, free_nothing), MBI_EXPORT(WinHttpFreeProxySettingsEx, free_nothing_of), MBI_EXPORT(WinHttpFreeQueryConnectionGroupResult, free_nothing),
+        MBI_EXPORT(WinHttpFreeProxyResultEx, free_nothing), MBI_EXPORT(WinHttpFreeProxySettings, free_nothing), MBI_EXPORT(WinHttpFreeProxySettingsEx, free_nothing_of), ONE(WinHttpFreeQueryConnectionGroupResult),
     };
 }
 
 std::vector<mbi_structure> winhttp_structures() {
-    return { mbi::structure<ExtendedHeader>, mbi::structure<ProxyInfo>, mbi::structure<CertificateInfo>, mbi::structure<AutoProxy>, mbi::structure<IeProxy>, mbi::structure<ResultEntry>, mbi::structure<ProxyResult> };
+    return { mbi::structure<ExtendedHeader>, mbi::structure<ProxyInfo>, mbi::structure<CertificateInfo>, mbi::structure<AutoProxy>, mbi::structure<IeProxy>, mbi::structure<ResultEntry>, mbi::structure<ProxyResult>, mbi::structure<HostGroups>, mbi::structure<GroupsResult> };
 }
 
 } // namespace net

@@ -109,7 +109,9 @@ public:
         state.resize(controls.size());
         state[15] = -1;
         for (int a = 0; a < 5; a++) state[static_cast<size_t>(a)] = 0x7FFF;
+        rumbles = i.rumbles;
     }
+    void rumble(uint16_t low, uint16_t high) override { if (there()) pads::rumble(static_cast<uint32_t>(number), low, high); }
     void take(const pads::State &s) {
         std::vector<Change> c = { { 0, s.lx + 32768 }, { 1, 32767 - s.ly }, { 2, std::clamp(32767 + (s.left - s.right) * 128, 0, 65535) }, { 3, s.rx + 32768 }, { 4, 32767 - s.ry } };
         static const uint16_t order[10] = { pads::A, pads::B, pads::X, pads::Y, pads::LEFT_SHOULDER, pads::RIGHT_SHOULDER, pads::BACK, pads::START, pads::LEFT_STICK, pads::RIGHT_STICK };

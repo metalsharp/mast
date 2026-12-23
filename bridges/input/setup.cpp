@@ -101,6 +101,20 @@ HANDLE SetupDiGetClassDevsExA(const GUID *k, const char *e, HWND, DWORD f, HANDL
 HANDLE SetupDiGetClassDevsExW(const GUID *k, const WCHAR *e, HWND, DWORD f, HANDLE, const WCHAR *, void *) { return class_devices(k, e ? narrow(e) : "", f); }
 HANDLE SetupDiCreateDeviceInfoList(const GUID *k, HWND) { std::lock_guard g(lock); sets[++next_set] = { {}, k ? *k : GUID_NULL, false }; return next_set; }
 BOOL SetupDiDestroyDeviceInfoList(HANDLE h) { std::lock_guard g(lock); return sets.erase(h) ? 1 : no(BAD_HANDLE); }
+BOOL SetupDiDeleteDeviceInfo(HANDLE h, const DEVINFO *of) {
+    std::lock_guard g(lock);
+    auto i = sets.find(h);
+    if (i == sets.end()) return no(BAD_HANDLE);
+    if (!of || of->size != sizeof *of) return no(1784);
+    auto &d = i->second.devices;
+    auto at = std::find_if(d.begin(), d.end(), [&](const Node &n) { return n.number == of->instance; });
+    if (at == d.end()) return no(BAD_PARAMETER);
+    d.erase(at);
+    return 1;
+}
+// No device has a driver's folder: ERROR_FILE_NOT_FOUND.
+BOOL SetupGetInfDriverStoreLocationW(const WCHAR *, const void *, const WCHAR *, WCHAR *, DWORD, DWORD *) { return no(2); }
+BOOL SetupGetInfDriverStoreLocationA(const char *, const void *, const char *, char *, DWORD, DWORD *) { return no(2); }
 bool set_of(HANDLE h, Set &out) { std::lock_guard g(lock); auto i = sets.find(h); if (i == sets.end()) return false; out = i->second; return true; }
 void describe(const Node &n, mbi::io<DEVINFO> out) { out->kind = n.kind; out->instance = n.number; out->reserved = 0; }
 BOOL SetupDiEnumDeviceInfo(HANDLE h, DWORD index, mbi::io<DEVINFO> out) {
@@ -194,6 +208,9 @@ template <class T> BOOL registry_property(const DEVINFO *d, DWORD which, DWORD *
     return 1;
 }
 BOOL SetupDiGetDeviceRegistryPropertyA(HANDLE, const DEVINFO *d, DWORD w, DWORD *t, uint8_t *o, DWORD n, DWORD *need) { return registry_property<char>(d, w, t, o, n, need); }
+// The devices are the Mac's: what they say of themselves stays. ERROR_ACCESS_DENIED.
+BOOL SetupDiSetDeviceRegistryPropertyA(HANDLE, const DEVINFO *, DWORD, const void *, DWORD) { return no(5); }
+BOOL SetupDiSetDeviceRegistryPropertyW(HANDLE, const DEVINFO *, DWORD, const void *, DWORD) { return no(5); }
 BOOL SetupDiGetDeviceRegistryPropertyW(HANDLE, const DEVINFO *d, DWORD w, DWORD *t, uint8_t *o, DWORD n, DWORD *need) { return registry_property<WCHAR>(d, w, t, o, n, need); }
 
 // By a DEVPROPKEY. The type is a DEVPROPTYPE.
@@ -515,16 +532,47 @@ DWORD CM_Disable_DevNode(DWORD d, ULONG) { Node n; return !node(d, n) ? CR_INVAL
 DWORD CM_Register_Notification(const void *filter, void *, void *callback, mbi::out<HANDLE> out) { if (!filter || !callback || !out) return CR_INVALID_POINTER; static std::atomic<uint64_t> next{0xC0F0000}; *out = ++next; return CR_SUCCESS; }
 DWORD CM_Unregister_Notification(HANDLE h) { return h ? CR_SUCCESS : CR_INVALID_POINTER; }
 
+// CONFIGRET as an error of Windows', or the caller's own for the others.
+DWORD CM_MapCrToWin32Err(DWORD r, DWORD other) {
+    switch (r) {
+    case CR_SUCCESS: return 0;
+    case 0x02: return 14;           // CR_OUT_OF_MEMORY
+    case CR_INVALID_POINTER: return 1784;
+    case CR_INVALID_DEVNODE: case CR_NO_SUCH_DEVNODE: return 1168;     // ERROR_NOT_FOUND
+    case CR_BUFFER_SMALL: return 122;
+    case CR_NO_SUCH_REGISTRY_KEY: return 1010;
+    case 0x33: return 5;            // CR_ACCESS_DENIED
+    default: return other;
+    }
+}
+
 #define E(name) MBI_EXPORT(name, name)
+// INF files, file queues and cabinets are the core's, see runtime/src/inf.rt.
+#define F(name) { #name, nullptr, "=setupinf." #name, nullptr, 0 }
 #define CONFIG E(CM_Get_Device_ID_Size), E(CM_Get_Device_IDA), E(CM_Get_Device_IDW), E(CM_Get_Parent), E(CM_Get_Child), E(CM_Get_Sibling), E(CM_Locate_DevNodeA), E(CM_Locate_DevNodeW), E(CM_Get_DevNode_Status), \
     E(CM_Get_DevNode_Registry_PropertyA), E(CM_Get_DevNode_Registry_PropertyW), E(CM_Get_Device_Interface_List_SizeA), E(CM_Get_Device_Interface_List_SizeW), E(CM_Get_Device_Interface_ListA), E(CM_Get_Device_Interface_ListW), \
-    E(CM_Get_Device_ID_List_SizeA), E(CM_Get_Device_ID_List_SizeW), E(CM_Get_Device_ID_ListA), E(CM_Get_Device_ID_ListW), E(CM_Open_DevNode_Key), E(CM_Enable_DevNode), E(CM_Disable_DevNode)
+    E(CM_Get_Device_ID_List_SizeA), E(CM_Get_Device_ID_List_SizeW), E(CM_Get_Device_ID_ListA), E(CM_Get_Device_ID_ListW), E(CM_Open_DevNode_Key), E(CM_Enable_DevNode), E(CM_Disable_DevNode), E(CM_MapCrToWin32Err)
 const mbi_export setupapi[] = { E(SetupDiGetClassDevsA), E(SetupDiGetClassDevsW), E(SetupDiGetClassDevsExA), E(SetupDiGetClassDevsExW), E(SetupDiCreateDeviceInfoList), E(SetupDiDestroyDeviceInfoList), E(SetupDiEnumDeviceInfo), E(SetupDiEnumDeviceInterfaces),
-    E(SetupDiGetDeviceInterfaceDetailA), E(SetupDiGetDeviceInterfaceDetailW), E(SetupDiGetDeviceRegistryPropertyA), E(SetupDiGetDeviceRegistryPropertyW), E(SetupDiGetDevicePropertyW), E(SetupDiGetDeviceInterfacePropertyW), E(SetupDiGetDeviceInstanceIdA),
+    E(SetupDiGetDeviceInterfaceDetailA), E(SetupDiGetDeviceInterfaceDetailW), E(SetupDiGetDeviceRegistryPropertyA), E(SetupDiGetDeviceRegistryPropertyW), E(SetupDiSetDeviceRegistryPropertyA), E(SetupDiSetDeviceRegistryPropertyW), E(SetupDiGetDevicePropertyW), E(SetupDiGetDeviceInterfacePropertyW), E(SetupDiGetDeviceInstanceIdA),
     E(SetupDiGetDeviceInstanceIdW), E(SetupDiOpenDevRegKey), E(SetupDiOpenDeviceInterfaceRegKey), E(SetupDiOpenDeviceInterfaceA), E(SetupDiOpenDeviceInterfaceW), E(SetupDiClassNameFromGuidA), E(SetupDiClassNameFromGuidW), E(SetupDiClassGuidsFromNameA),
     E(SetupDiClassGuidsFromNameW), E(SetupDiOpenDeviceInfoA), E(SetupDiOpenDeviceInfoW), E(SetupCopyOEMInfA),
     E(SetupDiBuildDriverInfoList), E(SetupDiDestroyDriverInfoList), E(SetupDiEnumDriverInfoA), E(SetupDiEnumDriverInfoW), E(SetupDiGetDeviceInstallParamsA), E(SetupDiGetDeviceInstallParamsW), E(SetupDiSetDeviceInstallParamsA),
-    E(SetupDiSetDeviceInstallParamsW), E(SetupCopyOEMInfW), CONFIG };
+    E(SetupDiSetDeviceInstallParamsW), E(SetupCopyOEMInfW), E(SetupDiDeleteDeviceInfo), E(SetupGetInfDriverStoreLocationW), E(SetupGetInfDriverStoreLocationA),
+    F(SetupOpenInfFileW), F(SetupOpenInfFileA), F(SetupOpenAppendInfFileW), F(SetupOpenAppendInfFileA), F(SetupCloseInfFile), F(SetupFindFirstLineW), F(SetupFindFirstLineA),
+    F(SetupFindNextLine), F(SetupFindNextMatchLineW), F(SetupFindNextMatchLineA), F(SetupGetLineByIndexW), F(SetupGetLineByIndexA), F(SetupGetLineCountW), F(SetupGetLineCountA),
+    F(SetupGetLineTextW), F(SetupGetLineTextA), F(SetupGetFieldCount), F(SetupGetStringFieldW), F(SetupGetStringFieldA), F(SetupGetIntField), F(SetupGetMultiSzFieldW),
+    F(SetupGetMultiSzFieldA), F(SetupGetBinaryField), F(SetupGetInfInformationW), F(SetupGetInfInformationA), F(SetupQueryInfVersionInformationW), F(SetupQueryInfVersionInformationA),
+    F(SetupSetDirectoryIdW), F(SetupSetDirectoryIdA), F(SetupInitDefaultQueueCallbackEx), F(SetupInitDefaultQueueCallback), F(SetupTermDefaultQueueCallback), F(SetupDefaultQueueCallbackW),
+    F(SetupDefaultQueueCallbackA), F(SetupOpenFileQueue), F(SetupCloseFileQueue), F(SetupCommitFileQueueW), F(SetupCommitFileQueueA), F(SetupQueueCopyW), F(SetupQueueCopyA),
+    F(SetupQueueDeleteW), F(SetupQueueDeleteA), F(SetupQueueRenameW), F(SetupQueueRenameA), F(SetupScanFileQueueW), F(SetupScanFileQueueA), F(SetupGetFileQueueCount),
+    F(SetupGetFileQueueFlags), F(SetupSetFileQueueFlags), F(SetupPromptReboot), F(SetupQueueCopySectionW), F(SetupQueueCopySectionA), F(SetupQueueDeleteSectionW),
+    F(SetupQueueDeleteSectionA), F(SetupQueueRenameSectionW), F(SetupQueueRenameSectionA), F(SetupQueueDefaultCopyW), F(SetupQueueDefaultCopyA), F(SetupInstallFilesFromInfSectionW),
+    F(SetupInstallFilesFromInfSectionA), F(SetupGetTargetPathW), F(SetupGetTargetPathA), F(SetupGetSourceFileLocationW), F(SetupGetSourceFileLocationA), F(SetupGetSourceInfoW),
+    F(SetupGetSourceInfoA), F(SetupInstallFileW), F(SetupInstallFileA), F(SetupInstallFileExW), F(SetupInstallFileExA), F(SetupDecompressOrCopyFileW), F(SetupDecompressOrCopyFileA),
+    F(SetupIterateCabinetW), F(SetupIterateCabinetA), F(SetupInstallFromInfSectionW), F(SetupInstallFromInfSectionA), F(SetupInstallServicesFromInfSectionW),
+    F(SetupInstallServicesFromInfSectionA), F(SetupInstallServicesFromInfSectionExW), F(SetupInstallServicesFromInfSectionExA), F(InstallHinfSectionW), F(InstallHinfSectionA),
+    F(SetupOpenLog), F(SetupCloseLog), F(SetupLogErrorW), F(SetupLogErrorA),
+    CONFIG };
 const mbi_export cfgmgr32[] = { CONFIG, E(CM_Get_DevNode_PropertyW), E(CM_Get_Device_Interface_PropertyW), E(CM_Register_Notification), E(CM_Unregister_Notification) };
 
 } // namespace

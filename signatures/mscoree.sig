@@ -85,4 +85,27 @@ MastControl_GetCLRManager i32(ptr,ptr,ptr) partial -
 MastControl_SetAppDomainManagerType i32(ptr,ptr,ptr) partial -
 MastClr_CreateInstance i32(ptr,ptr,ptr,ptr) implemented -
 MastClr_LockServer i32(ptr,u32) implemented -
-data MastClrTables 3584
+module fusion mscoree
+MastFusion_Uninstall i32(ptr,u32,wstr,ptr,ptr) partial -
+MastFusion_Query i32(ptr,u32,wstr,ptr) implemented -
+MastFusion_CreateItem i32(ptr,u32,ptr,ptr,wstr) implemented -
+MastFusion_CreateScavenger i32(ptr,ptr) partial -
+MastFusion_Install i32(ptr,u32,wstr,ptr) partial -
+MastFusionName_SetProperty i32(ptr,u32,ptr,u32) partial -
+MastFusionName_GetProperty i32(ptr,u32,ptr,ptr) implemented -
+MastFusionName_Finalize i32(ptr) implemented -
+MastFusionName_GetDisplayName i32(ptr,ptr,ptr,u32) implemented -
+MastFusionName_Reserved i32(ptr,ptr,ptr,ptr,wstr,i64,ptr,u32,ptr) partial -
+MastFusionName_GetName i32(ptr,ptr,ptr) implemented -
+MastFusionName_GetVersion i32(ptr,ptr,ptr) implemented -
+MastFusionName_IsEqual i32(ptr,ptr,u32) implemented -
+MastFusionName_Clone i32(ptr,ptr) implemented -
+MastFusionEnum_Next i32(ptr,ptr,ptr,u32) implemented -
+MastFusionEnum_Reset i32(ptr) implemented -
+MastFusionEnum_Clone i32(ptr,ptr) implemented -
+MastFusionReferences_Next i32(ptr,ptr,u32,ptr) partial -
+MastFusionItem_CreateStream i32(ptr,u32,wstr,u32,u32,ptr,ptr) implemented -
+MastFusionItem_Commit i32(ptr,u32,ptr) implemented -
+MastFusionItem_Abort i32(ptr) implemented -
+
+data MastClrTables 6144

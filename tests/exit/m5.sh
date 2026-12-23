@@ -10,7 +10,7 @@
 set -euo pipefail
 game=${1:?the folder of the game}
 cd "$(dirname "$0")/../.."
-here=$PWD/tests out=$PWD/build/tests/exit/m5 mast=$PWD/build/mast.framework/Helpers/mast
+here=$PWD/tests out=$PWD/build/tests/exit/m5 mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 game=$(cd "$game" && pwd)
 mkdir -p "$out" && rm -f "$out"/*.png "$out"/*.wav "$out"/pads*
 pad() { echo "0 $1 0 0 $2 0 0 0" > "$out/pads.new"; mv "$out/pads.new" "$out/pads"; }
@@ -20,7 +20,7 @@ at() { local i; for i in $(seq 1 "$2"); do grep -q "entered room $1" "$out/log.t
 printf 'window Nidhogg\n' > "$out/script"
 for i in $(seq 1 60); do printf 'wait 2000\nscreen %s\n' "$out/shot-$i.png"; done >> "$out/script"
 ( cd "$game" && MAST_CONTAINERS="$out/containers" MAST_AUDIO=null MAST_AUDIO_FILE="$out/sound.wav" MAST_PADS="$out/pads" MAST_FULL_SCREEN=window \
-  MAST_ALERT_LOG="$out/alerts" MTL_HUD_ENABLED=1 MAST_INPUT_SCRIPT="$out/script" timeout 130 "$mast" run Nidhogg_2.exe > "$out/log.txt" 2>&1 ) & run=$!
+  MAST_ALERT_LOG="$out/alerts" MAST_OPEN_LOG="$out/opened" MTL_HUD_ENABLED=1 MAST_INPUT_SCRIPT="$out/script" timeout 130 "$mast" run Nidhogg_2.exe > "$out/log.txt" 2>&1 ) & run=$!
 failed=0
 fail() { echo "  FAILED: $1"; failed=$((failed + 1)); }
 began=$(date +%s)

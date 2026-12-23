@@ -828,6 +828,50 @@ static void network() {
     CHECK(message(h, WM_USER + 3, &m));
     IS(WSAGETASYNCERROR(m.lParam), 0);
     CHECK(((hostent *)host)->h_length == 4 && *(DWORD *)((hostent *)host)->h_addr_list[0] == htonl(INADDR_LOOPBACK));
+    // The others of that kind, and what all of them say of a buffer that is too small.
+    DWORD here = htonl(INADDR_LOOPBACK);
+    CHECK(WSAAsyncGetHostByAddr(h, WM_USER + 3, (char *)&here, 4, AF_INET, host, sizeof host) != 0);
+    CHECK(message(h, WM_USER + 3, &m));
+    IS(WSAGETASYNCERROR(m.lParam), 0);
+    CHECK(!strcmp(((hostent *)host)->h_name, "localhost") && *(DWORD *)((hostent *)host)->h_addr_list[0] == here && !((hostent *)host)->h_addr_list[1]);
+    auto *service = (servent *)host;
+    CHECK(WSAAsyncGetServByName(h, WM_USER + 3, "http", "tcp", host, sizeof host) != 0);
+    CHECK(message(h, WM_USER + 3, &m));
+    IS(WSAGETASYNCERROR(m.lParam), 0);
+    CHECK(!strcmp(service->s_name, "http") && !strcmp(service->s_proto, "tcp") && service->s_port == htons(80) && service->s_aliases && (char *)service->s_aliases >= host && (char *)service->s_aliases < host + sizeof host);
+    IS(WSAGETASYNCBUFLEN(m.lParam) > sizeof(servent), 1);
+    int all = WSAGETASYNCBUFLEN(m.lParam);
+    for (int size : { all, all - 1 }) {
+        CHECK(WSAAsyncGetServByPort(h, WM_USER + 3, htons(80), "tcp", host, size) != 0);
+        CHECK(message(h, WM_USER + 3, &m));
+        IS(WSAGETASYNCERROR(m.lParam), size == all ? 0 : WSAENOBUFS);
+        IS(WSAGETASYNCBUFLEN(m.lParam), all);
+    }
+    CHECK(WSAAsyncGetServByName(h, WM_USER + 3, "no such service", NULL, host, sizeof host) != 0);
+    CHECK(message(h, WM_USER + 3, &m));
+    IS(WSAGETASYNCERROR(m.lParam), WSANO_DATA);
+    auto *protocol = (protoent *)host;
+    CHECK(WSAAsyncGetProtoByName(h, WM_USER + 3, "udp", host, sizeof host) != 0);
+    CHECK(message(h, WM_USER + 3, &m));
+    CHECK(!WSAGETASYNCERROR(m.lParam) && !strcmp(protocol->p_name, "udp") && protocol->p_proto == 17 && !strcmp(protocol->p_aliases[0], "UDP"));
+    CHECK(WSAAsyncGetProtoByNumber(h, WM_USER + 3, 6, host, sizeof host) != 0);
+    CHECK(message(h, WM_USER + 3, &m));
+    CHECK(!WSAGETASYNCERROR(m.lParam) && !strcmp(protocol->p_name, "tcp") && protocol->p_proto == 6);
+    IS(WSAAsyncGetProtoByNumber((HWND)0x1234, WM_USER + 3, 6, host, sizeof host) == 0, 1);
+    // The functions of names in ANSI.
+    ADDRINFOEXA hints = {}, *found = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_CANONNAME;
+    IS(GetAddrInfoExA("localhost", "80", NS_DNS, NULL, &hints, &found, NULL, NULL, NULL, NULL), 0);
+    CHECK(found && !found->ai_next && ((sockaddr_in *)found->ai_addr)->sin_port == htons(80) && ((sockaddr_in *)found->ai_addr)->sin_addr.s_addr == here && found->ai_canonname && !strcmp(found->ai_canonname, "localhost"));
+    FreeAddrInfoEx(found);
+    HANDLE unwanted;
+    IS(GetAddrInfoExA("127.0.0.1", "80", NS_DNS, NULL, &hints, &found, NULL, NULL, NULL, &unwanted), WSAEINVAL);
+    WSANAMESPACE_INFOA spaces[4];
+    DWORD room = sizeof spaces;
+    IS(WSAEnumNameSpaceProvidersA(&room, spaces), 1);
+    CHECK(spaces[0].dwNameSpace == NS_DNS && spaces[0].fActive && !strcmp(spaces[0].lpszIdentifier, "DNS"));
     HANDLE i = IcmpCreateFile();
     CHECK(i != INVALID_HANDLE_VALUE);
     BYTE reply[sizeof(ICMP_ECHO_REPLY) + 64];
@@ -1351,6 +1395,15 @@ static void small() {
             IS(*(WORD *)type, 1); IS(*(WORD *)(type + 2), 4); IS(*(DWORD *)(type + 16), 0x0100007F);
             FROM("dnsapi.dll", void, DnsFree, (void *, int)) pDnsFree(r, 1);
         }
+        FROM("dnsapi.dll", LONG, DnsQuery_A, (LPCSTR, WORD, DWORD, void *, void **, void **)) {
+            r = NULL;
+            IS(pDnsQuery_A("localhost", 1, 0, NULL, (void **)&r, NULL), 0);
+            CHECK(r && !_stricmp(((LPSTR *)r)[1], "localhost"));
+            if (r) IS(*(DWORD *)(r + 2 * sizeof(void *) + 16), 0x0100007F);
+            FROM("dnsapi.dll", void, DnsRecordListFree, (void *, int)) pDnsRecordListFree(r, 1);
+        }
+        FROM("dnsapi.dll", BOOL, DnsNameCompare_W, (LPCWSTR, LPCWSTR)) { CHECK(pDnsNameCompare_W(L"Example.com.", L"example.COM")); CHECK(!pDnsNameCompare_W(L"a.com", L"b.com")); }
+        FROM("dnsapi.dll", BOOL, DnsFlushResolverCache, (void)) CHECK(pDnsFlushResolverCache());
     } }
     { FROM("wsock32.dll", int, setsockopt, (SOCKET, int, int, const char *, int)) {
         WSADATA d; WSAStartup(0x101, &d);

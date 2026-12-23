@@ -44,3 +44,4 @@ WSAAsyncGetHostByName = ws2_32.WSAAsyncGetHostByName @103
 WSACancelAsyncRequest = ws2_32.WSACancelAsyncRequest @108
 AcceptEx = ws2_32.AcceptEx @1141
 GetAcceptExSockaddrs = ws2_32.GetAcceptExSockaddrs @1142
+TransmitFile = ws2_32.TransmitFile @1140

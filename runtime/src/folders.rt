@@ -1,0 +1,539 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The shell's folders: IShellFolder2 with IPersistFolder2 over the drives' files, IEnumIDList, and SHBrowseForFolder. The desktop
+//! has the drives and what is in the user's Desktop folder. Partial: the shell's own folders, as the bin or the control panel, aren't
+//! there, nor are views (IShellView), menus (IContextMenu) and IExtractIcon.
+
+use crate::com::{add_ref, guest_free, is_iid, new_object, release_count};
+use crate::effects::*;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, keep_wide};
+use crate::panel;
+use crate::shell_rest::joined;
+use crate::shellapi::{guest_text, list_of, names_of_list, path_of_list, rooted};
+use crate::state::*;
+use crate::window;
+
+const S_OK: u64 = 0;
+const S_FALSE: u64 = 1;
+const E_NOTIMPL: u64 = 0x80004001;
+const E_NOINTERFACE: u64 = 0x80004002;
+const E_POINTER: u64 = 0x80004003;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const E_INVALIDARG: u64 = 0x80070057;
+const NOT_FOUND: u64 = 0x80070002;
+const NOT_A_FOLDER: u64 = 0x8007010B;
+const C0: u64 = 0x46000000000000C0;
+const IUNKNOWN: (u64, u64) = (0, C0);
+const IPERSIST: (u64, u64) = (0x10C, C0);
+const ISTREAM: (u64, u64) = (0xC, C0);
+const IDATAOBJECT: (u64, u64) = (0x10E, C0);
+const ISHELLFOLDER: (u64, u64) = (0x000214E6, C0);
+const IPERSISTFOLDER: (u64, u64) = (0x000214EA, C0);
+const IENUMIDLIST: (u64, u64) = (0x000214F2, C0);
+/// {93F2F68C-1D1B-11D3-A30E-00C04F79ABD1} and {1AC3D9F0-175C-11D1-95BE-00609797EA4F}.
+const ISHELLFOLDER2: (u64, u64) = (0x11D31D1B93F2F68C, 0xD1AB794FC0000EA3);
+const IPERSISTFOLDER2: (u64, u64) = (0x11D1175C1AC3D9F0, 0x4FEA97976000BE95);
+/// CLSID_ShellDesktop {00021400-…}, and that of a folder of files, {F3364BA0-65B9-11CE-A9BA-00AA004AE837}.
+const DESKTOP: (u64, u64) = (0x00021400, C0);
+const FILES: (u64, u64) = (0x11CE65B9F3364BA0, 0x37E84A00AA00BAA9);
+/// FMTID_Storage, whose properties are a file's columns.
+const STORAGE: (u64, u64) = (0x101A47EFB725F130, 0xACEB9E8C60F2F1A5);
+
+pub const FOLDER: u64 = 14;
+pub const FOLDER_PERSIST: u64 = 15;
+pub const ENUM_LISTS: u64 = 16;
+/// In their vtables' order: an interoperability fact, the order programs call them in.
+pub const FOLDER_METHODS: [&[u8]; 20] = [
+    b"MastFolder_QueryInterface", b"MastFolder_AddRef", b"MastFolder_Release", b"MastFolder_ParseDisplayName", b"MastFolder_EnumObjects",
+    b"MastFolder_BindToObject", b"MastFolder_BindToStorage", b"MastFolder_CompareIDs", b"MastFolder_CreateViewObject",
+    b"MastFolder_GetAttributesOf", b"MastFolder_GetUIObjectOf", b"MastFolder_GetDisplayNameOf", b"MastFolder_SetNameOf",
+    b"MastFolder_GetDefaultSearchGUID", b"MastFolder_EnumSearches", b"MastFolder_GetDefaultColumn", b"MastFolder_GetDefaultColumnState",
+    b"MastFolder_GetDetailsEx", b"MastFolder_GetDetailsOf", b"MastFolder_MapColumnToSCID",
+];
+pub const PERSIST_METHODS: [&[u8]; 6] = [
+    b"MastFolderPersist_QueryInterface", b"MastFolderPersist_AddRef", b"MastFolderPersist_Release", b"MastFolderPersist_GetClassID",
+    b"MastFolderPersist_Initialize", b"MastFolderPersist_GetCurFolder",
+];
+pub const ENUM_METHODS: [&[u8]; 7] = [
+    b"MastEnumLists_QueryInterface", b"MastEnumLists_AddRef", b"MastEnumLists_Release", b"MastEnumLists_Next", b"MastEnumLists_Skip",
+    b"MastEnumLists_Reset", b"MastEnumLists_Clone",
+];
+
+// A folder: vtable 0, references 8, IPersistFolder2's vtable 16, its path 24 and 32, and whether it is the desktop 40.
+const PERSIST_AT: u64 = 16;
+const PATH: u64 = 24;
+const IS_DESKTOP: u64 = 40;
+const SIZE: u64 = 48;
+
+pub fn new_folder<S: Sys>(s: &S, path: Option<Wide>) -> u64 {
+    let o = new_object(s, FOLDER, SIZE);
+    if o == 0 { return 0; }
+    let w = match path { Some(w) => w, None => crate::shellapi::desktop(s) };
+    let k = keep_wide(w);
+    let _ = s.w64(o + PERSIST_AT, crate::com::tables(s) + crate::com::PART * FOLDER_PERSIST);
+    let _ = s.w64(o + PATH, k.at);
+    let _ = s.w64(o + PATH + 8, k.count);
+    let _ = s.w64(o + IS_DESKTOP, if path.is_none() { 1 } else { 0 });
+    o
+}
+fn path<S: Sys>(s: &S, o: u64) -> Result<Wide, Fault> { Ok(Wide { at: s.r64(o + PATH)?, count: s.r64(o + PATH + 8)? }) }
+fn is_desktop<S: Sys>(s: &S, o: u64) -> Result<bool, Fault> { Ok(s.r64(o + IS_DESKTOP)? != 0) }
+/// The path of what a list below this folder is; None for a list that isn't Mast's.
+fn below<S: Sys>(s: &S, o: u64, list: u64) -> Result<Option<Wide>, Fault> {
+    let Some(w) = names_of_list(s, list)? else { return Ok(None); };
+    if w.count == 0 { return Ok(Some(path(s, o)?)); }
+    Ok(Some(if rooted(w) { w } else { joined(s, path(s, o)?, w) }))
+}
+/// The same for a folder that may be of another's, whose list counts by itself then.
+pub fn below_any<S: Sys>(s: &S, folder: u64, list: u64) -> Result<Option<Wide>, Fault> {
+    if folder != 0 && s.rp(folder)? == crate::com::tables(s) + crate::com::PART * FOLDER { below(s, folder, list) } else { path_of_list(s, list) }
+}
+pub fn SHGetDesktopFolder<S: Sys>(s: &S, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = new_folder(s, None);
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+
+pub fn MastFolder_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let at = if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, ISHELLFOLDER)? || is_iid(s, iid, ISHELLFOLDER2)? { o }
+        else if is_iid(s, iid, IPERSIST)? || is_iid(s, iid, IPERSISTFOLDER)? || is_iid(s, iid, IPERSISTFOLDER2)? { o + PERSIST_AT }
+        else { 0 };
+    s.w64(to, at)?;
+    if at == 0 { return Ok(E_NOINTERFACE); }
+    add_ref(s, o)?;
+    Ok(S_OK)
+}
+pub fn MastFolder_AddRef<S: Sys>(s: &S, o: u64) -> Answer { add_ref(s, o) }
+pub fn MastFolder_Release<S: Sys>(s: &S, o: u64) -> Answer {
+    let n = release_count(s, o)?;
+    if n == 0 { give_back(s.r64(o + PATH)?); guest_free(s, o); }
+    Ok(n)
+}
+/// ParseDisplayName: a path, or a name in this folder. What is in the folder gets a list relative to it.
+pub fn MastFolder_ParseDisplayName<S: Sys>(s: &S, o: u64, _window: u64, _bind: u64, name: u64, eaten: u64, to: u64, attributes: u64) -> Answer {
+    if name == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, 0)?;
+    let w = s.wide(name)?;
+    if w.count == 0 { return Ok(E_INVALIDARG); }
+    let full = crate::path::full(s, if rooted(w) { w } else { joined(s, path(s, o)?, w) });
+    let bits = crate::com::sfgao(s, full)?;
+    if bits == 0 { return Ok(NOT_FOUND); }
+    let list = list_of(s, if rooted(w) { full } else { w })?;
+    if list == 0 { return Ok(E_OUTOFMEMORY); }
+    s.want32(eaten, w.count)?;
+    if attributes != 0 { let want = s.r32(attributes)?; s.w32(attributes, want & bits)?; }
+    s.w64(to, list)?;
+    Ok(S_OK)
+}
+pub fn MastFolder_BindToObject<S: Sys>(s: &S, o: u64, list: u64, _bind: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if list == 0 { return Ok(E_INVALIDARG); }
+    let Some(w) = below(s, o, list)? else { return Ok(E_INVALIDARG); };
+    let bits = crate::com::sfgao(s, w)?;
+    if bits == 0 { return Ok(NOT_FOUND); }
+    if bits & 0x20000000 == 0 { return Ok(NOT_A_FOLDER); }
+    let f = new_folder(s, Some(w));
+    if f == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = MastFolder_QueryInterface(s, f, iid, to)?;
+    MastFolder_Release(s, f)?;
+    Ok(r)
+}
+/// BindToStorage: a file's IStream.
+pub fn MastFolder_BindToStorage<S: Sys>(s: &S, o: u64, list: u64, _bind: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if !is_iid(s, iid, ISTREAM)? { return Ok(E_NOINTERFACE); }
+    let Some(w) = below(s, o, list)? else { return Ok(E_INVALIDARG); };
+    stream_of(s, w, to)
+}
+/// A stream to read a file with: STGM_READ and STGM_SHARE_DENY_NONE.
+pub fn stream_of<S: Sys>(s: &S, w: Wide, to: u64) -> Answer {
+    let g = guest_text(s, w);
+    let r = crate::shell_rest::through(s, to, |p: u64| crate::shell_com::SHCreateStreamOnFileEx(s, g, 0x40, 0, 0, 0, p));
+    guest_free(s, g);
+    r
+}
+/// The order of two texts, letters' case aside: 0, 1 or 0xFFFF for the first being before, as CompareIDs gives it.
+fn order(a: Wide, b: Wide) -> u64 {
+    let mut i = 0u64;
+    while i < a.count && i < b.count {
+        let (x, y) = (crate::text::upper(a.get(i)), crate::text::upper(b.get(i)));
+        if x != y { return if x < y { 0xFFFF } else { 1 }; }
+        i += 1;
+    }
+    if a.count == b.count { 0 } else if a.count < b.count { 0xFFFF } else { 1 }
+}
+/// CompareIDs: folders come first, then by name, or by the size, the kind or the date for the columns 1 to 3.
+pub fn MastFolder_CompareIDs<S: Sys>(s: &S, o: u64, by: u64, a: u64, b: u64) -> Answer {
+    let (Some(x), Some(y)) = (below(s, o, a)?, below(s, o, b)?) else { return Ok(E_INVALIDARG); };
+    if crate::text::same(x, y) { return Ok(0); }
+    let folder = |bits: u64| -> bool { bits & 0x20000000 != 0 };
+    let (p, q) = (folder(crate::com::sfgao(s, x)?), folder(crate::com::sfgao(s, y)?));
+    if p != q { return Ok(if p { 0xFFFF } else { 1 }); }
+    let column = by & 0xFFFF;
+    if column == 1 || column == 3 {
+        let (m, n) = (facts(s, x)?, facts(s, y)?);
+        let (m, n) = if column == 1 { (m.0, n.0) } else { (m.1, n.1) };
+        if m != n { return Ok(if m < n { 0xFFFF } else { 1 }); }
+    }
+    if column == 2 { let r = order(kind_text(s, x)?, kind_text(s, y)?); if r != 0 { return Ok(r); } }
+    Ok(order(x, y))
+}
+/// A file's size and when it was written.
+fn facts<S: Sys>(s: &S, w: Wide) -> Result<(u64, u64), Fault> {
+    let g = guest_text(s, w);
+    let d = crate::process::guest_keep(s, 40);
+    let r = crate::k_files::GetFileAttributesExW(s, g, 0, d)?;
+    let f = if r == 0 { (0, 0) } else { (s.r32(d + 28)? << 32 | s.r32(d + 32)?, s.r64(d + 20)?) };
+    crate::k_memory::free_guest(s, d);
+    guest_free(s, g);
+    Ok(f)
+}
+/// What SHGetFileInfo calls a file's kind.
+fn kind_text<S: Sys>(s: &S, w: Wide) -> Result<Wide, Fault> {
+    let g = guest_text(s, w);
+    let d = crate::process::guest_keep(s, 696);
+    // SHGFI_TYPENAME.
+    crate::shellapi::SHGetFileInfoW(s, g, 0, d, 696, 0x400)?;
+    let mut b = Buffer::new(s);
+    b.wide(s.wide(d + 536)?);
+    crate::k_memory::free_guest(s, d);
+    guest_free(s, g);
+    Ok(b.done())
+}
+pub fn MastFolder_CreateViewObject<S: Sys>(s: &S, _o: u64, _window: u64, _iid: u64, to: u64) -> Answer { if to != 0 { s.w64(to, 0)?; } Ok(E_NOTIMPL) }
+/// GetAttributesOf: the attributes that were asked for and that all have.
+pub fn MastFolder_GetAttributesOf<S: Sys>(s: &S, o: u64, count: u64, lists: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let n = count & 0xFFFFFFFF;
+    let want = s.r32(to)?;
+    let mut all = 0xFFFFFFFFu64;
+    if n == 0 { all = crate::com::sfgao(s, path(s, o)?)?; }
+    let word = if n == 0 { 8 } else { s.word(lists) };
+    let mut i = 0u64;
+    while i < n {
+        let Some(w) = below(s, o, s.rp(lists + word * i)?)? else { return Ok(E_INVALIDARG); };
+        let bits = crate::com::sfgao(s, w)?;
+        if bits == 0 { return Ok(NOT_FOUND); }
+        all &= bits;
+        i += 1;
+    }
+    s.w32(to, if want == 0 { all } else { want & all })?;
+    Ok(S_OK)
+}
+pub fn MastFolder_GetUIObjectOf<S: Sys>(s: &S, o: u64, _window: u64, count: u64, lists: u64, iid: u64, _reserved: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if !is_iid(s, iid, IDATAOBJECT)? { return Ok(E_NOINTERFACE); }
+    let list = list_of(s, path(s, o)?)?;
+    let r = crate::shell_rest::through(s, to, |p: u64| crate::shell_data::SHCreateDataObject(s, list, count, lists, 0, iid, p));
+    guest_free(s, list);
+    r
+}
+/// A name of an item as text in a STRRET, STRRET_WSTR 0.
+fn give_text<S: Sys>(s: &S, to: u64, w: Wide) -> Answer {
+    let t = crate::com::task_text(s, w);
+    s.w32(to, 0)?;
+    s.w64(to + 8, t)?;
+    Ok(if t == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+fn last_name(w: Wide) -> Wide { let n = w.after_last(92); if n == w.count { w } else { w.from(n) } }
+/// GetDisplayNameOf: with SHGDN_FORPARSING 0x8000 the path, but with SHGDN_INFOLDER 1 the name, as also without.
+pub fn MastFolder_GetDisplayNameOf<S: Sys>(s: &S, o: u64, list: u64, flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let Some(w) = below(s, o, list)? else { return Ok(E_INVALIDARG); };
+    give_text(s, to, if flags & 0x8000 != 0 && flags & 1 == 0 { w } else { last_name(w) })
+}
+pub fn MastFolder_SetNameOf<S: Sys>(s: &S, o: u64, _window: u64, list: u64, name: u64, _flags: u64, to: u64) -> Answer {
+    if to != 0 { s.w64(to, 0)?; }
+    if name == 0 { return Ok(E_INVALIDARG); }
+    let Some(w) = below(s, o, list)? else { return Ok(E_INVALIDARG); };
+    let n = s.wide(name)?;
+    // ERROR_INVALID_NAME.
+    if n.count == 0 || n.find(92) != n.count { return Ok(0x8007007B); }
+    let target = joined(s, w.first(w.after_last(92)), n);
+    if crate::k_files::moved(s, w, target, 0)? == 0 { return Ok(0x80070000 | (crate::rtl::last_error(s) & 0xFFFF)); }
+    if to != 0 { let l = list_of(s, n)?; s.w64(to, l)?; }
+    Ok(S_OK)
+}
+pub fn MastFolder_GetDefaultSearchGUID<S: Sys>(_s: &S, _o: u64, _to: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastFolder_EnumSearches<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { if to != 0 { s.w64(to, 0)?; } Ok(E_NOTIMPL) }
+pub fn MastFolder_GetDefaultColumn<S: Sys>(s: &S, _o: u64, _reserved: u64, sort: u64, shown: u64) -> Answer { s.want32(sort, 0)?; s.want32(shown, 0)?; Ok(S_OK) }
+/// The columns: the name, the size, the kind and when it was written. SHCOLSTATE_TYPE_STR 1, _INT 2, _DATE 3 and _ONBYDEFAULT 0x10.
+const COLUMNS: u64 = 4;
+pub fn MastFolder_GetDefaultColumnState<S: Sys>(s: &S, _o: u64, i: u64, to: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if i >= COLUMNS || to == 0 { return Ok(E_INVALIDARG); }
+    s.w32(to, 0x10 | match i { 1 => 2, 3 => 3, _ => 1 })?;
+    Ok(S_OK)
+}
+/// Partial: a property as a VARIANT isn't given; GetDetailsOf has the texts.
+pub fn MastFolder_GetDetailsEx<S: Sys>(_s: &S, _o: u64, _list: u64, _column: u64, _to: u64) -> Answer { Ok(E_NOTIMPL) }
+/// GetDetailsOf: a column's title without a list, or its text. SHELLDETAILS has LVCFMT_ 0, a width in characters 4 and a STRRET 8.
+pub fn MastFolder_GetDetailsOf<S: Sys>(s: &S, o: u64, list: u64, i: u64, to: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if i >= COLUMNS { return Ok(E_INVALIDARG); }
+    if to == 0 { return Ok(E_POINTER); }
+    s.w32(to, if i == 1 { 1 } else { 0 })?;
+    s.w32(to + 4, match i { 0 => 30, 1 => 12, 2 => 20, _ => 18 })?;
+    if list == 0 { return give_text(s, to + 8, match i { 0 => ascii(s, b"Name"), 1 => ascii(s, b"Size"), 2 => ascii(s, b"Type"), _ => ascii(s, b"Date modified") }); }
+    let Some(w) = below(s, o, list)? else { return Ok(E_INVALIDARG); };
+    if i == 0 { return give_text(s, to + 8, last_name(w)); }
+    if i == 2 { let k = kind_text(s, w)?; return give_text(s, to + 8, k); }
+    let f = facts(s, w)?;
+    let text = crate::process::guest_keep(s, 256);
+    if i == 1 {
+        // A folder has no size here.
+        if crate::com::sfgao(s, w)? & 0x20000000 == 0 { crate::shlwapi::StrFormatByteSizeW(s, f.0, text, 100)?; }
+    } else {
+        s.w64(text + 200, f.1)?;
+        crate::shl_com::SHFormatDateTimeW(s, text + 200, 0, text, 100)?;
+    }
+    let mut b = Buffer::new(s);
+    b.wide(s.wide(text)?);
+    crate::k_memory::free_guest(s, text);
+    give_text(s, to + 8, b.done())
+}
+/// The property that a column is: PKEY_ItemNameDisplay 10, PKEY_Size 12, PKEY_ItemTypeText 4 and PKEY_DateModified 14.
+pub fn MastFolder_MapColumnToSCID<S: Sys>(s: &S, _o: u64, i: u64, to: u64) -> Answer {
+    let i = i & 0xFFFFFFFF;
+    if i >= COLUMNS || to == 0 { return Ok(E_INVALIDARG); }
+    s.w64(to, STORAGE.0)?;
+    s.w64(to + 8, STORAGE.1)?;
+    s.w32(to + 16, match i { 0 => 10, 1 => 12, 2 => 4, _ => 14 })?;
+    Ok(S_OK)
+}
+
+pub fn MastFolderPersist_QueryInterface<S: Sys>(s: &S, p: u64, iid: u64, to: u64) -> Answer { MastFolder_QueryInterface(s, p - PERSIST_AT, iid, to) }
+pub fn MastFolderPersist_AddRef<S: Sys>(s: &S, p: u64) -> Answer { MastFolder_AddRef(s, p - PERSIST_AT) }
+pub fn MastFolderPersist_Release<S: Sys>(s: &S, p: u64) -> Answer { MastFolder_Release(s, p - PERSIST_AT) }
+pub fn MastFolderPersist_GetClassID<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let class = if is_desktop(s, p - PERSIST_AT)? { DESKTOP } else { FILES };
+    s.w64(to, class.0)?;
+    s.w64(to + 8, class.1)?;
+    Ok(S_OK)
+}
+pub fn MastFolderPersist_Initialize<S: Sys>(s: &S, p: u64, list: u64) -> Answer {
+    let o = p - PERSIST_AT;
+    let Some(w) = path_of_list(s, list)? else { return Ok(E_INVALIDARG); };
+    let k = keep_wide(w);
+    give_back(s.r64(o + PATH)?);
+    s.w64(o + PATH, k.at)?;
+    s.w64(o + PATH + 8, k.count)?;
+    s.w64(o + IS_DESKTOP, if s.r16(list)? == 0 { 1 } else { 0 })?;
+    Ok(S_OK)
+}
+pub fn MastFolderPersist_GetCurFolder<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let o = p - PERSIST_AT;
+    let list = list_of(s, if is_desktop(s, o)? { Wide { at: 0, count: 0 } } else { path(s, o)? })?;
+    s.w64(to, list)?;
+    Ok(if list == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+
+// What a folder has, as an IEnumIDList: vtable 0, references 8, the names 16 and how many 24, and the next one 32.
+const NAMES: u64 = 16;
+const COUNT: u64 = 24;
+const NEXT: u64 = 32;
+fn new_enum<S: Sys>(s: &S, names: u64, n: u64, next: u64) -> u64 {
+    let e = new_object(s, ENUM_LISTS, 40);
+    if e == 0 { drop_names(names, n); return 0; }
+    let _ = s.w64(e + NAMES, names);
+    let _ = s.w64(e + COUNT, n);
+    let _ = s.w64(e + NEXT, next);
+    e
+}
+fn drop_names(names: u64, n: u64) { let mut i = 0u64; while i < n { give_back(peek(names + 16 * i)); i += 1; } if names != 0 { give_back(names); } }
+/// EnumObjects: SHCONTF_FOLDERS 0x20, _NONFOLDERS 0x40 and _INCLUDEHIDDEN 0x80.
+pub fn MastFolder_EnumObjects<S: Sys>(s: &S, o: u64, _window: u64, flags: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let mut found = Buffer::new(s);
+    let mut n = 0u64;
+    if is_desktop(s, o)? && flags & 0x20 != 0 {
+        let drives = crate::k_files::GetLogicalDrives(s)?;
+        let mut d = 0u64;
+        while d < 26 {
+            if drives & (1 << d) != 0 {
+                let mut b = Buffer::new(s);
+                b.unit(65 + d);
+                b.ascii(b":\\");
+                let k = keep_wide(b.done());
+                found.u64(k.at);
+                found.u64(k.count);
+                n += 1;
+            }
+            d += 1;
+        }
+    }
+    let data = crate::process::guest_keep(s, 592);
+    if data == 0 { return Ok(E_OUTOFMEMORY); }
+    let h = crate::k_files::find_first(s, joined(s, path(s, o)?, ascii(s, b"*")), data, false)?;
+    if h != 0xFFFFFFFFFFFFFFFF {
+        loop {
+            let a = s.r32(data)?;
+            let w = s.wide(data + 44)?;
+            let dots = w.is(b".") || w.is(b"..");
+            if !dots && flags & (if a & 0x10 != 0 { 0x20 } else { 0x40 }) != 0 && (a & 2 == 0 || flags & 0x80 != 0) {
+                let k = keep_wide(w);
+                found.u64(k.at);
+                found.u64(k.count);
+                n += 1;
+            }
+            if crate::k_files::FindNextFileW(s, h, data)? == 0 { break; }
+        }
+        crate::k_files::FindClose(s, h)?;
+    }
+    crate::k_memory::free_guest(s, data);
+    let names = keep(16 * n + 16);
+    copy(names, found.at, 16 * n);
+    let e = new_enum(s, names, n, 0);
+    s.w64(to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastEnumLists_QueryInterface<S: Sys>(s: &S, e: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if is_iid(s, iid, IUNKNOWN)? || is_iid(s, iid, IENUMIDLIST)? { add_ref(s, e)?; s.w64(to, e)?; return Ok(S_OK); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastEnumLists_AddRef<S: Sys>(s: &S, e: u64) -> Answer { add_ref(s, e) }
+pub fn MastEnumLists_Release<S: Sys>(s: &S, e: u64) -> Answer {
+    let n = release_count(s, e)?;
+    if n == 0 { drop_names(s.r64(e + NAMES)?, s.r64(e + COUNT)?); guest_free(s, e); }
+    Ok(n)
+}
+pub fn MastEnumLists_Next<S: Sys>(s: &S, e: u64, count: u64, to: u64, fetched: u64) -> Answer {
+    let count = count & 0xFFFFFFFF;
+    if to == 0 || (count > 1 && fetched == 0) { return Ok(E_INVALIDARG); }
+    let (names, all, next) = (s.r64(e + NAMES)?, s.r64(e + COUNT)?, s.r64(e + NEXT)?);
+    let mut n = 0u64;
+    while n < count && next + n < all {
+        let at = names + 16 * (next + n);
+        let list = list_of(s, Wide { at: peek(at), count: peek(at + 8) })?;
+        if list == 0 { break; }
+        s.w64(to + 8 * n, list)?;
+        n += 1;
+    }
+    s.w64(e + NEXT, next + n)?;
+    s.want32(fetched, n)?;
+    Ok(if n == count { S_OK } else { S_FALSE })
+}
+pub fn MastEnumLists_Skip<S: Sys>(s: &S, e: u64, count: u64) -> Answer {
+    let (next, all) = (s.r64(e + NEXT)? + (count & 0xFFFFFFFF), s.r64(e + COUNT)?);
+    s.w64(e + NEXT, if next < all { next } else { all })?;
+    Ok(if next <= all { S_OK } else { S_FALSE })
+}
+pub fn MastEnumLists_Reset<S: Sys>(s: &S, e: u64) -> Answer { s.w64(e + NEXT, 0)?; Ok(S_OK) }
+pub fn MastEnumLists_Clone<S: Sys>(s: &S, e: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let (names, n) = (s.r64(e + NAMES)?, s.r64(e + COUNT)?);
+    let own = keep(16 * n + 16);
+    let mut i = 0u64;
+    while i < n {
+        let k = keep_wide(Wide { at: peek(names + 16 * i), count: peek(names + 16 * i + 8) });
+        poke(own + 16 * i, k.at);
+        poke(own + 16 * i + 8, k.count);
+        i += 1;
+    }
+    let c = new_enum(s, own, n, s.r64(e + NEXT)?);
+    s.w64(to, c)?;
+    Ok(if c == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+
+// SHBrowseForFolder: the Mac's panel for a folder, which becomes a grant if it must. BROWSEINFO: hwndOwner 0, pidlRoot 8,
+// pszDisplayName 16, lpszTitle 24, ulFlags 32, lpfn 40, lParam 48, iImage 56. The program's function gets a window that is never
+// shown, to send its messages to: the folder to begin in, and the button's label. Partial: it hears of the choice once the panel is
+// done, and can't refuse it.
+
+// What the window keeps: the folder, and the label, each a place and a count.
+const B_FOLDER: u64 = 0;
+const B_LABEL: u64 = 16;
+fn set_kept(at: u64, w: Wide) {
+    if peek(at) != 0 { give_back(peek(at)); }
+    let k = if w.count == 0 { w } else { keep_wide(w) };
+    poke(at, if w.count == 0 { 0 } else { k.at });
+    poke(at + 8, k.count);
+}
+fn kept_at(at: u64) -> Wide { Wide { at: peek(at), count: peek(at + 8) } }
+pub fn MastBrowseProc<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    let state = s.p(BROWSING);
+    // BFFM_SETSTATUSTEXT 0x464 and 0x468, ENABLEOK 0x465, SETSELECTION 0x466 and 0x467, SETOKTEXT 0x469 and SETEXPANDED 0x46A.
+    match message & 0xFFFFFFFF {
+        0x466 | 0x467 if state != 0 && lp != 0 => {
+            let w = if wp & 0xFFFFFFFF == 0 { path_of_list(s, lp)?.unwrap_or(Wide { at: 0, count: 0 }) }
+                else if message & 1 == 0 { crate::k_base::narrow_in(s, lp)? } else { s.wide(lp)? };
+            set_kept(state + B_FOLDER, w);
+            Ok(0)
+        }
+        0x469 if state != 0 && lp != 0 => { set_kept(state + B_LABEL, s.wide(lp)?); Ok(0) }
+        0x464 | 0x465 | 0x468 | 0x46A => Ok(0),
+        _ => crate::defproc::DefWindowProcW(s, h, message, wp, lp),
+    }
+}
+fn browse<S: Sys>(s: &S, info: u64, narrow: bool) -> Answer {
+    if info == 0 { return Ok(0); }
+    let state = keep(32);
+    let outer = s.p(BROWSING);
+    s.set_p(BROWSING, state);
+    let r = browse_in(s, info, narrow, state);
+    s.set_p(BROWSING, outer);
+    set_kept(state + B_FOLDER, Wide { at: 0, count: 0 });
+    set_kept(state + B_LABEL, Wide { at: 0, count: 0 });
+    give_back(state);
+    r
+}
+fn browse_in<S: Sys>(s: &S, info: u64, narrow: bool, state: u64) -> Answer {
+    let (root, function, data) = (s.r64(info + 8)?, s.r64(info + 40)?, s.r64(info + 48)?);
+    if root != 0 { if let Some(w) = path_of_list(s, root)? { set_kept(state + B_FOLDER, w); } }
+    let mut h = 0u64;
+    if function != 0 {
+        // The window's class comes with user32, which a console program may not have.
+        let user = guest_text(s, ascii(s, b"user32.dll"));
+        crate::k_base::LoadLibraryW(s, user)?;
+        guest_free(s, user);
+        let class = guest_text(s, ascii(s, b"Static"));
+        let name = guest_text(s, ascii(s, b"Browse For Folder"));
+        h = window::CreateWindowExW(s, 0, class, name, 0x80000000, 0, 0, 320, 320, s.r64(info)?, 0, 0, 0)?;
+        guest_free(s, class);
+        guest_free(s, name);
+        let w = window::record(s, h);
+        let m = crate::module::loaded(s, ascii(s, b"shell32.dll"));
+        if let (true, Some(m)) = (w != 0, m) { poke(w + window::W_PROC, crate::module::own(s, m, b"MastBrowseProc")); }
+        // BFFM_INITIALIZED.
+        s.call(function, &[h, 1, 0, data])?;
+    }
+    let title = crate::shellapi::read_text(s, s.r64(info + 24)?, narrow)?;
+    let title = if title.count != 0 { keep_wide(title) } else { Wide { at: 0, count: 0 } };
+    let ask = panel::Ask {
+        kind: panel::PICK_FOLDER, title, folder: panel::keep_folder(s, kept_at(state + B_FOLDER)), name: 0, many: false,
+        accept: kept_at(state + B_LABEL), name_label: Wide { at: 0, count: 0 }, controls: 0, control_count: 0,
+    };
+    let types = panel::types();
+    let came = panel::show(s, &ask, &types, 0);
+    let mut result = 0u64;
+    if came.answer == 1 {
+        if let Some(w) = crate::grants::windows_of(s, came.paths, true) {
+            result = list_of(s, w)?;
+            let shown = s.r64(info + 16)?;
+            if shown != 0 { crate::shellapi::write_text(s, shown, 260, last_name(w), narrow)?; }
+            s.w32(info + 56, 1)?;
+        }
+    }
+    give_back(came.paths);
+    if ask.folder != 0 { give_back(ask.folder); }
+    if title.at != 0 { give_back(title.at); }
+    if h != 0 {
+        // BFFM_SELCHANGED.
+        if result != 0 { s.call(function, &[h, 2, result, data])?; }
+        window::DestroyWindow(s, h)?;
+    }
+    Ok(result)
+}
+pub fn SHBrowseForFolderW<S: Sys>(s: &S, info: u64) -> Answer { browse(s, info, false) }
+pub fn SHBrowseForFolderA<S: Sys>(s: &S, info: u64) -> Answer { browse(s, info, true) }

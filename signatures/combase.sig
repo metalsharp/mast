@@ -100,6 +100,8 @@ module apartment roapi
 RoInitialize i32(u32) implemented
 RoUninitialize void() implemented
 RoGetApartmentIdentifier i32(ptr) implemented
+# Buffers of the Windows Runtime cross no apartments here: E_NOTIMPL.
+RoGetBufferMarshaler i32(ptr) stub 0x80004001 -
 RoRegisterForApartmentShutdown i32(ptr,ptr,ptr) partial
 RoUnregisterForApartmentShutdown i32(ptr) implemented
 

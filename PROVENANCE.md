@@ -32,12 +32,20 @@ Besides the pages:
   fact too: 7-Zip imports them by number. Microsoft Learn doesn't give them, so they were written by a language model,
   and are checked by what 7-Zip does with them: its command line in M2's corpus and its File Manager in M4's exit
   test. They are part of the review.
+- The ordinals of msi.dll come from a published table of its exports. The layouts of a package's and a cabinet's signature have
+  no page; they were written by a language model and are confirmed by Microsoft's own signatures, which Mast finds valid.
+- The four root certificates in `host/microsoft-roots.h` are Microsoft's own files from its
+  [PKI repository](https://www.microsoft.com/pkiops/Docs/Repository.htm).
+- The numbers and structures of SetupAPI's file queues, advpack's flags, and the interface ids, orders of methods and flags of
+  fusion.dll were written by a language model beside the pages, and are part of the review. So are the words and exit codes of
+  the small programs in `tools.rt`, `filetools.rt` and `regtools.rt`. The setups of DirectX, XNA, PhysX and Visual C++ check them.
 - Mast's own bridges, in `bridges/`, have no rows: their exported functions are listed in each bridge's tables. They
   were written by a language model from Microsoft's documentation and these standards: `audio` from the pages of
   WASAPI, XAudio2, DirectSound and winmm; `input` from those of XInput, DirectInput, HID and SetupAPI and the USB HID
   tables; `net` from those of WinINet and WinHTTP and the RFCs of HTTP, cookies and WebSockets; `gdiplus` from GDI+'s
   pages, [MS-EMF], [MS-WMF] and [MS-EMFPLUS], and the specifications of PNG, GIF, TIFF and Exif; `drawing` from those of
-  DirectWrite, Direct2D and the Windows Imaging Component. The names of their exports come from the import libraries of
+  DirectWrite, Direct2D and the Windows Imaging Component; `services` from those of BITS, the Task Scheduler and its XML
+  schema, WMI and its classes, SAPI 5, SSML 1.0 and `schtasks`. The names of their exports come from the import libraries of
   mingw-w64. Orders of COM methods, interface ids, ordinals and layouts that the pages leave out are of the kind above:
   facts of interoperability, checked by test programs, and part of the review.
 - The structures of gdi32's `D3DKMT` functions (`runtime/src/d3dkmt.rt`) are laid out from their pages in Microsoft's
@@ -59,6 +67,7 @@ Besides the pages:
 | `__acrt_iob_func` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/stdin-stdout-stderr) | – | Waits | Waits |
 | `__AdjustPointer` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `__C_specific_handler` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-__c_specific_handler) | 8 fields | Waits | Waits |
+| `__C_specific_handler_noexcept` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/vcrt.rt` | no page of its own | – | Waits | Waits |
 | `__chkstk` | ntdll.dll | implemented | x86 code | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/build/prolog-and-epilog) | – | Waits | Waits |
 | `__crtCapturePreviousContext` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `__crtGetShowWindowMode` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
@@ -70,7 +79,7 @@ Besides the pages:
 | `__CxxFrameHandler2` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/vcrt.rt` | no page of its own | – | Waits | Waits |
 | `__CxxFrameHandler3` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/vcrt.rt` | no page of its own | – | Waits | Waits |
 | `__daylight` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_time.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/daylight-dstbias-timezone-and-tzname) | – | Waits | Waits |
-| `__DestructExceptionObject` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/vcrt.rt` | no page of its own | – | Waits | Waits |
+| `__DestructExceptionObject` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/vcrt.rt` | no page of its own | – | Waits | Waits |
 | `__dllonexit` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt.rt` | no page of its own | – | Waits | Waits |
 | `__doserrno` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/errno-doserrno-sys-errlist-and-sys-nerr) | – | Waits | Waits |
 | `__dstbias` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_time.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/daylight-dstbias-timezone-and-tzname) | – | Waits | Waits |
@@ -240,6 +249,7 @@ Besides the pages:
 | `_cwprintf_s_l` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `_CxxThrowException` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/vcrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/cxxthrowexception) | – | Waits | Waits |
 | `_dclass` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_math.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/fpclassify) | 4 fields | Waits | Waits |
+| `_decode_pointer` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `_difftime32` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_time.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/difftime-difftime32-difftime64) | – | Waits | Waits |
 | `_difftime64` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_time.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/difftime-difftime32-difftime64) | 1 fields | Waits | Waits |
 | `_dosmaperr` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
@@ -251,11 +261,13 @@ Besides the pages:
 | `_dupenv_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/dupenv-s-wdupenv-s) | 3 fields | Waits | Waits |
 | `_ecvt` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ecvt) | – | Waits | Waits |
 | `_ecvt_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ecvt-s) | – | Waits | Waits |
+| `_encode_pointer` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `_encoded_null` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `_endthread` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/endthread-endthreadex) | – | Waits | Waits |
 | `_endthreadex` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/endthread-endthreadex) | – | Waits | Waits |
 | `_eof` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/eof) | 2 fields | Waits | Waits |
 | `_errno` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/errno-doserrno-sys-errlist-and-sys-nerr) | – | Waits | Waits |
+| `_except1` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_math.rt` | no page of its own | – | Waits | Waits |
 | `_execl` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_process.rt` | no page of its own | – | Waits | Waits |
 | `_execle` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_process.rt` | no page of its own | – | Waits | Waits |
 | `_execlp` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_process.rt` | no page of its own | – | Waits | Waits |
@@ -860,13 +872,14 @@ Besides the pages:
 | `_yn` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/bessel-functions-j0-j1-jn-y0-y1-yn) | – | Waits | Waits |
 | `abort` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/abort) | – | Waits | Waits |
 | `AbortDoc` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-abortdoc) | – | Waits | Waits |
-| `AbortPath` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-abortpath) | – | Waits | Waits |
+| `AbortPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-abortpath) | – | Waits | Waits |
+| `AbortPrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-abortprinter) | – | Waits | Waits |
 | `AbortSystemShutdownA` | advapi32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-abortsystemshutdowna) | – | Waits | Waits |
 | `AbortSystemShutdownW` | advapi32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-abortsystemshutdownw) | – | Waits | Waits |
 | `abs` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/abs-labs-llabs-abs64) | 1 fields | Waits | Waits |
 | `accept` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-accept) | – | Waits | Waits |
 | `AcceptEx` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-acceptex) | – | Waits | Waits |
-| `AcceptSecurityContext` | secur32.dll | stub | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-acceptsecuritycontext) | – | Waits | Waits |
+| `AcceptSecurityContext` | secur32.dll | implemented | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-acceptsecuritycontext) | – | Waits | Waits |
 | `AccessCheck` | advapi32.dll | implemented | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-accesscheck) | – | Waits | Waits |
 | `AccessCheckAndAuditAlarmA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-accesscheckandauditalarma) | – | Waits | Waits |
 | `AccessCheckAndAuditAlarmW` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-accesscheckandauditalarmw) | – | Waits | Waits |
@@ -882,6 +895,19 @@ Besides the pages:
 | `AccessibleObjectFromEvent` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfromevent) | – | Waits | Waits |
 | `AccessibleObjectFromPoint` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfrompoint) | – | Waits | Waits |
 | `AccessibleObjectFromWindow` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfromwindow) | – | Waits | Waits |
+| `acmDriverClose` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmdriverclose) | – | Waits | Waits |
+| `acmDriverEnum` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmdriverenum) | – | Waits | Waits |
+| `acmDriverOpen` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmdriveropen) | – | Waits | Waits |
+| `acmFormatSuggest` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmformatsuggest) | – | Waits | Waits |
+| `acmGetVersion` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmgetversion) | – | Waits | Waits |
+| `acmMetrics` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmmetrics) | – | Waits | Waits |
+| `acmStreamClose` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmstreamclose) | – | Waits | Waits |
+| `acmStreamConvert` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmstreamconvert) | – | Waits | Waits |
+| `acmStreamOpen` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmstreamopen) | – | Waits | Waits |
+| `acmStreamPrepareHeader` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmstreamprepareheader) | – | Waits | Waits |
+| `acmStreamReset` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmstreamreset) | – | Waits | Waits |
+| `acmStreamSize` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmstreamsize) | – | Waits | Waits |
+| `acmStreamUnprepareHeader` | msacm32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msacm/nf-msacm-acmstreamunprepareheader) | – | Waits | Waits |
 | `acos` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/acos-acosf-acosl) | 1 fields | Waits | Waits |
 | `acosf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/acos-acosf-acosl) | – | Waits | Waits |
 | `acosh` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/acosh-acoshf-acoshl) | 3 fields | Waits | Waits |
@@ -905,22 +931,42 @@ Besides the pages:
 | `AddAuditAccessObjectAce` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-addauditaccessobjectace) | – | Waits | Waits |
 | `AddClipboardFormatListener` | user32.dll | implemented | `runtime/src/clipboard.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-addclipboardformatlistener) | – | Waits | Waits |
 | `AddConditionalAce` | advapi32.dll | stub | `runtime/src/trustee.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-addconditionalace) | – | Waits | Waits |
-| `AddConsoleAliasA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `AddConsoleAliasW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `AddConsoleAliasA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `AddConsoleAliasW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `AddCredentialsA` | secur32.dll | stub | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-addcredentialsa) | – | Waits | Waits |
 | `AddCredentialsW` | secur32.dll | stub | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-addcredentialsw) | – | Waits | Waits |
 | `AddDllDirectory` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-adddlldirectory) | – | Waits | Waits |
-| `AddFontMemResourceEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontmemresourceex) | – | Waits | Waits |
-| `AddFontResourceA` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourcea) | – | Waits | Waits |
-| `AddFontResourceExA` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourceexa) | – | Waits | Waits |
-| `AddFontResourceExW` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourceexw) | – | Waits | Waits |
-| `AddFontResourceW` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourcew) | – | Waits | Waits |
+| `AddFontMemResourceEx` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontmemresourceex) | – | Waits | Waits |
+| `AddFontResourceA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourcea) | – | Waits | Waits |
+| `AddFontResourceExA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourceexa) | – | Waits | Waits |
+| `AddFontResourceExW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourceexw) | – | Waits | Waits |
+| `AddFontResourceW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-addfontresourcew) | – | Waits | Waits |
+| `AddFormA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addforma) | – | Waits | Waits |
+| `AddFormW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addformw) | – | Waits | Waits |
 | `AddIntegrityLabelToBoundaryDescriptor` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-addintegritylabeltoboundarydescriptor) | – | Waits | Waits |
 | `AddIPAddress` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-addipaddress) | – | Waits | Waits |
+| `AddJobA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addjoba) | – | Waits | Waits |
+| `AddJobW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addjobw) | – | Waits | Waits |
 | `AddLocalAlternateComputerNameA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-addlocalalternatecomputernamea) | – | Waits | Waits |
 | `AddLocalAlternateComputerNameW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-addlocalalternatecomputernamew) | – | Waits | Waits |
 | `AddMandatoryAce` | advapi32.dll | implemented | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-addmandatoryace) | – | Waits | Waits |
+| `AddMonitorA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addmonitora) | – | Waits | Waits |
+| `AddMonitorW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addmonitorw) | – | Waits | Waits |
 | `AddMRUStringW` | comctl32.dll | stub | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/shell/addmrustring) | – | Waits | Waits |
+| `AddPortA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addporta) | – | Waits | Waits |
+| `AddPortW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addportw) | – | Waits | Waits |
+| `AddPrinterA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprintera) | – | Waits | Waits |
+| `AddPrinterConnectionA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprinterconnectiona) | – | Waits | Waits |
+| `AddPrinterConnectionW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprinterconnectionw) | – | Waits | Waits |
+| `AddPrinterDriverA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprinterdrivera) | – | Waits | Waits |
+| `AddPrinterDriverExA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprinterdriverexa) | – | Waits | Waits |
+| `AddPrinterDriverExW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprinterdriverexw) | – | Waits | Waits |
+| `AddPrinterDriverW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprinterdriverw) | – | Waits | Waits |
+| `AddPrinterW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprinterw) | – | Waits | Waits |
+| `AddPrintProcessorA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprintprocessora) | – | Waits | Waits |
+| `AddPrintProcessorW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprintprocessorw) | – | Waits | Waits |
+| `AddPrintProvidorA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprintprovidora) | – | Waits | Waits |
+| `AddPrintProvidorW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-addprintprovidorw) | – | Waits | Waits |
 | `AddRefActCtx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_actctx.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-addrefactctx) | – | Waits | Waits |
 | `AddResourceAttributeAce` | kernelbase.dll, kernel32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-addresourceattributeace) | – | Waits | Waits |
 | `AddScopedPolicyIDAce` | kernelbase.dll, kernel32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-addscopedpolicyidace) | – | Waits | Waits |
@@ -935,12 +981,16 @@ Besides the pages:
 | `AdjustWindowRect` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrect) | – | Waits | Waits |
 | `AdjustWindowRectEx` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrectex) | – | Waits | Waits |
 | `AdjustWindowRectExForDpi` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrectexfordpi) | – | Waits | Waits |
+| `AdvancedDocumentPropertiesA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-advanceddocumentpropertiesa) | – | Waits | Waits |
+| `AdvancedDocumentPropertiesW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-advanceddocumentpropertiesw) | – | Waits | Waits |
+| `AdvInstallFile` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-advinstallfile) | – | Waits | Waits |
+| `AdvInstallFileW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-advinstallfilew) | – | Waits | Waits |
 | `AllocateAndInitializeSid` | advapi32.dll | implemented | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-allocateandinitializesid) | 1 fields | Waits | Waits |
 | `AllocateLocallyUniqueId` | advapi32.dll | implemented | `runtime/src/trustee.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-allocatelocallyuniqueid) | – | Waits | Waits |
 | `AllocateUserPhysicalPages` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-allocateuserphysicalpages) | – | Waits | Waits |
 | `AllocateUserPhysicalPagesNuma` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-allocateuserphysicalpagesnuma) | – | Waits | Waits |
-| `AllocConsole` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `AllocConsoleWithOptions` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `AllocConsole` | kernelbase.dll, kernel32.dll | partial | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `AllocConsoleWithOptions` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `AllowSetForegroundWindow` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow) | – | Waits | Waits |
 | `AngleArc` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-anglearc) | – | Waits | Waits |
 | `AnimatePalette` | gdi32.dll | partial | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-animatepalette) | – | Waits | Waits |
@@ -980,12 +1030,12 @@ Besides the pages:
 | `AssocGetDetailsOfPropKey` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-assocgetdetailsofpropkey) | – | Waits | Waits |
 | `AssocGetPerceivedType` | shlwapi.dll | partial | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocgetperceivedtype) | – | Waits | Waits |
 | `AssocIsDangerous` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-associsdangerous) | – | Waits | Waits |
-| `AssocQueryKeyA` | shlwapi.dll | stub | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerykeya) | – | Waits | Waits |
-| `AssocQueryKeyW` | shlwapi.dll | stub | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerykeyw) | – | Waits | Waits |
-| `AssocQueryStringA` | shlwapi.dll | partial | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerystringa) | – | Waits | Waits |
+| `AssocQueryKeyA` | shlwapi.dll | implemented | `runtime/src/assoc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerykeya) | – | Waits | Waits |
+| `AssocQueryKeyW` | shlwapi.dll | implemented | `runtime/src/assoc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerykeyw) | – | Waits | Waits |
+| `AssocQueryStringA` | shlwapi.dll | implemented | `runtime/src/assoc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerystringa) | – | Waits | Waits |
 | `AssocQueryStringByKeyA` | shlwapi.dll | stub | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerystringbykeya) | – | Waits | Waits |
 | `AssocQueryStringByKeyW` | shlwapi.dll | stub | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerystringbykeyw) | – | Waits | Waits |
-| `AssocQueryStringW` | shlwapi.dll | partial | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerystringw) | – | Waits | Waits |
+| `AssocQueryStringW` | shlwapi.dll | implemented | `runtime/src/assoc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerystringw) | – | Waits | Waits |
 | `atan` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/atan-atanf-atanl-atan2-atan2f-atan2l) | 1 fields | Waits | Waits |
 | `atan2` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/atan-atanf-atanl-atan2-atan2f-atan2l) | 2 fields | Waits | Waits |
 | `atan2f` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/atan-atanf-atanl-atan2-atan2f-atan2l) | 1 fields | Waits | Waits |
@@ -999,6 +1049,7 @@ Besides the pages:
 | `atoll` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/atoll-atoll-l-wtoll-wtoll-l) | – | Waits | Waits |
 | `AttachConsole` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_screen.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `AttachThreadInput` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-attachthreadinput) | – | Waits | Waits |
+| `AttribStart` | attrib.exe | implemented | `runtime/src/filetools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/attrib) | – | Waits | Waits |
 | `AuditComputeEffectivePolicyBySid` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-auditcomputeeffectivepolicybysid) | – | Waits | Waits |
 | `AuditComputeEffectivePolicyByToken` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-auditcomputeeffectivepolicybytoken) | – | Waits | Waits |
 | `AuditEnumerateCategories` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-auditenumeratecategories) | – | Waits | Waits |
@@ -1021,6 +1072,38 @@ Besides the pages:
 | `AuditSetPerUserPolicy` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-auditsetperuserpolicy) | – | Waits | Waits |
 | `AuditSetSecurity` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-auditsetsecurity) | – | Waits | Waits |
 | `AuditSetSystemPolicy` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-auditsetsystempolicy) | – | Waits | Waits |
+| `AVIFileAddRef` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileaddref) | – | Waits | Waits |
+| `AVIFileCreateStreamA` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifilecreatestreama) | – | Waits | Waits |
+| `AVIFileCreateStreamW` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifilecreatestreamw) | – | Waits | Waits |
+| `AVIFileEndRecord` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileendrecord) | – | Waits | Waits |
+| `AVIFileExit` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileexit) | – | Waits | Waits |
+| `AVIFileGetStream` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifilegetstream) | – | Waits | Waits |
+| `AVIFileInfoA` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileinfoa) | – | Waits | Waits |
+| `AVIFileInfoW` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileinfow) | – | Waits | Waits |
+| `AVIFileInit` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileinit) | – | Waits | Waits |
+| `AVIFileOpenA` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileopena) | – | Waits | Waits |
+| `AVIFileOpenW` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifileopenw) | – | Waits | Waits |
+| `AVIFileRelease` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avifilerelease) | – | Waits | Waits |
+| `AVIMakeCompressedStream` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avimakecompressedstream) | – | Waits | Waits |
+| `AVISaveOptions` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avisaveoptions) | – | Waits | Waits |
+| `AVISaveOptionsFree` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avisaveoptionsfree) | – | Waits | Waits |
+| `AVIStreamAddRef` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamaddref) | – | Waits | Waits |
+| `AVIStreamGetFrame` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamgetframe) | – | Waits | Waits |
+| `AVIStreamGetFrameClose` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamgetframeclose) | – | Waits | Waits |
+| `AVIStreamGetFrameOpen` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamgetframeopen) | – | Waits | Waits |
+| `AVIStreamInfoA` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreaminfoa) | – | Waits | Waits |
+| `AVIStreamInfoW` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreaminfow) | – | Waits | Waits |
+| `AVIStreamLength` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamlength) | – | Waits | Waits |
+| `AVIStreamOpenFromFileA` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamopenfromfilea) | – | Waits | Waits |
+| `AVIStreamOpenFromFileW` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamopenfromfilew) | – | Waits | Waits |
+| `AVIStreamRead` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamread) | – | Waits | Waits |
+| `AVIStreamReadFormat` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamreadformat) | – | Waits | Waits |
+| `AVIStreamRelease` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamrelease) | – | Waits | Waits |
+| `AVIStreamSampleToTime` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamsampletotime) | – | Waits | Waits |
+| `AVIStreamSetFormat` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamsetformat) | – | Waits | Waits |
+| `AVIStreamStart` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamstart) | – | Waits | Waits |
+| `AVIStreamTimeToSample` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamtimetosample) | – | Waits | Waits |
+| `AVIStreamWrite` | avifil32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-avistreamwrite) | – | Waits | Waits |
 | `AvQuerySystemResponsiveness` | avrt.dll | implemented | `runtime/src/avrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avquerysystemresponsiveness) | – | Waits | Waits |
 | `AvRevertMmThreadCharacteristics` | avrt.dll | implemented | `runtime/src/avrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avrevertmmthreadcharacteristics) | – | Waits | Waits |
 | `AvRtCreateThreadOrderingGroup` | avrt.dll | partial | `runtime/src/avrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avrtcreatethreadorderinggroup) | – | Waits | Waits |
@@ -1086,9 +1169,22 @@ Besides the pages:
 | `BeginDeferWindowPos` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-begindeferwindowpos) | – | Waits | Waits |
 | `BeginPaint` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-beginpaint) | – | Waits | Waits |
 | `BeginPanningFeedback` | uxtheme.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-beginpanningfeedback) | – | Waits | Waits |
-| `BeginPath` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-beginpath) | – | Waits | Waits |
+| `BeginPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-beginpath) | – | Waits | Waits |
 | `BeginUpdateResourceA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_resources.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-beginupdateresourcea) | – | Waits | Waits |
 | `BeginUpdateResourceW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_resources.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-beginupdateresourcew) | – | Waits | Waits |
+| `ber_alloc_t` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_alloc_t) | – | Waits | Waits |
+| `ber_bvdup` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_bvdup) | – | Waits | Waits |
+| `ber_bvecfree` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_bvecfree) | – | Waits | Waits |
+| `ber_bvfree` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_bvfree) | – | Waits | Waits |
+| `ber_first_element` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_first_element) | – | Waits | Waits |
+| `ber_flatten` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_flatten) | – | Waits | Waits |
+| `ber_free` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_free) | – | Waits | Waits |
+| `ber_init` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_init) | – | Waits | Waits |
+| `ber_next_element` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_next_element) | – | Waits | Waits |
+| `ber_peek_tag` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_peek_tag) | – | Waits | Waits |
+| `ber_printf` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_printf) | – | Waits | Waits |
+| `ber_scanf` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_scanf) | – | Waits | Waits |
+| `ber_skip_tag` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ber_skip_tag) | – | Waits | Waits |
 | `bind` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-bind) | – | Waits | Waits |
 | `BindIoCompletionCallback` | kernelbase.dll, kernel32.dll | partial | `runtime/src/pool.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-bindiocompletioncallback) | – | Waits | Waits |
 | `BindMoniker` | ole32.dll | implemented | `runtime/src/moniker.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-bindmoniker) | – | Waits | Waits |
@@ -1183,6 +1279,10 @@ Besides the pages:
 | `CancelTimerQueueTimer` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/threadpoollegacyapiset/nf-threadpoollegacyapiset-canceltimerqueuetimer) | – | Waits | Waits |
 | `CancelWaitableTimer` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/timer.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-cancelwaitabletimer) | – | Waits | Waits |
 | `CanUserWritePwrScheme` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-canuserwritepwrscheme) | – | Waits | Waits |
+| `capCreateCaptureWindowA` | avicap32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-capcreatecapturewindowa) | – | Waits | Waits |
+| `capCreateCaptureWindowW` | avicap32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-capcreatecapturewindoww) | – | Waits | Waits |
+| `capGetDriverDescriptionA` | avicap32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-capgetdriverdescriptiona) | – | Waits | Waits |
+| `capGetDriverDescriptionW` | avicap32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-capgetdriverdescriptionw) | – | Waits | Waits |
 | `CascadeWindows` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-cascadewindows) | – | Waits | Waits |
 | `cbrt` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/cbrt-cbrtf-cbrtl) | 1 fields | Waits | Waits |
 | `cbrtf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/cbrt-cbrtf-cbrtl) | – | Waits | Waits |
@@ -1321,6 +1421,8 @@ Besides the pages:
 | `ChangeDisplaySettingsExA` | user32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-changedisplaysettingsexa) | – | Waits | Waits |
 | `ChangeDisplaySettingsExW` | user32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-changedisplaysettingsexw) | – | Waits | Waits |
 | `ChangeDisplaySettingsW` | user32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-changedisplaysettingsw) | – | Waits | Waits |
+| `ChangeMenuA` | user32.dll | implemented | `runtime/src/menu.rt` | no page of its own | – | Waits | Waits |
+| `ChangeMenuW` | user32.dll | implemented | `runtime/src/menu.rt` | no page of its own | – | Waits | Waits |
 | `ChangeServiceConfig2A` | advapi32.dll | partial | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-changeserviceconfig2a) | – | Waits | Waits |
 | `ChangeServiceConfig2W` | advapi32.dll | partial | `runtime/src/services.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-changeserviceconfig2w) | – | Waits | Waits |
 | `ChangeServiceConfigA` | advapi32.dll | partial | `runtime/src/services.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-changeserviceconfiga) | – | Waits | Waits |
@@ -1346,6 +1448,7 @@ Besides the pages:
 | `CharUpperBuffA` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-charupperbuffa) | – | Waits | Waits |
 | `CharUpperBuffW` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-charupperbuffw) | – | Waits | Waits |
 | `CharUpperW` | user32.dll | implemented | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-charupperw) | – | Waits | Waits |
+| `ChcpStart` | chcp.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/chcp) | – | Waits | Waits |
 | `CheckColorsInGamut` | gdi32.dll | implemented | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-checkcolorsingamut) | – | Waits | Waits |
 | `CheckDlgButton` | user32.dll | implemented | `runtime/src/button.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-checkdlgbutton) | – | Waits | Waits |
 | `CheckMenuItem` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-checkmenuitem) | – | Waits | Waits |
@@ -1359,6 +1462,7 @@ Besides the pages:
 | `CheckTokenMembershipEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-checktokenmembershipex) | – | Waits | Waits |
 | `ChildWindowFromPoint` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-childwindowfrompoint) | – | Waits | Waits |
 | `ChildWindowFromPointEx` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-childwindowfrompointex) | – | Waits | Waits |
+| `ChoiceStart` | choice.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/choice) | – | Waits | Waits |
 | `ChooseColorA` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-choosecolora) | – | Waits | Waits |
 | `ChooseColorW` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-choosecolorw) | – | Waits | Waits |
 | `ChooseFontA` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-choosefonta) | – | Waits | Waits |
@@ -1367,7 +1471,10 @@ Besides the pages:
 | `Chord` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-chord) | – | Waits | Waits |
 | `ChrCmpIA` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-chrcmpia) | – | Waits | Waits |
 | `ChrCmpIW` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-chrcmpiw) | – | Waits | Waits |
-| `CIDLData_CreateFromIDArray` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-cidldata_createfromidarray) | – | Waits | Waits |
+| `CIDLData_CreateFromIDArray` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-cidldata_createfromidarray) | – | Waits | Waits |
+| `cldap_open` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-cldap_open) | – | Waits | Waits |
+| `cldap_openA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-cldap_opena) | – | Waits | Waits |
+| `cldap_openW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-cldap_openw) | – | Waits | Waits |
 | `clean_type_names` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `ClearCommBreak` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-clearcommbreak) | – | Waits | Waits |
 | `ClearCommError` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-clearcommerror) | – | Waits | Waits |
@@ -1386,15 +1493,16 @@ Besides the pages:
 | `CloseEncryptedFileRaw` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-closeencryptedfileraw) | – | Waits | Waits |
 | `CloseEnhMetaFile` | gdi32.dll | partial | `runtime/src/metafile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-closeenhmetafile) | – | Waits | Waits |
 | `CloseEventLog` | advapi32.dll | implemented | `runtime/src/advapi_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-closeeventlog) | – | Waits | Waits |
-| `CloseFigure` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-closefigure) | – | Waits | Waits |
+| `CloseFigure` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-closefigure) | – | Waits | Waits |
 | `CloseGestureInfoHandle` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-closegestureinfohandle) | – | Waits | Waits |
 | `CloseHandle` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle) | 3 fields | Waits | Waits |
+| `CloseINFEngine` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-closeinfengine) | – | Waits | Waits |
 | `CloseIoRing` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/nf-ioringapi-closeioring) | – | Waits | Waits |
 | `CloseMetaFile` | gdi32.dll | partial | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-closemetafile) | – | Waits | Waits |
 | `ClosePackageInfo` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-closepackageinfo) | – | Waits | Waits |
 | `ClosePrinter` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-closeprinter) | – | Waits | Waits |
 | `ClosePrivateNamespace` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/namespaceapi/nf-namespaceapi-closeprivatenamespace) | – | Waits | Waits |
-| `ClosePseudoConsole` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `ClosePseudoConsole` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `CloseServiceHandle` | advapi32.dll | implemented | `runtime/src/services.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-closeservicehandle) | – | Waits | Waits |
 | `closesocket` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-closesocket) | – | Waits | Waits |
 | `CloseThemeData` | uxtheme.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-closethemedata) | – | Waits | Waits |
@@ -1476,7 +1584,16 @@ Besides the pages:
 | `CoInitializeEx` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex) | – | Waits | Waits |
 | `CoInitializeSecurity` | ole32.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializesecurity) | – | Waits | Waits |
 | `CoInstall` | ole32.dll | partial | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-coinstall) | – | Waits | Waits |
+| `CoInternetCombineUrl` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CoInternetCompareUrl` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `CoInternetCreateSecurityManager` | urlmon.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms537133(v=vs.85)) | – | Waits | Waits |
+| `CoInternetCreateZoneManager` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CoInternetGetSession` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CoInternetIsFeatureEnabled` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CoInternetIsFeatureEnabledForUrl` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CoInternetIsFeatureZoneElevationEnabled` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CoInternetParseUrl` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CoInternetQueryInfo` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `CoInternetSetFeatureEnabled` | urlmon.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms537168(v=vs.85)) | – | Waits | Waits |
 | `CoInvalidateRemoteMachineBindings` | ole32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinvalidateremotemachinebindings) | – | Waits | Waits |
 | `CoIsHandlerConnected` | ole32.dll | implemented | `runtime/src/marshal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coishandlerconnected) | – | Waits | Waits |
@@ -1510,10 +1627,13 @@ Besides the pages:
 | `concrt_alloc` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `concrt_free` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `concrt_log2` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
+| `ConfigurePortA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-configureporta) | – | Waits | Waits |
+| `ConfigurePortW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-configureportw) | – | Waits | Waits |
 | `connect` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-connect) | – | Waits | Waits |
 | `ConnectEx` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-connectex) | – | Waits | Waits |
 | `ConnectNamedPipe` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/named_pipe.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-connectnamedpipe) | – | Waits | Waits |
 | `ConnectToConnectionPoint` | shlwapi.dll | implemented | `runtime/src/shl_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-connecttoconnectionpoint) | – | Waits | Waits |
+| `ConnectToPrinterDlg` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-connecttoprinterdlg) | – | Waits | Waits |
 | `ContinueDebugEvent` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-continuedebugevent) | – | Waits | Waits |
 | `ControlService` | advapi32.dll | implemented | `runtime/src/services.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-controlservice) | – | Waits | Waits |
 | `ControlServiceExA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-controlserviceexa) | – | Waits | Waits |
@@ -1553,10 +1673,10 @@ Besides the pages:
 | `CopyEnhMetaFileA` | gdi32.dll | implemented | `runtime/src/metafile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-copyenhmetafilea) | – | Waits | Waits |
 | `CopyEnhMetaFileW` | gdi32.dll | implemented | `runtime/src/metafile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-copyenhmetafilew) | – | Waits | Waits |
 | `CopyExtendedContext` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | no page of its own | – | Waits | Waits |
-| `CopyFile2` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_volumes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfile2) | – | Waits | Waits |
+| `CopyFile2` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_volumes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfile2) | – | Waits | Waits |
 | `CopyFileA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfilea) | 7 fields | Waits | Waits |
-| `CopyFileExA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexa) | – | Waits | Waits |
-| `CopyFileExW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexw) | – | Waits | Waits |
+| `CopyFileExA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexa) | – | Waits | Waits |
+| `CopyFileExW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfileexw) | – | Waits | Waits |
 | `CopyFileTransactedA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfiletransacteda) | – | Waits | Waits |
 | `CopyFileTransactedW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfiletransactedw) | – | Waits | Waits |
 | `CopyFileW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copyfilew) | – | Waits | Waits |
@@ -1625,6 +1745,11 @@ Besides the pages:
 | `CreateAntiMoniker` | ole32.dll | implemented | `runtime/src/moniker.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-createantimoniker) | – | Waits | Waits |
 | `CreateAnycastIpAddressEntry` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-createanycastipaddressentry) | – | Waits | Waits |
 | `CreateAppContainerProfile` | userenv.dll | stub | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-createappcontainerprofile) | – | Waits | Waits |
+| `CreateAssemblyCache` | fusion.dll | implemented | `runtime/src/fusion.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/fusion/createassemblycache-function) | – | Waits | Waits |
+| `CreateAssemblyEnum` | fusion.dll | implemented | `runtime/src/fusion.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/fusion/createassemblyenum-function) | – | Waits | Waits |
+| `CreateAssemblyNameObject` | fusion.dll | implemented | `runtime/src/fusion.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/fusion/createassemblynameobject-function) | – | Waits | Waits |
+| `CreateAsyncBindCtx` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CreateAsyncBindCtxEx` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `CreateBindCtx` | ole32.dll | implemented | `runtime/src/moniker.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-createbindctx) | – | Waits | Waits |
 | `CreateBitmap` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createbitmap) | – | Waits | Waits |
 | `CreateBitmapIndirect` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createbitmapindirect) | – | Waits | Waits |
@@ -1711,6 +1836,7 @@ Besides the pages:
 | `CreateIconIndirect` | user32.dll | implemented | `runtime/src/icons.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createiconindirect) | – | Waits | Waits |
 | `CreateICW` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createicw) | – | Waits | Waits |
 | `CreateILockBytesOnHGlobal` | ole32.dll | implemented | `runtime/src/stream.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-createilockbytesonhglobal) | – | Waits | Waits |
+| `CreateInstallReferenceEnum` | fusion.dll | partial | `runtime/src/fusion.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/fusion/createinstallreferenceenum-function) | – | Waits | Waits |
 | `CreateIoCompletionPort` | kernelbase.dll, kernel32.dll | partial | `runtime/src/port.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-createiocompletionport) | – | Waits | Waits |
 | `CreateIoRing` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/nf-ioringapi-createioring) | – | Waits | Waits |
 | `CreateIpForwardEntry` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-createipforwardentry) | – | Waits | Waits |
@@ -1765,7 +1891,7 @@ Besides the pages:
 | `CreatePropertySheetPageA` | comctl32.dll | implemented | `runtime/src/propsheet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/prsht/nf-prsht-createpropertysheetpagea) | – | Waits | Waits |
 | `CreatePropertySheetPageW` | comctl32.dll | implemented | `runtime/src/propsheet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/prsht/nf-prsht-createpropertysheetpagew) | – | Waits | Waits |
 | `CreateProxyArpEntry` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-createproxyarpentry) | – | Waits | Waits |
-| `CreatePseudoConsole` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `CreatePseudoConsole` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `CreateRectRgn` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createrectrgn) | – | Waits | Waits |
 | `CreateRectRgnIndirect` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createrectrgnindirect) | – | Waits | Waits |
 | `CreateRemoteThread` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createremotethread) | – | Waits | Waits |
@@ -1818,6 +1944,8 @@ Besides the pages:
 | `CreateUpDownControl` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-createupdowncontrol) | – | Waits | Waits |
 | `CreateUrlCacheEntryA` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-createurlcacheentrya) | – | Waits | Waits |
 | `CreateUrlCacheEntryW` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-createurlcacheentryw) | – | Waits | Waits |
+| `CreateURLMoniker` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `CreateURLMonikerEx` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `CreateWaitableTimerA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/timer.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimera) | – | Waits | Waits |
 | `CreateWaitableTimerExA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/timer.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexa) | – | Waits | Waits |
 | `CreateWaitableTimerExW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/timer.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) | – | Waits | Waits |
@@ -1851,6 +1979,7 @@ Besides the pages:
 | `CredReadW` | advapi32.dll | implemented | `runtime/src/credentials.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credreadw) | – | Waits | Waits |
 | `CredRenameA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credrenamea) | – | Waits | Waits |
 | `CredRenameW` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credrenamew) | – | Waits | Waits |
+| `CredUIParseUserNameW` | credui.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-creduiparseusernamew) | – | Waits | Waits |
 | `CredUIPromptForCredentialsW` | credui.dll | partial | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-creduipromptforcredentialsw) | – | Waits | Waits |
 | `CredUIPromptForWindowsCredentialsW` | credui.dll | partial | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-creduipromptforwindowscredentialsw) | – | Waits | Waits |
 | `CredUnmarshalCredentialA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credunmarshalcredentiala) | – | Waits | Waits |
@@ -1946,6 +2075,7 @@ Besides the pages:
 | `CryptGetKeyParam` | advapi32.dll | partial | `runtime/src/keys.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptgetkeyparam) | – | Waits | Waits |
 | `CryptGetMessageCertificates` | crypt32.dll | implemented | `runtime/src/crypt_msg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptgetmessagecertificates) | – | Waits | Waits |
 | `CryptGetMessageSignerCount` | crypt32.dll | implemented | `runtime/src/crypt_msg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptgetmessagesignercount) | – | Waits | Waits |
+| `CryptGetObjectUrl` | cryptnet.dll | stub | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptgetobjecturl) | – | Waits | Waits |
 | `CryptGetOIDFunctionAddress` | crypt32.dll | implemented | `runtime/src/certs_facts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptgetoidfunctionaddress) | – | Waits | Waits |
 | `CryptGetOIDFunctionValue` | crypt32.dll | implemented | `runtime/src/certs_facts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptgetoidfunctionvalue) | – | Waits | Waits |
 | `CryptGetProvParam` | advapi32.dll | implemented | `runtime/src/advapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptgetprovparam) | – | Waits | Waits |
@@ -1989,6 +2119,8 @@ Besides the pages:
 | `CryptRegisterOIDFunction` | crypt32.dll | implemented | `runtime/src/certs_facts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptregisteroidfunction) | – | Waits | Waits |
 | `CryptRegisterOIDInfo` | crypt32.dll | implemented | `runtime/src/certs_facts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptregisteroidinfo) | – | Waits | Waits |
 | `CryptReleaseContext` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptreleasecontext) | – | Waits | Waits |
+| `CryptRetrieveObjectByUrlA` | cryptnet.dll | stub | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptretrieveobjectbyurla) | – | Waits | Waits |
+| `CryptRetrieveObjectByUrlW` | cryptnet.dll | stub | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptretrieveobjectbyurlw) | – | Waits | Waits |
 | `CryptRetrieveTimeStamp` | crypt32.dll | stub | `runtime/src/crypt_msg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptretrievetimestamp) | – | Waits | Waits |
 | `CryptSetAsyncParam` | crypt32.dll | implemented | `runtime/src/certs_facts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptsetasyncparam) | – | Waits | Waits |
 | `CryptSetHashParam` | advapi32.dll | implemented | `runtime/src/advapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptsethashparam) | – | Waits | Waits |
@@ -2190,6 +2322,9 @@ Besides the pages:
 | `DebugActiveProcess` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-debugactiveprocess) | – | Waits | Waits |
 | `DebugActiveProcessStop` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-debugactiveprocessstop) | – | Waits | Waits |
 | `DebugBreakProcess` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugbreakprocess) | – | Waits | Waits |
+| `DebugConnect` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnect) | – | Waits | Waits |
+| `DebugConnectWide` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnectwide) | – | Waits | Waits |
+| `DebugCreate` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugcreate) | – | Waits | Waits |
 | `DebugSetProcessKillOnExit` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugsetprocesskillonexit) | – | Waits | Waits |
 | `DecryptFileA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-decryptfilea) | – | Waits | Waits |
 | `DecryptFileW` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-decryptfilew) | – | Waits | Waits |
@@ -2223,6 +2358,8 @@ Besides the pages:
 | `DeleteFileTransactedA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deletefiletransacteda) | – | Waits | Waits |
 | `DeleteFileTransactedW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deletefiletransactedw) | – | Waits | Waits |
 | `DeleteFileW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-deletefilew) | – | Waits | Waits |
+| `DeleteFormA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteforma) | – | Waits | Waits |
+| `DeleteFormW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteformw) | – | Waits | Waits |
 | `DeleteIPAddress` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-deleteipaddress) | – | Waits | Waits |
 | `DeleteIpForwardEntry` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-deleteipforwardentry) | – | Waits | Waits |
 | `DeleteIpForwardEntry2` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-deleteipforwardentry2) | – | Waits | Waits |
@@ -2230,9 +2367,24 @@ Besides the pages:
 | `DeleteIpNetEntry2` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-deleteipnetentry2) | – | Waits | Waits |
 | `DeleteMenu` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-deletemenu) | – | Waits | Waits |
 | `DeleteMetaFile` | gdi32.dll | implemented | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-deletemetafile) | – | Waits | Waits |
+| `DeleteMonitorA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deletemonitora) | – | Waits | Waits |
+| `DeleteMonitorW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deletemonitorw) | – | Waits | Waits |
 | `DeleteObject` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-deleteobject) | – | Waits | Waits |
 | `DeletePersistentTcpPortReservation` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-deletepersistenttcpportreservation) | – | Waits | Waits |
 | `DeletePersistentUdpPortReservation` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-deletepersistentudpportreservation) | – | Waits | Waits |
+| `DeletePortA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteporta) | – | Waits | Waits |
+| `DeletePortW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteportw) | – | Waits | Waits |
+| `DeletePrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprinter) | – | Waits | Waits |
+| `DeletePrinterConnectionA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprinterconnectiona) | – | Waits | Waits |
+| `DeletePrinterConnectionW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprinterconnectionw) | – | Waits | Waits |
+| `DeletePrinterDataA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprinterdataa) | – | Waits | Waits |
+| `DeletePrinterDataW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprinterdataw) | – | Waits | Waits |
+| `DeletePrinterDriverA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprinterdrivera) | – | Waits | Waits |
+| `DeletePrinterDriverW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprinterdriverw) | – | Waits | Waits |
+| `DeletePrintProcessorA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprintprocessora) | – | Waits | Waits |
+| `DeletePrintProcessorW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprintprocessorw) | – | Waits | Waits |
+| `DeletePrintProvidorA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprintprovidora) | – | Waits | Waits |
+| `DeletePrintProvidorW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-deleteprintprovidorw) | – | Waits | Waits |
 | `DeleteProcThreadAttributeList` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/child.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-deleteprocthreadattributelist) | – | Waits | Waits |
 | `DeleteProfileA` | userenv.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-deleteprofilea) | – | Waits | Waits |
 | `DeleteProfileW` | userenv.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-deleteprofilew) | – | Waits | Waits |
@@ -2254,6 +2406,10 @@ Besides the pages:
 | `DeleteUrlCacheEntryW` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-deleteurlcacheentryw) | – | Waits | Waits |
 | `DeleteVolumeMountPointA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_volumes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deletevolumemountpointa) | – | Waits | Waits |
 | `DeleteVolumeMountPointW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_volumes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-deletevolumemountpointw) | – | Waits | Waits |
+| `DelNode` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-delnode) | – | Waits | Waits |
+| `DelNodeRunDLL32` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-delnoderundll32) | – | Waits | Waits |
+| `DelNodeRunDLL32W` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-delnoderundll32w) | – | Waits | Waits |
+| `DelNodeW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-delnodew) | – | Waits | Waits |
 | `DequeueUmsCompletionListItems` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-dequeueumscompletionlistitems) | – | Waits | Waits |
 | `DeregisterEventSource` | advapi32.dll | implemented | `runtime/src/advapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deregistereventsource) | 1 fields | Waits | Waits |
 | `DeregisterShellHookWindow` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-deregistershellhookwindow) | – | Waits | Waits |
@@ -2284,6 +2440,13 @@ Besides the pages:
 | `DialogBoxIndirectParamW` | user32.dll | implemented | `runtime/src/dialog.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dialogboxindirectparamw) | – | Waits | Waits |
 | `DialogBoxParamA` | user32.dll | implemented | `runtime/src/dialog.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dialogboxparama) | – | Waits | Waits |
 | `DialogBoxParamW` | user32.dll | implemented | `runtime/src/dialog.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dialogboxparamw) | – | Waits | Waits |
+| `DirectDrawCreate` | ddraw.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-directdrawcreate) | – | Waits | Waits |
+| `DirectDrawCreateClipper` | ddraw.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-directdrawcreateclipper) | – | Waits | Waits |
+| `DirectDrawCreateEx` | ddraw.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-directdrawcreateex) | – | Waits | Waits |
+| `DirectDrawEnumerateA` | ddraw.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-directdrawenumeratea) | – | Waits | Waits |
+| `DirectDrawEnumerateExA` | ddraw.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-directdrawenumerateexa) | – | Waits | Waits |
+| `DirectDrawEnumerateExW` | ddraw.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-directdrawenumerateexw) | – | Waits | Waits |
+| `DirectDrawEnumerateW` | ddraw.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-directdrawenumeratew) | – | Waits | Waits |
 | `DisableMediaSense` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-disablemediasense) | – | Waits | Waits |
 | `DisableProcessWindowsGhosting` | user32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-disableprocesswindowsghosting) | – | Waits | Waits |
 | `DisableThreadLibraryCalls` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-disablethreadlibrarycalls) | – | Waits | Waits |
@@ -2320,13 +2483,24 @@ Besides the pages:
 | `DllGetClassObject` | netprofm.dll | implemented | `runtime/src/netlist.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
 | `DllGetClassObject` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllgetclassobject) | – | Waits | Waits |
 | `DllGetVersion` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-dllgetversion) | – | Waits | Waits |
+| `DllGetVersion` | msi.dll | implemented | `runtime/src/msi_main.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-dllgetversion) | – | Waits | Waits |
+| `DllGetVersion` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-dllgetversion) | – | Waits | Waits |
 | `DllGetVersion` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-dllgetversion) | – | Waits | Waits |
 | `DllRegisterServer` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllregisterserver) | – | Waits | Waits |
 | `DllUnregisterServer` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllunregisterserver) | – | Waits | Waits |
+| `DMOGetName` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmoreg/nf-dmoreg-dmogetname) | – | Waits | Waits |
+| `DMORegister` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmoreg/nf-dmoreg-dmoregister) | – | Waits | Waits |
+| `DMOUnregister` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmoreg/nf-dmoreg-dmounregister) | – | Waits | Waits |
+| `DnsFlushResolverCache` | dnsapi.dll | implemented | `runtime/src/images.rt` | no page of its own | – | Waits | Waits |
 | `DnsFree` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsfree) | – | Waits | Waits |
 | `DnsHostnameToComputerNameA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-dnshostnametocomputernamea) | – | Waits | Waits |
 | `DnsHostnameToComputerNameW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-dnshostnametocomputernamew) | – | Waits | Waits |
+| `DnsNameCompare_A` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsnamecompare_a) | – | Waits | Waits |
+| `DnsNameCompare_W` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsnamecompare_w) | – | Waits | Waits |
+| `DnsQuery_A` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_a) | – | Waits | Waits |
+| `DnsQuery_UTF8` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_utf8) | – | Waits | Waits |
 | `DnsQuery_W` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_w) | – | Waits | Waits |
+| `DnsRecordListFree` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsrecordlistfree) | – | Waits | Waits |
 | `DocumentPropertiesA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesa) | – | Waits | Waits |
 | `DocumentPropertiesW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesw) | – | Waits | Waits |
 | `DoDragDrop` | ole32.dll | partial | `runtime/src/dragdrop.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) | – | Waits | Waits |
@@ -2362,6 +2536,8 @@ Besides the pages:
 | `DragQueryPoint` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-dragquerypoint) | – | Waits | Waits |
 | `DrawAnimatedRects` | user32.dll | partial | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-drawanimatedrects) | – | Waits | Waits |
 | `DrawCaption` | user32.dll | partial | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-drawcaption) | – | Waits | Waits |
+| `DrawDibClose` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-drawdibclose) | – | Waits | Waits |
+| `DrawDibOpen` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-drawdibopen) | – | Waits | Waits |
 | `DrawEdge` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-drawedge) | – | Waits | Waits |
 | `DrawEscape` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-drawescape) | – | Waits | Waits |
 | `DrawFocusRect` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-drawfocusrect) | – | Waits | Waits |
@@ -2461,6 +2637,7 @@ Besides the pages:
 | `DwmTransitionOwnedWindow` | dwmapi.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmtransitionownedwindow) | – | Waits | Waits |
 | `DwmUnregisterThumbnail` | dwmapi.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmunregisterthumbnail) | – | Waits | Waits |
 | `DwmUpdateThumbnailProperties` | dwmapi.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmupdatethumbnailproperties) | – | Waits | Waits |
+| `DXCoreCreateAdapterFactory` | dxcore.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dxcore/nf-dxcore-dxcorecreateadapterfactory) | – | Waits | Waits |
 | `DXVA2CreateDirect3DDeviceManager9` | dxva2.dll | implemented | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dxva2api/nf-dxva2api-dxva2createdirect3ddevicemanager9) | – | Waits | Waits |
 | `DXVA2CreateVideoService` | dxva2.dll | partial | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dxva2api/nf-dxva2api-dxva2createvideoservice) | – | Waits | Waits |
 | `Ellipse` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-ellipse) | – | Waits | Waits |
@@ -2487,11 +2664,13 @@ Besides the pages:
 | `EndDeferWindowPos` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enddeferwindowpos) | – | Waits | Waits |
 | `EndDialog` | user32.dll | implemented | `runtime/src/dialog.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enddialog) | – | Waits | Waits |
 | `EndDoc` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enddoc) | – | Waits | Waits |
+| `EndDocPrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enddocprinter) | – | Waits | Waits |
 | `EndMenu` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endmenu) | – | Waits | Waits |
 | `EndPage` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-endpage) | – | Waits | Waits |
+| `EndPagePrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-endpageprinter) | – | Waits | Waits |
 | `EndPaint` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endpaint) | – | Waits | Waits |
 | `EndPanningFeedback` | uxtheme.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-endpanningfeedback) | – | Waits | Waits |
-| `EndPath` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-endpath) | – | Waits | Waits |
+| `EndPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-endpath) | – | Waits | Waits |
 | `EndTask` | user32.dll | partial | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endtask) | – | Waits | Waits |
 | `EndUpdateResourceA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_resources.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-endupdateresourcea) | – | Waits | Waits |
 | `EndUpdateResourceW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_resources.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-endupdateresourcew) | – | Waits | Waits |
@@ -2535,21 +2714,37 @@ Besides the pages:
 | `EnumerateSecurityPackagesW` | secur32.dll | implemented | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-enumeratesecuritypackagesw) | – | Waits | Waits |
 | `EnumerateTraceGuids` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enumeratetraceguids) | – | Waits | Waits |
 | `EnumerateTraceGuidsEx` | advapi32.dll | implemented | `runtime/src/advapi_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enumeratetraceguidsex) | – | Waits | Waits |
-| `EnumFontFamiliesA` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesa) | – | Waits | Waits |
-| `EnumFontFamiliesExA` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesexa) | – | Waits | Waits |
-| `EnumFontFamiliesExW` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesexw) | – | Waits | Waits |
-| `EnumFontFamiliesW` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesw) | – | Waits | Waits |
-| `EnumFontsA` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontsa) | – | Waits | Waits |
-| `EnumFontsW` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontsw) | – | Waits | Waits |
+| `EnumFontFamiliesA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesa) | – | Waits | Waits |
+| `EnumFontFamiliesExA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesexa) | – | Waits | Waits |
+| `EnumFontFamiliesExW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesexw) | – | Waits | Waits |
+| `EnumFontFamiliesW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesw) | – | Waits | Waits |
+| `EnumFontsA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontsa) | – | Waits | Waits |
+| `EnumFontsW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontsw) | – | Waits | Waits |
+| `EnumFormsA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumformsa) | – | Waits | Waits |
+| `EnumFormsW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumformsw) | – | Waits | Waits |
 | `EnumICMProfilesA` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumicmprofilesa) | – | Waits | Waits |
 | `EnumICMProfilesW` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumicmprofilesw) | – | Waits | Waits |
+| `EnumJobsA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumjobsa) | – | Waits | Waits |
+| `EnumJobsW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumjobsw) | – | Waits | Waits |
 | `EnumLanguageGroupLocalesA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumlanguagegrouplocalesa) | – | Waits | Waits |
 | `EnumLanguageGroupLocalesW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumlanguagegrouplocalesw) | – | Waits | Waits |
 | `EnumMetaFile` | gdi32.dll | implemented | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enummetafile) | – | Waits | Waits |
+| `EnumMonitorsA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enummonitorsa) | – | Waits | Waits |
+| `EnumMonitorsW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enummonitorsw) | – | Waits | Waits |
 | `EnumMRUListW` | comctl32.dll | stub | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/shell/enummrulist) | – | Waits | Waits |
 | `EnumObjects` | gdi32.dll | implemented | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumobjects) | – | Waits | Waits |
+| `EnumPortsA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumportsa) | – | Waits | Waits |
+| `EnumPortsW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumportsw) | – | Waits | Waits |
+| `EnumPrinterDataA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprinterdataa) | – | Waits | Waits |
+| `EnumPrinterDataW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprinterdataw) | – | Waits | Waits |
+| `EnumPrinterDriversA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprinterdriversa) | – | Waits | Waits |
+| `EnumPrinterDriversW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprinterdriversw) | – | Waits | Waits |
 | `EnumPrintersA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintersa) | – | Waits | Waits |
 | `EnumPrintersW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintersw) | – | Waits | Waits |
+| `EnumPrintProcessorDatatypesA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintprocessordatatypesa) | – | Waits | Waits |
+| `EnumPrintProcessorDatatypesW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintprocessordatatypesw) | – | Waits | Waits |
+| `EnumPrintProcessorsA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintprocessorsa) | – | Waits | Waits |
+| `EnumPrintProcessorsW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintprocessorsw) | – | Waits | Waits |
 | `EnumPropsA` | user32.dll | partial | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumpropsa) | – | Waits | Waits |
 | `EnumPropsExA` | user32.dll | partial | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumpropsexa) | – | Waits | Waits |
 | `EnumPropsExW` | user32.dll | partial | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumpropsexw) | – | Waits | Waits |
@@ -2652,6 +2847,8 @@ Besides the pages:
 | `exception_what` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxlib.rt` | no page of its own | – | Waits | Waits |
 | `ExcludeClipRect` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-excludecliprect) | – | Waits | Waits |
 | `ExcludeUpdateRgn` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-excludeupdatergn) | – | Waits | Waits |
+| `ExecuteCab` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-executecab) | – | Waits | Waits |
+| `ExecuteCabW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-executecabw) | – | Waits | Waits |
 | `ExecuteUmsThread` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-executeumsthread) | – | Waits | Waits |
 | `exit` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/exit-exit-exit) | – | Waits | Waits |
 | `ExitProcess` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess) | – | Waits | Waits |
@@ -2672,7 +2869,7 @@ Besides the pages:
 | `ExportSecurityContext` | secur32.dll | stub | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-exportsecuritycontext) | – | Waits | Waits |
 | `ExpungeConsoleCommandHistoryA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `ExpungeConsoleCommandHistoryW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `ExtCreatePen` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extcreatepen) | – | Waits | Waits |
+| `ExtCreatePen` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extcreatepen) | – | Waits | Waits |
 | `ExtCreateRegion` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extcreateregion) | – | Waits | Waits |
 | `ExtEscape` | gdi32.dll | implemented | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extescape) | – | Waits | Waits |
 | `ExtFloodFill` | gdi32.dll | implemented | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extfloodfill) | – | Waits | Waits |
@@ -2680,6 +2877,8 @@ Besides the pages:
 | `ExtractAssociatedIconExA` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extractassociatediconexa) | – | Waits | Waits |
 | `ExtractAssociatedIconExW` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extractassociatediconexw) | – | Waits | Waits |
 | `ExtractAssociatedIconW` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extractassociatediconw) | – | Waits | Waits |
+| `ExtractFiles` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-extractfiles) | – | Waits | Waits |
+| `ExtractFilesW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-extractfilesw) | – | Waits | Waits |
 | `ExtractIconA` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extracticona) | – | Waits | Waits |
 | `ExtractIconExA` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extracticonexa) | – | Waits | Waits |
 | `ExtractIconExW` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extracticonexw) | – | Waits | Waits |
@@ -2725,7 +2924,7 @@ Besides the pages:
 | `FillConsoleOutputAttribute` | kernelbase.dll, kernel32.dll | partial | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/consoleapi/nf-consoleapi-fillconsoleoutputattribute) | – | Waits | Waits |
 | `FillConsoleOutputCharacterA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/consoleapi/nf-consoleapi-fillconsoleoutputcharactera) | – | Waits | Waits |
 | `FillConsoleOutputCharacterW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/consoleapi/nf-consoleapi-fillconsoleoutputcharacterw) | – | Waits | Waits |
-| `FillPath` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-fillpath) | – | Waits | Waits |
+| `FillPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-fillpath) | – | Waits | Waits |
 | `FillRect` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-fillrect) | – | Waits | Waits |
 | `FillRgn` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-fillrgn) | – | Waits | Waits |
 | `FindActCtxSectionGuid` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_actctx.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-findactctxsectionguid) | – | Waits | Waits |
@@ -2768,6 +2967,7 @@ Besides the pages:
 | `FindFirstVolumeMountPointA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-findfirstvolumemountpointa) | – | Waits | Waits |
 | `FindFirstVolumeMountPointW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-findfirstvolumemountpointw) | – | Waits | Waits |
 | `FindFirstVolumeW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstvolumew) | – | Waits | Waits |
+| `FindMimeFromData` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `FindNextChangeNotification` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/changes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findnextchangenotification) | – | Waits | Waits |
 | `FindNextFileA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findnextfilea) | – | Waits | Waits |
 | `FindNextFileNameW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findnextfilenamew) | – | Waits | Waits |
@@ -2789,7 +2989,9 @@ Besides the pages:
 | `FindResourceExA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_resources.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-findresourceexa) | – | Waits | Waits |
 | `FindResourceExW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-findresourceexw) | – | Waits | Waits |
 | `FindResourceW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-findresourcew) | – | Waits | Waits |
+| `FindStart` | find.exe | implemented | `runtime/src/filetools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/find) | – | Waits | Waits |
 | `FindStringOrdinal` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-findstringordinal) | – | Waits | Waits |
+| `FindstrStart` | findstr.exe | implemented | `runtime/src/filetools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/findstr) | – | Waits | Waits |
 | `FindTextA` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-findtexta) | – | Waits | Waits |
 | `FindTextW` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-findtextw) | – | Waits | Waits |
 | `FindVolumeClose` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findvolumeclose) | – | Waits | Waits |
@@ -2799,12 +3001,12 @@ Besides the pages:
 | `FindWindowExW` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-findwindowexw) | – | Waits | Waits |
 | `FindWindowW` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-findwindoww) | – | Waits | Waits |
 | `FixBrushOrgEx` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-fixbrushorgex) | – | Waits | Waits |
-| `FlashWindow` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-flashwindow) | – | Waits | Waits |
-| `FlashWindowEx` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-flashwindowex) | – | Waits | Waits |
+| `FlashWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-flashwindow) | – | Waits | Waits |
+| `FlashWindowEx` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-flashwindowex) | – | Waits | Waits |
 | `FlatSB_GetScrollProp` | comctl32.dll | partial | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-flatsb_getscrollprop) | – | Waits | Waits |
 | `FlatSB_GetScrollPropPtr` | comctl32.dll | stub | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-flatsb_getscrollpropptr) | – | Waits | Waits |
 | `FlatSB_SetScrollProp` | comctl32.dll | partial | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-flatsb_setscrollprop) | – | Waits | Waits |
-| `FlattenPath` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-flattenpath) | – | Waits | Waits |
+| `FlattenPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-flattenpath) | – | Waits | Waits |
 | `FloodFill` | gdi32.dll | implemented | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-floodfill) | – | Waits | Waits |
 | `floor` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/floor-floorf-floorl) | 2 fields | Waits | Waits |
 | `floorf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/floor-floorf-floorl) | 1 fields | Waits | Waits |
@@ -2819,6 +3021,7 @@ Besides the pages:
 | `FlushIpNetTable` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-flushipnettable) | – | Waits | Waits |
 | `FlushIpNetTable2` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-flushipnettable2) | – | Waits | Waits |
 | `FlushIpPathTable` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-flushippathtable) | – | Waits | Waits |
+| `FlushPrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-flushprinter) | – | Waits | Waits |
 | `FlushProcessWriteBuffers` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushprocesswritebuffers) | – | Waits | Waits |
 | `FlushTraceA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-flushtracea) | – | Waits | Waits |
 | `FlushTraceW` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-flushtracew) | – | Waits | Waits |
@@ -2854,10 +3057,10 @@ Besides the pages:
 | `fread_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/fread-s) | – | Waits | Waits |
 | `free` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/free) | – | Waits | Waits |
 | `freeaddrinfo` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-freeaddrinfo) | – | Waits | Waits |
-| `FreeAddrInfoEx` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-freeaddrinfoex) | – | Waits | Waits |
+| `FreeAddrInfoEx` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-freeaddrinfoex) | – | Waits | Waits |
 | `FreeAddrInfoExW` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-freeaddrinfoexw) | – | Waits | Waits |
 | `FreeAddrInfoW` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-freeaddrinfow) | – | Waits | Waits |
-| `FreeConsole` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `FreeConsole` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `FreeContextBuffer` | secur32.dll | implemented | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-freecontextbuffer) | – | Waits | Waits |
 | `FreeCredentialsHandle` | secur32.dll | implemented | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-freecredentialshandle) | – | Waits | Waits |
 | `FreeDDElParam` | user32.dll | implemented | `runtime/src/dde.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dde/nf-dde-freeddelparam) | – | Waits | Waits |
@@ -2919,6 +3122,7 @@ Besides the pages:
 | `fwscanf_s` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `GdiAlphaBlend` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gdialphablend) | – | Waits | Waits |
 | `GdiComment` | gdi32.dll | implemented | `runtime/src/metafile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gdicomment) | – | Waits | Waits |
+| `GdiEntry13` | gdi32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/ddquerydisplaysettingsuniqueness) | – | Waits | Waits |
 | `GdiFlush` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gdiflush) | – | Waits | Waits |
 | `GdiGetBatchLimit` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gdigetbatchlimit) | – | Waits | Waits |
 | `GdiGradientFill` | gdi32.dll | implemented | `runtime/src/gradient.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gdigradientfill) | – | Waits | Waits |
@@ -2941,7 +3145,7 @@ Besides the pages:
 | `GetAdaptersAddresses` | iphlpapi.dll | partial | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getadaptersaddresses) | – | Waits | Waits |
 | `GetAdaptersInfo` | iphlpapi.dll | partial | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getadaptersinfo) | – | Waits | Waits |
 | `getaddrinfo` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfo) | – | Waits | Waits |
-| `GetAddrInfoExA` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexa) | – | Waits | Waits |
+| `GetAddrInfoExA` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexa) | – | Waits | Waits |
 | `GetAddrInfoExCancel` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexcancel) | – | Waits | Waits |
 | `GetAddrInfoExOverlappedResult` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexoverlappedresult) | – | Waits | Waits |
 | `GetAddrInfoExW` | ws2_32.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfoexw) | – | Waits | Waits |
@@ -2987,6 +3191,7 @@ Besides the pages:
 | `GetBufferedPaintTargetRect` | uxtheme.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-getbufferedpainttargetrect) | – | Waits | Waits |
 | `getc` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/getc-getwc) | – | Waits | Waits |
 | `GetCachedSigningLevel` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | no page of its own | – | Waits | Waits |
+| `GetCachePath` | fusion.dll | partial | `runtime/src/fusion.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/fusion/getcachepath-function) | – | Waits | Waits |
 | `GetCalendarInfoA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getcalendarinfoa) | – | Waits | Waits |
 | `GetCalendarInfoEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getcalendarinfoex) | – | Waits | Waits |
 | `GetCalendarInfoW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getcalendarinfow) | – | Waits | Waits |
@@ -3053,16 +3258,16 @@ Besides the pages:
 | `GetComputerNameW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getcomputernamew) | – | Waits | Waits |
 | `GetComputerObjectNameA` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/secext/nf-secext-getcomputerobjectnamea) | – | Waits | Waits |
 | `GetComputerObjectNameW` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/secext/nf-secext-getcomputerobjectnamew) | – | Waits | Waits |
-| `GetConsoleAliasA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasesA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasesLengthA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasesLengthW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasesW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasExesA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasExesLengthA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasExesLengthW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasExesW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
-| `GetConsoleAliasW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasesA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasesLengthA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasesLengthW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasesW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasExesA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasExesLengthA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasExesLengthW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasExesW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `GetConsoleAliasW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `GetConsoleCommandHistoryA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `GetConsoleCommandHistoryLengthA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `GetConsoleCommandHistoryLengthW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
@@ -3249,10 +3454,12 @@ Besides the pages:
 | `GetFirmwareEnvironmentVariableW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfirmwareenvironmentvariablew) | – | Waits | Waits |
 | `GetFirmwareType` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfirmwaretype) | – | Waits | Waits |
 | `GetFocus` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getfocus) | – | Waits | Waits |
-| `GetFontData` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getfontdata) | – | Waits | Waits |
+| `GetFontData` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getfontdata) | – | Waits | Waits |
 | `GetFontLanguageInfo` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getfontlanguageinfo) | – | Waits | Waits |
 | `GetFontUnicodeRanges` | gdi32.dll | partial | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getfontunicoderanges) | – | Waits | Waits |
 | `GetForegroundWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getforegroundwindow) | – | Waits | Waits |
+| `GetFormA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getforma) | – | Waits | Waits |
+| `GetFormW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getformw) | – | Waits | Waits |
 | `GetFriendlyIfIndex` | iphlpapi.dll | implemented | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getfriendlyifindex) | – | Waits | Waits |
 | `GetFullPathNameA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamea) | 12 fields | Waits | Waits |
 | `GetFullPathNameTransactedA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfullpathnametransacteda) | – | Waits | Waits |
@@ -3315,6 +3522,7 @@ Besides the pages:
 | `GetIpPathTable` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getippathtable) | – | Waits | Waits |
 | `GetIpStatistics` | iphlpapi.dll | partial | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getipstatistics) | – | Waits | Waits |
 | `GetIpStatisticsEx` | iphlpapi.dll | partial | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getipstatisticsex) | – | Waits | Waits |
+| `GetJobA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getjoba) | – | Waits | Waits |
 | `GetJobCompartmentId` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getjobcompartmentid) | – | Waits | Waits |
 | `GetJobW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getjobw) | – | Waits | Waits |
 | `GetKernelObjectSecurity` | advapi32.dll | implemented | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getkernelobjectsecurity) | – | Waits | Waits |
@@ -3383,7 +3591,7 @@ Besides the pages:
 | `GetMetaFileA` | gdi32.dll | implemented | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getmetafilea) | – | Waits | Waits |
 | `GetMetaFileBitsEx` | gdi32.dll | implemented | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getmetafilebitsex) | – | Waits | Waits |
 | `GetMetaFileW` | gdi32.dll | implemented | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getmetafilew) | – | Waits | Waits |
-| `GetMetaRgn` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getmetargn) | – | Waits | Waits |
+| `GetMetaRgn` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getmetargn) | – | Waits | Waits |
 | `GetMiterLimit` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getmiterlimit) | – | Waits | Waits |
 | `GetModuleFileNameA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamea) | 5 fields | Waits | Waits |
 | `GetModuleFileNameW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew) | – | Waits | Waits |
@@ -3454,8 +3662,8 @@ Besides the pages:
 | `GetOpenClipboardWindow` | user32.dll | implemented | `runtime/src/clipboard.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getopenclipboardwindow) | – | Waits | Waits |
 | `GetOpenFileNameA` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getopenfilenamea) | – | Waits | Waits |
 | `GetOpenFileNameW` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getopenfilenamew) | – | Waits | Waits |
-| `GetOutlineTextMetricsA` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getoutlinetextmetricsa) | – | Waits | Waits |
-| `GetOutlineTextMetricsW` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getoutlinetextmetricsw) | – | Waits | Waits |
+| `GetOutlineTextMetricsA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getoutlinetextmetricsa) | – | Waits | Waits |
+| `GetOutlineTextMetricsW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getoutlinetextmetricsw) | – | Waits | Waits |
 | `GetOverlappedResult` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getoverlappedresult) | – | Waits | Waits |
 | `GetOverlappedResultEx` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getoverlappedresultex) | – | Waits | Waits |
 | `GetOwnerModuleFromTcp6Entry` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getownermodulefromtcp6entry) | – | Waits | Waits |
@@ -3472,7 +3680,7 @@ Besides the pages:
 | `GetPackagesByPackageFamily` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagesbypackagefamily) | – | Waits | Waits |
 | `GetPaletteEntries` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getpaletteentries) | – | Waits | Waits |
 | `GetParent` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getparent) | – | Waits | Waits |
-| `GetPath` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getpath) | – | Waits | Waits |
+| `GetPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getpath) | – | Waits | Waits |
 | `getpeername` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-getpeername) | – | Waits | Waits |
 | `GetPerAdapterInfo` | iphlpapi.dll | partial | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getperadapterinfo) | – | Waits | Waits |
 | `GetPerTcp6ConnectionEStats` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getpertcp6connectionestats) | – | Waits | Waits |
@@ -3503,8 +3711,18 @@ Besides the pages:
 | `GetPointerTouchInfoHistory` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getpointertouchinfohistory) | – | Waits | Waits |
 | `GetPointerType` | user32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getpointertype) | – | Waits | Waits |
 | `GetPolyFillMode` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getpolyfillmode) | – | Waits | Waits |
+| `GetPrinterA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprintera) | – | Waits | Waits |
+| `GetPrinterDataA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdataa) | – | Waits | Waits |
+| `GetPrinterDataExA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdataexa) | – | Waits | Waits |
+| `GetPrinterDataExW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdataexw) | – | Waits | Waits |
+| `GetPrinterDataW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdataw) | – | Waits | Waits |
+| `GetPrinterDriverA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdrivera) | – | Waits | Waits |
+| `GetPrinterDriverDirectoryA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdriverdirectorya) | – | Waits | Waits |
+| `GetPrinterDriverDirectoryW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdriverdirectoryw) | – | Waits | Waits |
 | `GetPrinterDriverW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterdriverw) | – | Waits | Waits |
 | `GetPrinterW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprinterw) | – | Waits | Waits |
+| `GetPrintProcessorDirectoryA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprintprocessordirectorya) | – | Waits | Waits |
+| `GetPrintProcessorDirectoryW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-getprintprocessordirectoryw) | – | Waits | Waits |
 | `GetPriorityClass` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getpriorityclass) | – | Waits | Waits |
 | `GetPriorityClipboardFormat` | user32.dll | implemented | `runtime/src/clipboard.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getpriorityclipboardformat) | – | Waits | Waits |
 | `GetPrivateObjectSecurity` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getprivateobjectsecurity) | – | Waits | Waits |
@@ -3528,6 +3746,7 @@ Besides the pages:
 | `GetProcessExecutableHeap` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `GetProcessGroupAffinity` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessgroupaffinity) | – | Waits | Waits |
 | `GetProcessHandleCount` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_power.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesshandlecount) | – | Waits | Waits |
+| `GetProcessHandleFromHwnd` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/winauto/getprocesshandlefromhwnd) | – | Waits | Waits |
 | `GetProcessHeap` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-getprocessheap) | – | Waits | Waits |
 | `GetProcessHeaps` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-getprocessheaps) | – | Waits | Waits |
 | `GetProcessId` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessid) | 1 fields | Waits | Waits |
@@ -3687,7 +3906,7 @@ Besides the pages:
 | `GetTeredoPort` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getteredoport) | – | Waits | Waits |
 | `GetTextAlign` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextalign) | – | Waits | Waits |
 | `GetTextCharacterExtra` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextcharacterextra) | – | Waits | Waits |
-| `GetTextCharset` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextcharset) | – | Waits | Waits |
+| `GetTextCharset` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextcharset) | – | Waits | Waits |
 | `GetTextCharsetInfo` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextcharsetinfo) | – | Waits | Waits |
 | `GetTextColor` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextcolor) | – | Waits | Waits |
 | `GetTextExtentExPointA` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextextentexpointa) | – | Waits | Waits |
@@ -3739,7 +3958,7 @@ Besides the pages:
 | `GetThreadContext` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/thread_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext) | – | Waits | Waits |
 | `GetThreadDescription` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/thread_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreaddescription) | – | Waits | Waits |
 | `GetThreadDesktop` | user32.dll | implemented | `runtime/src/desktops.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getthreaddesktop) | – | Waits | Waits |
-| `GetThreadDpiAwarenessContext` | user32.dll | partial | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getthreaddpiawarenesscontext) | – | Waits | Waits |
+| `GetThreadDpiAwarenessContext` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getthreaddpiawarenesscontext) | – | Waits | Waits |
 | `GetThreadDpiHostingBehavior` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getthreaddpihostingbehavior) | – | Waits | Waits |
 | `GetThreadEnabledXStateFeatures` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getthreadenabledxstatefeatures) | – | Waits | Waits |
 | `GetThreadErrorMode` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getthreaderrormode) | – | Waits | Waits |
@@ -3818,6 +4037,8 @@ Besides the pages:
 | `GetVersion` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getversion) | – | Waits | Waits |
 | `GetVersionExA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getversionexa) | – | Waits | Waits |
 | `GetVersionExW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getversionexw) | – | Waits | Waits |
+| `GetVersionFromFile` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-getversionfromfile) | – | Waits | Waits |
+| `GetVersionFromFileW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-getversionfromfilew) | – | Waits | Waits |
 | `GetVersionFromProcess` | mscoree.dll | partial | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/framework/unmanaged-api/hosting/getversionfromprocess-function) | – | Waits | Waits |
 | `GetViewportExtEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getviewportextex) | – | Waits | Waits |
 | `GetViewportOrgEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getviewportorgex) | – | Waits | Waits |
@@ -3833,11 +4054,11 @@ Besides the pages:
 | `getwc` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/getc-getwc) | – | Waits | Waits |
 | `getwchar` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/getchar-getwchar) | – | Waits | Waits |
 | `GetWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindow) | – | Waits | Waits |
-| `GetWindowCompositionAttribute` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/dwm/getwindowcompositionattribute) | – | Waits | Waits |
+| `GetWindowCompositionAttribute` | user32.dll | partial | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/dwm/getwindowcompositionattribute) | – | Waits | Waits |
 | `GetWindowContextHelpId` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowcontexthelpid) | – | Waits | Waits |
 | `GetWindowDC` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdc) | – | Waits | Waits |
 | `GetWindowDisplayAffinity` | user32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdisplayaffinity) | – | Waits | Waits |
-| `GetWindowDpiAwarenessContext` | user32.dll | partial | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdpiawarenesscontext) | – | Waits | Waits |
+| `GetWindowDpiAwarenessContext` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdpiawarenesscontext) | – | Waits | Waits |
 | `GetWindowDpiHostingBehavior` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdpihostingbehavior) | – | Waits | Waits |
 | `GetWindowExtEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getwindowextex) | – | Waits | Waits |
 | `GetWindowFeedbackSetting` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowfeedbacksetting) | – | Waits | Waits |
@@ -3851,8 +4072,8 @@ Besides the pages:
 | `GetWindowOrgEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getwindoworgex) | – | Waits | Waits |
 | `GetWindowPlacement` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowplacement) | – | Waits | Waits |
 | `GetWindowRect` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect) | – | Waits | Waits |
-| `GetWindowRgn` | user32.dll | partial | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrgn) | – | Waits | Waits |
-| `GetWindowRgnBox` | user32.dll | partial | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrgnbox) | – | Waits | Waits |
+| `GetWindowRgn` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrgn) | – | Waits | Waits |
+| `GetWindowRgnBox` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrgnbox) | – | Waits | Waits |
 | `GetWindowsAccountDomainSid` | advapi32.dll | implemented | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getwindowsaccountdomainsid) | – | Waits | Waits |
 | `GetWindowsDirectoryA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getwindowsdirectorya) | 2 fields | Waits | Waits |
 | `GetWindowsDirectoryW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getwindowsdirectoryw) | – | Waits | Waits |
@@ -3913,6 +4134,11 @@ Besides the pages:
 | `HiliteMenuItem` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-hilitemenuitem) | – | Waits | Waits |
 | `HIMAGELIST_QueryInterface` | comctl32.dll | partial | `runtime/src/imagelist.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-himagelist_queryinterface) | – | Waits | Waits |
 | `HitTestThemeBackground` | uxtheme.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-hittestthemebackground) | – | Waits | Waits |
+| `HlinkNavigateString` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `HlinkSimpleNavigateToString` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `HostnameStart` | hostname.exe | implemented | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/hostname) | – | Waits | Waits |
+| `HtmlHelpA` | hhctrl.ocx | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/htmlhelp/nf-htmlhelp-htmlhelpa) | – | Waits | Waits |
+| `HtmlHelpW` | hhctrl.ocx | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/htmlhelp/nf-htmlhelp-htmlhelpw) | – | Waits | Waits |
 | `htonl` | ws2_32.dll | conformant | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-htonl) | 1 fields | Waits | Waits |
 | `htons` | ws2_32.dll | conformant | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-htons) | 1 fields | Waits | Waits |
 | `HttpIsHostHstsEnabled` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-httpishosthstsenabled) | – | Waits | Waits |
@@ -3935,6 +4161,12 @@ Besides the pages:
 | `I_RpcSendReceive` | rpcrt4.dll | implemented | `runtime/src/rpc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-i_rpcsendreceive) | – | Waits | Waits |
 | `I_UuidCreate` | rpcrt4.dll | implemented | `runtime/src/uuid.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-i_uuidcreate) | – | Waits | Waits |
 | `IcaclsStart` | icacls.exe | partial | `runtime/src/programs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls) | – | Waits | Waits |
+| `ICClose` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-icclose) | – | Waits | Waits |
+| `ICCompress` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-iccompress) | – | Waits | Waits |
+| `ICDecompress` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-icdecompress) | – | Waits | Waits |
+| `ICGetInfo` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-icgetinfo) | – | Waits | Waits |
+| `ICInfo` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-icinfo) | – | Waits | Waits |
+| `ICLocate` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-iclocate) | – | Waits | Waits |
 | `Icmp6CreateFile` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/nf-icmpapi-icmp6createfile) | – | Waits | Waits |
 | `Icmp6ParseReplies` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/nf-icmpapi-icmp6parsereplies) | – | Waits | Waits |
 | `Icmp6SendEcho2` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/nf-icmpapi-icmp6sendecho2) | – | Waits | Waits |
@@ -3944,6 +4176,8 @@ Besides the pages:
 | `IcmpSendEcho` | iphlpapi.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/nf-icmpapi-icmpsendecho) | – | Waits | Waits |
 | `IcmpSendEcho2` | iphlpapi.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/nf-icmpapi-icmpsendecho2) | – | Waits | Waits |
 | `IcmpSendEcho2Ex` | iphlpapi.dll | partial | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/nf-icmpapi-icmpsendecho2ex) | – | Waits | Waits |
+| `ICOpen` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-icopen) | – | Waits | Waits |
+| `ICSendMessage` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-icsendmessage) | – | Waits | Waits |
 | `IdnToAscii` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_normal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-idntoascii) | – | Waits | Waits |
 | `IdnToNameprepUnicode` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_normal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-idntonameprepunicode) | – | Waits | Waits |
 | `IdnToUnicode` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_normal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-idntounicode) | – | Waits | Waits |
@@ -4198,6 +4432,8 @@ Besides the pages:
 | `InsertMenuW` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-insertmenuw) | – | Waits | Waits |
 | `InstallApplication` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/appmgmt/nf-appmgmt-installapplication) | – | Waits | Waits |
 | `InstallELAMCertificateInfo` | kernelbase.dll, kernel32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-installelamcertificateinfo) | – | Waits | Waits |
+| `InstallHinfSectionA` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-installhinfsectiona) | – | Waits | Waits |
+| `InstallHinfSectionW` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-installhinfsectionw) | – | Waits | Waits |
 | `InterlockedPushListSListEx` | kernelbase.dll, kernel32.dll | partial | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/interlockedapi/nf-interlockedapi-interlockedpushlistslistex) | – | Waits | Waits |
 | `InternalGetWindowText` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-internalgetwindowtext) | – | Waits | Waits |
 | `InternetConfirmZoneCrossingA` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-internetconfirmzonecrossinga) | – | Waits | Waits |
@@ -4235,6 +4471,7 @@ Besides the pages:
 | `isalpha` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isalpha-iswalpha-isalpha-l-iswalpha-l) | 10 fields | Waits | Waits |
 | `IsApiSetImplemented` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/apiquery2/nf-apiquery2-isapisetimplemented) | – | Waits | Waits |
 | `IsAppThemed` | uxtheme.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-isappthemed) | – | Waits | Waits |
+| `IsAsyncMoniker` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `IsBadCodePtr` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-isbadcodeptr) | – | Waits | Waits |
 | `IsBadHugeReadPtr` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-isbadhugereadptr) | – | Waits | Waits |
 | `IsBadHugeWritePtr` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-isbadhugewriteptr) | – | Waits | Waits |
@@ -4287,10 +4524,11 @@ Besides the pages:
 | `IsNetworkAlive` | sensapi.dll | partial | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sensapi/nf-sensapi-isnetworkalive) | – | Waits | Waits |
 | `IsNLSDefinedString` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-isnlsdefinedstring) | – | Waits | Waits |
 | `IsNormalizedString` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_normal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-isnormalizedstring) | – | Waits | Waits |
+| `IsNTAdmin` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-isntadmin) | – | Waits | Waits |
 | `IsOS` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-isos) | – | Waits | Waits |
 | `isprint` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isprint-iswprint-isprint-l-iswprint-l) | 10 fields | Waits | Waits |
 | `IsProcessCritical` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocesscritical) | – | Waits | Waits |
-| `IsProcessDPIAware` | user32.dll | partial | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-isprocessdpiaware) | – | Waits | Waits |
+| `IsProcessDPIAware` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-isprocessdpiaware) | – | Waits | Waits |
 | `IsProcessInJob` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/job.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/jobapi/nf-jobapi-isprocessinjob) | – | Waits | Waits |
 | `IsProcessorFeaturePresent` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) | 2 fields | Waits | Waits |
 | `ispunct` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ispunct-iswpunct-ispunct-l-iswpunct-l) | 10 fields | Waits | Waits |
@@ -4334,6 +4572,7 @@ Besides the pages:
 | `IsValidSecurityDescriptor` | advapi32.dll | implemented | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-isvalidsecuritydescriptor) | 1 fields | Waits | Waits |
 | `IsValidSid` | advapi32.dll | implemented | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-isvalidsid) | – | Waits | Waits |
 | `IsValidUILanguage` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | no page of its own | – | Waits | Waits |
+| `IsValidURL` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `iswalnum` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isalnum-iswalnum-isalnum-l-iswalnum-l) | – | Waits | Waits |
 | `iswalpha` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isalpha-iswalpha-isalpha-l-iswalpha-l) | 1 fields | Waits | Waits |
 | `iswascii` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isascii-isascii-iswascii) | – | Waits | Waits |
@@ -4348,7 +4587,7 @@ Besides the pages:
 | `IsWindowEnabled` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowenabled) | – | Waits | Waits |
 | `IsWindowUnicode` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowunicode) | – | Waits | Waits |
 | `IsWindowVisible` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowvisible) | – | Waits | Waits |
-| `IsWinEventHookInstalled` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswineventhookinstalled) | – | Waits | Waits |
+| `IsWinEventHookInstalled` | user32.dll | implemented | `runtime/src/winevents.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswineventhookinstalled) | – | Waits | Waits |
 | `iswlower` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/islower-iswlower-islower-l-iswlower-l) | – | Waits | Waits |
 | `IsWow64GuestMachineSupported` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64guestmachinesupported) | – | Waits | Waits |
 | `IsWow64Message` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswow64message) | – | Waits | Waits |
@@ -4412,11 +4651,219 @@ Besides the pages:
 | `keybd_event` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-keybd_event) | – | Waits | Waits |
 | `KillTimer` | user32.dll | implemented | `runtime/src/timers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-killtimer) | – | Waits | Waits |
 | `labs` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/abs-labs-llabs-abs64) | – | Waits | Waits |
+| `LaunchINFSection` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-launchinfsection) | – | Waits | Waits |
+| `LaunchINFSectionEx` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-launchinfsectionex) | – | Waits | Waits |
+| `LaunchINFSectionExW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-launchinfsectionexw) | – | Waits | Waits |
+| `LaunchINFSectionW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-launchinfsectionw) | – | Waits | Waits |
 | `LBItemFromPt` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-lbitemfrompt) | – | Waits | Waits |
 | `LCIDToLocaleName` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-lcidtolocalename) | 2 fields | Waits | Waits |
 | `LCMapStringA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-lcmapstringa) | – | Waits | Waits |
 | `LCMapStringEx` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-lcmapstringex) | – | Waits | Waits |
 | `LCMapStringW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-lcmapstringw) | 6 fields | Waits | Waits |
+| `ldap_abandon` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_abandon) | – | Waits | Waits |
+| `ldap_add` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add) | – | Waits | Waits |
+| `ldap_add_ext` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_ext) | – | Waits | Waits |
+| `ldap_add_ext_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_ext_s) | – | Waits | Waits |
+| `ldap_add_ext_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_ext_sa) | – | Waits | Waits |
+| `ldap_add_ext_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_ext_sw) | – | Waits | Waits |
+| `ldap_add_extA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_exta) | – | Waits | Waits |
+| `ldap_add_extW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_extw) | – | Waits | Waits |
+| `ldap_add_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_s) | – | Waits | Waits |
+| `ldap_add_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_sa) | – | Waits | Waits |
+| `ldap_add_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_add_sw) | – | Waits | Waits |
+| `ldap_addA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_adda) | – | Waits | Waits |
+| `ldap_addW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_addw) | – | Waits | Waits |
+| `ldap_bind` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_bind) | – | Waits | Waits |
+| `ldap_bind_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_bind_s) | – | Waits | Waits |
+| `ldap_bind_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_bind_sa) | – | Waits | Waits |
+| `ldap_bind_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_bind_sw) | – | Waits | Waits |
+| `ldap_bindA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_binda) | – | Waits | Waits |
+| `ldap_bindW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_bindw) | – | Waits | Waits |
+| `ldap_check_filterA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_check_filtera) | – | Waits | Waits |
+| `ldap_check_filterW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_check_filterw) | – | Waits | Waits |
+| `ldap_cleanup` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_cleanup) | – | Waits | Waits |
+| `ldap_close_extended_op` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_close_extended_op) | – | Waits | Waits |
+| `ldap_compare` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare) | – | Waits | Waits |
+| `ldap_compare_ext` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_ext) | – | Waits | Waits |
+| `ldap_compare_ext_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_ext_s) | – | Waits | Waits |
+| `ldap_compare_ext_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_ext_sa) | – | Waits | Waits |
+| `ldap_compare_ext_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_ext_sw) | – | Waits | Waits |
+| `ldap_compare_extA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_exta) | – | Waits | Waits |
+| `ldap_compare_extW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_extw) | – | Waits | Waits |
+| `ldap_compare_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_s) | – | Waits | Waits |
+| `ldap_compare_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_sa) | – | Waits | Waits |
+| `ldap_compare_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_compare_sw) | – | Waits | Waits |
+| `ldap_compareA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_comparea) | – | Waits | Waits |
+| `ldap_compareW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_comparew) | – | Waits | Waits |
+| `ldap_conn_from_msg` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_conn_from_msg) | – | Waits | Waits |
+| `ldap_connect` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_connect) | – | Waits | Waits |
+| `ldap_control_free` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_control_free) | – | Waits | Waits |
+| `ldap_control_freeA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_control_freea) | – | Waits | Waits |
+| `ldap_control_freeW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_control_freew) | – | Waits | Waits |
+| `ldap_controls_free` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_controls_free) | – | Waits | Waits |
+| `ldap_controls_freeA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_controls_freea) | – | Waits | Waits |
+| `ldap_controls_freeW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_controls_freew) | – | Waits | Waits |
+| `ldap_count_entries` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_count_entries) | – | Waits | Waits |
+| `ldap_count_references` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_count_references) | – | Waits | Waits |
+| `ldap_count_values` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_count_values) | – | Waits | Waits |
+| `ldap_count_values_len` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_count_values_len) | – | Waits | Waits |
+| `ldap_count_valuesA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_count_valuesa) | – | Waits | Waits |
+| `ldap_count_valuesW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_count_valuesw) | – | Waits | Waits |
+| `ldap_create_page_control` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_create_page_control) | – | Waits | Waits |
+| `ldap_create_page_controlA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_create_page_controla) | – | Waits | Waits |
+| `ldap_create_page_controlW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_create_page_controlw) | – | Waits | Waits |
+| `ldap_create_sort_control` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_create_sort_control) | – | Waits | Waits |
+| `ldap_create_sort_controlA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_create_sort_controla) | – | Waits | Waits |
+| `ldap_create_sort_controlW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_create_sort_controlw) | – | Waits | Waits |
+| `ldap_delete` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete) | – | Waits | Waits |
+| `ldap_delete_ext` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_ext) | – | Waits | Waits |
+| `ldap_delete_ext_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_ext_s) | – | Waits | Waits |
+| `ldap_delete_ext_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_ext_sa) | – | Waits | Waits |
+| `ldap_delete_ext_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_ext_sw) | – | Waits | Waits |
+| `ldap_delete_extA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_exta) | – | Waits | Waits |
+| `ldap_delete_extW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_extw) | – | Waits | Waits |
+| `ldap_delete_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_s) | – | Waits | Waits |
+| `ldap_delete_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_sa) | – | Waits | Waits |
+| `ldap_delete_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_delete_sw) | – | Waits | Waits |
+| `ldap_deleteA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_deletea) | – | Waits | Waits |
+| `ldap_deleteW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_deletew) | – | Waits | Waits |
+| `ldap_dn2ufn` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_dn2ufn) | – | Waits | Waits |
+| `ldap_dn2ufnA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_dn2ufna) | – | Waits | Waits |
+| `ldap_dn2ufnW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_dn2ufnw) | – | Waits | Waits |
+| `ldap_err2string` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_err2string) | – | Waits | Waits |
+| `ldap_err2stringA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_err2stringa) | – | Waits | Waits |
+| `ldap_err2stringW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_err2stringw) | – | Waits | Waits |
+| `ldap_explode_dn` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_explode_dn) | – | Waits | Waits |
+| `ldap_explode_dnA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_explode_dna) | – | Waits | Waits |
+| `ldap_explode_dnW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_explode_dnw) | – | Waits | Waits |
+| `ldap_extended_operation` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_extended_operation) | – | Waits | Waits |
+| `ldap_extended_operationA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_extended_operationa) | – | Waits | Waits |
+| `ldap_extended_operationW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_extended_operationw) | – | Waits | Waits |
+| `ldap_first_attribute` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_first_attribute) | – | Waits | Waits |
+| `ldap_first_attributeA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_first_attributea) | – | Waits | Waits |
+| `ldap_first_attributeW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_first_attributew) | – | Waits | Waits |
+| `ldap_first_entry` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_first_entry) | – | Waits | Waits |
+| `ldap_first_reference` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_first_reference) | – | Waits | Waits |
+| `ldap_free_controls` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_free_controls) | – | Waits | Waits |
+| `ldap_free_controlsA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_free_controlsa) | – | Waits | Waits |
+| `ldap_free_controlsW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_free_controlsw) | – | Waits | Waits |
+| `ldap_get_dn` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_dn) | – | Waits | Waits |
+| `ldap_get_dnA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_dna) | – | Waits | Waits |
+| `ldap_get_dnW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_dnw) | – | Waits | Waits |
+| `ldap_get_option` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_option) | – | Waits | Waits |
+| `ldap_get_optionA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_optiona) | – | Waits | Waits |
+| `ldap_get_optionW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_optionw) | – | Waits | Waits |
+| `ldap_get_values` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_values) | – | Waits | Waits |
+| `ldap_get_values_len` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_values_len) | – | Waits | Waits |
+| `ldap_get_values_lenA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_values_lena) | – | Waits | Waits |
+| `ldap_get_values_lenW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_values_lenw) | – | Waits | Waits |
+| `ldap_get_valuesA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_valuesa) | – | Waits | Waits |
+| `ldap_get_valuesW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_get_valuesw) | – | Waits | Waits |
+| `ldap_init` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_init) | – | Waits | Waits |
+| `ldap_initA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_inita) | – | Waits | Waits |
+| `ldap_initW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_initw) | – | Waits | Waits |
+| `ldap_memfree` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_memfree) | – | Waits | Waits |
+| `ldap_memfreeA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_memfreea) | – | Waits | Waits |
+| `ldap_memfreeW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_memfreew) | – | Waits | Waits |
+| `ldap_modify` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify) | – | Waits | Waits |
+| `ldap_modify_ext` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_ext) | – | Waits | Waits |
+| `ldap_modify_ext_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_ext_s) | – | Waits | Waits |
+| `ldap_modify_ext_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_ext_sa) | – | Waits | Waits |
+| `ldap_modify_ext_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_ext_sw) | – | Waits | Waits |
+| `ldap_modify_extA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_exta) | – | Waits | Waits |
+| `ldap_modify_extW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_extw) | – | Waits | Waits |
+| `ldap_modify_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_s) | – | Waits | Waits |
+| `ldap_modify_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_sa) | – | Waits | Waits |
+| `ldap_modify_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modify_sw) | – | Waits | Waits |
+| `ldap_modifyA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modifya) | – | Waits | Waits |
+| `ldap_modifyW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modifyw) | – | Waits | Waits |
+| `ldap_modrdn` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn) | – | Waits | Waits |
+| `ldap_modrdn2` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn2) | – | Waits | Waits |
+| `ldap_modrdn2_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn2_s) | – | Waits | Waits |
+| `ldap_modrdn2_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn2_sa) | – | Waits | Waits |
+| `ldap_modrdn2_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn2_sw) | – | Waits | Waits |
+| `ldap_modrdn2A` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn2a) | – | Waits | Waits |
+| `ldap_modrdn2W` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn2w) | – | Waits | Waits |
+| `ldap_modrdn_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn_s) | – | Waits | Waits |
+| `ldap_modrdn_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn_sa) | – | Waits | Waits |
+| `ldap_modrdn_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdn_sw) | – | Waits | Waits |
+| `ldap_modrdnA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdna) | – | Waits | Waits |
+| `ldap_modrdnW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_modrdnw) | – | Waits | Waits |
+| `ldap_msgfree` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_msgfree) | – | Waits | Waits |
+| `ldap_next_attribute` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_next_attribute) | – | Waits | Waits |
+| `ldap_next_attributeA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_next_attributea) | – | Waits | Waits |
+| `ldap_next_attributeW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_next_attributew) | – | Waits | Waits |
+| `ldap_next_entry` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_next_entry) | – | Waits | Waits |
+| `ldap_next_reference` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_next_reference) | – | Waits | Waits |
+| `ldap_open` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_open) | – | Waits | Waits |
+| `ldap_openA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_opena) | – | Waits | Waits |
+| `ldap_openW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_openw) | – | Waits | Waits |
+| `ldap_parse_page_control` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_page_control) | – | Waits | Waits |
+| `ldap_parse_page_controlA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_page_controla) | – | Waits | Waits |
+| `ldap_parse_page_controlW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_page_controlw) | – | Waits | Waits |
+| `ldap_parse_reference` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_reference) | – | Waits | Waits |
+| `ldap_parse_referenceA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_referencea) | – | Waits | Waits |
+| `ldap_parse_referenceW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_referencew) | – | Waits | Waits |
+| `ldap_parse_result` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_result) | – | Waits | Waits |
+| `ldap_parse_resultA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_resulta) | – | Waits | Waits |
+| `ldap_parse_resultW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_resultw) | – | Waits | Waits |
+| `ldap_parse_sort_control` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_sort_control) | – | Waits | Waits |
+| `ldap_parse_sort_controlA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_sort_controla) | – | Waits | Waits |
+| `ldap_parse_sort_controlW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_parse_sort_controlw) | – | Waits | Waits |
+| `ldap_perror` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_perror) | – | Waits | Waits |
+| `ldap_rename_ext` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_rename_ext) | – | Waits | Waits |
+| `ldap_rename_ext_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_rename_ext_s) | – | Waits | Waits |
+| `ldap_rename_ext_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_rename_ext_sa) | – | Waits | Waits |
+| `ldap_rename_ext_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_rename_ext_sw) | – | Waits | Waits |
+| `ldap_rename_extA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_rename_exta) | – | Waits | Waits |
+| `ldap_rename_extW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_rename_extw) | – | Waits | Waits |
+| `ldap_result` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_result) | – | Waits | Waits |
+| `ldap_result2error` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_result2error) | – | Waits | Waits |
+| `ldap_sasl_bind_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_sasl_bind_sa) | – | Waits | Waits |
+| `ldap_sasl_bind_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_sasl_bind_sw) | – | Waits | Waits |
+| `ldap_sasl_bindA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_sasl_binda) | – | Waits | Waits |
+| `ldap_sasl_bindW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_sasl_bindw) | – | Waits | Waits |
+| `ldap_search` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search) | – | Waits | Waits |
+| `ldap_search_ext` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_ext) | – | Waits | Waits |
+| `ldap_search_ext_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_ext_s) | – | Waits | Waits |
+| `ldap_search_ext_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_ext_sa) | – | Waits | Waits |
+| `ldap_search_ext_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_ext_sw) | – | Waits | Waits |
+| `ldap_search_extA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_exta) | – | Waits | Waits |
+| `ldap_search_extW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_extw) | – | Waits | Waits |
+| `ldap_search_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_s) | – | Waits | Waits |
+| `ldap_search_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_sa) | – | Waits | Waits |
+| `ldap_search_st` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_st) | – | Waits | Waits |
+| `ldap_search_stA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_sta) | – | Waits | Waits |
+| `ldap_search_stW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_stw) | – | Waits | Waits |
+| `ldap_search_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_search_sw) | – | Waits | Waits |
+| `ldap_searchA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_searcha) | – | Waits | Waits |
+| `ldap_searchW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_searchw) | – | Waits | Waits |
+| `ldap_set_dbg_flags` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_set_dbg_flags) | – | Waits | Waits |
+| `ldap_set_dbg_routine` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_set_dbg_routine) | – | Waits | Waits |
+| `ldap_set_option` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_set_option) | – | Waits | Waits |
+| `ldap_set_optionA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_set_optiona) | – | Waits | Waits |
+| `ldap_set_optionW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_set_optionw) | – | Waits | Waits |
+| `ldap_simple_bind` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_simple_bind) | – | Waits | Waits |
+| `ldap_simple_bind_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_simple_bind_s) | – | Waits | Waits |
+| `ldap_simple_bind_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_simple_bind_sa) | – | Waits | Waits |
+| `ldap_simple_bind_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_simple_bind_sw) | – | Waits | Waits |
+| `ldap_simple_bindA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_simple_binda) | – | Waits | Waits |
+| `ldap_simple_bindW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_simple_bindw) | – | Waits | Waits |
+| `ldap_sslinit` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_sslinit) | – | Waits | Waits |
+| `ldap_sslinitA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_sslinita) | – | Waits | Waits |
+| `ldap_sslinitW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_sslinitw) | – | Waits | Waits |
+| `ldap_start_tls_sA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_start_tls_sa) | – | Waits | Waits |
+| `ldap_start_tls_sW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_start_tls_sw) | – | Waits | Waits |
+| `ldap_startup` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_startup) | – | Waits | Waits |
+| `ldap_stop_tls_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_stop_tls_s) | – | Waits | Waits |
+| `ldap_unbind` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_unbind) | – | Waits | Waits |
+| `ldap_unbind_s` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_unbind_s) | – | Waits | Waits |
+| `ldap_value_free` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_value_free) | – | Waits | Waits |
+| `ldap_value_free_len` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_value_free_len) | – | Waits | Waits |
+| `ldap_value_freeA` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_value_freea) | – | Waits | Waits |
+| `ldap_value_freeW` | wldap32.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldap_value_freew) | – | Waits | Waits |
+| `LdapGetLastError` | wldap32.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldapgetlasterror) | – | Waits | Waits |
+| `LdapMapErrorToWin32` | wldap32.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winldap/nf-winldap-ldapmaperrortowin32) | – | Waits | Waits |
 | `ldexp` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ldexp) | 3 fields | Waits | Waits |
 | `ldexpf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ldexp) | – | Waits | Waits |
 | `ldiv` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/div) | – | Waits | Waits |
@@ -4509,7 +4956,7 @@ Besides the pages:
 | `LockResource` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-lockresource) | – | Waits | Waits |
 | `LockServiceDatabase` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-lockservicedatabase) | – | Waits | Waits |
 | `LockSetForegroundWindow` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-locksetforegroundwindow) | – | Waits | Waits |
-| `LockWindowUpdate` | user32.dll | partial | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-lockwindowupdate) | – | Waits | Waits |
+| `LockWindowUpdate` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-lockwindowupdate) | – | Waits | Waits |
 | `LockWorkStation` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-lockworkstation) | – | Waits | Waits |
 | `log` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/log-logf-log10-log10f) | 6 fields | Waits | Waits |
 | `log10` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/log-logf-log10-log10f) | 1 fields | Waits | Waits |
@@ -4640,7 +5087,7 @@ Besides the pages:
 | `MapVirtualKeyExW` | user32.dll | implemented | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyexw) | – | Waits | Waits |
 | `MapVirtualKeyW` | user32.dll | implemented | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyw) | 3 fields | Waits | Waits |
 | `MapWindowPoints` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapwindowpoints) | – | Waits | Waits |
-| `MaskBlt` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-maskblt) | – | Waits | Waits |
+| `MaskBlt` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-maskblt) | – | Waits | Waits |
 | `MastAcc_accDoDefaultAction` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | no page of its own | – | Waits | Waits |
 | `MastAcc_accHitTest` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | no page of its own | – | Waits | Waits |
 | `MastAcc_accLocation` | oleacc.dll | partial | `runtime/src/oleacc.rt` | no page of its own | – | Waits | Waits |
@@ -4694,6 +5141,7 @@ Besides the pages:
 | `MastBindCtx_RevokeObjectBound` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastBindCtx_RevokeObjectParam` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastBindCtx_SetBindOptions` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
+| `MastBrowseProc` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
 | `MastButtonProc` | user32.dll | implemented | `runtime/src/controls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mastbuttonproc) | – | Waits | Waits |
 | `MastCallbackReturn` | ntdll.dll | implemented | x86 code | guest code, see `signatures/guest.s` | – | Waits | Waits |
 | `MastCallCatch` | ntdll.dll | implemented | `runtime/src/cxx.rt` | no page of its own | – | Waits | Waits |
@@ -4787,6 +5235,11 @@ Besides the pages:
 | `MastDocStream_Stat` | ole32.dll | implemented | `runtime/src/storage.rt` | no page of its own | – | Waits | Waits |
 | `MastDocStream_UnlockRegion` | ole32.dll | implemented | `runtime/src/storage.rt` | no page of its own | – | Waits | Waits |
 | `MastDocStream_Write` | ole32.dll | implemented | `runtime/src/storage.rt` | no page of its own | – | Waits | Waits |
+| `MastDropSource_AddRef` | shell32.dll | implemented | `runtime/src/shell_data.rt` | no page of its own | – | Waits | Waits |
+| `MastDropSource_GiveFeedback` | shell32.dll | implemented | `runtime/src/shell_data.rt` | no page of its own | – | Waits | Waits |
+| `MastDropSource_QueryContinueDrag` | shell32.dll | implemented | `runtime/src/shell_data.rt` | no page of its own | – | Waits | Waits |
+| `MastDropSource_QueryInterface` | shell32.dll | implemented | `runtime/src/shell_data.rt` | no page of its own | – | Waits | Waits |
+| `MastDropSource_Release` | shell32.dll | implemented | `runtime/src/shell_data.rt` | no page of its own | – | Waits | Waits |
 | `MastDxva_CloseDeviceHandle` | dxva2.dll | implemented | `runtime/src/mfdevice.rt` | no page of its own | – | Waits | Waits |
 | `MastDxva_GetVideoService` | dxva2.dll | partial | `runtime/src/mfdevice.rt` | no page of its own | – | Waits | Waits |
 | `MastDxva_LockDevice` | dxva2.dll | implemented | `runtime/src/mfdevice.rt` | no page of its own | – | Waits | Waits |
@@ -4806,6 +5259,20 @@ Besides the pages:
 | `MastEnumFormats_Release` | shell32.dll | implemented | `runtime/src/dragdrop.rt` | no page of its own | – | Waits | Waits |
 | `MastEnumFormats_Reset` | shell32.dll | implemented | `runtime/src/dragdrop.rt` | no page of its own | – | Waits | Waits |
 | `MastEnumFormats_Skip` | shell32.dll | implemented | `runtime/src/dragdrop.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumItems_AddRef` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumItems_Clone` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumItems_Next` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumItems_QueryInterface` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumItems_Release` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumItems_Reset` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumItems_Skip` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumLists_AddRef` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumLists_Clone` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumLists_Next` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumLists_QueryInterface` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumLists_Release` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumLists_Reset` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastEnumLists_Skip` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
 | `MastError_GetDescription` | ole32.dll | implemented | `runtime/src/errorinfo.rt` | no page of its own | – | Waits | Waits |
 | `MastError_GetErrorDetails` | ole32.dll | implemented | `runtime/src/errorinfo.rt` | no page of its own | – | Waits | Waits |
 | `MastError_GetGUID` | ole32.dll | implemented | `runtime/src/errorinfo.rt` | no page of its own | – | Waits | Waits |
@@ -4856,6 +5323,32 @@ Besides the pages:
 | `MastFileDialog_Show` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
 | `MastFileDialog_Unadvise` | shell32.dll | implemented | `runtime/src/com.rt` | no page of its own | – | Waits | Waits |
 | `MastFindReplaceProc` | comdlg32.dll | implemented | `runtime/src/comdlg.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_AddRef` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_BindToObject` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_BindToStorage` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_CompareIDs` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_CreateViewObject` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_EnumObjects` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_EnumSearches` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetAttributesOf` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetDefaultColumn` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetDefaultColumnState` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetDefaultSearchGUID` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetDetailsEx` | shell32.dll | partial | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetDetailsOf` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetDisplayNameOf` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_GetUIObjectOf` | shell32.dll | partial | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_MapColumnToSCID` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_ParseDisplayName` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_QueryInterface` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_Release` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolder_SetNameOf` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolderPersist_AddRef` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolderPersist_GetClassID` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolderPersist_GetCurFolder` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolderPersist_Initialize` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolderPersist_QueryInterface` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
+| `MastFolderPersist_Release` | shell32.dll | implemented | `runtime/src/folders.rt` | no page of its own | – | Waits | Waits |
 | `MastFont_AddRefHfont` | oleaut32.dll | implemented | `runtime/src/olefont.rt` | no page of its own | – | Waits | Waits |
 | `MastFont_Clone` | oleaut32.dll | implemented | `runtime/src/olefont.rt` | no page of its own | – | Waits | Waits |
 | `MastFont_get_Bold` | oleaut32.dll | implemented | `runtime/src/olefont.rt` | no page of its own | – | Waits | Waits |
@@ -4897,6 +5390,27 @@ Besides the pages:
 | `MastFree_MarshalInterface` | ole32.dll | implemented | `runtime/src/marshal.rt` | no page of its own | – | Waits | Waits |
 | `MastFree_ReleaseMarshalData` | ole32.dll | implemented | `runtime/src/marshal.rt` | no page of its own | – | Waits | Waits |
 | `MastFree_UnmarshalInterface` | ole32.dll | implemented | `runtime/src/marshal.rt` | no page of its own | – | Waits | Waits |
+| `MastFusion_CreateItem` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusion_CreateScavenger` | mscoree.dll | partial | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusion_Install` | mscoree.dll | partial | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusion_Query` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusion_Uninstall` | mscoree.dll | partial | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionEnum_Clone` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionEnum_Next` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionEnum_Reset` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionItem_Abort` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionItem_Commit` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionItem_CreateStream` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_Clone` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_Finalize` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_GetDisplayName` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_GetName` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_GetProperty` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_GetVersion` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_IsEqual` | mscoree.dll | implemented | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_Reserved` | mscoree.dll | partial | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionName_SetProperty` | mscoree.dll | partial | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
+| `MastFusionReferences_Next` | mscoree.dll | partial | `runtime/src/fusion.rt` | no page of its own | – | Waits | Waits |
 | `MastFw_CreateInstance` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
 | `MastFw_GetIDsOfNames` | hnetcfg.dll, msxml3.dll, netprofm.dll | partial | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
 | `MastFw_GetTypeInfo` | hnetcfg.dll, msxml3.dll, netprofm.dll | implemented | `runtime/src/firewall.rt` | no page of its own | – | Waits | Waits |
@@ -5072,6 +5586,35 @@ Besides the pages:
 | `MastInfoMaker_SetVersion` | oleaut32.dll | implemented | `runtime/src/typelib.rt` | no page of its own | – | Waits | Waits |
 | `MastIPAddressProc` | comctl32.dll | partial | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastipaddressproc) | – | Waits | Waits |
 | `MastIPFieldProc` | comctl32.dll | implemented | `runtime/src/ipaddress.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-mastipfieldproc) | – | Waits | Waits |
+| `MastLdap118` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap127` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap133` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap14` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap142` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap143` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap145` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap147` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap167` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap200` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap208` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap211` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap216` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap217` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap219` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap22` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap26` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap27` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap30` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap301` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap32` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap33` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap35` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap41` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap45` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap46` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap50` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap60` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
+| `MastLdap79` | wldap32.dll | stub | `runtime/src/urls.rt` | no page of its own | – | Waits | Waits |
 | `MastLibMaker_CreateTypeInfo` | oleaut32.dll | implemented | `runtime/src/typelib.rt` | no page of its own | – | Waits | Waits |
 | `MastLibMaker_DeleteTypeInfo` | oleaut32.dll | partial | `runtime/src/typelib.rt` | no page of its own | – | Waits | Waits |
 | `MastLibMaker_SaveAllChanges` | oleaut32.dll | partial | `runtime/src/typelib.rt` | no page of its own | – | Waits | Waits |
@@ -5350,6 +5893,8 @@ Besides the pages:
 | `MastOldHost_Count` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_CreateDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_CreateDomainEx` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_CreateDomainSetup` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
+| `MastOldHost_CreateEvidence` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_GetDefaultDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_MapFile` | mscoree.dll | partial | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_NextDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
@@ -5533,9 +6078,9 @@ Besides the pages:
 | `MastTaskbar_RegisterTab` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
 | `MastTaskbar_Release` | shell32.dll | implemented | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
 | `MastTaskbar_SetActiveAlt` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
-| `MastTaskbar_SetOverlayIcon` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
-| `MastTaskbar_SetProgressState` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
-| `MastTaskbar_SetProgressValue` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
+| `MastTaskbar_SetOverlayIcon` | shell32.dll | implemented | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
+| `MastTaskbar_SetProgressState` | shell32.dll | implemented | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
+| `MastTaskbar_SetProgressValue` | shell32.dll | implemented | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
 | `MastTaskbar_SetTabActive` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
 | `MastTaskbar_SetTabOrder` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
 | `MastTaskbar_SetTabProperties` | shell32.dll | partial | `runtime/src/taskbar.rt` | no page of its own | – | Waits | Waits |
@@ -5809,6 +6354,8 @@ Besides the pages:
 | `mbstowcs` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/mbstowcs-mbstowcs-l) | 5 fields | Waits | Waits |
 | `mbstowcs_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/mbstowcs-s-mbstowcs-s-l) | 3 fields | Waits | Waits |
 | `mbtowc` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/mbtowc-mbtowc-l) | 3 fields | Waits | Waits |
+| `MCIWndCreateA` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-mciwndcreatea) | – | Waits | Waits |
+| `MCIWndCreateW` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-mciwndcreatew) | – | Waits | Waits |
 | `MD4Final` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md4final) | – | Waits | Waits |
 | `MD4Update` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md4update) | – | Waits | Waits |
 | `MD5Final` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md5final) | – | Waits | Waits |
@@ -5833,9 +6380,7 @@ Besides the pages:
 | `MessageBoxTimeoutW` | user32.dll | partial | `runtime/src/odds.rt` | no page of its own | – | Waits | Waits |
 | `MessageBoxW` | user32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-messageboxw) | – | Waits | Waits |
 | `MFCreateAlignedMemoryBuffer` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatealignedmemorybuffer) | – | Waits | Waits |
-| `MFCreateAsyncResult` | mfplat.dll | partial | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreateasyncresult) | – | Waits | Waits |
 | `MFCreateAttributes` | mfplat.dll | implemented | `runtime/src/mfattributes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreateattributes) | – | Waits | Waits |
-| `MFCreateDeviceSource` | mf.dll | partial | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-mfcreatedevicesource) | – | Waits | Waits |
 | `MFCreateDXGIDeviceManager` | mfplat.dll | implemented | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatedxgidevicemanager) | – | Waits | Waits |
 | `MFCreateDXGISurfaceBuffer` | mfplat.dll | implemented | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatedxgisurfacebuffer) | – | Waits | Waits |
 | `MFCreateEventQueue` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreateeventqueue) | – | Waits | Waits |
@@ -5845,23 +6390,21 @@ Besides the pages:
 | `MFCreateMemoryBuffer` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatememorybuffer) | – | Waits | Waits |
 | `MFCreatePresentationDescriptor` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-mfcreatepresentationdescriptor) | – | Waits | Waits |
 | `MFCreateSample` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatesample) | – | Waits | Waits |
-| `MFCreateSourceReaderFromMediaSource` | mfreadwrite.dll | partial | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-mfcreatesourcereaderfrommediasource) | – | Waits | Waits |
 | `MFCreateStreamDescriptor` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-mfcreatestreamdescriptor) | – | Waits | Waits |
 | `MFCreateWaveFormatExFromMFMediaType` | mfplat.dll | implemented | `runtime/src/mfattributes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatewaveformatexfrommfmediatype) | – | Waits | Waits |
-| `MFEnumDeviceSources` | mf.dll | partial | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-mfenumdevicesources) | – | Waits | Waits |
 | `MFFrameRateToAverageTimePerFrame` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfframeratetoaveragetimeperframe) | – | Waits | Waits |
-| `MFGetService` | mf.dll | implemented | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-mfgetservice) | – | Waits | Waits |
 | `MFGetSystemTime` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfgetsystemtime) | – | Waits | Waits |
 | `MFInitMediaTypeFromWaveFormatEx` | mfplat.dll | implemented | `runtime/src/mfattributes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfinitmediatypefromwaveformatex) | – | Waits | Waits |
 | `MFLockDXGIDeviceManager` | mfplat.dll | implemented | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mflockdxgidevicemanager) | – | Waits | Waits |
 | `MFShutdown` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfshutdown) | – | Waits | Waits |
 | `MFStartup` | mfplat.dll | implemented | `runtime/src/mfobjects.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfstartup) | – | Waits | Waits |
-| `MFTEnum` | mfplat.dll | partial | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenum) | – | Waits | Waits |
-| `MFTEnumEx` | mfplat.dll | partial | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenumex) | – | Waits | Waits |
 | `MFUnlockDXGIDeviceManager` | mfplat.dll | implemented | `runtime/src/mfdevice.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfunlockdxgidevicemanager) | – | Waits | Waits |
 | `MiniDumpReadDumpStream` | dbghelp.dll, dbgcore.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/minidumpapiset/nf-minidumpapiset-minidumpreaddumpstream) | – | Waits | Waits |
 | `MiniDumpWriteDump` | dbghelp.dll, dbgcore.dll | partial | `runtime/src/dbghelp.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/minidumpapiset/nf-minidumpapiset-minidumpwritedump) | – | Waits | Waits |
 | `MkParseDisplayName` | ole32.dll | implemented | `runtime/src/moniker.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-mkparsedisplayname) | – | Waits | Waits |
+| `MoCopyMediaType` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmort/nf-dmort-mocopymediatype) | – | Waits | Waits |
+| `MoCreateMediaType` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmort/nf-dmort-mocreatemediatype) | – | Waits | Waits |
+| `MoDeleteMediaType` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmort/nf-dmort-modeletemediatype) | – | Waits | Waits |
 | `modf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_math.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/modf-modff-modfl) | 3 fields | Waits | Waits |
 | `modff` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_math.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/modf-modff-modfl) | – | Waits | Waits |
 | `ModifyMenuA` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-modifymenua) | – | Waits | Waits |
@@ -5871,6 +6414,7 @@ Besides the pages:
 | `Module32FirstW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/peers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-module32firstw) | – | Waits | Waits |
 | `Module32Next` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/peers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-module32next) | – | Waits | Waits |
 | `Module32NextW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/peers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-module32nextw) | – | Waits | Waits |
+| `MoDuplicateMediaType` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmort/nf-dmort-moduplicatemediatype) | – | Waits | Waits |
 | `MoFreeMediaType` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmort/nf-dmort-mofreemediatype) | – | Waits | Waits |
 | `MoInitMediaType` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmort/nf-dmort-moinitmediatype) | – | Waits | Waits |
 | `MonikerCommonPrefixWith` | ole32.dll | implemented | `runtime/src/moniker.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-monikercommonprefixwith) | – | Waits | Waits |
@@ -5885,8 +6429,8 @@ Besides the pages:
 | `MoveFileTransactedA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefiletransacteda) | – | Waits | Waits |
 | `MoveFileTransactedW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefiletransactedw) | – | Waits | Waits |
 | `MoveFileW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefilew) | – | Waits | Waits |
-| `MoveFileWithProgressA` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefilewithprogressa) | – | Waits | Waits |
-| `MoveFileWithProgressW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefilewithprogressw) | – | Waits | Waits |
+| `MoveFileWithProgressA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefilewithprogressa) | – | Waits | Waits |
+| `MoveFileWithProgressW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefilewithprogressw) | – | Waits | Waits |
 | `MoveToEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-movetoex) | – | Waits | Waits |
 | `MoveWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-movewindow) | – | Waits | Waits |
 | `MSChapSrvChangePassword` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/mschapsrvchangepassword) | – | Waits | Waits |
@@ -6099,6 +6643,8 @@ Besides the pages:
 | `MsiViewModify` | msi.dll | partial | `runtime/src/msi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msiquery/nf-msiquery-msiviewmodify) | – | Waits | Waits |
 | `MulDiv` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-muldiv) | 6 fields | Waits | Waits |
 | `MultiByteToWideChar` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/stringapiset/nf-stringapiset-multibytetowidechar) | 23 fields | Waits | Waits |
+| `MultinetGetConnectionPerformanceA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-multinetgetconnectionperformancea) | – | Waits | Waits |
+| `MultinetGetConnectionPerformanceW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-multinetgetconnectionperformancew) | – | Waits | Waits |
 | `nan` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_math.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nan-nanf-nanl) | – | Waits | Waits |
 | `nanf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_math.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nan-nanf-nanl) | – | Waits | Waits |
 | `NCryptCreatePersistedKey` | ncrypt.dll | partial | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptcreatepersistedkey) | – | Waits | Waits |
@@ -6171,6 +6717,8 @@ Besides the pages:
 | `nearbyintl` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/nearbyint-nearbyintf-nearbyintl1) | – | Waits | Waits |
 | `NeedCurrentDirectoryForExePathA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepatha) | – | Waits | Waits |
 | `NeedCurrentDirectoryForExePathW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepathw) | – | Waits | Waits |
+| `NeedReboot` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-needreboot) | – | Waits | Waits |
+| `NeedRebootInit` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-needrebootinit) | – | Waits | Waits |
 | `NetAccessAdd` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmaccess/nf-lmaccess-netaccessadd) | – | Waits | Waits |
 | `NetAccessDel` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmaccess/nf-lmaccess-netaccessdel) | – | Waits | Waits |
 | `NetAccessEnum` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmaccess/nf-lmaccess-netaccessenum) | – | Waits | Waits |
@@ -6301,6 +6849,8 @@ Besides the pages:
 | `NetShareEnumSticky` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/nf-lmshare-netshareenumsticky) | – | Waits | Waits |
 | `NetShareGetInfo` | netapi32.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/nf-lmshare-netsharegetinfo) | – | Waits | Waits |
 | `NetShareSetInfo` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmshare/nf-lmshare-netsharesetinfo) | – | Waits | Waits |
+| `NetshStart` | netsh.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh) | – | Waits | Waits |
+| `NetStart` | net.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/net-commands-on-windows) | – | Waits | Waits |
 | `NetStatisticsGet` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmstats/nf-lmstats-netstatisticsget) | – | Waits | Waits |
 | `NetUnjoinDomain` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmjoin/nf-lmjoin-netunjoindomain) | – | Waits | Waits |
 | `NetUseAdd` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/lmuse/nf-lmuse-netuseadd) | – | Waits | Waits |
@@ -6351,7 +6901,7 @@ Besides the pages:
 | `NotifyTeredoPortChange` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyteredoportchange) | – | Waits | Waits |
 | `NotifyUILanguageChange` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_formats.rt` | no page of its own | – | Waits | Waits |
 | `NotifyUnicastIpAddressChange` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-notifyunicastipaddresschange) | – | Waits | Waits |
-| `NotifyWinEvent` | user32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-notifywinevent) | – | Waits | Waits |
+| `NotifyWinEvent` | user32.dll | implemented | `runtime/src/winevents.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-notifywinevent) | – | Waits | Waits |
 | `NtAdjustPrivilegesToken` | ntdll.dll, ntdll.dll | implemented | `runtime/src/token.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntadjustprivilegestoken) | – | Waits | Waits |
 | `NtAlertThreadByThreadId` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtAllocateVirtualMemory` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemory) | 3 fields | Waits | Waits |
@@ -6443,6 +6993,7 @@ Besides the pages:
 | `NtSetTimer` | ntdll.dll, ntdll.dll | partial | `runtime/src/timer.rt` | no page of its own | – | Waits | Waits |
 | `NtSetTimerResolution` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `NtSetValueKey` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntsetvaluekey) | – | Waits | Waits |
+| `NtShutdownSystem` | ntdll.dll | stub | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntshutdownsystem) | – | Waits | Waits |
 | `NtSignalAndWaitForSingleObject` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtSuspendThread` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtTerminateProcess` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ntterminateprocess) | – | Waits | Waits |
@@ -6591,6 +7142,8 @@ Besides the pages:
 | `OpenFileMappingA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-openfilemappinga) | – | Waits | Waits |
 | `OpenFileMappingW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-openfilemappingw) | – | Waits | Waits |
 | `OpenIcon` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-openicon) | – | Waits | Waits |
+| `OpenINFEngine` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-openinfengine) | – | Waits | Waits |
+| `OpenINFEngineW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-openinfenginew) | – | Waits | Waits |
 | `OpenInputDesktop` | user32.dll | implemented | `runtime/src/desktops.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-openinputdesktop) | – | Waits | Waits |
 | `OpenJobObjectA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/job.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-openjobobjecta) | – | Waits | Waits |
 | `OpenJobObjectW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/job.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-openjobobjectw) | – | Waits | Waits |
@@ -6784,7 +7337,7 @@ Besides the pages:
 | `PathStripPathW` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-pathstrippathw) | – | Waits | Waits |
 | `PathStripToRootA` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-pathstriptoroota) | – | Waits | Waits |
 | `PathStripToRootW` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-pathstriptorootw) | – | Waits | Waits |
-| `PathToRegion` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-pathtoregion) | – | Waits | Waits |
+| `PathToRegion` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-pathtoregion) | – | Waits | Waits |
 | `PathUndecorateA` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-pathundecoratea) | – | Waits | Waits |
 | `PathUndecorateW` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-pathundecoratew) | – | Waits | Waits |
 | `PathUnExpandEnvStringsA` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-pathunexpandenvstringsa) | – | Waits | Waits |
@@ -6944,11 +7497,12 @@ Besides the pages:
 | `PhysicalToLogicalPointForPerMonitorDPI` | user32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-physicaltologicalpointforpermonitordpi) | – | Waits | Waits |
 | `PickIconDlg` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-pickicondlg) | – | Waits | Waits |
 | `Pie` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-pie) | – | Waits | Waits |
+| `PingStart` | ping.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ping) | – | Waits | Waits |
 | `PlayEnhMetaFile` | gdi32.dll | partial | `runtime/src/metafile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-playenhmetafile) | – | Waits | Waits |
 | `PlayEnhMetaFileRecord` | gdi32.dll | partial | `runtime/src/metafile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-playenhmetafilerecord) | – | Waits | Waits |
 | `PlayMetaFile` | gdi32.dll | partial | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-playmetafile) | – | Waits | Waits |
 | `PlayMetaFileRecord` | gdi32.dll | partial | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-playmetafilerecord) | – | Waits | Waits |
-| `PlgBlt` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-plgblt) | – | Waits | Waits |
+| `PlgBlt` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-plgblt) | – | Waits | Waits |
 | `PolyBezier` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-polybezier) | – | Waits | Waits |
 | `PolyBezierTo` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-polybezierto) | – | Waits | Waits |
 | `PolyDraw` | gdi32.dll | implemented | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-polydraw) | – | Waits | Waits |
@@ -7038,6 +7592,7 @@ Besides the pages:
 | `PrintDlgExA` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgexa) | – | Waits | Waits |
 | `PrintDlgExW` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgexw) | – | Waits | Waits |
 | `PrintDlgW` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgw) | – | Waits | Waits |
+| `PrinterProperties` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-printerproperties) | – | Waits | Waits |
 | `printf` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_io.rt` | no page of its own | – | Waits | Waits |
 | `printf_s` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `PrintWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) | – | Waits | Waits |
@@ -7288,6 +7843,7 @@ Besides the pages:
 | `ReadFileScatter` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfilescatter) | – | Waits | Waits |
 | `ReadFmtUserTypeStg` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-readfmtusertypestg) | – | Waits | Waits |
 | `ReadGlobalPwrPolicy` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-readglobalpwrpolicy) | – | Waits | Waits |
+| `ReadPrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-readprinter) | – | Waits | Waits |
 | `ReadProcessMemory` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory) | 4 fields | Waits | Waits |
 | `ReadProcessorPwrScheme` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-readprocessorpwrscheme) | – | Waits | Waits |
 | `ReadPwrScheme` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-readpwrscheme) | – | Waits | Waits |
@@ -7299,6 +7855,7 @@ Besides the pages:
 | `RealGetWindowClassW` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-realgetwindowclassw) | – | Waits | Waits |
 | `RealizePalette` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-realizepalette) | – | Waits | Waits |
 | `realloc` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/realloc) | 4 fields | Waits | Waits |
+| `RebootCheckOnInstall` | advpack.dll | partial | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-rebootcheckoninstall) | – | Waits | Waits |
 | `ReclaimVirtualMemory` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-reclaimvirtualmemory) | – | Waits | Waits |
 | `Rectangle` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-rectangle) | – | Waits | Waits |
 | `RectInRegion` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-rectinregion) | – | Waits | Waits |
@@ -7337,6 +7894,7 @@ Besides the pages:
 | `RegDisablePredefinedCache` | advapi32.dll | implemented | `runtime/src/advapi_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regdisablepredefinedcache) | – | Waits | Waits |
 | `RegDisablePredefinedCacheEx` | advapi32.dll | implemented | `runtime/src/advapi_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regdisablepredefinedcacheex) | – | Waits | Waits |
 | `RegDisableReflectionKey` | advapi32.dll | implemented | `runtime/src/advapi_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regdisablereflectionkey) | – | Waits | Waits |
+| `RegeditStart` | regedit.exe | partial | `runtime/src/regtools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/regedit) | – | Waits | Waits |
 | `RegEnableReflectionKey` | advapi32.dll | implemented | `runtime/src/advapi_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regenablereflectionkey) | – | Waits | Waits |
 | `RegEnumKeyA` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regenumkeya) | – | Waits | Waits |
 | `RegEnumKeyExA` | kernelbase.dll, kernel32.dll, advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regenumkeyexa) | 4 fields | Waits | Waits |
@@ -7348,10 +7906,13 @@ Besides the pages:
 | `RegGetKeySecurity` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetkeysecurity) | – | Waits | Waits |
 | `RegGetValueA` | kernelbase.dll, kernel32.dll, advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetvaluea) | 10 fields | Waits | Waits |
 | `RegGetValueW` | kernelbase.dll, kernel32.dll, advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetvaluew) | – | Waits | Waits |
+| `RegInstall` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-reginstall) | – | Waits | Waits |
+| `RegInstallW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-reginstallw) | – | Waits | Waits |
 | `RegisterActiveObject` | oleaut32.dll | partial | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-registeractiveobject) | – | Waits | Waits |
 | `RegisterApplicationRecoveryCallback` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-registerapplicationrecoverycallback) | – | Waits | Waits |
 | `RegisterApplicationRestart` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-registerapplicationrestart) | – | Waits | Waits |
 | `RegisterBadMemoryNotification` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-registerbadmemorynotification) | – | Waits | Waits |
+| `RegisterBindStatusCallback` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `RegisterClassA` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerclassa) | – | Waits | Waits |
 | `RegisterClassExA` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerclassexa) | – | Waits | Waits |
 | `RegisterClassExW` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerclassexw) | – | Waits | Waits |
@@ -7366,6 +7927,8 @@ Besides the pages:
 | `RegisterForTooltipDismissNotification` | user32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerfortooltipdismissnotification) | – | Waits | Waits |
 | `RegisterGPNotification` | userenv.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-registergpnotification) | – | Waits | Waits |
 | `RegisterHotKey` | user32.dll | partial | `runtime/src/hotkeys.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey) | – | Waits | Waits |
+| `RegisterOCX` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-registerocx) | – | Waits | Waits |
+| `RegisterOCXW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-registerocxw) | – | Waits | Waits |
 | `RegisterPointerDeviceNotifications` | user32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerpointerdevicenotifications) | – | Waits | Waits |
 | `RegisterPointerInputTarget` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerpointerinputtarget) | – | Waits | Waits |
 | `RegisterPointerInputTargetEx` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerpointerinputtargetex) | – | Waits | Waits |
@@ -7389,8 +7952,8 @@ Besides the pages:
 | `RegisterWaitForSingleObjectEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | no page of its own | – | Waits | Waits |
 | `RegisterWindowMessageA` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerwindowmessagea) | – | Waits | Waits |
 | `RegisterWindowMessageW` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerwindowmessagew) | – | Waits | Waits |
-| `RegLoadAppKeyA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadappkeya) | – | Waits | Waits |
-| `RegLoadAppKeyW` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadappkeyw) | – | Waits | Waits |
+| `RegLoadAppKeyA` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadappkeya) | – | Waits | Waits |
+| `RegLoadAppKeyW` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadappkeyw) | – | Waits | Waits |
 | `RegLoadKeyA` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadkeya) | – | Waits | Waits |
 | `RegLoadKeyW` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadkeyw) | – | Waits | Waits |
 | `RegLoadMUIStringA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regloadmuistringa) | – | Waits | Waits |
@@ -7430,6 +7993,8 @@ Besides the pages:
 | `RegSetValueExA` | kernelbase.dll, kernel32.dll, advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regsetvalueexa) | 6 fields | Waits | Waits |
 | `RegSetValueExW` | kernelbase.dll, kernel32.dll, advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regsetvalueexw) | – | Waits | Waits |
 | `RegSetValueW` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regsetvaluew) | – | Waits | Waits |
+| `RegStart` | reg.exe | partial | `runtime/src/regtools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/reg) | – | Waits | Waits |
+| `RegsvrStart` | regsvr32.exe | implemented | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/regsvr32) | – | Waits | Waits |
 | `RegUnLoadKeyA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regunloadkeya) | – | Waits | Waits |
 | `RegUnLoadKeyW` | advapi32.dll | implemented | `runtime/src/k_reg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regunloadkeyw) | – | Waits | Waits |
 | `ReleaseActCtx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_actctx.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-releaseactctx) | – | Waits | Waits |
@@ -7437,7 +8002,7 @@ Besides the pages:
 | `ReleaseDC` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-releasedc) | – | Waits | Waits |
 | `ReleaseMutex` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-releasemutex) | 4 fields | Waits | Waits |
 | `ReleaseMutexWhenCallbackReturns` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pool.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-releasemutexwhencallbackreturns) | – | Waits | Waits |
-| `ReleasePseudoConsole` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `ReleasePseudoConsole` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `ReleaseSemaphore` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-releasesemaphore) | 8 fields | Waits | Waits |
 | `ReleaseSemaphoreWhenCallbackReturns` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pool.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-releasesemaphorewhencallbackreturns) | – | Waits | Waits |
 | `ReleaseStgMedium` | ole32.dll | partial | `runtime/src/dragdrop.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-releasestgmedium) | – | Waits | Waits |
@@ -7453,11 +8018,11 @@ Besides the pages:
 | `RemoveDirectoryTransactedW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-removedirectorytransactedw) | – | Waits | Waits |
 | `RemoveDirectoryW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-removedirectoryw) | – | Waits | Waits |
 | `RemoveDllDirectory` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-removedlldirectory) | – | Waits | Waits |
-| `RemoveFontMemResourceEx` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontmemresourceex) | – | Waits | Waits |
-| `RemoveFontResourceA` | gdi32.dll | partial | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourcea) | – | Waits | Waits |
-| `RemoveFontResourceExA` | gdi32.dll | partial | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourceexa) | – | Waits | Waits |
-| `RemoveFontResourceExW` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourceexw) | – | Waits | Waits |
-| `RemoveFontResourceW` | gdi32.dll | partial | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourcew) | – | Waits | Waits |
+| `RemoveFontMemResourceEx` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontmemresourceex) | – | Waits | Waits |
+| `RemoveFontResourceA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourcea) | – | Waits | Waits |
+| `RemoveFontResourceExA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourceexa) | – | Waits | Waits |
+| `RemoveFontResourceExW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourceexw) | – | Waits | Waits |
+| `RemoveFontResourceW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-removefontresourcew) | – | Waits | Waits |
 | `RemoveLocalAlternateComputerNameA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-removelocalalternatecomputernamea) | – | Waits | Waits |
 | `RemoveLocalAlternateComputerNameW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-removelocalalternatecomputernamew) | – | Waits | Waits |
 | `RemoveMenu` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-removemenu) | – | Waits | Waits |
@@ -7485,9 +8050,11 @@ Besides the pages:
 | `ResetDCA` | gdi32.dll | implemented | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-resetdca) | – | Waits | Waits |
 | `ResetDCW` | gdi32.dll | implemented | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-resetdcw) | – | Waits | Waits |
 | `ResetEvent` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-resetevent) | 4 fields | Waits | Waits |
+| `ResetPrinterA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-resetprintera) | – | Waits | Waits |
+| `ResetPrinterW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-resetprinterw) | – | Waits | Waits |
 | `ResetWriteWatch` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-resetwritewatch) | – | Waits | Waits |
 | `ResizePalette` | gdi32.dll | implemented | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-resizepalette) | – | Waits | Waits |
-| `ResizePseudoConsole` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
+| `ResizePseudoConsole` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pseudo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `ResolveDelayLoadedAPI` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/resolvedelayloadedapi) | – | Waits | Waits |
 | `ResolveDelayLoadsFromDll` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/resolvedelayloadsfromdll) | – | Waits | Waits |
 | `ResolveIpNetEntry2` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-resolveipnetentry2) | – | Waits | Waits |
@@ -7505,6 +8072,7 @@ Besides the pages:
 | `RevertSecurityContext` | secur32.dll | stub | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-revertsecuritycontext) | – | Waits | Waits |
 | `RevertToSelf` | advapi32.dll | implemented | `runtime/src/token.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-reverttoself) | – | Waits | Waits |
 | `RevokeActiveObject` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-revokeactiveobject) | – | Waits | Waits |
+| `RevokeBindStatusCallback` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `RevokeDragDrop` | ole32.dll | implemented | `runtime/src/dragdrop.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-revokedragdrop) | – | Waits | Waits |
 | `rewind` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/rewind) | 2 fields | Waits | Waits |
 | `RichEdit10ANSIWndProc` | riched20.dll | implemented | `runtime/src/rich.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/controls/about-rich-edit-controls) | – | Waits | Waits |
@@ -7527,6 +8095,7 @@ Besides the pages:
 | `RoGetActivationFactory` | combase.dll | partial | `runtime/src/winrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/roapi/nf-roapi-rogetactivationfactory) | – | Waits | Waits |
 | `RoGetAgileReference` | combase.dll | implemented | `runtime/src/marshal.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-rogetagilereference) | – | Waits | Waits |
 | `RoGetApartmentIdentifier` | combase.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/roapi/nf-roapi-rogetapartmentidentifier) | – | Waits | Waits |
+| `RoGetBufferMarshaler` | combase.dll | stub | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/roapi/nf-roapi-rogetbuffermarshaler) | – | Waits | Waits |
 | `RoGetErrorReportingFlags` | combase.dll | implemented | `runtime/src/errorinfo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/roerrorapi/nf-roerrorapi-rogeterrorreportingflags) | – | Waits | Waits |
 | `RoGetMatchingRestrictedErrorInfo` | combase.dll | implemented | `runtime/src/errorinfo.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/roerrorapi/nf-roerrorapi-rogetmatchingrestrictederrorinfo) | – | Waits | Waits |
 | `RoInitialize` | combase.dll | implemented | `runtime/src/apartment.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/roapi/nf-roapi-roinitialize) | 1 fields | Waits | Waits |
@@ -7809,6 +8378,9 @@ Besides the pages:
 | `RtlWakeAllConditionVariable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlWakeConditionVariable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlZeroMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlzeromemory) | – | Waits | Waits |
+| `RundllStart` | rundll32.exe | implemented | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/rundll32) | – | Waits | Waits |
+| `RunSetupCommand` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-runsetupcommand) | – | Waits | Waits |
+| `RunSetupCommandW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-runsetupcommandw) | – | Waits | Waits |
 | `SafeArrayAccessData` | oleaut32.dll | implemented | `runtime/src/safearray.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-safearrayaccessdata) | – | Waits | Waits |
 | `SafeArrayAddRef` | oleaut32.dll | implemented | `runtime/src/safearray.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-safearrayaddref) | – | Waits | Waits |
 | `SafeArrayAllocData` | oleaut32.dll | implemented | `runtime/src/safearray.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-safearrayallocdata) | – | Waits | Waits |
@@ -7869,6 +8441,8 @@ Besides the pages:
 | `scanf` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `scanf_s` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `schedule` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
+| `ScheduleJob` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-schedulejob) | – | Waits | Waits |
+| `SchtasksStart` | schtasks.exe | partial | `runtime/src/programs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks) | – | Waits | Waits |
 | `scoped_end` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `scoped_new` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `ScreenToClient` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-screentoclient) | – | Waits | Waits |
@@ -7917,12 +8491,13 @@ Besides the pages:
 | `ScrollDC` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-scrolldc) | – | Waits | Waits |
 | `ScrollWindow` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-scrollwindow) | – | Waits | Waits |
 | `ScrollWindowEx` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-scrollwindowex) | – | Waits | Waits |
+| `ScStart` | sc.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/sc-create) | – | Waits | Waits |
 | `SearchPathA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-searchpatha) | 5 fields | Waits | Waits |
 | `SearchPathW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-searchpathw) | – | Waits | Waits |
 | `SearchTreeForFile` | dbghelp.dll | implemented | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-searchtreeforfile) | – | Waits | Waits |
 | `SearchTreeForFileW` | dbghelp.dll | implemented | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-searchtreeforfilew) | – | Waits | Waits |
 | `select` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-select) | – | Waits | Waits |
-| `SelectClipPath` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-selectclippath) | – | Waits | Waits |
+| `SelectClipPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-selectclippath) | – | Waits | Waits |
 | `SelectClipRgn` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-selectcliprgn) | – | Waits | Waits |
 | `SelectObject` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-selectobject) | – | Waits | Waits |
 | `SelectPalette` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-selectpalette) | – | Waits | Waits |
@@ -7934,11 +8509,12 @@ Besides the pages:
 | `SendMessageA` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagea) | – | Waits | Waits |
 | `SendMessageCallbackA` | user32.dll | partial | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagecallbacka) | – | Waits | Waits |
 | `SendMessageCallbackW` | user32.dll | partial | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagecallbackw) | – | Waits | Waits |
-| `SendMessageTimeoutA` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeouta) | – | Waits | Waits |
+| `SendMessageTimeoutA` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeouta) | – | Waits | Waits |
 | `SendMessageTimeoutW` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw) | – | Waits | Waits |
 | `SendMessageW` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagew) | – | Waits | Waits |
 | `SendNotifyMessageA` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendnotifymessagea) | – | Waits | Waits |
 | `SendNotifyMessageW` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendnotifymessagew) | – | Waits | Waits |
+| `SendSAS` | sas.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sas/nf-sas-sendsas) | – | Waits | Waits |
 | `sendto` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-sendto) | – | Waits | Waits |
 | `service_main` | advapi32.dll | implemented | `runtime/src/services.rt` | no page of its own | – | Waits | Waits |
 | `set_terminate` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/set-terminate-crt) | – | Waits | Waits |
@@ -8020,7 +8596,9 @@ Besides the pages:
 | `SetDefaultCommConfigA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setdefaultcommconfiga) | – | Waits | Waits |
 | `SetDefaultCommConfigW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setdefaultcommconfigw) | – | Waits | Waits |
 | `SetDefaultDllDirectories` | kernelbase.dll, kernel32.dll | partial | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-setdefaultdlldirectories) | – | Waits | Waits |
-| `SetDeviceGammaRamp` | gdi32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setdevicegammaramp) | – | Waits | Waits |
+| `SetDefaultPrinterA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setdefaultprintera) | – | Waits | Waits |
+| `SetDefaultPrinterW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setdefaultprinterw) | – | Waits | Waits |
+| `SetDeviceGammaRamp` | gdi32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setdevicegammaramp) | – | Waits | Waits |
 | `SetDialogControlDpiChangeBehavior` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setdialogcontroldpichangebehavior) | – | Waits | Waits |
 | `SetDialogDpiChangeBehavior` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setdialogdpichangebehavior) | – | Waits | Waits |
 | `SetDIBColorTable` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setdibcolortable) | – | Waits | Waits |
@@ -8094,13 +8672,15 @@ Besides the pages:
 | `SetIpStatistics` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-setipstatistics) | – | Waits | Waits |
 | `SetIpStatisticsEx` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-setipstatisticsex) | – | Waits | Waits |
 | `SetIpTTL` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-setipttl) | – | Waits | Waits |
+| `SetJobA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setjoba) | – | Waits | Waits |
 | `SetJobCompartmentId` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setjobcompartmentid) | – | Waits | Waits |
+| `SetJobW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setjobw) | – | Waits | Waits |
 | `SetKernelObjectSecurity` | advapi32.dll | partial | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-setkernelobjectsecurity) | – | Waits | Waits |
 | `SetKeyboardState` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setkeyboardstate) | – | Waits | Waits |
 | `SetLastError` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setlasterror) | – | Waits | Waits |
 | `SetLastErrorEx` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setlasterrorex) | – | Waits | Waits |
 | `SetLayeredWindowAttributes` | user32.dll | implemented | `runtime/src/layered.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setlayeredwindowattributes) | – | Waits | Waits |
-| `SetLayout` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setlayout) | – | Waits | Waits |
+| `SetLayout` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setlayout) | – | Waits | Waits |
 | `setlocale` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/setlocale-wsetlocale) | 3 fields | Waits | Waits |
 | `SetLocaleInfoA` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-setlocaleinfoa) | – | Waits | Waits |
 | `SetLocaleInfoW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-setlocaleinfow) | – | Waits | Waits |
@@ -8121,7 +8701,7 @@ Besides the pages:
 | `SetMessageQueue` | user32.dll | stub | `runtime/src/user_rest.rt` | no page of its own | – | Waits | Waits |
 | `SetMessageWaitingIndicator` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setmessagewaitingindicator) | – | Waits | Waits |
 | `SetMetaFileBitsEx` | gdi32.dll | implemented | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setmetafilebitsex) | – | Waits | Waits |
-| `SetMetaRgn` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setmetargn) | – | Waits | Waits |
+| `SetMetaRgn` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setmetargn) | – | Waits | Waits |
 | `SetMiterLimit` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setmiterlimit) | – | Waits | Waits |
 | `SetNamedPipeAttribute` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-setnamedpipeattribute) | – | Waits | Waits |
 | `SetNamedPipeHandleState` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/named_pipe.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-setnamedpipehandlestate) | – | Waits | Waits |
@@ -8137,6 +8717,12 @@ Besides the pages:
 | `SetPixelFormat` | gdi32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setpixelformat) | – | Waits | Waits |
 | `SetPixelV` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setpixelv) | – | Waits | Waits |
 | `SetPolyFillMode` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setpolyfillmode) | – | Waits | Waits |
+| `SetPrinterA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setprintera) | – | Waits | Waits |
+| `SetPrinterDataA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setprinterdataa) | – | Waits | Waits |
+| `SetPrinterDataExA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setprinterdataexa) | – | Waits | Waits |
+| `SetPrinterDataExW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setprinterdataexw) | – | Waits | Waits |
+| `SetPrinterDataW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setprinterdataw) | – | Waits | Waits |
+| `SetPrinterW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-setprinterw) | – | Waits | Waits |
 | `SetPriorityClass` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass) | – | Waits | Waits |
 | `SetPrivateObjectSecurity` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-setprivateobjectsecurity) | – | Waits | Waits |
 | `SetPrivateObjectSecurityEx` | advapi32.dll | partial | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-setprivateobjectsecurityex) | – | Waits | Waits |
@@ -8146,9 +8732,9 @@ Besides the pages:
 | `SetProcessDefaultCpuSets` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessdefaultcpusets) | – | Waits | Waits |
 | `SetProcessDefaultLayout` | user32.dll | partial | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdefaultlayout) | – | Waits | Waits |
 | `SetProcessDEPPolicy` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setprocessdeppolicy) | – | Waits | Waits |
-| `SetProcessDPIAware` | user32.dll | partial | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiaware) | – | Waits | Waits |
+| `SetProcessDPIAware` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiaware) | – | Waits | Waits |
 | `SetProcessDpiAwareness` | shcore.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellscalingapi/nf-shellscalingapi-setprocessdpiawareness) | – | Waits | Waits |
-| `SetProcessDpiAwarenessContext` | user32.dll | partial | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext) | – | Waits | Waits |
+| `SetProcessDpiAwarenessContext` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext) | – | Waits | Waits |
 | `SetProcessDynamicEHContinuationTargets` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessdynamicehcontinuationtargets) | – | Waits | Waits |
 | `SetProcessDynamicEnforcedCetCompatibleRanges` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessdynamicenforcedcetcompatibleranges) | – | Waits | Waits |
 | `SetProcessInformation` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessinformation) | – | Waits | Waits |
@@ -8201,13 +8787,13 @@ Besides the pages:
 | `SetTextAlign` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-settextalign) | – | Waits | Waits |
 | `SetTextCharacterExtra` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-settextcharacterextra) | – | Waits | Waits |
 | `SetTextColor` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-settextcolor) | – | Waits | Waits |
-| `SetTextJustification` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-settextjustification) | – | Waits | Waits |
+| `SetTextJustification` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-settextjustification) | – | Waits | Waits |
 | `SetThemeAppProperties` | uxtheme.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-setthemeappproperties) | – | Waits | Waits |
 | `SetThreadAffinityMask` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadaffinitymask) | – | Waits | Waits |
 | `SetThreadContext` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/thread_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext) | – | Waits | Waits |
 | `SetThreadDescription` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/thread_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreaddescription) | – | Waits | Waits |
 | `SetThreadDesktop` | user32.dll | implemented | `runtime/src/desktops.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddesktop) | – | Waits | Waits |
-| `SetThreadDpiAwarenessContext` | user32.dll | partial | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddpiawarenesscontext) | – | Waits | Waits |
+| `SetThreadDpiAwarenessContext` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddpiawarenesscontext) | – | Waits | Waits |
 | `SetThreadDpiHostingBehavior` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddpihostingbehavior) | – | Waits | Waits |
 | `SetThreadErrorMode` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setthreaderrormode) | – | Waits | Waits |
 | `SetThreadExecutionState` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_power.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate) | – | Waits | Waits |
@@ -8226,7 +8812,7 @@ Besides the pages:
 | `SetThreadPreferredUILanguages` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-setthreadpreferreduilanguages) | – | Waits | Waits |
 | `SetThreadPriority` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority) | – | Waits | Waits |
 | `SetThreadPriorityBoost` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/thread_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriorityboost) | – | Waits | Waits |
-| `SetThreadSelectedCpuSetMasks` | kernelbase.dll, kernel32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadselectedcpusetmasks) | – | Waits | Waits |
+| `SetThreadSelectedCpuSetMasks` | kernelbase.dll, kernel32.dll | partial | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadselectedcpusetmasks) | – | Waits | Waits |
 | `SetThreadSelectedCpuSets` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadselectedcpusets) | – | Waits | Waits |
 | `SetThreadStackGuarantee` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/thread_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadstackguarantee) | – | Waits | Waits |
 | `SetThreadToken` | advapi32.dll | implemented | `runtime/src/token.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadtoken) | – | Waits | Waits |
@@ -8239,7 +8825,91 @@ Besides the pages:
 | `SetUmsThreadInformation` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/system.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setumsthreadinformation) | – | Waits | Waits |
 | `SetUnhandledExceptionFilter` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter) | 1 fields | Waits | Waits |
 | `SetUnicastIpAddressEntry` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setunicastipaddressentry) | – | Waits | Waits |
+| `SetupCloseFileQueue` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupclosefilequeue) | – | Waits | Waits |
+| `SetupCloseInfFile` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupcloseinffile) | – | Waits | Waits |
+| `SetupCloseLog` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupcloselog) | – | Waits | Waits |
 | `SetupComm` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setupcomm) | – | Waits | Waits |
+| `SetupCommitFileQueueA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupcommitfilequeuea) | – | Waits | Waits |
+| `SetupCommitFileQueueW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupcommitfilequeuew) | – | Waits | Waits |
+| `SetupDecompressOrCopyFileA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdecompressorcopyfilea) | – | Waits | Waits |
+| `SetupDecompressOrCopyFileW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdecompressorcopyfilew) | – | Waits | Waits |
+| `SetupDefaultQueueCallbackA` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdefaultqueuecallbacka) | – | Waits | Waits |
+| `SetupDefaultQueueCallbackW` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdefaultqueuecallbackw) | – | Waits | Waits |
+| `SetupFindFirstLineA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupfindfirstlinea) | – | Waits | Waits |
+| `SetupFindFirstLineW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupfindfirstlinew) | – | Waits | Waits |
+| `SetupFindNextLine` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupfindnextline) | – | Waits | Waits |
+| `SetupFindNextMatchLineA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupfindnextmatchlinea) | – | Waits | Waits |
+| `SetupFindNextMatchLineW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupfindnextmatchlinew) | – | Waits | Waits |
+| `SetupGetBinaryField` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetbinaryfield) | – | Waits | Waits |
+| `SetupGetFieldCount` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetfieldcount) | – | Waits | Waits |
+| `SetupGetFileQueueCount` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetfilequeuecount) | – | Waits | Waits |
+| `SetupGetFileQueueFlags` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetfilequeueflags) | – | Waits | Waits |
+| `SetupGetInfInformationA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetinfinformationa) | – | Waits | Waits |
+| `SetupGetInfInformationW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetinfinformationw) | – | Waits | Waits |
+| `SetupGetIntField` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetintfield) | – | Waits | Waits |
+| `SetupGetLineByIndexA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetlinebyindexa) | – | Waits | Waits |
+| `SetupGetLineByIndexW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetlinebyindexw) | – | Waits | Waits |
+| `SetupGetLineCountA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetlinecounta) | – | Waits | Waits |
+| `SetupGetLineCountW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetlinecountw) | – | Waits | Waits |
+| `SetupGetLineTextA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetlinetexta) | – | Waits | Waits |
+| `SetupGetLineTextW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetlinetextw) | – | Waits | Waits |
+| `SetupGetMultiSzFieldA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetmultiszfielda) | – | Waits | Waits |
+| `SetupGetMultiSzFieldW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetmultiszfieldw) | – | Waits | Waits |
+| `SetupGetSourceFileLocationA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetsourcefilelocationa) | – | Waits | Waits |
+| `SetupGetSourceFileLocationW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetsourcefilelocationw) | – | Waits | Waits |
+| `SetupGetSourceInfoA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetsourceinfoa) | – | Waits | Waits |
+| `SetupGetSourceInfoW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetsourceinfow) | – | Waits | Waits |
+| `SetupGetStringFieldA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetstringfielda) | – | Waits | Waits |
+| `SetupGetStringFieldW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgetstringfieldw) | – | Waits | Waits |
+| `SetupGetTargetPathA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgettargetpatha) | – | Waits | Waits |
+| `SetupGetTargetPathW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupgettargetpathw) | – | Waits | Waits |
+| `SetupInitDefaultQueueCallback` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinitdefaultqueuecallback) | – | Waits | Waits |
+| `SetupInitDefaultQueueCallbackEx` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinitdefaultqueuecallbackex) | – | Waits | Waits |
+| `SetupInstallFileA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfilea) | – | Waits | Waits |
+| `SetupInstallFileExA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfileexa) | – | Waits | Waits |
+| `SetupInstallFileExW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfileexw) | – | Waits | Waits |
+| `SetupInstallFilesFromInfSectionA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfilesfrominfsectiona) | – | Waits | Waits |
+| `SetupInstallFilesFromInfSectionW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfilesfrominfsectionw) | – | Waits | Waits |
+| `SetupInstallFileW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfilew) | – | Waits | Waits |
+| `SetupInstallFromInfSectionA` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfrominfsectiona) | – | Waits | Waits |
+| `SetupInstallFromInfSectionW` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallfrominfsectionw) | – | Waits | Waits |
+| `SetupInstallServicesFromInfSectionA` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallservicesfrominfsectiona) | – | Waits | Waits |
+| `SetupInstallServicesFromInfSectionExA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallservicesfrominfsectionexa) | – | Waits | Waits |
+| `SetupInstallServicesFromInfSectionExW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallservicesfrominfsectionexw) | – | Waits | Waits |
+| `SetupInstallServicesFromInfSectionW` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupinstallservicesfrominfsectionw) | – | Waits | Waits |
+| `SetupIterateCabinetA` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupiteratecabineta) | – | Waits | Waits |
+| `SetupIterateCabinetW` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupiteratecabinetw) | – | Waits | Waits |
+| `SetupLogErrorA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setuplogerrora) | – | Waits | Waits |
+| `SetupLogErrorW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setuplogerrorw) | – | Waits | Waits |
+| `SetupOpenAppendInfFileA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupopenappendinffilea) | – | Waits | Waits |
+| `SetupOpenAppendInfFileW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupopenappendinffilew) | – | Waits | Waits |
+| `SetupOpenFileQueue` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupopenfilequeue) | – | Waits | Waits |
+| `SetupOpenInfFileA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupopeninffilea) | – | Waits | Waits |
+| `SetupOpenInfFileW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupopeninffilew) | – | Waits | Waits |
+| `SetupOpenLog` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupopenlog) | – | Waits | Waits |
+| `SetupPromptReboot` | setupinf.dll | partial | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setuppromptreboot) | – | Waits | Waits |
+| `SetupQueryInfVersionInformationA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueryinfversioninformationa) | – | Waits | Waits |
+| `SetupQueryInfVersionInformationW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueryinfversioninformationw) | – | Waits | Waits |
+| `SetupQueueCopyA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuecopya) | – | Waits | Waits |
+| `SetupQueueCopySectionA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuecopysectiona) | – | Waits | Waits |
+| `SetupQueueCopySectionW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuecopysectionw) | – | Waits | Waits |
+| `SetupQueueCopyW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuecopyw) | – | Waits | Waits |
+| `SetupQueueDefaultCopyA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuedefaultcopya) | – | Waits | Waits |
+| `SetupQueueDefaultCopyW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuedefaultcopyw) | – | Waits | Waits |
+| `SetupQueueDeleteA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuedeletea) | – | Waits | Waits |
+| `SetupQueueDeleteSectionA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuedeletesectiona) | – | Waits | Waits |
+| `SetupQueueDeleteSectionW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuedeletesectionw) | – | Waits | Waits |
+| `SetupQueueDeleteW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuedeletew) | – | Waits | Waits |
+| `SetupQueueRenameA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuerenamea) | – | Waits | Waits |
+| `SetupQueueRenameSectionA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuerenamesectiona) | – | Waits | Waits |
+| `SetupQueueRenameSectionW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuerenamesectionw) | – | Waits | Waits |
+| `SetupQueueRenameW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupqueuerenamew) | – | Waits | Waits |
+| `SetupScanFileQueueA` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupscanfilequeuea) | – | Waits | Waits |
+| `SetupScanFileQueueW` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupscanfilequeuew) | – | Waits | Waits |
+| `SetupSetDirectoryIdA` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupsetdirectoryida) | – | Waits | Waits |
+| `SetupSetDirectoryIdW` | setupinf.dll | implemented | `runtime/src/inf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupsetdirectoryidw) | – | Waits | Waits |
+| `SetupSetFileQueueFlags` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupsetfilequeueflags) | – | Waits | Waits |
+| `SetupTermDefaultQueueCallback` | setupinf.dll | implemented | `runtime/src/infrun.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setuptermdefaultqueuecallback) | – | Waits | Waits |
 | `SetUrlCacheConfigInfoA` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-seturlcacheconfiginfoa) | – | Waits | Waits |
 | `SetUrlCacheConfigInfoW` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-seturlcacheconfiginfow) | – | Waits | Waits |
 | `SetUrlCacheEntryGroupA` | wininet.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wininet/nf-wininet-seturlcacheentrygroupa) | – | Waits | Waits |
@@ -8265,7 +8935,7 @@ Besides the pages:
 | `SetVolumeMountPointW` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_volumes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setvolumemountpointw) | – | Waits | Waits |
 | `SetWaitableTimer` | kernelbase.dll, kernel32.dll | partial | `runtime/src/timer.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-setwaitabletimer) | – | Waits | Waits |
 | `SetWaitableTimerEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/timer.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-setwaitabletimerex) | – | Waits | Waits |
-| `SetWindowCompositionAttribute` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/dwm/setwindowcompositionattribute) | – | Waits | Waits |
+| `SetWindowCompositionAttribute` | user32.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/dwm/setwindowcompositionattribute) | – | Waits | Waits |
 | `SetWindowContextHelpId` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowcontexthelpid) | – | Waits | Waits |
 | `SetWindowDisplayAffinity` | user32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) | – | Waits | Waits |
 | `SetWindowExtEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setwindowextex) | – | Waits | Waits |
@@ -8277,7 +8947,7 @@ Besides the pages:
 | `SetWindowOrgEx` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setwindoworgex) | – | Waits | Waits |
 | `SetWindowPlacement` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowplacement) | – | Waits | Waits |
 | `SetWindowPos` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos) | – | Waits | Waits |
-| `SetWindowRgn` | user32.dll | partial | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn) | – | Waits | Waits |
+| `SetWindowRgn` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn) | – | Waits | Waits |
 | `SetWindowsHookExA` | user32.dll | partial | `runtime/src/hooks.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowshookexa) | – | Waits | Waits |
 | `SetWindowsHookExW` | user32.dll | partial | `runtime/src/hooks.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowshookexw) | – | Waits | Waits |
 | `SetWindowsHookW` | user32.dll | partial | `runtime/src/hooks.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowshookw) | – | Waits | Waits |
@@ -8287,10 +8957,11 @@ Besides the pages:
 | `SetWindowTheme` | uxtheme.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-setwindowtheme) | – | Waits | Waits |
 | `SetWindowThemeAttribute` | uxtheme.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-setwindowthemeattribute) | – | Waits | Waits |
 | `SetWindowWord` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowword) | – | Waits | Waits |
-| `SetWinEventHook` | user32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook) | – | Waits | Waits |
+| `SetWinEventHook` | user32.dll | partial | `runtime/src/winevents.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook) | – | Waits | Waits |
 | `SetWinMetaFileBits` | gdi32.dll | partial | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setwinmetafilebits) | – | Waits | Waits |
-| `SetWorldTransform` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setworldtransform) | – | Waits | Waits |
+| `SetWorldTransform` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setworldtransform) | – | Waits | Waits |
 | `SetXStateFeaturesMask` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setxstatefeaturesmask) | – | Waits | Waits |
+| `SfcGetNextProtectedFile` | sfc.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sfc/nf-sfc-sfcgetnextprotectedfile) | – | Waits | Waits |
 | `SfcIsFileProtected` | sfc.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sfc/nf-sfc-sfcisfileprotected) | – | Waits | Waits |
 | `SHAddDefaultPropertiesByExt` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shadddefaultpropertiesbyext) | – | Waits | Waits |
 | `SHAddFromPropSheetExtArray` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shaddfrompropsheetextarray) | – | Waits | Waits |
@@ -8305,9 +8976,9 @@ Besides the pages:
 | `SHBindToFolderIDListParent` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbindtofolderidlistparent) | – | Waits | Waits |
 | `SHBindToFolderIDListParentEx` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbindtofolderidlistparentex) | – | Waits | Waits |
 | `SHBindToObject` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbindtoobject) | – | Waits | Waits |
-| `SHBindToParent` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbindtoparent) | – | Waits | Waits |
-| `SHBrowseForFolderA` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbrowseforfoldera) | – | Waits | Waits |
-| `SHBrowseForFolderW` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbrowseforfolderw) | – | Waits | Waits |
+| `SHBindToParent` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbindtoparent) | – | Waits | Waits |
+| `SHBrowseForFolderA` | shell32.dll | partial | `runtime/src/folders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbrowseforfoldera) | – | Waits | Waits |
+| `SHBrowseForFolderW` | shell32.dll | partial | `runtime/src/folders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shbrowseforfolderw) | – | Waits | Waits |
 | `SHChangeNotification_Lock` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotification_lock) | – | Waits | Waits |
 | `SHChangeNotification_Unlock` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotification_unlock) | – | Waits | Waits |
 | `SHChangeNotify` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotify) | – | Waits | Waits |
@@ -8320,7 +8991,7 @@ Besides the pages:
 | `SHCopyKeyA` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcopykeya) | – | Waits | Waits |
 | `SHCopyKeyW` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcopykeyw) | – | Waits | Waits |
 | `SHCreateAssociationRegistration` | shell32.dll | stub | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl/nf-shobjidl-shcreateassociationregistration) | – | Waits | Waits |
-| `SHCreateDataObject` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreatedataobject) | – | Waits | Waits |
+| `SHCreateDataObject` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreatedataobject) | – | Waits | Waits |
 | `SHCreateDefaultContextMenu` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreatedefaultcontextmenu) | – | Waits | Waits |
 | `SHCreateDefaultPropertiesOp` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreatedefaultpropertiesop) | – | Waits | Waits |
 | `SHCreateDirectory` | shell32.dll | implemented | `runtime/src/shell.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreatedirectory) | – | Waits | Waits |
@@ -8339,15 +9010,15 @@ Besides the pages:
 | `SHCreateShellFolderView` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreateshellfolderview) | – | Waits | Waits |
 | `SHCreateShellFolderViewEx` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreateshellfolderviewex) | – | Waits | Waits |
 | `SHCreateShellItem` | shell32.dll | implemented | `runtime/src/com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreateshellitem) | – | Waits | Waits |
-| `SHCreateShellItemArray` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateshellitemarray) | – | Waits | Waits |
-| `SHCreateShellItemArrayFromDataObject` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateshellitemarrayfromdataobject) | – | Waits | Waits |
+| `SHCreateShellItemArray` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateshellitemarray) | – | Waits | Waits |
+| `SHCreateShellItemArrayFromDataObject` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateshellitemarrayfromdataobject) | – | Waits | Waits |
 | `SHCreateShellItemArrayFromIDLists` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateshellitemarrayfromidlists) | – | Waits | Waits |
 | `SHCreateShellItemArrayFromShellItem` | shell32.dll | implemented | `runtime/src/com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateshellitemarrayfromshellitem) | – | Waits | Waits |
 | `SHCreateShellPalette` | shlwapi.dll | implemented | `runtime/src/shl_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreateshellpalette) | – | Waits | Waits |
 | `SHCreateStdEnumFmtEtc` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreatestdenumfmtetc) | – | Waits | Waits |
-| `SHCreateStreamOnFileA` | shlwapi.dll | partial | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfilea) | – | Waits | Waits |
-| `SHCreateStreamOnFileEx` | shlwapi.dll | partial | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfileex) | – | Waits | Waits |
-| `SHCreateStreamOnFileW` | shlwapi.dll | partial | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfilew) | – | Waits | Waits |
+| `SHCreateStreamOnFileA` | shlwapi.dll | implemented | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfilea) | – | Waits | Waits |
+| `SHCreateStreamOnFileEx` | shlwapi.dll | implemented | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfileex) | – | Waits | Waits |
+| `SHCreateStreamOnFileW` | shlwapi.dll | implemented | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatestreamonfilew) | – | Waits | Waits |
 | `SHCreateThread` | shlwapi.dll | partial | `runtime/src/shl_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatethread) | – | Waits | Waits |
 | `SHCreateThreadWithHandle` | shlwapi.dll | partial | `runtime/src/shl_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shcreatethreadwithhandle) | – | Waits | Waits |
 | `SHDefExtractIconA` | shell32.dll | partial | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shdefextracticona) | – | Waits | Waits |
@@ -8359,14 +9030,14 @@ Besides the pages:
 | `SHDeleteValueA` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shdeletevaluea) | – | Waits | Waits |
 | `SHDeleteValueW` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shdeletevaluew) | – | Waits | Waits |
 | `SHDestroyPropSheetExtArray` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shdestroypropsheetextarray) | – | Waits | Waits |
-| `SHDoDragDrop` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shdodragdrop) | – | Waits | Waits |
+| `SHDoDragDrop` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shdodragdrop) | – | Waits | Waits |
 | `Shell_GetCachedImageIndexA` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shell_getcachedimageindexa) | – | Waits | Waits |
 | `Shell_GetCachedImageIndexW` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shell_getcachedimageindexw) | – | Waits | Waits |
 | `Shell_GetImageLists` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shell_getimagelists) | – | Waits | Waits |
 | `Shell_MergeMenus` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shell_mergemenus) | – | Waits | Waits |
-| `Shell_NotifyIconA` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyicona) | – | Waits | Waits |
-| `Shell_NotifyIconGetRect` | shell32.dll | stub | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyicongetrect) | – | Waits | Waits |
-| `Shell_NotifyIconW` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw) | – | Waits | Waits |
+| `Shell_NotifyIconA` | shell32.dll | implemented | `runtime/src/tray.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyicona) | – | Waits | Waits |
+| `Shell_NotifyIconGetRect` | shell32.dll | implemented | `runtime/src/tray.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyicongetrect) | – | Waits | Waits |
+| `Shell_NotifyIconW` | shell32.dll | implemented | `runtime/src/tray.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw) | – | Waits | Waits |
 | `ShellAboutA` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellabouta) | – | Waits | Waits |
 | `ShellAboutW` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellaboutw) | – | Waits | Waits |
 | `ShellExec_RunDLLA` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | no page of its own | – | Waits | Waits |
@@ -8394,10 +9065,10 @@ Besides the pages:
 | `SHFormatDrive` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shformatdrive) | – | Waits | Waits |
 | `SHFreeNameMappings` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shfreenamemappings) | – | Waits | Waits |
 | `SHFreeShared` | shlwapi.dll | partial | `runtime/src/shl_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shfreeshared) | – | Waits | Waits |
-| `SHGetAttributesFromDataObject` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetattributesfromdataobject) | – | Waits | Waits |
+| `SHGetAttributesFromDataObject` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetattributesfromdataobject) | – | Waits | Waits |
 | `SHGetDataFromIDListA` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetdatafromidlista) | – | Waits | Waits |
 | `SHGetDataFromIDListW` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetdatafromidlistw) | – | Waits | Waits |
-| `SHGetDesktopFolder` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetdesktopfolder) | – | Waits | Waits |
+| `SHGetDesktopFolder` | shell32.dll | implemented | `runtime/src/folders.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetdesktopfolder) | – | Waits | Waits |
 | `SHGetDriveMedia` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetdrivemedia) | – | Waits | Waits |
 | `SHGetFileInfoA` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetfileinfoa) | – | Waits | Waits |
 | `SHGetFileInfoW` | shell32.dll | partial | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetfileinfow) | – | Waits | Waits |
@@ -8405,6 +9076,7 @@ Besides the pages:
 | `SHGetFolderPathA` | shell32.dll | implemented | `runtime/src/shell.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetfolderpatha) | – | Waits | Waits |
 | `SHGetFolderPathAndSubDirA` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetfolderpathandsubdira) | – | Waits | Waits |
 | `SHGetFolderPathAndSubDirW` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetfolderpathandsubdirw) | – | Waits | Waits |
+| `SHGetFolderPathEx` | shell32.dll | implemented | `runtime/src/shell.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetfolderpathex) | – | Waits | Waits |
 | `SHGetFolderPathW` | shell32.dll | implemented | `runtime/src/shell.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetfolderpathw) | – | Waits | Waits |
 | `SHGetIconOverlayIndexA` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgeticonoverlayindexa) | – | Waits | Waits |
 | `SHGetIconOverlayIndexW` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgeticonoverlayindexw) | – | Waits | Waits |
@@ -8412,7 +9084,7 @@ Besides the pages:
 | `SHGetImageList` | shell32.dll | partial | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetimagelist) | – | Waits | Waits |
 | `SHGetInstanceExplorer` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetinstanceexplorer) | – | Waits | Waits |
 | `SHGetInverseCMAP` | shlwapi.dll | partial | `runtime/src/shl_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shgetinversecmap) | – | Waits | Waits |
-| `SHGetItemFromDataObject` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetitemfromdataobject) | – | Waits | Waits |
+| `SHGetItemFromDataObject` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetitemfromdataobject) | – | Waits | Waits |
 | `SHGetItemFromObject` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetitemfromobject) | – | Waits | Waits |
 | `SHGetKnownFolderIDList` | shell32.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderidlist) | – | Waits | Waits |
 | `SHGetKnownFolderItem` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetknownfolderitem) | – | Waits | Waits |
@@ -8426,12 +9098,12 @@ Besides the pages:
 | `SHGetPathFromIDListEx` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetpathfromidlistex) | – | Waits | Waits |
 | `SHGetPathFromIDListW` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetpathfromidlistw) | – | Waits | Waits |
 | `SHGetPropertyStoreForWindow` | shell32.dll | partial | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetpropertystoreforwindow) | – | Waits | Waits |
-| `SHGetPropertyStoreFromIDList` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetpropertystorefromidlist) | – | Waits | Waits |
+| `SHGetPropertyStoreFromIDList` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetpropertystorefromidlist) | – | Waits | Waits |
 | `SHGetPropertyStoreFromParsingName` | shell32.dll | partial | `runtime/src/shell_com.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetpropertystorefromparsingname) | – | Waits | Waits |
 | `SHGetRealIDL` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetrealidl) | – | Waits | Waits |
 | `SHGetSetFolderCustomSettings` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetsetfoldercustomsettings) | – | Waits | Waits |
-| `SHGetSetSettings` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetsetsettings) | – | Waits | Waits |
-| `SHGetSettings` | shell32.dll | stub | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetsettings) | – | Waits | Waits |
+| `SHGetSetSettings` | shell32.dll | partial | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetsetsettings) | – | Waits | Waits |
+| `SHGetSettings` | shell32.dll | implemented | `runtime/src/shell_data.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetsettings) | – | Waits | Waits |
 | `SHGetShellStyleHInstance` | shell32.dll | stub | `runtime/src/shell_rest.rt` | no page of its own | – | Waits | Waits |
 | `SHGetSpecialFolderLocation` | shell32.dll | implemented | `runtime/src/shellapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetspecialfolderlocation) | – | Waits | Waits |
 | `SHGetSpecialFolderPathA` | shell32.dll | implemented | `runtime/src/shell.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetspecialfolderpatha) | – | Waits | Waits |
@@ -8611,8 +9283,11 @@ Besides the pages:
 | `StackWalk64` | dbghelp.dll | partial | `runtime/src/dbghelp.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-stackwalk64) | – | Waits | Waits |
 | `StackWalkEx` | dbghelp.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-stackwalkex) | – | Waits | Waits |
 | `StartDocA` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-startdoca) | – | Waits | Waits |
+| `StartDocPrinterA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-startdocprintera) | – | Waits | Waits |
+| `StartDocPrinterW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-startdocprinterw) | – | Waits | Waits |
 | `StartDocW` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-startdocw) | – | Waits | Waits |
 | `StartPage` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-startpage) | – | Waits | Waits |
+| `StartPagePrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-startpageprinter) | – | Waits | Waits |
 | `StartServiceA` | advapi32.dll | partial | `runtime/src/services.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-startservicea) | – | Waits | Waits |
 | `StartServiceCtrlDispatcherA` | advapi32.dll | implemented | `runtime/src/services.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-startservicectrldispatchera) | – | Waits | Waits |
 | `StartServiceCtrlDispatcherW` | advapi32.dll | implemented | `runtime/src/services.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-startservicectrldispatcherw) | – | Waits | Waits |
@@ -8712,8 +9387,8 @@ Besides the pages:
 | `strncpy` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-strncpy-l-wcsncpy-wcsncpy-l-mbsncpy-mbsncpy-l) | 2 fields | Waits | Waits |
 | `strncpy_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-s-strncpy-s-l-wcsncpy-s-wcsncpy-s-l-mbsncpy-s-mbsncpy-s-l) | 4 fields | Waits | Waits |
 | `strnlen` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strnlen-strnlen-s) | 1 fields | Waits | Waits |
-| `StrokeAndFillPath` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-strokeandfillpath) | – | Waits | Waits |
-| `StrokePath` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-strokepath) | – | Waits | Waits |
+| `StrokeAndFillPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-strokeandfillpath) | – | Waits | Waits |
+| `StrokePath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-strokepath) | – | Waits | Waits |
 | `strpbrk` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strpbrk-wcspbrk-mbspbrk-mbspbrk-l) | 1 fields | Waits | Waits |
 | `StrPBrkA` | shlwapi.dll | implemented | `runtime/src/shl_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-strpbrka) | – | Waits | Waits |
 | `StrPBrkW` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-strpbrkw) | – | Waits | Waits |
@@ -8958,8 +9633,10 @@ Besides the pages:
 | `TaskDialog` | comctl32.dll | implemented | `runtime/src/taskdialog.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-taskdialog) | – | Waits | Waits |
 | `TaskDialogIndirect` | comctl32.dll | implemented | `runtime/src/taskdialog.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-taskdialogindirect) | – | Waits | Waits |
 | `TaskkillStart` | taskkill.exe | partial | `runtime/src/programs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill) | – | Waits | Waits |
+| `TasklistStart` | tasklist.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/tasklist) | – | Waits | Waits |
 | `Tbsi_Context_Create` | tbs.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsi_context_create) | – | Waits | Waits |
 | `Tbsi_GetDeviceInfo` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsi_getdeviceinfo) | – | Waits | Waits |
+| `Tbsip_Cancel_Commands` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsip_cancel_commands) | – | Waits | Waits |
 | `Tbsip_Context_Close` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsip_context_close) | – | Waits | Waits |
 | `Tbsip_Submit_Command` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsip_submit_command) | – | Waits | Waits |
 | `terminate` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/terminate-crt) | – | Waits | Waits |
@@ -8968,6 +9645,14 @@ Besides the pages:
 | `TerminateThread` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminatethread) | – | Waits | Waits |
 | `TextOutA` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-textouta) | – | Waits | Waits |
 | `TextOutW` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-textoutw) | – | Waits | Waits |
+| `TF_CreateCategoryMgr` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_createcategorymgr) | – | Waits | Waits |
+| `TF_CreateDisplayAttributeMgr` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_createdisplayattributemgr) | – | Waits | Waits |
+| `TF_CreateInputProcessorProfiles` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_createinputprocessorprofiles) | – | Waits | Waits |
+| `TF_CreateLangBarItemMgr` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_createlangbaritemmgr) | – | Waits | Waits |
+| `TF_CreateLangBarMgr` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_createlangbarmgr) | – | Waits | Waits |
+| `TF_CreateThreadMgr` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_createthreadmgr) | – | Waits | Waits |
+| `TF_GetThreadMgr` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_getthreadmgr) | – | Waits | Waits |
+| `TF_InvalidAssemblyListCacheIfExist` | msctf.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-tf_invalidassemblylistcacheifexist) | – | Waits | Waits |
 | `tgamma` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/tgamma-tgammaf-tgammal) | 1 fields | Waits | Waits |
 | `tgammaf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/tgamma-tgammaf-tgammal) | – | Waits | Waits |
 | `tgammal` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/tgamma-tgammaf-tgammal) | – | Waits | Waits |
@@ -8979,6 +9664,7 @@ Besides the pages:
 | `timeGetDevCaps` | winmm.dll | implemented | `runtime/src/winmm.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegetdevcaps) | – | Waits | Waits |
 | `timeGetSystemTime` | winmm.dll | implemented | `runtime/src/winmm.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegetsystemtime) | – | Waits | Waits |
 | `timeGetTime` | winmm.dll | implemented | `runtime/src/winmm.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegettime) | – | Waits | Waits |
+| `TimeoutStart` | timeout.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/timeout) | – | Waits | Waits |
 | `TlsAlloc` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsalloc) | 2 fields | Waits | Waits |
 | `TlsFree` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsfree) | 3 fields | Waits | Waits |
 | `TlsGetValue` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsgetvalue) | 2 fields | Waits | Waits |
@@ -9013,11 +9699,16 @@ Besides the pages:
 | `TranslateAcceleratorA` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translateacceleratora) | – | Waits | Waits |
 | `TranslateAcceleratorW` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translateacceleratorw) | – | Waits | Waits |
 | `TranslateCharsetInfo` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-translatecharsetinfo) | – | Waits | Waits |
+| `TranslateInfString` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-translateinfstring) | – | Waits | Waits |
+| `TranslateInfStringEx` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-translateinfstringex) | – | Waits | Waits |
+| `TranslateInfStringExW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-translateinfstringexw) | – | Waits | Waits |
+| `TranslateInfStringW` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-translateinfstringw) | – | Waits | Waits |
 | `TranslateMDISysAccel` | user32.dll | implemented | `runtime/src/mdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translatemdisysaccel) | – | Waits | Waits |
 | `TranslateMessage` | user32.dll | implemented | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translatemessage) | – | Waits | Waits |
 | `TranslateNameA` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/secext/nf-secext-translatenamea) | – | Waits | Waits |
 | `TranslateNameW` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/secext/nf-secext-translatenamew) | – | Waits | Waits |
 | `TransmitCommChar` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-transmitcommchar) | – | Waits | Waits |
+| `TransmitFile` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile) | – | Waits | Waits |
 | `TreeSetNamedSecurityInfoW` | advapi32.dll | partial | `runtime/src/security.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-treesetnamedsecurityinfow) | – | Waits | Waits |
 | `trunc` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/trunc-truncf-truncl) | 1 fields | Waits | Waits |
 | `truncf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/trunc-truncf-truncl) | – | Waits | Waits |
@@ -9060,7 +9751,7 @@ Besides the pages:
 | `UnhandledExceptionFilter` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-unhandledexceptionfilter) | – | Waits | Waits |
 | `UnhookWindowsHook` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-unhookwindowshook) | – | Waits | Waits |
 | `UnhookWindowsHookEx` | user32.dll | implemented | `runtime/src/hooks.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-unhookwindowshookex) | – | Waits | Waits |
-| `UnhookWinEvent` | user32.dll | implemented | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-unhookwinevent) | – | Waits | Waits |
+| `UnhookWinEvent` | user32.dll | implemented | `runtime/src/winevents.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-unhookwinevent) | – | Waits | Waits |
 | `UninitializeFlatSB` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-uninitializeflatsb) | – | Waits | Waits |
 | `UninstallApplication` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/appmgmt/nf-appmgmt-uninstallapplication) | – | Waits | Waits |
 | `UnionRect` | user32.dll | implemented | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-unionrect) | – | Waits | Waits |
@@ -9118,6 +9809,10 @@ Besides the pages:
 | `UrlCompareW` | shlwapi.dll | implemented | `runtime/src/shl_urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlcomparew) | – | Waits | Waits |
 | `UrlCreateFromPathA` | shlwapi.dll | implemented | `runtime/src/shl_urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlcreatefrompatha) | – | Waits | Waits |
 | `UrlCreateFromPathW` | shlwapi.dll | implemented | `runtime/src/shl_urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlcreatefrompathw) | – | Waits | Waits |
+| `URLDownloadToCacheFileA` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLDownloadToCacheFileW` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLDownloadToFileA` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLDownloadToFileW` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `UrlEscapeA` | shlwapi.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlescapea) | – | Waits | Waits |
 | `UrlEscapeW` | shlwapi.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlescapew) | – | Waits | Waits |
 | `UrlFixupW` | shlwapi.dll | partial | `runtime/src/shl_urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlfixupw) | – | Waits | Waits |
@@ -9133,6 +9828,14 @@ Besides the pages:
 | `UrlIsOpaqueA` | shlwapi.dll | implemented | `runtime/src/shl_urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlisopaquea) | – | Waits | Waits |
 | `UrlIsOpaqueW` | shlwapi.dll | implemented | `runtime/src/shl_urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlisopaquew) | – | Waits | Waits |
 | `UrlIsW` | shlwapi.dll | implemented | `runtime/src/shl_urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlisw) | – | Waits | Waits |
+| `UrlMkGetSessionOption` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `UrlMkSetSessionOption` | urlmon.dll | partial | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLOpenBlockingStreamA` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLOpenBlockingStreamW` | urlmon.dll | implemented | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLOpenPullStreamA` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLOpenPullStreamW` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLOpenStreamA` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
+| `URLOpenStreamW` | urlmon.dll | stub | `runtime/src/urls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)) | – | Waits | Waits |
 | `UrlUnescapeA` | shlwapi.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlunescapea) | – | Waits | Waits |
 | `UrlUnescapeW` | shlwapi.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-urlunescapew) | – | Waits | Waits |
 | `UuidCompare` | rpcrt4.dll | implemented | `runtime/src/uuid.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-uuidcompare) | – | Waits | Waits |
@@ -9561,6 +10264,7 @@ Besides the pages:
 | `WaitForInputIdle` | user32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-waitforinputidle) | – | Waits | Waits |
 | `WaitForMultipleObjects` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitformultipleobjects) | 8 fields | Waits | Waits |
 | `WaitForMultipleObjectsEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitformultipleobjectsex) | – | Waits | Waits |
+| `WaitForPrinterChange` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-waitforprinterchange) | – | Waits | Waits |
 | `WaitForSingleObject` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) | 5 fields | Waits | Waits |
 | `WaitForSingleObjectEx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_base.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobjectex) | – | Waits | Waits |
 | `WaitForThreadpoolIoCallbacks` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/pool.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpooliocallbacks) | – | Waits | Waits |
@@ -9640,8 +10344,10 @@ Besides the pages:
 | `WerUnregisterFile` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/werapi/nf-werapi-werunregisterfile) | – | Waits | Waits |
 | `WerUnregisterMemoryBlock` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/werapi/nf-werapi-werunregistermemoryblock) | – | Waits | Waits |
 | `WerUnregisterRuntimeExceptionModule` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/werapi/nf-werapi-werunregisterruntimeexceptionmodule) | – | Waits | Waits |
+| `WhereStart` | where.exe | implemented | `runtime/src/filetools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/where) | – | Waits | Waits |
+| `WhoamiStart` | whoami.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/whoami) | – | Waits | Waits |
 | `WideCharToMultiByte` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/stringapiset/nf-stringapiset-widechartomultibyte) | 14 fields | Waits | Waits |
-| `WidenPath` | gdi32.dll | partial | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-widenpath) | – | Waits | Waits |
+| `WidenPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-widenpath) | – | Waits | Waits |
 | `WindowFromAccessibleObject` | oleacc.dll | implemented | `runtime/src/oleacc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-windowfromaccessibleobject) | – | Waits | Waits |
 | `WindowFromDC` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-windowfromdc) | – | Waits | Waits |
 | `WindowFromPoint` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-windowfrompoint) | – | Waits | Waits |
@@ -9676,14 +10382,25 @@ Besides the pages:
 | `WintrustLoadFunctionPointers` | wintrust.dll | stub | `runtime/src/trust_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/nf-wintrust-wintrustloadfunctionpointers) | – | Waits | Waits |
 | `WintrustRemoveActionID` | wintrust.dll | stub | `runtime/src/trust_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/nf-wintrust-wintrustremoveactionid) | – | Waits | Waits |
 | `WintrustSetRegPolicyFlags` | wintrust.dll | implemented | `runtime/src/trust_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/nf-wintrust-wintrustsetregpolicyflags) | – | Waits | Waits |
+| `WinUsb_AbortPipe` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_abortpipe) | – | Waits | Waits |
 | `WinUsb_ControlTransfer` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer) | – | Waits | Waits |
+| `WinUsb_FlushPipe` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_flushpipe) | – | Waits | Waits |
 | `WinUsb_Free` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_free) | – | Waits | Waits |
 | `WinUsb_GetAssociatedInterface` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getassociatedinterface) | – | Waits | Waits |
+| `WinUsb_GetCurrentAlternateSetting` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getcurrentalternatesetting) | – | Waits | Waits |
+| `WinUsb_GetDescriptor` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getdescriptor) | – | Waits | Waits |
 | `WinUsb_GetOverlappedResult` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult) | – | Waits | Waits |
+| `WinUsb_GetPipePolicy` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getpipepolicy) | – | Waits | Waits |
+| `WinUsb_GetPowerPolicy` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getpowerpolicy) | – | Waits | Waits |
 | `WinUsb_Initialize` | winusb.dll | partial | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_initialize) | – | Waits | Waits |
+| `WinUsb_QueryDeviceInformation` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_querydeviceinformation) | – | Waits | Waits |
+| `WinUsb_QueryInterfaceSettings` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_queryinterfacesettings) | – | Waits | Waits |
+| `WinUsb_QueryPipe` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_querypipe) | – | Waits | Waits |
 | `WinUsb_ReadPipe` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe) | – | Waits | Waits |
 | `WinUsb_ResetPipe` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_resetpipe) | – | Waits | Waits |
 | `WinUsb_SetCurrentAlternateSetting` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setcurrentalternatesetting) | – | Waits | Waits |
+| `WinUsb_SetPipePolicy` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpipepolicy) | – | Waits | Waits |
+| `WinUsb_SetPowerPolicy` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpowerpolicy) | – | Waits | Waits |
 | `WinUsb_WritePipe` | winusb.dll | stub | `runtime/src/fontsub.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_writepipe) | – | Waits | Waits |
 | `WinVerifyTrust` | wintrust.dll | partial | `runtime/src/signed.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/nf-wintrust-winverifytrust) | – | Waits | Waits |
 | `WinVerifyTrustEx` | wintrust.dll | partial | `runtime/src/signed.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/nf-wintrust-winverifytrustex) | – | Waits | Waits |
@@ -9693,18 +10410,65 @@ Besides the pages:
 | `WlanGetAvailableNetworkList` | wlanapi.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlangetavailablenetworklist) | – | Waits | Waits |
 | `WlanOpenHandle` | wlanapi.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlanopenhandle) | – | Waits | Waits |
 | `WlanRegisterNotification` | wlanapi.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlanregisternotification) | – | Waits | Waits |
+| `WldpCanExecuteBuffer` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpcanexecutebuffer) | – | Waits | Waits |
+| `WldpCanExecuteFile` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpcanexecutefile) | – | Waits | Waits |
+| `WldpCanExecuteStream` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpcanexecutestream) | – | Waits | Waits |
+| `WldpGetApplicationSettingBoolean` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpgetapplicationsettingboolean) | – | Waits | Waits |
+| `WldpGetLockdownPolicy` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpgetlockdownpolicy) | – | Waits | Waits |
+| `WldpIsClassInApprovedList` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpisclassinapprovedlist) | – | Waits | Waits |
+| `WldpIsDynamicCodePolicyEnabled` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpisdynamiccodepolicyenabled) | – | Waits | Waits |
+| `WldpQueryDynamicCodeTrust` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpquerydynamiccodetrust) | – | Waits | Waits |
+| `WldpQueryWindowsLockdownMode` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpquerywindowslockdownmode) | – | Waits | Waits |
+| `WldpQueryWindowsLockdownRestriction` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpquerywindowslockdownrestriction) | – | Waits | Waits |
+| `WldpSetDynamicCodeTrust` | wldp.dll | implemented | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpsetdynamiccodetrust) | – | Waits | Waits |
+| `WldpSetWindowsLockdownRestriction` | wldp.dll | partial | `runtime/src/lockdown.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wldp/nf-wldp-wldpsetwindowslockdownrestriction) | – | Waits | Waits |
 | `wmemcpy_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memcpy-s-wmemcpy-s) | – | Waits | Waits |
 | `wmemmove_s` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memmove-s-wmemmove-s) | – | Waits | Waits |
+| `WNetAddConnection2A` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2a) | – | Waits | Waits |
 | `WNetAddConnection2W` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w) | – | Waits | Waits |
+| `WNetAddConnection3A` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection3a) | – | Waits | Waits |
+| `WNetAddConnection3W` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection3w) | – | Waits | Waits |
+| `WNetAddConnection4A` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection4a) | – | Waits | Waits |
+| `WNetAddConnection4W` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection4w) | – | Waits | Waits |
+| `WNetAddConnectionA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnectiona) | – | Waits | Waits |
+| `WNetAddConnectionW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnectionw) | – | Waits | Waits |
+| `WNetCancelConnection2A` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetcancelconnection2a) | – | Waits | Waits |
 | `WNetCancelConnection2W` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetcancelconnection2w) | – | Waits | Waits |
+| `WNetCancelConnectionA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetcancelconnectiona) | – | Waits | Waits |
+| `WNetCancelConnectionW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetcancelconnectionw) | – | Waits | Waits |
 | `WNetCloseEnum` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetcloseenum) | – | Waits | Waits |
+| `WNetConnectionDialog` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetconnectiondialog) | – | Waits | Waits |
+| `WNetConnectionDialog1A` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetconnectiondialog1a) | – | Waits | Waits |
+| `WNetConnectionDialog1W` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetconnectiondialog1w) | – | Waits | Waits |
+| `WNetDisconnectDialog` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetdisconnectdialog) | – | Waits | Waits |
+| `WNetDisconnectDialog1A` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetdisconnectdialog1a) | – | Waits | Waits |
+| `WNetDisconnectDialog1W` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetdisconnectdialog1w) | – | Waits | Waits |
+| `WNetEnumResourceA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetenumresourcea) | – | Waits | Waits |
 | `WNetEnumResourceW` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetenumresourcew) | – | Waits | Waits |
+| `WNetGetConnectionA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetconnectiona) | – | Waits | Waits |
 | `WNetGetConnectionW` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetconnectionw) | – | Waits | Waits |
+| `WNetGetLastErrorA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetlasterrora) | – | Waits | Waits |
+| `WNetGetLastErrorW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetlasterrorw) | – | Waits | Waits |
+| `WNetGetNetworkInformationA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetnetworkinformationa) | – | Waits | Waits |
+| `WNetGetNetworkInformationW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetnetworkinformationw) | – | Waits | Waits |
+| `WNetGetProviderNameA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetprovidernamea) | – | Waits | Waits |
+| `WNetGetProviderNameW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetprovidernamew) | – | Waits | Waits |
+| `WNetGetResourceInformationA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetresourceinformationa) | – | Waits | Waits |
 | `WNetGetResourceInformationW` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetresourceinformationw) | – | Waits | Waits |
+| `WNetGetResourceParentA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetresourceparenta) | – | Waits | Waits |
 | `WNetGetResourceParentW` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetresourceparentw) | – | Waits | Waits |
 | `WNetGetUniversalNameA` | mpr.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetuniversalnamea) | – | Waits | Waits |
 | `WNetGetUniversalNameW` | mpr.dll | implemented | `runtime/src/shell_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetuniversalnamew) | – | Waits | Waits |
+| `WNetGetUserA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetusera) | – | Waits | Waits |
+| `WNetGetUserW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetgetuserw) | – | Waits | Waits |
+| `WNetOpenEnumA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetopenenuma) | – | Waits | Waits |
 | `WNetOpenEnumW` | mpr.dll | implemented | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetopenenumw) | – | Waits | Waits |
+| `WNetRestoreConnectionA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetrestoreconnectiona) | – | Waits | Waits |
+| `WNetRestoreConnectionW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetrestoreconnectionw) | – | Waits | Waits |
+| `WNetSetLastErrorA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetsetlasterrora) | – | Waits | Waits |
+| `WNetSetLastErrorW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetsetlasterrorw) | – | Waits | Waits |
+| `WNetUseConnectionA` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetuseconnectiona) | – | Waits | Waits |
+| `WNetUseConnectionW` | mpr.dll | stub | `runtime/src/inet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetuseconnectionw) | – | Waits | Waits |
 | `wnsprintfA` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-wnsprintfa) | – | Waits | Waits |
 | `wnsprintfW` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-wnsprintfw) | – | Waits | Waits |
 | `Wow64DisableWow64FsRedirection` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-wow64disablewow64fsredirection) | – | Waits | Waits |
@@ -9735,6 +10499,7 @@ Besides the pages:
 | `WriteFileGather` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefilegather) | – | Waits | Waits |
 | `WriteFmtUserTypeStg` | ole32.dll | implemented | `runtime/src/oleapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-writefmtusertypestg) | – | Waits | Waits |
 | `WriteGlobalPwrPolicy` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-writeglobalpwrpolicy) | – | Waits | Waits |
+| `WritePrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-writeprinter) | – | Waits | Waits |
 | `WritePrivateProfileSectionA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/profile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-writeprivateprofilesectiona) | 3 fields | Waits | Waits |
 | `WritePrivateProfileSectionW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/profile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-writeprivateprofilesectionw) | – | Waits | Waits |
 | `WritePrivateProfileStringA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/profile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-writeprivateprofilestringa) | 10 fields | Waits | Waits |
@@ -9753,12 +10518,12 @@ Besides the pages:
 | `WSAAddressToStringA` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaaddresstostringa) | – | Waits | Waits |
 | `WSAAddressToStringW` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaaddresstostringw) | – | Waits | Waits |
 | `WSAAdvertiseProvider` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2spi/nf-ws2spi-wsaadvertiseprovider) | – | Waits | Waits |
-| `WSAAsyncGetHostByAddr` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaasyncgethostbyaddr) | – | Waits | Waits |
+| `WSAAsyncGetHostByAddr` | ws2_32.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaasyncgethostbyaddr) | – | Waits | Waits |
 | `WSAAsyncGetHostByName` | ws2_32.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaasyncgethostbyname) | – | Waits | Waits |
-| `WSAAsyncGetProtoByName` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaasyncgetprotobyname) | – | Waits | Waits |
-| `WSAAsyncGetProtoByNumber` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaasyncgetprotobynumber) | – | Waits | Waits |
-| `WSAAsyncGetServByName` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaasyncgetservbyname) | – | Waits | Waits |
-| `WSAAsyncGetServByPort` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaasyncgetservbyport) | – | Waits | Waits |
+| `WSAAsyncGetProtoByName` | ws2_32.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaasyncgetprotobyname) | – | Waits | Waits |
+| `WSAAsyncGetProtoByNumber` | ws2_32.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaasyncgetprotobynumber) | – | Waits | Waits |
+| `WSAAsyncGetServByName` | ws2_32.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaasyncgetservbyname) | – | Waits | Waits |
+| `WSAAsyncGetServByPort` | ws2_32.dll | partial | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaasyncgetservbyport) | – | Waits | Waits |
 | `WSAAsyncSelect` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaasyncselect) | – | Waits | Waits |
 | `WSACancelAsyncRequest` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsacancelasyncrequest) | – | Waits | Waits |
 | `WSACancelBlockingCall` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsacancelblockingcall) | – | Waits | Waits |
@@ -9770,7 +10535,7 @@ Besides the pages:
 | `WSACreateEvent` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsacreateevent) | – | Waits | Waits |
 | `WSADuplicateSocketA` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaduplicatesocketa) | – | Waits | Waits |
 | `WSADuplicateSocketW` | ws2_32.dll | implemented | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsaduplicatesocketw) | – | Waits | Waits |
-| `WSAEnumNameSpaceProvidersA` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnamespaceprovidersa) | – | Waits | Waits |
+| `WSAEnumNameSpaceProvidersA` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnamespaceprovidersa) | – | Waits | Waits |
 | `WSAEnumNameSpaceProvidersExA` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnamespaceprovidersexa) | – | Waits | Waits |
 | `WSAEnumNameSpaceProvidersExW` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnamespaceprovidersexw) | – | Waits | Waits |
 | `WSAEnumNameSpaceProvidersW` | ws2_32.dll | implemented | `runtime/src/net_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnamespaceprovidersw) | – | Waits | Waits |
@@ -9920,5 +10685,6 @@ Besides the pages:
 | `wvnsprintfW` | shlwapi.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-wvnsprintfw) | – | Waits | Waits |
 | `wvsprintfA` | user32.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-wvsprintfa) | – | Waits | Waits |
 | `wvsprintfW` | user32.dll | implemented | `runtime/src/shlwapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-wvsprintfw) | – | Waits | Waits |
+| `XcopyStart` | xcopy.exe | partial | `runtime/src/filetools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/xcopy) | – | Waits | Waits |
 | `yield_now` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `ZombifyActCtx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_actctx.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-zombifyactctx) | – | Waits | Waits |

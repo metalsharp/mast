@@ -139,7 +139,7 @@ typedef struct mbi_interface {
 
 typedef struct mbi_export {
     const char *name;               // NULL for one that has only an ordinal
-    void *function;
+    void *function;                 // NULL with types such as "=other.Name": the program gets that function of other.dll
     const char *types;
     const void *const *refs;
     uint32_t ordinal;               // 0: Mast picks one

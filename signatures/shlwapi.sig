@@ -122,8 +122,6 @@ SHDeleteKeyA i32(ptr,ptr) implemented
 SHDeleteValueW i32(ptr,ptr,ptr) implemented
 SHAutoComplete i32(ptr,ptr) partial
 IsOS i32(ptr) @437 implemented
-AssocQueryStringW i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
-AssocQueryStringA i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
 ColorRGBToHLS void(ptr,ptr,ptr,ptr) implemented
 ColorHLSToRGB u32(ptr,ptr,ptr) implemented
 ColorAdjustLuma u32(ptr,ptr,ptr) implemented
@@ -140,9 +138,9 @@ UrlUnescapeA i32(str,ptr,ptr,u32) implemented
 
 module shell_com shlwapi
 SHCreateMemStream ptr(ptr,u32) @12 implemented
-SHCreateStreamOnFileW i32(wstr,u32,ptr) partial
-SHCreateStreamOnFileA i32(str,u32,ptr) partial
-SHCreateStreamOnFileEx i32(wstr,u32,u32,bool,ptr,ptr) partial
+SHCreateStreamOnFileW i32(wstr,u32,ptr) implemented
+SHCreateStreamOnFileA i32(str,u32,ptr) implemented
+SHCreateStreamOnFileEx i32(wstr,u32,u32,bool,ptr,ptr) implemented
 
 module shl_urls shlwapi
 UrlCanonicalizeW i32(wstr,ptr,ptr,u32) implemented
@@ -320,8 +318,6 @@ SHLoadIndirectString i32(wstr,ptr,u32,ptr) partial
 SHStripMneumonicW u16(ptr) implemented -
 SHStripMneumonicA u16(ptr) implemented -
 DllGetVersion i32(ptr) implemented shlwapi
-AssocQueryKeyW i32(u32,u32,wstr,wstr,ptr) stub 0x80070483 -
-AssocQueryKeyA i32(u32,u32,str,str,ptr) stub 0x80070483 -
 AssocQueryStringByKeyW i32(u32,u32,handle,wstr,ptr,ptr) stub 0x80070483 -
 AssocQueryStringByKeyA i32(u32,u32,handle,str,ptr,ptr) stub 0x80070483 -
 IsInternetESCEnabled bool() stub 0 -
@@ -379,3 +375,9 @@ SHRegGetValueFromHKCUHKLM i32(wstr,wstr,i32,ptr,ptr,ptr) implemented
 SHRegGetBoolValueFromHKCUHKLM bool(wstr,wstr,bool) implemented https://learn.microsoft.com/en-us/windows/win32/shell/shreggetboolvaluefromhkcuhklm
 SHSendMessageBroadcastW i64(u32,u64,i64) implemented https://learn.microsoft.com/en-us/windows/win32/shell/shsendmessagebroadcastw
 AssocCreate i32(ptr,ptr,ptr) stub 0x80004001 -
+
+module assoc shlwapi
+AssocQueryStringW i32(u32,u32,wstr,wstr,ptr,ptr) implemented
+AssocQueryStringA i32(u32,u32,str,str,ptr,ptr) implemented
+AssocQueryKeyW i32(u32,u32,wstr,wstr,ptr) implemented
+AssocQueryKeyA i32(u32,u32,str,str,ptr) implemented

@@ -14,7 +14,7 @@ using MMRESULT = UINT;
 using HANDLE_MM = HANDLE;
 using WORD_PTR = uintptr_t;
 constexpr MMRESULT NOERROR = 0, MMSYSERR_ERROR = 1, MMSYSERR_BADDEVICEID = 2, MMSYSERR_ALLOCATED = 4, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6, MMSYSERR_NOTSUPPORTED = 8, MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11,
-    WAVERR_BADFORMAT = 32, WAVERR_STILLPLAYING = 33, WAVERR_UNPREPARED = 34, MIDIERR_UNPREPARED = 64, MIDIERR_STILLPLAYING = 65;
+    WAVERR_BADFORMAT = 32, WAVERR_STILLPLAYING = 33, WAVERR_UNPREPARED = 34, MIDIERR_UNPREPARED = 64, MIDIERR_STILLPLAYING = 65, MIDIERR_NOTREADY = 67;
 constexpr DWORD CALLBACK_WINDOW = 0x10000, CALLBACK_THREAD = 0x20000, CALLBACK_FUNCTION = 0x30000, CALLBACK_EVENT = 0x50000, CALLBACK_TYPE = 0x70000;
 constexpr DWORD WHDR_DONE = 1, WHDR_PREPARED = 2, WHDR_BEGINLOOP = 4, WHDR_ENDLOOP = 8, WHDR_INQUEUE = 16;
 
@@ -74,7 +74,12 @@ template <class Text> void put_text(Text *to, size_t room, const std::string &ut
 inline std::string text_of(const char *s) { return s ? s : ""; }
 inline std::string text_of(const WCHAR *s) { return s ? narrow(s) : ""; }
 
-// A sound that is all in memory, and one that plays it. Players are PlaySound's and MCI's.
+// An open MIDI output, for midiConnect.
+bool midi_out_there(HANDLE_MM out);
+void midi_out_play(HANDLE_MM out, DWORD message);
+
+// A sound that is all in memory, and one that plays it. Players are PlaySound's and MCI's. Their times are in units of
+// 100 ns, from which a frame's number comes back exactly.
 struct Clip { audio::Format format; std::vector<uint8_t> bytes; uint64_t frames() const { return bytes.size() / format.frame(); } };
 bool clip_from_wave(const uint8_t *data, size_t size, Clip &out);
 bool clip_from_file(const std::string &mac_path, Clip &out);
@@ -82,20 +87,29 @@ std::string mac_path(const std::string &windows);
 class Playing {
 public:
     virtual ~Playing() = default;
-    virtual void play(uint64_t from, uint64_t to, bool loop, std::function<void()> ended) = 0;      // milliseconds
+    virtual void play(uint64_t from, uint64_t to, bool loop, std::function<void()> ended) = 0;
     virtual void stop() = 0;
     virtual void pause(bool on) = 0;
     virtual bool running() = 0;
     virtual bool paused() = 0;
-    virtual uint64_t position() = 0;    // milliseconds
+    virtual uint64_t position() = 0;
     virtual uint64_t length() = 0;
     virtual void volume(float gain) = 0;
+    // Of a song whose times are in beats: the beats (quarter notes) before a time, the time of a beat, and the tempo there
+    // in beats a minute. Setting it makes the whole song that much faster or slower.
+    virtual bool in_beats() { return false; }
+    virtual double beat(uint64_t) { return 0; }
+    virtual uint64_t time_of(double) { return 0; }
+    virtual double tempo() { return 0; }
+    virtual void tempo(double) {}
 };
+constexpr uint64_t PER_MS = 10000;
 std::shared_ptr<Playing> play_clip(std::shared_ptr<Clip> clip);
 std::shared_ptr<Playing> play_midi(const std::string &mac_path);
 
 std::vector<mbi_export> wave_exports();
 std::vector<mbi_export> midi_exports();
+std::vector<mbi_export> midi_in_exports();
 std::vector<mbi_export> mci_exports();
 std::vector<mbi_export> mmio_exports();
 std::vector<mbi_structure> mci_structures();

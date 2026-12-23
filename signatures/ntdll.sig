@@ -268,6 +268,9 @@ module loader_lock ntdef
 LdrRegisterDllNotification status(u32,ptr,ptr,ptr) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrregisterdllnotification
 LdrUnregisterDllNotification status(handle) implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrunregisterdllnotification
 
+# A program can't turn the Mac off: STATUS_PRIVILEGE_NOT_HELD, as for one without SeShutdownPrivilege.
+NtShutdownSystem status(u32) stub 0xC0000061 -
+
 # Each Nt function has its second name. This line comes last, since it is about those above it.
 alias Zw Nt
 

@@ -5,11 +5,14 @@
 // parameters are from Microsoft's documentation. The reverbs are Mast's own design (reflections, then a network of
 // eight delay lines) and sound alike, not the same.
 
+#include "room.hpp"
 #include "xaudio2.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <mutex>
+
+using dsp::Delay, dsp::Room, dsp::gain;
 
 namespace {
 
@@ -27,6 +30,7 @@ protected:
     virtual void clear() {}
     virtual void run(const float *in, float *out, uint32_t frames, const P &p) = 0;
     Base(const GUID &id, const char16_t *name, const P &p) : parameters(p), id(id), name(name) {}
+    void *other(const GUID &iid) override { return iid == IID_IXAPO27 ? static_cast<void *>(static_cast<IXAPO *>(this)) : iid == IID_IXAPOParameters27 ? static_cast<IXAPOParameters *>(this) : nullptr; }
 public:
     HRESULT GetRegistrationProperties(mbi::out<XAPO_REGISTRATION_PROPERTIES *> out) override {
         if (!out) return E_POINTER;
@@ -73,44 +77,6 @@ public:
     UINT CalcOutputFrames(UINT n) override { return n; }
     void SetParameters(mbi::in<uint8_t, mbi::times(2)> p, UINT n) override { if (!p) return; std::lock_guard g(lock); memcpy(&parameters, p, std::min<size_t>(n, size)); }
     void GetParameters(void *p, UINT n) override { if (!p) return; std::lock_guard g(lock); memcpy(p, &parameters, std::min<size_t>(n, size)); }
-};
-
-// A delay that is read at any place behind its newest sample.
-struct Delay {
-    std::vector<float> b;
-    size_t at = 0;
-    void size(size_t n) { b.assign(std::max<size_t>(n, 1), 0); at = 0; }
-    void clear() { std::fill(b.begin(), b.end(), 0.0f); }
-    float read(size_t back) const { back = std::min(back, b.size() - 1); return b[(at + b.size() - back) % b.size()]; }
-    void write(float v) { at = (at + 1) % b.size(); b[at] = v; }
-};
-float gain(float db) { return db <= -100 ? 0 : std::pow(10.0f, db / 20); }
-
-// The network that both reverbs use.
-struct Room {
-    std::array<Delay, 8> lines;
-    std::array<float, 8> damp{};
-    Delay before;
-    std::array<size_t, 8> lengths{};
-    uint32_t rate = 48000;
-    void ready(uint32_t hz) { rate = hz; before.size(hz * 4 / 10); for (auto &l : lines) l.size(hz / 5); damp = {}; }
-    void clear() { before.clear(); for (auto &l : lines) l.clear(); damp = {}; }
-    // `size` from 0 to 1, the decay's seconds to -60 dB, `hf` from 0 to 1 how much of the treble stays each time round.
-    void step(float in, float size, float decay, float hf, size_t wait, float &left, float &right) {
-        static constexpr float ms[8] = { 29.7f, 37.1f, 41.1f, 43.7f, 53.3f, 61.9f, 71.3f, 79.9f };
-        before.write(in);
-        float x = before.read(wait), out[8], sum = 0;
-        for (size_t i = 0; i < 8; i++) {
-            float t = ms[i] * (0.3f + 0.9f * size) / 1000;
-            lengths[i] = static_cast<size_t>(t * static_cast<float>(rate));
-            damp[i] += hf * (lines[i].read(lengths[i]) - damp[i]);
-            out[i] = damp[i] * std::pow(0.001f, t / std::max(decay, 0.05f));
-            sum += out[i];
-        }
-        for (size_t i = 0; i < 8; i++) lines[i].write(x + out[i] - sum / 4);     // a Householder matrix: nothing is lost
-        left = (out[0] - out[2] + out[4] - out[6]) * 0.5f;
-        right = (out[1] - out[3] + out[5] - out[7]) * 0.5f;
-    }
 };
 
 // XAUDIO2FX_REVERB_PARAMETERS. 2.7 and 2.8 have no SideDelay, and 2.7 no DisableLateField.

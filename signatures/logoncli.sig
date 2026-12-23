@@ -1,0 +1,33 @@
+# logoncli.dll: the part of netapi32.dll about domain controllers, which programs also import from here.
+dll logoncli.dll 0x18E000000
+
+NetGetDCName = netapi32.NetGetDCName
+NetGetAnyDCName = netapi32.NetGetAnyDCName
+NetAddServiceAccount = netapi32.NetAddServiceAccount
+NetRemoveServiceAccount = netapi32.NetRemoveServiceAccount
+NetIsServiceAccount = netapi32.NetIsServiceAccount
+DsGetDcNameW = netapi32.DsGetDcNameW
+DsGetDcNameA = netapi32.DsGetDcNameA
+DsGetSiteNameW = netapi32.DsGetSiteNameW
+DsGetSiteNameA = netapi32.DsGetSiteNameA
+DsGetDcSiteCoverageW = netapi32.DsGetDcSiteCoverageW
+DsGetDcSiteCoverageA = netapi32.DsGetDcSiteCoverageA
+DsGetDcOpenW = netapi32.DsGetDcOpenW
+DsGetDcOpenA = netapi32.DsGetDcOpenA
+DsGetDcNextW = netapi32.DsGetDcNextW
+DsGetDcNextA = netapi32.DsGetDcNextA
+DsGetDcCloseW = netapi32.DsGetDcCloseW
+DsEnumerateDomainTrustsW = netapi32.DsEnumerateDomainTrustsW
+DsEnumerateDomainTrustsA = netapi32.DsEnumerateDomainTrustsA
+DsAddressToSiteNamesW = netapi32.DsAddressToSiteNamesW
+DsAddressToSiteNamesA = netapi32.DsAddressToSiteNamesA
+DsValidateSubnetNameW = netapi32.DsValidateSubnetNameW
+DsValidateSubnetNameA = netapi32.DsValidateSubnetNameA
+NetEnumerateServiceAccounts = netapi32.NetEnumerateServiceAccounts
+NetQueryServiceAccount = netapi32.NetQueryServiceAccount
+DsAddressToSiteNamesExW = netapi32.DsAddressToSiteNamesExW
+DsAddressToSiteNamesExA = netapi32.DsAddressToSiteNamesExA
+DsDeregisterDnsHostRecordsW = netapi32.DsDeregisterDnsHostRecordsW
+DsDeregisterDnsHostRecordsA = netapi32.DsDeregisterDnsHostRecordsA
+DsGetForestTrustInformationW = netapi32.DsGetForestTrustInformationW
+DsMergeForestTrustInformationW = netapi32.DsMergeForestTrustInformationW

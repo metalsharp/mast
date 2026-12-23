@@ -9,7 +9,7 @@
 
 `signatures/README.md` has the format of the tables."""
 
-import copy, json
+import copy, glob, json
 import os
 import re
 import struct
@@ -157,9 +157,22 @@ def read():
             if isinstance(row, str):
                 where, other = row.rsplit('.', 1)
                 source = libraries.get(where + '.dll')
+                if source is None and where.lower() + '.dll' in bridged():
+                    continue    # the loader finds it in the bridge
                 if source is None or other not in source.exports:
                     sys.exit('%s: no %s for %s' % (library.name, row, name))
     return libraries, functions
+
+
+def bridged():
+    """The DLLs that Mast's own bridges have, whose exports are their own matter."""
+    found = set()
+    for conf in glob.glob(os.path.join(ROOT, 'bridges/*/bridge.conf')):
+        for line in open(conf):
+            words = line.split('#')[0].split()
+            if words[:1] == ['dll']:
+                found |= {w.lower() for w in words[1:]}
+    return found
 
 
 # Machine code of the guest.
@@ -239,7 +252,8 @@ def version_resource(library):
             out += b'\0' * (-len(out) % 4) + p
         return out
 
-    version = (10, 0, 26100, 1)
+    # The installer has a version of its own, which setups look for.
+    version = (5 if library.name in ('msi.dll', 'msiexec.exe') else 10, 0, 26100, 1)
     words = struct.pack('<HHHH', version[1], version[0], version[3], version[2])
     fixed = struct.pack('<II', 0xFEEF04BD, 0x10000) + words + words + struct.pack('<IIIIIII', 0x3F, 0, 0x40004, 2, 0, 0, 0)
     texts = [('CompanyName', 'MetalSharp'), ('FileDescription', 'Mast API'), ('FileVersion', '10.0.26100.1'),
@@ -353,10 +367,15 @@ def image(library, code, place=None, tables32=None):
     head += struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0x0022 if program else 0x2022)
     head += struct.pack('<HBBIIIII', 0x20B, 14, 0, aligned(len(text), 512), 0, 0, entry, 0x1000)
     # Windows' own DLLs say that they move: DYNAMIC_BASE, NX_COMPAT and HIGH_ENTROPY_VA.
-    head += struct.pack('<QIIHHHHHHIIIIHHQQQQII', library.base, 4096, 512, 10, 0, 10, 0, 10, 0, 0, size, 1024, 0, 3, 0x160,
+    head += struct.pack('<QIIHHHHHHIIIIHHQQQQII', library.base, 4096, 512, 10, 0, 10, 0, 10, 0, 0, size, 1024, 0, subsystem(library.name), 0x160,
                         0x40000, 0x1000, 0x100000, 0x1000, 0, 16)
     head += b''.join(struct.pack('<II', *d) for d in directories)
     return finished(head, sections)
+
+
+def subsystem(name):
+    """What a program of the system is: one with windows 2, or one for the console 3."""
+    return 2 if name in ('regsvr32.exe', 'rundll32.exe', 'regedit.exe') else 3
 
 
 def narrowed(library, code):
@@ -513,7 +532,9 @@ def header(libraries):
             f = row
             while isinstance(f, str):
                 where, other = f.rsplit('.', 1)
-                f = libraries[where + '.dll'].exports[other]
+                f = libraries[where + '.dll'].exports[other] if where + '.dll' in libraries else None
+            if f is None:
+                continue        # a bridge's
             # C++'s decorated names, such as `?terminate@@YAXXZ`, can't be declared in C.
             # Clang has _lrotl and _lrotr built in, with `unsigned long`, which the table has no type for.
             if name in done or f.guest or name in ('_lrotl', '_lrotr') or not re.match(r'^[A-Za-z_]\w*$', name):
@@ -588,7 +609,7 @@ def build(clang):
         if isinstance(row, str) and depth < 8:
             dll, target = row.split('.', 1)
             other = libraries.get(dll.lower() + '.dll')
-            return status(other, target, depth + 1) if other else None
+            return status(other, target, depth + 1) if other else 'implemented' if dll.lower() + '.dll' in bridged() else None
         return row.status if isinstance(row, Function) else None
     lines = []
     for library in libraries.values():

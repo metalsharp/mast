@@ -484,8 +484,6 @@ RegLoadMUIStringW i32(handle,wstr,ptr,u32,ptr,u32,wstr) implemented
 RegLoadMUIStringA i32(handle,str,ptr,u32,ptr,u32,str) implemented
 RegGetKeySecurity i32(handle,u32,ptr,ptr) implemented
 RegSetKeySecurity i32(handle,u32,ptr) partial
-RegLoadAppKeyW i32(wstr,ptr,u32,u32,u32) stub 50 -
-RegLoadAppKeyA i32(str,ptr,u32,u32,u32) stub 50 -
 RegOverridePredefKey i32(handle,handle) stub 50 -
 RegReplaceKeyW i32(handle,wstr,wstr,wstr) stub 1314 -
 RegReplaceKeyA i32(handle,str,str,str) stub 1314 -
@@ -699,3 +697,7 @@ module odds
 MSChapSrvChangePassword u32(wstr,wstr,u8,ptr,ptr,ptr,ptr) stub 5 - https://learn.microsoft.com/en-us/windows/win32/devnotes/mschapsrvchangepassword
 MSChapSrvChangePassword2 u32(wstr,wstr,ptr,ptr,u8,ptr,ptr) stub 5 - https://learn.microsoft.com/en-us/windows/win32/devnotes/mschapsrvchangepassword2
 CveEventWrite i32(wstr,wstr) stub 0 - securitybaseapi
+
+module k_reg winreg
+RegLoadAppKeyW i32(wstr,ptr,u32,u32,u32) implemented
+RegLoadAppKeyA i32(str,ptr,u32,u32,u32) implemented

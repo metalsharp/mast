@@ -130,6 +130,55 @@ pub fn shipped_runtime<S: Sys>(s: &S, wanted: Wide) -> bool {
         || starts(s, wanted, b"concrt") || starts(s, wanted, b"vccorlib") || starts(s, wanted, b"vcomp")
 }
 
+/// Where a DLL of an assembly side by side is: in the folder of one that the program's manifest needs, beside the program,
+/// or among those installed in WinSxS, of the newest version. (Mast's own DLLs stand for Windows' whatever a manifest
+/// says; what is found here is what they don't have, as MFC.) No manifest is asked about WinSxS.
+fn side_by_side<S: Sys>(s: &S, wanted: Wide) -> Option<Wide> {
+    let exe = full_path(nth(s, 0));
+    let mut i = 0u64;
+    loop {
+        let name = crate::k_actctx::needed(s, i);
+        if name.count == 0 { break; }
+        let place = join(s, join(s, exe.first(exe.after_last(92)), name), wanted);
+        if exists(s, place) { return Some(place); }
+        i += 1;
+    }
+    let root = crate::own::ascii(s, b"C:\\Windows\\WinSxS");
+    if !crate::k_files::folder_exists(s, root) { return None; }
+    let Ok((list, n)) = crate::shellapi::names(s, root, crate::own::ascii(s, if s.narrow() { b"x86_*" } else { b"amd64_*" })) else { return None; };
+    let (mut best, mut version) = (NONE, 0u64);
+    let mut k = 0u64;
+    while k < n {
+        let name = Wide { at: peek(list + 24 * k), count: peek(list + 24 * k + 8) };
+        let place = join(s, join(s, root, name), wanted);
+        if exists(s, place) {
+            // The architecture, the name and the token come before the version, and the language and a hash after it.
+            let v = version_in(name);
+            if best.count == 0 || v > version { best = place; version = v; }
+        }
+        crate::own::give_back(name.at);
+        k += 1;
+    }
+    if best.count == 0 { None } else { Some(best) }
+}
+/// The version in the name of a folder of WinSxS, the part between _ with dots and digits alone, as one number.
+fn version_in(name: Wide) -> u64 {
+    let mut rest = name;
+    while rest.count != 0 {
+        let part = rest.first(rest.find(95));
+        rest = rest.from(part.count + 1);
+        let (mut v, mut dots, mut i, mut plain) = (0u64, 0u64, 0u64, true);
+        let mut one = 0u64;
+        while i < part.count {
+            let c = part.get(i);
+            if c == 46 { dots += 1; v = v << 16 | one & 0xFFFF; one = 0; } else if c >= 48 && c < 58 { one = one * 10 + c - 48; } else { plain = false; }
+            i += 1;
+        }
+        if plain && dots == 3 { return v << 16 | one & 0xFFFF; }
+    }
+    0
+}
+
 /// Where a DLL is found: the DLL set first, then the folders of the search order. A Visual C++ runtime beside the
 /// program comes before the DLL set.
 fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<(Wide, bool)> {
@@ -142,11 +191,13 @@ fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<(Wide, bool)> {
         let beside = join(s, exe.first(exe.after_last(92)), wanted);
         if exists(s, beside) { return Some((beside, false)); }
     }
+    // Windows has no SDL. Mast brings one along for programs that count on finding it, and it is the last to be asked.
+    let extra = starts(s, wanted, b"sdl2") || starts(s, wanted, b"sdl3");
     let system = join(s, path::system_folder(s), wanted);
-    match path::resolve(s, system) {
+    if !extra { match path::resolve(s, system) {
         Ok(spot) => if s.stat(s.p(ROOT_SYSTEM), spot.path).is_ok() { return Some((system, true)); },
         Err(_) => {}
-    }
+    } }
     let own = join(s, from, wanted);
     if from.count != 0 && exists(s, own) { return Some((own, false)); }
     let exe = full_path(nth(s, 0));
@@ -176,7 +227,7 @@ fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<(Wide, bool)> {
         }
         None => {}
     }
-    None
+    match side_by_side(s, wanted) { Some(place) => Some((place, false)), None => None }
 }
 
 fn say<S: Sys>(s: &S, parts: &[(&[u8], Wide)]) {
@@ -511,6 +562,21 @@ pub fn thread_storage<S: Sys>(s: &S) -> Result<(), u64> {
         i += 1;
     }
     Ok(())
+}
+
+/// Gives back an ended thread's storage.
+pub fn drop_storage<S: Sys>(s: &S) {
+    let array = tls_array(s, s.thread());
+    if array == 0 { return; }
+    let word = if s.narrow() { 4u64 } else { 8 };
+    set_tls_array(s, s.thread(), 0);
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let number = peek(nth(s, i) + TLS_NUMBER);
+        if number != 0 { let at = array + word * (number - 1); crate::k_memory::free_guest(s, if word == 4 { peek32(at) } else { peek(at) }); }
+        i += 1;
+    }
+    crate::k_memory::free_guest(s, array);
 }
 
 /// Tells each module that a thread begins or ends: its TLS callbacks and its DllMain, unless it asked not to be

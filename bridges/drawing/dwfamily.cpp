@@ -220,10 +220,17 @@ FamilyPtr Families::find(const WCHAR *name, UINT *index) {
     return at == places.end() ? nullptr : list[at->second];
 }
 FamiliesPtr Families::system() {
-    static FamiliesPtr one = [] {
+    static std::mutex lock;
+    static FamiliesPtr one;
+    static unsigned long made;
+    unsigned long now = mast_fonts_version();
+    std::lock_guard held(lock);
+    if (one && made == now) return one;
+    made = now;
+    one = [] {
         auto all = std::make_shared<Families>();
+        all->mac = true;
         std::map<std::u16string, FamilyPtr> sorted;
-        mast_fonts();
         CF<CFArrayRef> names = CTFontManagerCopyAvailableFontFamilyNames();
         for (CFIndex i = 0; names && i < CFArrayGetCount(names); i++) {
             auto n = static_cast<CFStringRef>(CFArrayGetValueAtIndex(names, i));
@@ -467,7 +474,7 @@ public:
     HRESULT FindFamilyName(const WCHAR *name, UINT *index, BOOL *exists) override {
         if (!name || !index || !exists) return E_INVALIDARG;
         *exists = all->find(name, index) != nullptr;
-        if (!*exists && all == Families::system()) {
+        if (!*exists && all->mac) {
             // By a name in another language.
             bool plain = true;
             for (const WCHAR *c = name; *c; c++) plain &= *c < 0x80;
@@ -484,7 +491,7 @@ public:
         for (auto &n : f->entry->family_names()) if (FamilyPtr family = all->find(n.second.c_str()))
             for (auto &e : family->fonts()) if (e->font() == f->font || (e->font()->file && e->font()->file == f->font->file && e->font()->postscript() == f->font->postscript()))
                 return new_font(e->with(f->simulations), all, family, out);
-        for (auto &family : all->list) if (all != Families::system()) for (auto &e : family->fonts()) if (e->font() == f->font) return new_font(e->with(f->simulations), all, family, out);
+        for (auto &family : all->list) if (!all->mac) for (auto &e : family->fonts()) if (e->font() == f->font) return new_font(e->with(f->simulations), all, family, out);
         return DWRITE_E_NOFONT;
     }
     std::vector<EntryPtr> everything() { std::vector<EntryPtr> out; for (auto &f : all->list) out.insert(out.end(), f->fonts().begin(), f->fonts().end()); return out; }
@@ -512,11 +519,17 @@ public:
     HANDLE GetExpirationEvent() override { return 0; }
 };
 HRESULT new_collection(FamiliesPtr f, const GUID &iid, mbi::any out) {
-    if (f == Families::system()) return system_collection()->QueryInterface(iid, out);
+    if (f->mac) return system_collection()->QueryInterface(iid, out);
     return answer(new Collection(std::move(f)), iid, out);
 }
 Ref<IDWriteFontCollection3> system_collection() {
-    static auto *one = new Collection(Families::system());      // one for all, which never goes
+    // One for all, which never goes; another once the program has added fonts.
+    static std::mutex lock;
+    static FamiliesPtr of;
+    static Collection *one;
+    FamiliesPtr now = Families::system();
+    std::lock_guard held(lock);
+    if (of != now) { of = now; one = new Collection(now); }
     return Ref<IDWriteFontCollection3>::share(one);
 }
 FamiliesPtr families_of(IDWriteFontCollection *c) {
@@ -654,7 +667,12 @@ HRESULT new_resource(Ref<FontFile> file, UINT index, IDWriteFontResource **out) 
 // Sets.
 
 std::vector<EntryPtr> system_fonts() {
-    static const std::vector<EntryPtr> all = [] { std::vector<EntryPtr> out; for (auto &f : Families::system()->list) out.insert(out.end(), f->fonts().begin(), f->fonts().end()); return out; }();
+    static std::mutex lock;
+    static FamiliesPtr of;
+    static std::vector<EntryPtr> all;
+    FamiliesPtr now = Families::system();
+    std::lock_guard held(lock);
+    if (of != now) { of = now; all.clear(); for (auto &f : now->list) all.insert(all.end(), f->fonts().begin(), f->fonts().end()); }
     return all;
 }
 

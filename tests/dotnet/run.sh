@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$root/build/tests/dotnet
 image=${IMAGE:-$(ls -dt "$root"/build/third_party/mono/wine-mono-[0-9]*/ | head -1)}
 image=${image%/}
-[ $# -gt 0 ] || set -- console forms wpf speech fna fnamf monodx
+[ $# -gt 0 ] || set -- console proxies forms wpf speech fna fnamf monodx
 mkdir -p "$out/logs"
 # A clone of its own: another build may replace the framework while the samples run.
 clone=${CLONE:-$out/mast.framework}

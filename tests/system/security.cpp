@@ -290,6 +290,191 @@ static void tls(int port) {
     FreeContextBuffer(about);
 }
 
+// Schannel's two sides.
+static PCCERT_CONTEXT from_file(const char *name) {
+    FILE *f = fopen(name, "rb");
+    if (!f) { CHECK(!"the file"); return NULL; }
+    static char b[16384];
+    CRYPT_DATA_BLOB all = { (DWORD)fread(b, 1, sizeof b, f), (BYTE *)b };
+    fclose(f);
+    HCERTSTORE s = PFXImportCertStore(&all, L"test", CRYPT_USER_KEYSET);
+    PCCERT_CONTEXT c = s ? CertEnumCertificatesInStore(s, NULL) : NULL;
+    CHECK(c);
+    if (s) CertCloseStore(s, 0);
+    return c;
+}
+static SECURITY_STATUS credentials(PCCERT_CONTEXT own, DWORD use, DWORD protocols, CredHandle *to) {
+    SCHANNEL_CRED c = {};
+    c.dwVersion = SCHANNEL_CRED_VERSION;
+    c.grbitEnabledProtocols = protocols;
+    c.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | (use == SECPKG_CRED_OUTBOUND ? SCH_CRED_MANUAL_CRED_VALIDATION : 0);
+    if (own) { c.cCreds = 1; c.paCred = &own; }
+    TimeStamp t;
+    return AcquireCredentialsHandleW(NULL, (LPWSTR)UNISP_NAME_W, use, NULL, &c, NULL, NULL, to, &t);
+}
+// SEC_APPLICATION_PROTOCOLS with ALPN's names, each after its length.
+static std::string protocols(const std::string &names) {
+    std::string t(10, 0);
+    *(DWORD *)&t[0] = (DWORD)names.size() + 6;
+    *(DWORD *)&t[4] = 2;
+    *(WORD *)&t[8] = (WORD)names.size();
+    return t + names;
+}
+struct Side {
+    bool server;
+    CredHandle *cred;
+    std::string names;
+    CtxtHandle ctx = {};
+    bool begun = false;
+    SECURITY_STATUS r = SEC_I_CONTINUE_NEEDED;
+    DWORD got = 0;
+    std::string left;
+    // Takes what came and gives what is to be sent.
+    std::string step(const std::string &came, DWORD more = 0) {
+        std::string out;
+        left += came;
+        while (r == SEC_I_CONTINUE_NEEDED || r == SEC_E_INCOMPLETE_MESSAGE) {
+            if (left.empty() && (begun || server)) break;
+            SecBuffer in[3] = { { (ULONG)left.size(), SECBUFFER_TOKEN, &left[0] }, { 0, SECBUFFER_EMPTY, NULL }, { (ULONG)names.size(), SECBUFFER_APPLICATION_PROTOCOLS, &names[0] } };
+            SecBufferDesc id = { SECBUFFER_VERSION, names.empty() || begun ? 2ul : 3ul, in }, first = { SECBUFFER_VERSION, 1, in + 2 };
+            SecBuffer o = { 0, SECBUFFER_TOKEN, NULL };
+            SecBufferDesc od = { SECBUFFER_VERSION, 1, &o };
+            TimeStamp t;
+            if (server) r = AcceptSecurityContext(cred, begun ? &ctx : NULL, &id, ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM | ASC_REQ_CONFIDENTIALITY | ASC_REQ_EXTENDED_ERROR | more, 0, &ctx, &od, &got, &t);
+            else r = InitializeSecurityContextW(cred, begun ? &ctx : NULL, (LPWSTR)L"localhost", ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_CONFIDENTIALITY | ISC_REQ_EXTENDED_ERROR | more, 0, 0, begun ? &id : names.empty() ? NULL : &first, 0, &ctx, &od, &got, &t);
+            bool was = begun;
+            begun = true;
+            if (r == SEC_E_INCOMPLETE_MESSAGE) { CHECK(in[1].BufferType == SECBUFFER_MISSING && in[1].cbBuffer); break; }
+            if (o.pvBuffer) { out.append((char *)o.pvBuffer, o.cbBuffer); FreeContextBuffer(o.pvBuffer); }
+            left = (was || server) && in[1].BufferType == SECBUFFER_EXTRA ? left.substr(left.size() - in[1].cbBuffer) : "";
+        }
+        return out;
+    }
+    std::string seal(std::string text) {
+        SecPkgContext_StreamSizes z = {};
+        IS(QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &z), SEC_E_OK);
+        std::string m = std::string(z.cbHeader, 0) + text + std::string(z.cbTrailer, 0);
+        SecBuffer e[4] = { { z.cbHeader, SECBUFFER_STREAM_HEADER, &m[0] }, { (ULONG)text.size(), SECBUFFER_DATA, &m[z.cbHeader] }, { z.cbTrailer, SECBUFFER_STREAM_TRAILER, &m[z.cbHeader + text.size()] }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, e };
+        IS(EncryptMessage(&ctx, 0, &d, 0), SEC_E_OK);
+        return m.substr(0, e[0].cbBuffer + e[1].cbBuffer + e[2].cbBuffer);
+    }
+    std::string open(std::string in) {
+        SecBuffer e[4] = { { (ULONG)in.size(), SECBUFFER_DATA, &in[0] }, {}, {}, {} };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, e };
+        r = DecryptMessage(&ctx, &d, 0, NULL);
+        std::string text;
+        if (r == SEC_E_OK) for (auto &x : e) if (x.BufferType == SECBUFFER_DATA) text.assign((char *)x.pvBuffer, x.cbBuffer);
+        return text;
+    }
+    std::string peer() {
+        PCCERT_CONTEXT c = NULL;
+        char b[64] = "";
+        if (QueryContextAttributesW(&ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &c) != SEC_E_OK) return "nobody";
+        CertGetNameStringA(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, b, sizeof b);
+        CertFreeCertificateContext(c);
+        return b;
+    }
+};
+static void both() {
+    PCCERT_CONTEXT c = from_file("c.pfx"), d = from_file("d.pfx");
+    if (!c || !d) return;
+    CredHandle none, server, client, plain;
+    IS(credentials(NULL, SECPKG_CRED_INBOUND, 0, &none), SEC_E_NO_CREDENTIALS);
+    PCCERT_CONTEXT bare = CertCreateCertificateContext(X509_ASN_ENCODING, c->pbCertEncoded, c->cbCertEncoded);
+    IS(credentials(bare, SECPKG_CRED_INBOUND, 0, &none), SEC_E_NO_CREDENTIALS);
+    CertFreeCertificateContext(bare);
+    for (DWORD v : { 0x400, 0x1000 }) for (int way = 0; way < 5; way++) for (size_t piece : { 100000, 99 }) {
+        // 0 no certificate is asked for, 1 one is given, 2 there is none; 3 a protocol above that both have, 4 one that they don't.
+        IS(credentials(way == 1 ? d : c, SECPKG_CRED_INBOUND, v, &server), SEC_E_OK);
+        IS(credentials(way == 1 ? c : d, SECPKG_CRED_OUTBOUND, v * 2, &client), SEC_E_OK);
+        IS(credentials(NULL, SECPKG_CRED_OUTBOUND, v * 2, &plain), SEC_E_OK);
+        Side a = { true, &server, way > 2 ? protocols("\2h2\10http/1.1") : "" }, b = { false, way == 2 ? &plain : &client, way > 2 ? protocols(way == 3 ? "\10http/1.1\2h2" : "\1x") : "" };
+        DWORD ask = way == 1 || way == 2 ? ASC_REQ_MUTUAL_AUTH : 0;
+        auto to_server = b.step("");
+        // The credentials needn't stay.
+        for (int round = 0; round < 5 && (!to_server.empty()); round++) {
+            std::string to_client;
+            for (size_t i = 0; i < to_server.size(); i += piece) to_client += a.step(to_server.substr(i, piece), ask);
+            to_server.clear();
+            for (size_t i = 0; i < to_client.size(); i += piece) to_server += b.step(to_client.substr(i, piece));
+        }
+        if (way == 4) {
+            IS(a.r, SEC_E_APPLICATION_PROTOCOL_MISMATCH);
+            CHECK(b.r != SEC_E_OK && b.r != SEC_I_CONTINUE_NEEDED);
+        } else {
+            IS(a.r, SEC_E_OK);
+            IS(b.r, SEC_E_OK);
+            CHECK(a.peer() == (way == 1 ? "localhost" : "nobody") && b.peer() == (way == 1 ? "someone" : "localhost"));
+            IS(!!(a.got & ASC_RET_MUTUAL_AUTH), way == 1);
+            CHECK(a.got & ASC_RET_STREAM && a.got & ASC_RET_ALLOCATED_MEMORY);
+            SecPkgContext_ConnectionInfo about = {};
+            IS(QueryContextAttributesW(&a.ctx, SECPKG_ATTR_CONNECTION_INFO, &about), SEC_E_OK);
+            IS(about.dwProtocol, v);
+            PCCERT_CONTEXT mine = NULL;
+            IS(QueryContextAttributesW(&a.ctx, SECPKG_ATTR_LOCAL_CERT_CONTEXT, &mine), SEC_E_OK);
+            CHECK(mine && mine->cbCertEncoded == (way == 1 ? d : c)->cbCertEncoded);
+            CertFreeCertificateContext(mine);
+            SecPkgContext_ApplicationProtocol p = {};
+            IS(QueryContextAttributesW(&a.ctx, SECPKG_ATTR_APPLICATION_PROTOCOL, &p), SEC_E_OK);
+            CHECK(std::string((char *)p.ProtocolId, p.ProtocolIdSize) == (way == 3 ? "h2" : ""));
+            CHECK(a.open(b.seal("to the server")) == "to the server");
+            CHECK(b.open(a.seal(std::string(16384, 'x'))) == std::string(16384, 'x'));
+            DWORD shut = SCHANNEL_SHUTDOWN, got;
+            SecBuffer t = { sizeof shut, SECBUFFER_TOKEN, &shut };
+            SecBufferDesc td = { SECBUFFER_VERSION, 1, &t };
+            IS(ApplyControlToken(&a.ctx, &td), SEC_E_OK);
+            t = { 0, SECBUFFER_TOKEN, NULL };
+            TimeStamp ts;
+            IS(AcceptSecurityContext(&server, &a.ctx, NULL, ASC_REQ_ALLOCATE_MEMORY, 0, &a.ctx, &td, &got, &ts), SEC_E_OK);
+            b.open(std::string((char *)t.pvBuffer, t.cbBuffer));
+            IS(b.r, SEC_I_CONTEXT_EXPIRED);
+            FreeContextBuffer(t.pvBuffer);
+        }
+        IS(DeleteSecurityContext(&a.ctx), SEC_E_OK);
+        IS(DeleteSecurityContext(&b.ctx), SEC_E_OK);
+        for (auto *h : { &server, &client, &plain }) IS(FreeCredentialsHandle(h), SEC_E_OK);
+    }
+    CertFreeCertificateContext(c);
+    CertFreeCertificateContext(d);
+}
+// A server for security.sh's openssl: says who came, and what they said, until both have come.
+static void serve(int port) {
+    WSADATA w;
+    WSAStartup(MAKEWORD(2, 2), &w);
+    PCCERT_CONTEXT c = from_file("c.pfx");
+    CredHandle cred;
+    IS(credentials(c, SECPKG_CRED_INBOUND, 0x1400, &cred), SEC_E_OK);
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a = {};
+    a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(!bind(l, (sockaddr *)&a, sizeof a) && !listen(l, 5));
+    for (int i = 0; i < 2; i++) {
+        SOCKET s = accept(l, NULL, NULL);
+        Side side = { true, &cred, "" };
+        char b[4096];
+        while (side.r == SEC_I_CONTINUE_NEEDED || side.r == SEC_E_INCOMPLETE_MESSAGE) {
+            int n = recv(s, b, sizeof b, 0);
+            if (n <= 0) break;
+            auto out = side.step(std::string(b, n), ASC_REQ_MUTUAL_AUTH);
+            send(s, out.data(), (int)out.size(), 0);
+        }
+        IS(side.r, SEC_E_OK);
+        std::string in = side.left, text;
+        while (side.r == SEC_E_OK && (text = side.open(in)).empty() && side.r == SEC_E_INCOMPLETE_MESSAGE) { int n = recv(s, b, sizeof b, 0); if (n <= 0) break; in.append(b, n); side.r = SEC_E_OK; }
+        SecPkgContext_ConnectionInfo about = {};
+        QueryContextAttributesW(&side.ctx, SECPKG_ATTR_CONNECTION_INFO, &about);
+        sprintf(b, "%s said %.5s by %lx\n", side.peer().c_str(), text.c_str(), (unsigned long)about.dwProtocol);
+        auto out = side.seal(b);
+        send(s, out.data(), (int)out.size(), 0);
+        shutdown(s, SD_SEND);
+        while (recv(s, b, sizeof b, 0) > 0) {}
+        closesocket(s);
+        DeleteSecurityContext(&side.ctx);
+    }
+    FreeCredentialsHandle(&cred);
+}
+
 static LONG trusted(const WCHAR *file, std::string *who) {
     WINTRUST_FILE_INFO f = { sizeof f, file };
     WINTRUST_DATA d = {};
@@ -355,7 +540,7 @@ static void signatures(const char *file) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     std::string what = argc > 1 ? argv[1] : "";
-    if (what == "keys") keys(); else if (what == "tls") tls(atoi(argv[2])); else if (what == "signatures") signatures(argc > 2 ? argv[2] : NULL); else return 2;
+    if (what == "keys") keys(); else if (what == "tls") tls(atoi(argv[2])); else if (what == "both") both(); else if (what == "serve") serve(atoi(argv[2])); else if (what == "signatures") signatures(argc > 2 ? argv[2] : NULL); else return 2;
     printf("%s: done, %d failed\n", what.c_str(), failures);
     return failures != 0;
 }

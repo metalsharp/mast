@@ -321,8 +321,6 @@ GetConsoleOutputCP u32() implemented
 SetConsoleCP bool(u32) partial
 SetConsoleOutputCP bool(u32) partial
 GetConsoleWindow handle() partial
-AllocConsole bool() partial
-FreeConsole bool() partial
 GetConsoleScreenBufferInfo bool(handle,ptr) partial
 SetConsoleTextAttribute bool(handle,u16) partial
 SetConsoleCursorPosition bool(handle,u32) partial
@@ -522,7 +520,8 @@ GetLogicalDriveStringsA u32(u32,ptr) implemented
 SetFileApisToOEM void() partial
 SetFileApisToANSI void() implemented
 AreFileApisANSI bool() partial
-MoveFileWithProgressW bool(wstr,wstr,ptr,ptr,u32) partial winbase
+MoveFileWithProgressW bool(wstr,wstr,ptr,ptr,u32) implemented winbase
+MoveFileWithProgressA bool(str,str,ptr,ptr,u32) implemented winbase
 MoveFileTransactedW bool(wstr,wstr,ptr,ptr,u32,handle) partial winbase
 DeleteFileTransactedW bool(wstr,handle) partial winbase
 FindFirstStreamW handle(wstr,u32,ptr,u32) implemented
@@ -862,8 +861,8 @@ GetApplicationRestartSettings i32(handle,ptr,ptr,ptr) partial
 GlobalMemoryStatus void(ptr) implemented
 Beep bool(u32,u32) partial
 module k_files winbase
-CopyFileExW bool(wstr,wstr,ptr,ptr,ptr,u32) partial
-CopyFileExA bool(str,str,ptr,ptr,ptr,u32) partial
+CopyFileExW bool(wstr,wstr,ptr,ptr,ptr,u32) implemented
+CopyFileExA bool(str,str,ptr,ptr,ptr,u32) implemented
 ReplaceFileW bool(wstr,wstr,wstr,u32,ptr,ptr) partial
 ReplaceFileA bool(str,str,str,u32,ptr,ptr) partial
 SetCommBreak bool(handle) implemented
@@ -936,7 +935,7 @@ GetComputerNameExA bool(u32,ptr,ptr) implemented sysinfoapi
 GetBinaryTypeW bool(wstr,ptr) implemented winbase
 GetBinaryTypeA bool(str,ptr) implemented winbase
 CreateDirectoryExW bool(wstr,wstr,ptr) partial winbase
-CopyFile2 u32(wstr,wstr,ptr) partial winbase
+CopyFile2 u32(wstr,wstr,ptr) implemented winbase
 OpenFile i32(str,ptr,u32) partial winbase
 OpenFileById handle(handle,ptr,u32,u32,ptr,u32) partial winbase
 GetCommMask bool(handle,ptr) partial winbase
@@ -1291,7 +1290,6 @@ FindFirstFileNameTransactedW handle(wstr,u32,ptr,ptr,handle) partial
 CreateDirectoryTransactedW bool(wstr,wstr,ptr,handle) partial
 CreateDirectoryTransactedA bool(str,str,ptr,handle) partial
 CreateDirectoryExA bool(str,str,ptr) partial
-MoveFileWithProgressA bool(str,str,ptr,ptr,u32) partial
 GetTempPath2A u32(u32,ptr) implemented fileapi
 GetDllDirectoryA u32(u32,ptr) implemented
 _lopen i32(str,i32) implemented
@@ -1370,19 +1368,7 @@ SetConsoleHistoryInfo bool(ptr) partial
 GetNumberOfConsoleMouseButtons bool(ptr) implemented
 ReadConsoleInputExW bool(handle,ptr,u32,ptr,u16) implemented
 ReadConsoleInputExA bool(handle,ptr,u32,ptr,u16) implemented
-# The terminal's lines have no aliases and no history of a program's.
-AddConsoleAliasW bool(wstr,wstr,wstr) stub 0 50
-AddConsoleAliasA bool(str,str,str) stub 0 50
-GetConsoleAliasW u32(wstr,ptr,u32,wstr) stub 0 31
-GetConsoleAliasA u32(str,ptr,u32,str) stub 0 31
-GetConsoleAliasesW u32(ptr,u32,wstr) stub 0 -
-GetConsoleAliasesA u32(ptr,u32,str) stub 0 -
-GetConsoleAliasesLengthW u32(wstr) stub 0 -
-GetConsoleAliasesLengthA u32(str) stub 0 -
-GetConsoleAliasExesW u32(ptr,u32) stub 0 -
-GetConsoleAliasExesA u32(ptr,u32) stub 0 -
-GetConsoleAliasExesLengthW u32() stub 0 -
-GetConsoleAliasExesLengthA u32() stub 0 -
+# The terminal's lines have no history of a program's.
 GetConsoleCommandHistoryW u32(ptr,u32,wstr) stub 0 -
 GetConsoleCommandHistoryA u32(ptr,u32,str) stub 0 -
 GetConsoleCommandHistoryLengthW u32(wstr) stub 0 -
@@ -1391,11 +1377,6 @@ ExpungeConsoleCommandHistoryW void(wstr) stub 0 -
 ExpungeConsoleCommandHistoryA void(str) stub 0 -
 SetConsoleNumberOfCommandsW bool(u32,wstr) stub 0 50
 SetConsoleNumberOfCommandsA bool(u32,str) stub 0 50
-AllocConsoleWithOptions i32(ptr,ptr) stub 0x80004001 -
-CreatePseudoConsole i32(u32,handle,handle,u32,ptr) stub 0x80004001 -
-ResizePseudoConsole i32(ptr,u32) stub 0x80070006 -
-ReleasePseudoConsole i32(ptr) stub 0x80070006 -
-ClosePseudoConsole void(ptr) stub 0 -
 
 module k_spaces winbase
 CreateBoundaryDescriptorW handle(wstr,u32) implemented namespaceapi
@@ -1628,7 +1609,8 @@ GetNumaNodeProcessorMask2 bool(u16,ptr,u16,ptr) implemented systemtopologyapi
 GetProcessDefaultCpuSetMasks bool(handle,ptr,u16,ptr) implemented processthreadsapi
 SetProcessDefaultCpuSetMasks bool(handle,ptr,u16) stub 0 50 processthreadsapi
 GetThreadSelectedCpuSetMasks bool(handle,ptr,u16,ptr) implemented processthreadsapi
-SetThreadSelectedCpuSetMasks bool(handle,ptr,u16) stub 0 50 processthreadsapi
+# Partial: a thread runs where the Mac wants it.
+SetThreadSelectedCpuSetMasks bool(handle,ptr,u16) partial processthreadsapi
 CheckTokenMembershipEx bool(handle,ptr,u32,ptr) implemented securitybaseapi
 CheckTokenCapability = advapi32.CheckTokenMembership
 AddResourceAttributeAce bool(ptr,u32,u32,u32,ptr,ptr,ptr) stub 0 50 securitybaseapi
@@ -1655,3 +1637,24 @@ VirtualAlloc2FromApp ptr(handle,ptr,u64,u32,u32,ptr,u32) partial
 MapViewOfFile3 ptr(handle,handle,ptr,u64,u64,u32,u32,ptr,u32) partial
 MapViewOfFile3FromApp ptr(handle,handle,ptr,u64,u64,u32,u32,ptr,u32) partial
 UnmapViewOfFile2 bool(handle,ptr,u32) partial
+
+module pseudo https://learn.microsoft.com/en-us/windows/console/console-functions
+AllocConsole bool() partial
+FreeConsole bool() implemented
+AddConsoleAliasW bool(wstr,wstr,wstr) implemented
+AddConsoleAliasA bool(str,str,str) implemented
+GetConsoleAliasW u32(wstr,ptr,u32,wstr) implemented
+GetConsoleAliasA u32(str,ptr,u32,str) implemented
+GetConsoleAliasesW u32(ptr,u32,wstr) implemented
+GetConsoleAliasesA u32(ptr,u32,str) implemented
+GetConsoleAliasesLengthW u32(wstr) implemented
+GetConsoleAliasesLengthA u32(str) implemented
+GetConsoleAliasExesW u32(ptr,u32) implemented
+GetConsoleAliasExesA u32(ptr,u32) implemented
+GetConsoleAliasExesLengthW u32() implemented
+GetConsoleAliasExesLengthA u32() implemented
+AllocConsoleWithOptions i32(ptr,ptr) implemented
+CreatePseudoConsole i32(u32,handle,handle,u32,ptr) implemented
+ResizePseudoConsole i32(ptr,u32) implemented
+ReleasePseudoConsole i32(ptr) implemented
+ClosePseudoConsole void(ptr) implemented

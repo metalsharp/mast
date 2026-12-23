@@ -51,8 +51,11 @@ const STARTF_USESTDHANDLES: u64 = 0x100;
 const HANDLE_LIST: u64 = 0x20002;
 /// PROC_THREAD_ATTRIBUTE_JOB_LIST.
 const JOB_LIST: u64 = 0x2000D;
+const PSEUDO_CONSOLE: u64 = 0x20016;
 /// With the flags, for a process that starts in a job.
 const IN_JOB: u64 = 1 << 40;
+/// Another: its input is a terminal of its own.
+const IN_TERMINAL: u64 = 1 << 41;
 
 // What a new process gets through its pipe: these fields of 8 bytes, then texts and the handles it inherits.
 const B_MAGIC: u64 = 8;
@@ -135,7 +138,7 @@ pub fn look<S: Sys>(s: &S, name: Wide, search: bool) -> Option<Wide> {
     while i < tries.size {
         let w = Wide { at: peek(tries.at + i), count: peek(tries.at + i + 8) };
         let full = crate::path::full(s, w);
-        match found(s, full) { Ok(f) => if f.stat.kind != FOLDER { return Some(full); }, Err(_) => {} }
+        match found(s, full) { Ok(f) => if f.stat.kind != FOLDER { return Some(crate::path::meant(s, full)); }, Err(_) => {} }
         i += 16;
     }
     None
@@ -188,7 +191,7 @@ pub fn block_units(at: u64) -> u64 {
 // What a handle gives another process.
 
 /// The descriptor of a handle's file, and the kind of device: a FILE object with a descriptor, or the null device.
-fn descriptor<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
+pub fn descriptor<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
     let o = match object::get(s, h, FILE) { Ok(o) => o, Err(_) => return None };
     let device = peek(o + DEVICE);
     if device == NULL_DEVICE { return Some((0xFFFFFFFF, device, o)); }
@@ -264,12 +267,18 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     let mut handed = Buffer::new(s);
     let mut count = 0u64;
     let mut nothing = crate::door::NO_FD;
+    // The terminal of a pseudo-console is what it has, and opens itself, but for handles that it is given by name.
+    let terminal = match handle_list(s, start, PSEUDO_CONSOLE) { Ok(Some((console, _))) => { let p = crate::pseudo::path_of(s, console); if p == 0 { return Err(INVALID_HANDLE); } p } _ => 0 };
+    if terminal != 0 { for i in 0..3u64 { fds.u64(terminal); fds.u64(1 << 32 | i); } }
     for i in 0..3u64 {
         let h = if use_std { read64(0x50 + 8 * i)? } else { s.p(STANDARD + 8 * i) };
+        if terminal != 0 && (!use_std || h == 0) { continue; }
         match descriptor(s, h) {
-            Some((fd, device, o)) => if device != NULL_DEVICE { crate::door::share_place(s, o); fds.u64(fd); fds.u64(i); }
-            None => if !use_std { fds.u64(i); fds.u64(i); } else {
-                // One without them has the host's descriptors all the same: what it opens first must not get their numbers.
+            Some((fd, device, o)) if device != NULL_DEVICE => { crate::door::share_place(s, o); fds.u64(fd); fds.u64(i); }
+            None if !use_std => { fds.u64(i); fds.u64(i); }
+            _ => {
+                // One without them, or with NUL, has the host's descriptors all the same: what it opens first must not get
+                // their numbers.
                 // What Mast itself says goes where it does here.
                 if nothing == crate::door::NO_FD && i != 2 { nothing = s.open_granted({ let mut w = Buffer::new(s); w.text(b"/dev/null"); w.ended() }, O_BOTH).unwrap_or(crate::door::NO_FD); }
                 let from = if i == 2 { 2 } else { nothing };
@@ -310,7 +319,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     b.u64(0);
     b.u64(MAGIC);
     let jobs = match handle_list(s, start, JOB_LIST) { Ok(Some((at, count))) => (at, count), _ => (0, 0) };
-    b.u64(start.flags | if jobs.1 != 0 { IN_JOB } else { 0 });
+    b.u64(start.flags | if jobs.1 != 0 { IN_JOB } else { 0 } | if terminal != 0 { IN_TERMINAL } else { 0 });
     b.u64(s.id() & !3);
     b.u64(start_flags);
     b.u64(read(0x40)? & 0xFFFF);
@@ -453,6 +462,7 @@ pub fn watch(record: u64) -> u64 {
     if peek(record + 32) == crate::winsock::SOCKET_GIVER { return crate::winsock::giver(record); }
     if peek(record + 32) == crate::netwatch::ROUTE_WATCHER { return crate::netwatch::work(record); }
     if peek(record + 32) == crate::registry::HIVE_WATCHER { return crate::registry::work(record); }
+    if peek(record + 32) == crate::pseudo::PUMP { return crate::pseudo::work(record); }
     if peek(record + 32) == crate::console::SIGNAL_WATCHER { return crate::console::signals(record); }
     let s = Mac { thread: peek(record + 24) };
     let (p, report, id) = (peek(record), peek(record + 8), peek(record + 16));
@@ -467,8 +477,8 @@ pub fn watch(record: u64) -> u64 {
     s.take_lock();
     let code = if peek(p + KILLED) != 0 { peek(p + KILLED) - 1 }
         else if got == 4 { peek32(b) }
-        // Control-C from the terminal ended it before it had a handler, as Windows' own ends it.
-        else if w & 0x7F == 2 { crate::console::CONTROL_C_EXIT }
+        // Control-C from the terminal, or the end of the terminal, ended it before it had a handler, as Windows' own ends it.
+        else if w & 0x7F == 2 || w & 0x7F == 1 { crate::console::CONTROL_C_EXIT }
         // Another signal ended it: a fault of mast-host itself.
         else if w & 0x7F != 0 { ACCESS_VIOLATION }
         else { (w >> 8) & 0xFF };
@@ -531,6 +541,7 @@ pub fn born(s: &Mac, from: u64) {
     poke(b, total);
     if read_all(s, from, b + 8, total - 8) != total - 8 || peek(b + B_MAGIC) != MAGIC { give_back(b); return; }
     s.set_p(BIRTH, b);
+    if peek(b + B_FLAGS) & IN_TERMINAL != 0 { s.lead_terminal(); }
     // Kept for ResumeThread, if it was started suspended.
     if peek(b + B_FLAGS) & CREATE_SUSPENDED == 0 { s.close(from); } else { poke(b, from + 1); }
 }

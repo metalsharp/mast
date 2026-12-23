@@ -39,6 +39,7 @@ compile() {
 }
 
 compile console 'anycpu x86 x64' System.Xml System.Xml.Linq
+compile proxies 'x86 x64'
 compile forms 'anycpu x86 x64' System.Drawing System.Windows.Forms
 compile wpf 'anycpu x86 x64' WindowsBase PresentationCore PresentationFramework System.Xaml
 compile speech 'anycpu x86 x64' System.Speech

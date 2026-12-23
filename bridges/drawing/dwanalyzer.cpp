@@ -361,7 +361,7 @@ struct FallbackRule { std::vector<DWRITE_UNICODE_RANGE> ranges; std::vector<std:
 static Mapped map_with(const std::vector<FallbackRule> *rules, bool system, const WCHAR *text, size_t count, const std::u16string &locale, FamiliesPtr families, const WCHAR *family, UINT weight, UINT stretch, UINT style) {
     FamilyPtr first;
     if (family && *family) first = families ? families->find(family) : nullptr;
-    if (!first && family && *family && families == Families::system()) first = system_family(family);
+    if (!first && family && *family && families && families->mac) first = system_family(family);
     EntryPtr base = first ? first->match(weight, stretch, style) : nullptr;
     FamilyPtr usual = usual_family();
     EntryPtr plain = base ? base : usual ? usual->match(weight, stretch, style) : nullptr;

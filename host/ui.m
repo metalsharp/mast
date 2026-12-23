@@ -14,7 +14,11 @@
 // Built without ARC: retains and releases are written out.
 
 #import <AppKit/AppKit.h>
+#include "host/dock.h"
 #include "host/input.h"
+#include "host/panel.h"
+#include "host/tray.h"
+#include "host/layout.h"
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
@@ -36,12 +40,12 @@ enum {
     UI_START = 1, UI_WINDOW_NEW, UI_WINDOW_SHOW, UI_WINDOW_FRAME, UI_WINDOW_TITLE, UI_WINDOW_DESTROY, UI_UNUSED,
     UI_PRESENT, UI_CURSOR, UI_SCREEN, UI_ACTIVATE, UI_ALERT, UI_PANEL, UI_CLIP_GET, UI_CLIP_SET, UI_CLIP_COUNT,
     UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT, UI_OPEN, UI_TRASH, UI_IDENTITY, UI_BUNDLES, UI_ALPHA,
-    UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE, UI_LOOK,
-    UI_POWER = 60
+    UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE, UI_LOOK, UI_TRAY,
+    UI_SHAPE = 42, UI_POWER = 60, UI_DOCK
 };
 // The events that go to mast_ui_event.
 enum {
-    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE, EV_DROP, EV_DRAG, EV_RAW
+    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE, EV_DROP, EV_DRAG, EV_RAW, EV_TRAY, EV_LAYOUT
 };
 // Window flags of UI_WINDOW_NEW.
 enum { W_TITLED = 1, W_RESIZABLE = 2, W_CLOSABLE = 4, W_MINIMIZABLE = 8, W_TOOL = 16, W_TOPMOST = 32, W_POPUP = 64, W_QUIET = 128, W_THROUGH = 256 };
@@ -54,6 +58,10 @@ typedef struct {
     int used;
     int alphas;             // see UI_ALPHA
     uint32_t key;
+    // UI_SHAPE's rectangles, left, top, right and bottom, with pictures_lock.
+    int64_t *shape;
+    size_t shape_count;
+    int shaped, shape_new;
     // OLE drag and drop: what the program's drop target last said of a drag over the window, DROPEFFECT's bits,
     // and the last mouse button's event in it, which a drag that the program starts begins from.
     int drag_effect;
@@ -137,6 +145,15 @@ static void to_runtime(uint64_t kind, uint64_t id, uint64_t a, uint64_t b, uint6
     mast_runtime_unlock();
 }
 
+// For host/tray.m.
+static void start(void);
+void mast_ui_on_main(void (^work)(void)) { on_main(work); }
+void mast_ui_start(void) { start(); }
+void mast_ui_tray_event(uint64_t number, uint64_t what, int64_t x, int64_t y) { to_runtime(EV_TRAY, 0, number, what, (uint64_t)x, (uint64_t)y); }
+
+// The Mac's keyboard layout is another.
+static void layout_changed(void) { to_runtime(EV_LAYOUT, 0, 0, 0, 0, 0); }
+
 // Raw input: a: what it is, an mbi_input_kind, b: its code and 1 << 32 when it is down, c and d: how far.
 void mast_ui_raw(uint64_t kind, uint64_t code, uint64_t down, int64_t x, int64_t y) { to_runtime(EV_RAW, 0, kind, code | down << 32, (uint64_t)x, (uint64_t)y); }
 
@@ -164,6 +181,8 @@ static uint64_t modifiers(NSEventModifierFlags f) {
     if (f & NSEventModifierFlagShift) m |= 1;
     if (f & NSEventModifierFlagControl) m |= 2;
     if (f & NSEventModifierFlagOption) m |= 4;
+    // The right Option is AltGr on a layout other than the US one, which is Control and Alt.
+    if ((f & NSEventModifierFlagOption) && (f & 0x40) && !mast_layout_us()) m |= 2;
     if (f & NSEventModifierFlagCommand) m |= 8;
     if (f & NSEventModifierFlagCapsLock) m |= 16;
     NSUInteger b = [NSEvent pressedMouseButtons];
@@ -244,12 +263,14 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
         // Function keys and arrows come as private-use characters: none.
         if (ch >= 0xF700 && ch <= 0xF8FF) ch = 0;
     }
+    // Another layout than the US one: its virtual keys, and what it types, with its dead keys and AltGr.
+    if (mast_layout_key(code, &scan, &vk) && down && [e type] == NSEventTypeKeyDown) ch = mast_layout_typed(scan, m);
     // Command with C, V, X, Z, A or S is Control's, as Windows programs know them, but not to one that plays: in the full
     // screen, or that reads the keyboard itself. There Command is a key like another.
     if ((m & 8) && !plays(e)) {
         if (vk == 'C' || vk == 'V' || vk == 'X' || vk == 'Z' || vk == 'A' || vk == 'S' || vk == 'Y') {
             m = (m & ~8ull) | 2;
-            ch = vk - 'A' + 1;
+            ch = (vk - 'A' + 1) | (mast_layout_us() ? 0 : 1ull << 33);
         }
     }
     // a: virtual key and scan code, b: 1 for down, 0 for up, 2 for a repeat; c: the character; d: modifiers.
@@ -441,6 +462,9 @@ static void hold_pointer(void) {
         // Caps Lock says only that it is on or off: a press each time.
         if (keys[i].code == 57) mast_input_key(keys[i].vk, keys[i].scan, 1, 0);
         mast_input_key(keys[i].vk, keys[i].scan, keys[i].code == 57 ? 0 : down, 0);
+        // AltGr is Control and then Alt to programs, see `modifiers`.
+        int altgr = keys[i].code == 61 && !mast_layout_us();
+        if (altgr) to_runtime(EV_KEY, slots[slot].id, 0x11 | 0x1Dull << 16, down, 0, (modifiers(f) & ~4ull) | (down ? 2 : 0));
         // Command is the Mac's own, see key_arguments.
         if (keys[i].vk < 0x5B) to_runtime(EV_KEY, slots[slot].id, keys[i].vk | ((uint64_t)keys[i].scan << 16), down, 0, modifiers(f));
     }
@@ -481,6 +505,13 @@ static NSWindowStyleMask mask_of(uint64_t flags) {
 // aren't the person's doing, and the program doesn't hear of them.
 static int framed = -1;
 extern void mast_bridge_place_layers(uint64_t slot);
+static int no_space(void);
+// Whether the program is in front in full screen, for the display's ramp.
+static void tell_front(void) {
+    int full = 0;
+    for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window && slots[i].full && slots[i].full_width) full = 1;
+    mast_dock_front(full && ([NSApp isActive] || no_space()));
+}
 static void lay_out(int i) {
     Slot *s = &slots[i];
     [CATransaction begin];
@@ -491,6 +522,7 @@ static void lay_out(int i) {
     [CATransaction commit];
     mast_bridge_place_layers((uint64_t)i + 1);
     hold_pointer();
+    tell_front();
 }
 static void put_back(int i) {
     Slot *s = &slots[i];
@@ -535,8 +567,8 @@ static void show_icon(void) {
     [[NSApp dockTile] display];
 }
 @implementation MastDelegate
-- (void)applicationDidBecomeActive:(NSNotification *)n { show_icon(); hold_pointer(); }
-- (void)applicationDidResignActive:(NSNotification *)n { hold_pointer(); }
+- (void)applicationDidBecomeActive:(NSNotification *)n { show_icon(); hold_pointer(); tell_front(); }
+- (void)applicationDidResignActive:(NSNotification *)n { hold_pointer(); mast_dock_front(0); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }
 static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return i; return -1; }
 - (BOOL)windowShouldClose:(NSWindow *)w { if (not_the_script(YES)) return NO; int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
@@ -670,13 +702,20 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 //   window TITLE       waits up to 20 s for a window whose title has TITLE (any, without one), brings it to the front
 //                      and makes it the one keys and clicks go to; ^TITLE is the frontmost of several with it
 //   type TEXT          types the text, US keyboard keys, with shift where it needs it; \n is Return, \t is Tab
-//   key NAME           a key with modifiers, as ctrl+s, alt+f4, shift+tab, enter, escape, tab, f1 to f12,
+//   key NAME           a key with modifiers, as ctrl+s, alt+f4, altgr+q, shift+tab, enter, escape, tab, f1 to f12,
 //                      up, down, left, right, home, end, pageup, pagedown, delete, backspace, or a letter or digit
+//   layout             the next of MAST_KEYBOARD's layouts is in use, as if the person had chosen it
 //   away, back         the person goes to another program, and comes back to the window
 //   snap PATH          the window's picture as a PNG
+//   screen PATH        its picture as the Mac shows it, and scene PATH that of all the program's windows and what is between
+//   hit X Y            says on stdout which of the program's windows the Mac gives a click at that point
 //   click X Y          a left click at a point of the window's content, in points from its top left; dclick X Y
 //                      a double click there, rclick X Y a right one
 //   wheel X Y N        N notches of the wheel at that point, up, or down if N is negative
+//   until PATH TEXT    waits up to 20 s for a file with a line that has TEXT in it, or that begins with it after a ^
+//   tray N HOW         a click on the program's icon number N in the notification area: left, right or double; or
+//                      snap PATH, its picture as a PNG
+//   notice N           a click on that icon's balloon
 //   log TEXT           a line in MAST_INPUT_LOG, with the front window's title
 //   windows PREFIX     every window's picture, as `screen`, in PREFIX-process-number.png
 //   frames PREFIX      what the program's Metal layers last got, also while the Mac is locked, see host/frame.m
@@ -728,6 +767,9 @@ static int find_window(const char *title) {
 static void script_key(uint64_t vk, uint64_t scan, int down, uint64_t ch, uint64_t m) {
     if (script_slot < 0 || !slots[script_slot].used) return;
     uint64_t id = slots[script_slot].id;
+    // With MAST_KEYBOARD the names are of the places on the US keyboard, and the layout says what they are.
+    uint64_t own = scan < 0x100 ? mast_layout_vk(scan) : 0;
+    if (own) { vk = own; ch = down ? mast_layout_typed(scan, m) : 0; }
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     on_main(^{ mast_input_key((uint32_t)vk, (uint32_t)scan, down, 0); to_runtime(EV_KEY, id, vk | (scan << 16), down ? 1 : 0, ch, m); dispatch_semaphore_signal(done); });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
@@ -776,6 +818,7 @@ static int script_named_key(const char *name) {
         if (!strncmp(name, "ctrl+", 5)) { m |= 2; name += 5; }
         else if (!strncmp(name, "shift+", 6)) { m |= 1; name += 6; }
         else if (!strncmp(name, "alt+", 4)) { m |= 4; name += 4; }
+        else if (!strncmp(name, "altgr+", 6)) { m |= 6; name += 6; }
         else break;
     }
     static const struct { const char *name; uint8_t vk; uint16_t scan; uint8_t ch; } named[] = {
@@ -970,6 +1013,7 @@ static void *run_script(void *arg) {
         if (rest) *rest++ = 0; else rest = line + n;
         int ok = 1;
         if (!strcmp(line, "program")) {}
+        else if (!strcmp(line, "layout")) on_main(^{ mast_layout_next(); });
         else if (!strcmp(line, "wait")) usleep((useconds_t)atoi(rest) * 1000);
         else if (!strcmp(line, "window")) {
             ok = 0;
@@ -978,6 +1022,20 @@ static void *run_script(void *arg) {
             if (ok) { script_activate(script_slot); usleep(200000); }
         } else if (!strcmp(line, "away")) { script_activate(-1); usleep(200000); }
         else if (!strcmp(line, "back")) { ok = script_slot >= 0; if (ok) { script_activate(script_slot); usleep(200000); } }
+        else if (!strcmp(line, "until")) {
+            char *text = strrchr(rest, '/'); text = text ? strchr(text, ' ') : NULL;
+            ok = 0;
+            if (text) *text++ = 0;
+            for (int tries = 0; text && tries < 200 && !ok; tries++) {
+                char l[1024];
+                FILE *g = fopen(rest, "r");
+                while (g && !ok && fgets(l, sizeof l, g)) ok = *text == '^' ? !strncmp(l, text + 1, strlen(text + 1)) : strstr(l, text) != NULL;
+                if (g) fclose(g);
+                if (!ok) usleep(100000);
+            }
+        }
+        else if (!strcmp(line, "tray")) { char *how = strchr(rest, ' '); mast_tray_click(atoi(rest), how ? how + 1 : "left"); }
+        else if (!strcmp(line, "notice")) mast_tray_notice_click(atoi(rest));
         else if (!strcmp(line, "type")) {
             for (char *p = rest; *p && ok; p++) {
                 unsigned c = (unsigned char)*p;
@@ -991,6 +1049,29 @@ static void *run_script(void *arg) {
         } else if (!strcmp(line, "key")) ok = script_named_key(rest);
         else if (!strcmp(line, "snap")) ok = script_snap(rest);
         else if (!strcmp(line, "screen") || !strcmp(line, "scene")) ok = script_window(rest, line[1] == 'c' && line[2] == 'e');
+        else if (!strcmp(line, "hit")) {
+            // Which of the program's windows the Mac would give a click at a point of this one's contents, whatever others lie over it.
+            int x = 0, y = 0;
+            if (sscanf(rest, "%d %d", &x, &y) != 2 || script_slot < 0) ok = 0;
+            else {
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                on_main(^{
+                    NSView *v = slots[script_slot].view;
+                    NSPoint at = [[v window] convertPointToScreen:[v convertPoint:NSMakePoint(x, y) toView:nil]];
+                    NSInteger n = 0;
+                    const char *name = "none";
+                    while ((n = [NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:n]) > 0) {
+                        NSWindow *w = [NSApp windowWithWindowNumber:n];
+                        if (w) { name = [[w title] UTF8String]; break; }
+                    }
+                    printf("hit %d %d %s\n", x, y, name);
+                    fflush(stdout);
+                    dispatch_semaphore_signal(done);
+                });
+                dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+                dispatch_release(done);
+            }
+        }
         else if (!strcmp(line, "click") || !strcmp(line, "dclick") || !strcmp(line, "rclick")) {
             int x = 0, y = 0;
             if (sscanf(rest, "%d %d", &x, &y) != 2 || script_slot < 0) ok = 0;
@@ -1104,7 +1185,7 @@ void mast_ui_main(void) {
     // MAST_JIT_STATS=N tells the translator's counts every N seconds, for programs that show no window yet too.
     const char *every = getenv("MAST_JIT_STATS");
     if (every && atoi(every) > 1) { pthread_t t; pthread_create(&t, NULL, tell_counts, (void *)(intptr_t)atoi(every)); pthread_detach(t); }
-    wait_until_wanted();
+    // Before the program's own thread shows a window, which looks at it.
     const char *embed = getenv("MAST_EMBED");
     if (embed && *embed) {
         embed_fd = atoi(embed);
@@ -1115,6 +1196,9 @@ void mast_ui_main(void) {
         pthread_create(&t, NULL, embed_reader, NULL);
         pthread_detach(t);
     }
+    wait_until_wanted();
+    mast_layout_load();
+    mast_layout_watch(layout_changed);
     const char *script = getenv("MAST_INPUT_SCRIPT");
     if (script && *script) { scripted = 1; mast_script_watch(); pthread_t t; pthread_create(&t, NULL, run_scripts, strdup(script)); pthread_detach(t); }
     @autoreleasepool {
@@ -1164,7 +1248,51 @@ static IOSurfaceRef new_picture(size_t w, size_t h) {
 static void forget_pictures(int i) {
     pthread_mutex_lock(&pictures_lock);
     drop_pictures(&pictures[i]);
+    free(slots[i].shape);
+    slots[i].shape = NULL;
+    slots[i].shape_count = 0;
+    slots[i].shaped = slots[i].shape_new = 0;
     pthread_mutex_unlock(&pictures_lock);
+}
+
+static void copy_row(uint32_t *t, const uint32_t *f, size_t from, size_t to, int alphas, uint32_t key) {
+    if (alphas == 1) memcpy(t + from, f + from, (to - from) * 4);
+    else if (alphas == 2) for (size_t x = from; x < to; x++) t[x] = (f[x] & 0xFFFFFF) == key ? 0 : f[x] | 0xFF000000;
+    else for (size_t x = from; x < to; x++) t[x] = f[x] | 0xFF000000;
+}
+// Whether a window lets what is behind it be seen, on the main thread.
+static void set_see_through(int i) {
+    NSWindow *w = slots[i].window;
+    BOOL through = slots[i].alphas != 0 || slots[i].shaped;
+    if (!w || [w isOpaque] != through) return;
+    [w setOpaque:!through];
+    [w setBackgroundColor:through ? [NSColor clearColor] : [NSColor windowBackgroundColor]];
+    [w setHasShadow:!through];
+    [[slots[i].view layer] setBackgroundColor:through ? NULL : [[NSColor windowBackgroundColor] CGColor]];
+}
+// Cuts a window's view to its region, on the main thread. The Mac gives clicks to a layer with a
+// picture of an IOSurface wherever it is, whatever its pixels' alphas; to a masked one only inside of the mask.
+static void set_mask(int i) {
+    CALayer *layer = [slots[i].view layer];
+    CAShapeLayer *mask = nil;
+    pthread_mutex_lock(&pictures_lock);
+    CGRect all = [layer bounds];
+    BOOL keep = !slots[i].shape_new && (!slots[i].shaped || CGRectEqualToRect([[layer mask] frame], all));
+    if (!keep && slots[i].shaped && !slots[i].full_width) {
+        CGFloat k = 1 / [layer contentsScale];
+        CGMutablePathRef path = CGPathCreateMutable();
+        for (size_t n = 0; n < slots[i].shape_count; n++) {
+            const int64_t *r = slots[i].shape + 4 * n;
+            CGPathAddRect(path, NULL, CGRectMake(r[0] * k, r[1] * k, (r[2] - r[0]) * k, (r[3] - r[1]) * k));
+        }
+        mask = [CAShapeLayer layer];
+        [mask setFrame:all];
+        [mask setPath:path];
+        CGPathRelease(path);
+    }
+    slots[i].shape_new = 0;
+    pthread_mutex_unlock(&pictures_lock);
+    if (!keep) [layer setMask:mask];
 }
 
 // Shows a copy of pixels, made now, in a window's view.
@@ -1193,9 +1321,12 @@ static void present(int i, const uint8_t *pixels, size_t w, size_t h, size_t str
         for (size_t y = 0; y < h; y++) {
             const uint32_t *f = (const uint32_t *)(pixels + y * stride);
             uint32_t *t = (uint32_t *)(to + y * row);
-            if (alphas == 1) memcpy(t, f, w * 4);
-            else if (alphas == 2) for (size_t x = 0; x < w; x++) t[x] = (f[x] & 0xFFFFFF) == key ? 0 : f[x] | 0xFF000000;
-            else for (size_t x = 0; x < w; x++) t[x] = f[x] | 0xFF000000;
+            if (slots[i].shaped) memset(t, 0, w * 4); else copy_row(t, f, 0, w, alphas, key);
+        }
+        for (size_t k = 0; slots[i].shaped && k < slots[i].shape_count; k++) {
+            const int64_t *r = slots[i].shape + 4 * k;
+            size_t left = r[0] < 0 ? 0 : (size_t)r[0], right = r[2] < 0 ? 0 : (size_t)r[2] > w ? w : (size_t)r[2], end = r[3] < 0 ? 0 : (size_t)r[3] > h ? h : (size_t)r[3];
+            for (size_t y = r[1] < 0 ? 0 : (size_t)r[1]; left < right && y < end; y++) copy_row((uint32_t *)(to + y * row), (const uint32_t *)(pixels + y * stride), left, right, alphas, key);
         }
         IOSurfaceUnlock(s, 0, NULL);
         q->next = n;
@@ -1215,6 +1346,7 @@ static void present(int i, const uint8_t *pixels, size_t w, size_t h, size_t str
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             [[slots[i].view layer] setContents:(id)s];
+            set_mask(i);
             [CATransaction commit];
         }
         CFRelease(s);
@@ -1223,10 +1355,6 @@ static void present(int i, const uint8_t *pixels, size_t w, size_t h, size_t str
 
 // A record of UI_ALERT: the caption, the text (UTF-16 and lengths), MessageBox's type, and where the answer goes.
 typedef struct { uint64_t caption, caption_count, text, text_count, type, answer; } Alert;
-// A record of UI_PANEL: 0 to open, 1 to save, 2 for a folder; the title; the folder to start in and the file's
-// name (UTF-8); the extensions allowed, UTF-8 and separated by ';', or 0 for any; several files; where the chosen
-// paths go (UTF-8, each ended by a zero, then another zero) and its room; the answer: 1 chosen, 0 not.
-typedef struct { uint64_t kind, title, title_count, folder, name, types, many, to, room, answer; } Panel;
 // A record of UI_COLOR: the colour, 0x00BBGGRR as Windows has it, which the choice replaces; the answer.
 typedef struct { uint64_t rgb, answer; } ColorChoice;
 // A record of UI_FONT: the face's name, UTF-16 with a zero after it in room for 32 units; its size in tenths of a
@@ -1496,6 +1624,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             s->drag_effect = 0;
             s->window = nil;
             s->view = nil;
+            tell_front();
             forget_pictures(i);
             pthread_mutex_lock(&slots_lock);
             s->used = 0;
@@ -1593,6 +1722,22 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         on_main(^{ clip_slot = i; clip_asked = r; hold_pointer(); });
         return 1;
     }
+    case UI_TRAY: {
+        // The notification area, see host/tray.m. a: 1 an icon: b: its number, c: what changes, d: pixels, e: their size, f: its tip; 2 where it is, into c; 3 a
+        // balloon: c: 1 without a sound, d: its title, e: its text. A text is the address of its place and its length.
+        const uint64_t *first = (const uint64_t *)(a == 1 ? f : d), *second = (const uint64_t *)e;
+        if (a == 1) return mast_tray_set(b, c, d, e, first ? first[0] : 0, first ? first[1] : 0);
+        if (a == 2) return mast_tray_place(b, (int64_t *)c);
+        return mast_tray_notice(b, c, first[0], first[1], second[0], second[1]);
+    }
+    case UI_DOCK: {
+        // See host/dock.m. a: 1 how far a task is: b: its state, c: of 1000, or -1 for either as it was; 2 the small icon: b: pixels,
+        // c: their size; 3 the display's ramp, b, or 0 for none.
+        if (a == 1) mast_dock_progress((int64_t)b, (int64_t)c);
+        else if (a == 2) mast_dock_mark(b, c);
+        else mast_dock_gamma((const uint16_t *)b);
+        return 1;
+    }
     case UI_LOOK: {
         // The title bar's look, as a program asked the compositor for it: a: the slot; b: 1 for a dark one; c: 1 if it has a
         // color of its own, d, 0x00BBGGRR.
@@ -1622,13 +1767,25 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             NSWindow *w = slots[i].window;
             if (!w) return;
             [w setAlphaValue:alpha];
-            if ([w isOpaque] != (c == 0)) {
-                [w setOpaque:c == 0];
-                [w setBackgroundColor:c ? [NSColor clearColor] : [NSColor windowBackgroundColor]];
-                [w setHasShadow:c == 0];
-                [[slots[i].view layer] setBackgroundColor:c ? NULL : [[NSColor windowBackgroundColor] CGColor]];
-            }
+            set_see_through(i);
         });
+        return 1;
+    }
+    case UI_SHAPE: {
+        // A window's region: a: the slot; b: its rectangles, left, top, right and bottom of 64 bits each, in the picture's pixels;
+        // c: how many; d: whether it has one. Pictures shown from now on have it.
+        int i = (int)a - 1;
+        if (i < 0 || i >= SLOTS || !slots[i].used) return 0;
+        int64_t *shape = c ? malloc(32 * c) : NULL;
+        if (shape) memcpy(shape, (const void *)b, 32 * c);
+        pthread_mutex_lock(&pictures_lock);
+        free(slots[i].shape);
+        slots[i].shape = shape;
+        slots[i].shape_count = shape ? c : 0;
+        slots[i].shaped = d != 0;
+        slots[i].shape_new = 1;
+        pthread_mutex_unlock(&pictures_lock);
+        on_main(^{ set_see_through(i); });
         return 1;
     }
     case UI_DRAG_EFFECT: {
@@ -1715,6 +1872,8 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         static NSInteger request = -1;
         if (!go) return 0;
         uint64_t how = a;
+        mast_dock_log(how == 2 ? "flash until active" : how ? "flash once" : "flash no more");
+        if (getenv("MAST_DOCK_LOG")) return 1;
         on_main(^{
             if (request >= 0) { [NSApp cancelUserAttentionRequest:request]; request = -1; }
             if (how != 0 && ![NSApp isActive])
@@ -1778,103 +1937,12 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         al->answer = answer;
         return answer;
     }
-    case UI_PANEL: {
-        Panel *pn = (Panel *)a;
-        // For tests: MAST_PANEL_ANSWER has the paths chosen, separated by ';', or is empty for Cancel; with '|'
-        // between them, an answer for each panel in turn, and Cancel after the last. MAST_PANEL_LOG, if it is set,
-        // gets a line of what each panel asked.
-        const char *scripted = getenv("MAST_PANEL_ANSWER");
-        static int panels_asked;
-        char one[4096];
-        if (scripted) {
-            int k = panels_asked++;
-            const char *p = scripted;
-            while (k > 0 && p) { p = strchr(p, '|'); if (p) p++; k--; }
-            size_t n = 0;
-            if (p) { const char *end = strchr(p, '|'); n = end ? (size_t)(end - p) : strlen(p); }
-            if (n >= sizeof one) n = sizeof one - 1;
-            if (p) memcpy(one, p, n);
-            one[n] = 0;
-            scripted = one;
-        }
-        if (scripted) {
-            const char *log = getenv("MAST_PANEL_LOG");
-            if (log && *log) {
-                FILE *f = fopen(log, "a");
-                if (f) {
-                    NSString *title = ns_wide(pn->title, pn->title_count);
-                    fprintf(f, "kind=%llu many=%llu title=%s folder=%s name=%s types=%s\n", (unsigned long long)pn->kind,
-                            (unsigned long long)pn->many, [title UTF8String], pn->folder ? (const char *)pn->folder : "",
-                            pn->name ? (const char *)pn->name : "", pn->types ? (const char *)pn->types : "*");
-                    fclose(f);
-                }
-            }
-            pn->answer = 0;
-            size_t n = strlen(scripted);
-            if (n == 0 || n + 2 > pn->room) return 0;
-            char *to = (char *)pn->to;
-            for (size_t i = 0; i < n; i++) to[i] = scripted[i] == ';' ? 0 : scripted[i];
-            to[n] = 0; to[n + 1] = 0;
-            pn->answer = 1;
-            return 1;
-        }
+    case UI_PANEL:
+        // See panel.m; a test's answers come from the environment.
+        if (mast_panel_scripted((Panel *)a)) return ((Panel *)a)->answer;
         if (!go) return 0;
-        NSString *title = [ns_wide(pn->title, pn->title_count) retain];
-        NSString *folder = pn->folder ? [[NSString stringWithUTF8String:(const char *)pn->folder] retain] : nil;
-        NSString *name = pn->name ? [[NSString stringWithUTF8String:(const char *)pn->name] retain] : nil;
-        NSString *types = pn->types ? [[NSString stringWithUTF8String:(const char *)pn->types] retain] : nil;
-        uint64_t kind = pn->kind, many = pn->many;
-        __block NSArray *chosen = nil;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
         start();
-        on_main(^{
-            NSSavePanel *panel;
-            if (kind == 1) panel = [NSSavePanel savePanel];
-            else {
-                NSOpenPanel *o = [NSOpenPanel openPanel];
-                [o setCanChooseFiles:kind == 0];
-                [o setCanChooseDirectories:kind == 2];
-                [o setAllowsMultipleSelection:many != 0];
-                panel = o;
-            }
-            if ([title length]) [panel setMessage:title];
-            if (folder) [panel setDirectoryURL:[NSURL fileURLWithPath:folder isDirectory:YES]];
-            if (name && kind == 1) [panel setNameFieldStringValue:name];
-            if (types && [types length] && kind != 2) {
-                NSMutableArray *list = [NSMutableArray array];
-                for (NSString *t in [types componentsSeparatedByString:@";"]) {
-                    if (![t length] || [t isEqualToString:@"*"]) { list = nil; break; }
-                    UTType *u = [UTType typeWithFilenameExtension:t];
-                    if (u) [list addObject:u];
-                }
-                if (list && [list count]) [panel setAllowedContentTypes:list];
-            }
-            [panel setCanCreateDirectories:YES];
-            if ([panel runModal] == NSModalResponseOK)
-                chosen = [(kind == 1 ? @[[panel URL]] : [(NSOpenPanel *)panel URLs]) retain];
-            [title release]; [folder release]; [name release]; [types release];
-            dispatch_semaphore_signal(done);
-        });
-        mast_runtime_unlock();
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-        mast_runtime_lock();
-        dispatch_release(done);
-        pn->answer = 0;
-        if (chosen && [chosen count]) {
-            uint64_t at = 0;
-            char *to = (char *)pn->to;
-            for (NSURL *u in chosen) {
-                const char *p = [[u path] fileSystemRepresentation];
-                size_t n = strlen(p);
-                if (at + n + 2 > pn->room) break;
-                memcpy(to + at, p, n + 1);
-                at += n + 1;
-            }
-            if (at > 0) { to[at] = 0; pn->answer = 1; }
-        }
-        [chosen release];
-        return pn->answer;
-    }
+        return mast_panel_show((Panel *)a);
     case UI_COLOR: {
         // ChooseColor: an alert with a colour well, OK and Cancel. MAST_COLOR_ANSWER, for tests, is RRGGBB or empty.
         ColorChoice *cc = (ColorChoice *)a;
@@ -2083,6 +2151,8 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         NSURL *u = b ? [NSURL fileURLWithPath:text] : [NSURL URLWithString:text];
         if (!u) return 0;
         if (b == 2) { [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[u]]; return 1; }
+        // Without an app for it the Mac would ask the person which one to take, where Windows tells the program that there is none.
+        if (![[NSWorkspace sharedWorkspace] URLForApplicationToOpenURL:u]) return 0;
         return [[NSWorkspace sharedWorkspace] openURL:u] ? 1 : 0;
     }
     case UI_TRASH: {

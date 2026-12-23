@@ -4,6 +4,8 @@
 # tests/net/server.py FOLDER: what tests/net/program.cpp talks to, on 127.0.0.1 alone: HTTP with exact bytes, TLS with
 # the folder's certificates, an HTTP and a SOCKS proxy, and WebSockets. Writes the ports to FOLDER/ports when it is up.
 import base64, gzip, hashlib, os, socket, ssl, struct, sys, threading, time, zlib
+sys.dont_write_bytecode = True
+import ftp, http2, ntlm
 
 folder = sys.argv[1]
 lock = threading.Lock()
@@ -71,7 +73,18 @@ def digest_ok(value, method):
     return v.get('response') == h(':'.join([a, v.get('nonce', ''), v.get('nc', ''), v.get('cnonce', ''), 'auth', b])) and v.get('nonce') == 'n0nce'
 
 
+# What /ws/wrong/NAME sends, none of which a server may.
+WRONG = {
+    'masked': b'\x81\x81abcd\x00', 'bits': b'\xc1\x01x', 'kind': b'\x83\x01x', 'long-ping': b'\x89\x7e\x00\x80' + b'x' * 128, 'part-of-ping': b'\x09\x00',
+    'more': b'\x80\x01x', 'again': b'\x01\x01x\x81\x01y', 'text': b'\x81\x02\xc3\x28', 'half': b'\x81\x01\xc3', 'surrogate': b'\x81\x03\xed\xa0\x80',
+    'status': b'\x88\x02\x03\xed', 'one-byte': b'\x88\x01x',
+}
+closings = {}                               # what the clients of /ws/wrong closed with
+
+
 def websocket(s, r, key, path, protocol):
+    if path == '/ws/unaccepted':
+        key = 'another'
     accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
     s.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n%s\r\n' % (accept, 'Sec-WebSocket-Protocol: %s\r\n' % protocol.split(',')[0].strip() if protocol else '')).encode())
 
@@ -83,6 +96,10 @@ def websocket(s, r, key, path, protocol):
         frame(8, struct.pack('>H', 4001) + b'so long')
     if path == '/ws/drop':
         return
+    if path == '/ws/quiet':                 # closes without a word on why
+        frame(8, b'')
+    if path.startswith('/ws/wrong/'):
+        s.sendall(WRONG[path[10:]])
     whole, kind = b'', 0
     while True:
         a, b = r.take(2)
@@ -94,26 +111,80 @@ def websocket(s, r, key, path, protocol):
         mask = r.take(4)
         data = bytes(x ^ mask[i & 3] for i, x in enumerate(r.take(n)))
         op = a & 15
+        if not b & 128:
+            raise ValueError('a client masks')
+        if op == 8 and path == '/ws/hang':
+            continue
+        if op == 8 and path.startswith('/ws/wrong/'):
+            with lock:
+                closings[path[10:]] = struct.unpack('>H', data[:2])[0]
+        if op == 8 and path == '/ws/more':      # has something to say yet
+            frame(1, b'one more')
+            frame(2, b'and another')
         if op == 8:
-            if path != '/ws/bye':
+            if path not in ('/ws/bye', '/ws/quiet'):
                 frame(8, struct.pack('>H', struct.unpack('>H', data[:2])[0] if len(data) >= 2 else 1000) + b'done')
             return
         if op == 9:
             frame(10, data)
+        if op == 10:
+            frame(1, b'pong ' + data)
         if op in (0, 1, 2):
+            count('frames')
             kind = op or kind
             whole += data
             if a & 0x80:
                 if whole == b'fragments':
                     frame(1, b'first ', False)
+                    frame(9, b'')               # may come between
+                    frame(0, b'', False)
                     frame(0, b'second')
+                elif whole == b'ping':
+                    frame(9, b'me')
+                elif whole == b'slowly':        # a frame in parts
+                    s.sendall(b'\x82\x7e\x01')
+                    for part in (b'\x00' + b'a' * 100, b'b' * 100, b'c' * 56):
+                        time.sleep(.05)
+                        s.sendall(part)
+                elif whole == b'nothing':
+                    pass
                 else:
                     frame(kind, whole)
                 whole = b''
 
 
+def ntlm_ok(s, state, path, h, name, asks, header, service, certificate=None):
+    # The login of a connection: True once it is in, else what was missing is answered.
+    if state.get('user'):
+        return True
+    value = h.get(header, '')
+    if not value:
+        state.pop('login', None)
+    offers = {'/ntlm/only': ['NTLM'], '/ntlm/old': ['NTLM'], '/ntlm/negotiate': ['Negotiate']}.get(path, ['Negotiate', 'NTLM'])
+    scheme, _, token = value.partition(' ')
+    status = 407 if asks.startswith('Proxy') else 401
+    if scheme in offers and not (path == '/ntlm/kerberos' and scheme == 'Negotiate'):
+        login = state.setdefault('login', ntlm.Login(certificate, path != '/ntlm/old', service))
+        answer = login.step(scheme, base64.b64decode(token))
+        if answer:
+            reply(s, status, ['%s: %s %s' % (asks, scheme, base64.b64encode(answer).decode())], b'go on')
+            return False
+        if login.user:
+            state['user'] = login.user
+            count(name)
+            return True
+        state.pop('login')
+        reply(s, status, ['%s: %s' % (asks, o) for o in offers], b'out: ' + login.why.encode())
+        return False
+    reply(s, status, ['%s: %s' % (asks, o) for o in offers] + (['Connection: close'] if path == '/ntlm/close' and not value else []), b'out')
+    if path == '/ntlm/close' and not value:
+        raise EOFError
+    return False
+
+
 def serve(s, secure=False, proxied=False):
     r = Reader(s)
+    state = {}
     number = count('connections')
     served = 0
     r.more()
@@ -167,6 +238,9 @@ def serve(s, secure=False, proxied=False):
             reply(s, 200, ['content-TYPE: text/plain', 'X-One: 1', 'Set-Cookie: a=1', 'x-two: two', 'X-One: 11', 'Set-Cookie: b=2; path=/', 'Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT', 'X-Number: 77', 'Content-Length: 12'], b'hello, world', 'All Right')
         elif path == '/echo':
             reply(s, 200, ['Content-Type: text/plain'], (head + '\r\n\r\n').encode('latin-1') + body)
+        elif path == '/who':
+            c = s.getpeercert() if secure else None
+            reply(s, 200, [], (dict(x[0] for x in c['subject'])['commonName'] if c else 'nobody').encode() + b' ' + s.version().encode())
         elif path == '/count':
             reply(s, 200, [], body)
         elif path == '/connection':
@@ -224,6 +298,14 @@ def serve(s, secure=False, proxied=False):
             with lock:
                 n = counts.pop('sent', 0)
             reply(s, 200, [], b'%d' % n)
+        elif path.startswith('/closing/'):
+            reply(s, 200, [], b'%d' % closings.get(path[9:], 0))
+        elif path == '/counted':
+            with lock:
+                n = counts.pop(args.replace('+', ' '), 0)
+            reply(s, 200, [], b'%d' % n)
+        elif path == '/proxied':
+            reply(s, 200, [], b'%d' % counts.get('proxied', 0))
         elif path == '/ranges':
             reply(s, 200, [], b'%d' % counts.get('ranges', 0))
         elif path == '/slow':               # /slow?MILLISECONDS
@@ -239,8 +321,12 @@ def serve(s, secure=False, proxied=False):
         elif path == '/digest':
             ok = h.get('authorization', '').startswith('Digest ') and digest_ok(h['authorization'], method)
             reply(s, 200 if ok else 401, [] if ok else ['WWW-Authenticate: Digest realm="realm", qop="auth", nonce="n0nce", opaque="o"'], b'in' if ok else b'out')
-        elif path == '/ntlm':
-            reply(s, 401, ['WWW-Authenticate: Negotiate', 'WWW-Authenticate: NTLM'], b'out')
+        elif path.startswith('/ntlm'):
+            if ntlm_ok(s, state, path, h, 'logins', 'WWW-Authenticate', 'authorization', None if 'any' in args else 'HTTP/' + host.rpartition(':')[0], s.getpeercert_own if secure else None):
+                if path == '/ntlm/away':
+                    reply(s, 302, ['Location: /echo'])
+                else:
+                    reply(s, 200, [], state['user'].encode() + b' %d %d ' % (number, len(body)) + body[:100])
         elif path == '/cookies/set':
             reply(s, 200, ['Set-Cookie: session=s1; path=/', 'Set-Cookie: hidden=h1; path=/; HttpOnly', 'Set-Cookie: safe=z; path=/; Secure', 'Set-Cookie: deep=d; path=/cookies/deep', 'Set-Cookie: other=o; domain=example.com', 'Set-Cookie: lasting=l; path=/; Max-Age=3600'])
         elif path in ('/cookies', '/cookies/deep/x'):
@@ -281,8 +367,9 @@ def join(s, r, port):
     t.close()
 
 
-def http_proxy(s, login=False):
+def http_proxy(s, login=False, strong=False):
     r = Reader(s)
+    state = {}
     while True:
         head = r.until(b'\r\n\r\n').decode('latin-1')
         first = head.split('\r\n')[0]
@@ -291,6 +378,11 @@ def http_proxy(s, login=False):
             reply(s, 407, ['Proxy-Authenticate: Basic realm="proxy"'], b'who?')
             continue
         method, target, _ = first.split(' ')
+        if strong:
+            h = dict((k.lower(), v.strip()) for k, _, v in (l.partition(':') for l in head.split('\r\n')[1:]))
+            r.take(int(h.get('content-length', 0)))
+            if not ntlm_ok(s, state, '', h, 'proxy logins', 'Proxy-Authenticate', 'proxy-authorization', 'HTTP/127.0.0.1'):
+                continue
         count('proxied')
         if method == 'CONNECT':
             name, _, port = target.rpartition(':')
@@ -322,21 +414,36 @@ def socks(s):
     join(s, r, port)
 
 
-def listen(name, what, cert=None):
+def either(s):
+    if s.selected_alpn_protocol() == 'h2':
+        http2.serve(s, count)
+    else:
+        serve(s, True)
+
+
+def listen(name, what, cert=None, asks=None, protocols=None):
     l = socket.socket()
     l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     l.bind(('127.0.0.1', 0))
     l.listen(256)
     context = None
     if cert:
+        with open(os.path.join(folder, cert + '.pem')) as f:
+            der = ssl.PEM_cert_to_DER_cert(f.read().split('-----END CERTIFICATE-----')[0] + '-----END CERTIFICATE-----\n')
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(os.path.join(folder, cert + '.pem'), os.path.join(folder, cert + '.key'))
+        if protocols:
+            context.set_alpn_protocols(protocols)
+        if asks:
+            context.load_verify_locations(os.path.join(folder, 'ca.pem'))
+            context.verify_mode = asks
 
     def one(s):
         try:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if context:
                 s = context.wrap_socket(s, server_side=True)
+                s.getpeercert_own = der
             what(s)
         except (OSError, EOFError, ValueError):
             pass
@@ -361,8 +468,15 @@ ports = [
     listen('good', lambda s: serve(s, True), 'good'),
     listen('other', lambda s: serve(s, True), 'other'),
     listen('expired', lambda s: serve(s, True), 'expired'),
+    listen('demands', lambda s: serve(s, True), 'good', ssl.CERT_REQUIRED),
+    listen('asks', lambda s: serve(s, True), 'good', ssl.CERT_OPTIONAL),
+    listen('two', either, 'good', None, ['h2', 'http/1.1']),
+    listen('few', lambda s: http2.serve(s, count, most=1), 'good', None, ['h2']),
+    listen('tight', lambda s: http2.serve(s, count, window=1000), 'good', ssl.CERT_OPTIONAL, ['h2']),
+    listen('ftp', lambda s: ftp.serve(s, count)),
     listen('proxy', http_proxy),
     listen('login', lambda s: http_proxy(s, True)),
+    listen('strong', lambda s: http_proxy(s, strong=True)),
     listen('socks', socks),
 ]
 closed = socket.socket()                    # a port that nobody listens at: connections to it are refused

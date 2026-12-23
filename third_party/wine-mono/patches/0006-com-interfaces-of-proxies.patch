@@ -1,0 +1,118 @@
+A COM wrapper of a transparent proxy has the interfaces of the class behind the proxy. Without this QueryInterface knows
+only those of the proxy's own class, that is none, and a program that hosts the runtime can't use a domain that it made:
+ICorRuntimeHost::CreateDomainEx, QueryInterface for _AppDomain, Load_2, as .NET custom actions of installers do it.
+The wrapper of a domain's proxy calls the domain's own AppDomain object, inside that domain. Through remoting, Load_2
+would have to load the assembly again in the caller's domain, whose folder it isn't in.
+The compiled code of such a call belongs to the domain that is called, so the wrapper's code, which outlives that domain,
+isn't linked to it directly.
+
+--- a/mono/mono/metadata/cominterop.c
++++ b/mono/mono/metadata/cominterop.c
+@@ -2422,11 +2422,44 @@
+ 	return gchandle ? mono_gchandle_get_target_handle (gchandle) : NULL_HANDLE;
+ }
+ 
++/* What a wrapper's methods are called on. The proxy of an application domain stands for that domain's own object: it is
++ * used itself, in its domain, so that neither arguments nor results such as assemblies have to cross domains. */
+ static MonoObject*
++cominterop_get_ccw_target (MonoObject *object)
++{
++#ifndef DISABLE_REMOTING
++	if (object && mono_class_is_transparent_proxy (mono_object_class (object))) {
++		MonoTransparentProxy *proxy = (MonoTransparentProxy *)object;
++		if (proxy->remote_class->proxy_class == mono_defaults.appdomain_class && proxy->rp && proxy->rp->target_domain_id != -1) {
++			MonoDomain *domain = mono_domain_get_by_id (proxy->rp->target_domain_id);
++			/* If the domain is gone, the call through the proxy throws the right exception. */
++			if (domain && domain->state == MONO_APPDOMAIN_CREATED && domain->domain)
++				return (MonoObject *)domain->domain;
++		}
++	}
++#endif
++	return object;
++}
++
++static MonoObject*
+ cominterop_get_ccw_object (MonoCCWInterface* ccw_entry, gboolean verify)
+ {
+ 	MonoGCHandle const gchandle = cominterop_get_ccw_gchandle (ccw_entry, verify);
+-	return gchandle ? mono_gchandle_get_target_internal (gchandle) : NULL;
++	MonoObject *object = gchandle ? mono_gchandle_get_target_internal (gchandle) : NULL;
++	/* With verify, the caller wants the object that the wrapper is for. */
++	return verify ? object : cominterop_get_ccw_target (object);
++}
++
++/* The class whose interfaces a wrapper has: that behind the proxy, if the object is one. */
++static MonoClass*
++cominterop_get_ccw_class (MonoObjectHandle object)
++{
++	MonoClass *klass = mono_handle_class (object);
++#ifndef DISABLE_REMOTING
++	if (mono_class_is_transparent_proxy (klass))
++		klass = MONO_HANDLE_GETVAL (MONO_HANDLE_CAST (MonoTransparentProxy, object), remote_class)->proxy_class;
++#endif
++	return klass;
+ }
+ 
+ static MonoDomain*
+@@ -2774,7 +2807,7 @@
+ 	if (MONO_HANDLE_IS_NULL (object))
+ 		return NULL;
+ 
+-	MonoClass* klass = mono_handle_class (object);
++	MonoClass* klass = cominterop_get_ccw_class (object);
+ 
+ 	mono_cominterop_lock ();
+ 	if (!ccw_hash)
+@@ -3436,7 +3469,7 @@
+ 	MonoObjectHandle object = mono_gchandle_get_target_handle (ccw->gc_handle);
+ 	
+ 	g_assert (!MONO_HANDLE_IS_NULL (object));
+-	MonoClass* const klass = mono_handle_class (object);
++	MonoClass* const klass = cominterop_get_ccw_class (object);
+ 
+ 	if (ppv)
+ 		*ppv = NULL;
+@@ -3494,6 +3527,15 @@
+ 
+ 		klass_iter = m_class_get_parent (klass_iter);
+ 	}
++#ifndef DISABLE_REMOTING
++	/* A proxy may also be known by interfaces that its class doesn't tell. */
++	if (!itf && mono_class_is_transparent_proxy (mono_handle_class (object))) {
++		MonoRemoteClass *remote = MONO_HANDLE_GETVAL (MONO_HANDLE_CAST (MonoTransparentProxy, object), remote_class);
++		for (i = 0; i < remote->interface_count && !itf; ++i)
++			if (cominterop_class_guid_equal (riid, remote->interfaces [i]))
++				itf = remote->interfaces [i];
++	}
++#endif
+ 	if (itf) {
+ 		*ppv = cominterop_get_ccw_checked (object, itf, error);
+ 		if (!is_ok (error)) {
+@@ -3732,7 +3774,7 @@
+ 
+ 	if (ret == MONO_S_OK) {
+ 		ERROR_DECL (error);
+-		MonoObject* object = mono_gchandle_get_target_internal (ccwe->ccw->gc_handle);
++		MonoObject* object = cominterop_get_ccw_object (ccwe, FALSE);
+ 		MonoDomain* obj_domain, *prev_domain = mono_domain_get ();
+ 		MonoObject* res = NULL, *exc = NULL;
+ 
+--- a/mono/mono/mini/mini-trampolines.c
++++ b/mono/mono/mini/mini-trampolines.c
+@@ -746,6 +746,16 @@
+ 				 * FIXME: Performance problem.
+ 				 */
+ 				no_patch = TRUE;
++			}
++			if (ji && target_ji && !target_ji->is_trampoline && jinfo_get_method (target_ji)->wrapper_type == MONO_WRAPPER_COMINTEROP) {
++				/*
++				 * A COM wrapper has changed to the domain of its object. When that isn't the domain of the
++				 * calling code, the callee's code goes away with its domain, while the wrapper stays.
++				 */
++				MonoDomain *caller_domain = NULL;
++				mini_jit_info_table_find (mono_domain_get (), (char*)code, &caller_domain);
++				if (caller_domain != mono_domain_get ())
++					no_patch = TRUE;
+ 			}
+ 			if (!no_patch)
+ 				mini_patch_llvm_jit_callees (domain, orig_method, addr);

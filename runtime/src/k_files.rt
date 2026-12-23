@@ -10,7 +10,7 @@ use crate::k_base::{bool_of, fail, maybe_narrow, maybe_wide, narrow_in, put_narr
 use crate::nt;
 use crate::object::{self, FILE, FIND};
 use crate::layout;
-use crate::own::{Buffer, Wide, ascii, copy, fill, keep_wide, scratch};
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, keep_wide, scratch};
 use crate::path;
 use crate::process;
 use crate::rtl::set_last_error;
@@ -318,49 +318,171 @@ pub fn create_folder<S: Sys>(s: &S, name: Wide) -> Answer {
 pub fn CreateDirectoryW<S: Sys>(s: &S, name: u64, _security: u64) -> Answer { let w = name_of(s, name, false)?; create_folder(s, w) }
 pub fn CreateDirectoryA<S: Sys>(s: &S, name: u64, _security: u64) -> Answer { let w = name_of(s, name, true)?; create_folder(s, w) }
 
-fn copy_file<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Result<(), u64> {
-    let source = opened(s, from, 0x80000000, file::ONLY_FILE)?;
-    let a = file_of(s, source)?;
-    let made = match path::resolve(s, to) { Ok(spot) => file::create(s, spot, 0x40000000, 0, 0, if only_new { file::CREATE } else { file::OVERWRITE_IF }, file::ONLY_FILE), Err(e) => Err(e) };
-    let r = match made {
-        Ok((h, _)) => {
-            let b = file_of(s, h)?;
-            let r = match file::copy_all(s, peek(a + file::FD), peek(b + file::FD)) { Ok(_) => Ok(()), Err(e) => Err(from_host(e)) };
-            // A copy has the date of the last write and the attributes of what it was made from, and half of one goes.
-            if r.is_err() { poke(b + file::STATE, peek(b + file::STATE) | file::DELETE_LATER); }
-            match s.stat_open(peek(a + file::FD)) {
-                Ok(stat) => { s.set_times(peek(b + file::FD), s.now(), stat.written); file::set_attributes(s, b, file::attributes(s, peek(a + file::ROOT), &stat)); }
-                Err(_) => {}
-            }
-            object::close(s, h);
-            r
-        }
-        Err(e) => Err(e),
-    };
+/// Who hears of a copy's parts: nobody 0, a PROGRESS_ROUTINE 1 or a COPYFILE2_PROGRESS_ROUTINE 2, with its argument, and a BOOL
+/// that ends the copy, or 0.
+#[derive(Clone, Copy)]
+pub struct Progress { pub kind: u64, pub f: u64, pub data: u64, pub cancel: u64 }
+pub const QUIETLY: Progress = Progress { kind: 0, f: 0, data: 0, cancel: 0 };
+const PART: u64 = 0x100000;
+/// Tells of a copy's part: `what` is COPYFILE2_CALLBACK_CHUNK_STARTED 1, CHUNK_FINISHED 2, STREAM_STARTED 3 or STREAM_FINISHED 4.
+/// The answer is PROGRESS_CONTINUE 0, CANCEL 1, STOP 2 or QUIET 3.
+fn told<S: Sys>(s: &S, p: Progress, what: u64, size: u64, done: u64, part: u64, part_size: u64, from: u64, to: u64) -> Answer {
+    if p.kind == 1 {
+        // CALLBACK_CHUNK_FINISHED 0 and CALLBACK_STREAM_SWITCH 1, which comes first. A file has one stream.
+        if what != 2 && what != 3 { return Ok(0); }
+        return Ok(s.call(p.f, &[size, done, size, done, 1, if what == 3 { 1 } else { 0 }, from, to, p.data])? & 0xFFFFFFFF);
+    }
+    let mark = crate::window::room_mark(s);
+    let m = crate::window::room_low(s, 80);
+    poke32(m, what);
+    poke32(m + 8, 1);
+    // The handles have a pointer's size, and the numbers after them begin at a multiple of 8.
+    let mut n = if s.narrow() { poke32(m + 16, from); poke32(m + 20, to); m + 24 } else { poke(m + 16, from); poke(m + 24, to); m + 32 };
+    if what < 3 { poke(n, part); poke(n + 8, part_size); n += 16; }
+    poke(n, size);
+    if what == 2 || what == 4 { poke(n + 8, done); poke(n + 16, size); poke(n + 24, done); } else { poke(n + 8, size); }
+    let r = s.call(p.f, &[m, p.data]);
+    crate::window::room_back(s, mark);
+    let r = r? & 0xFFFFFFFF;
+    // COPYFILE2_PROGRESS_PAUSE 4 is a copy to go on with later: what is there stays.
+    Ok(if r == 4 { 2 } else { r })
+}
+/// The bytes in parts, with word of each: whether the program ended it, 1 to throw the copy away or 2 to leave it.
+fn copy_parts<S: Sys>(s: &S, a: u64, b: u64, size: u64, p: Progress, from: u64, to: u64) -> Result<Result<u64, u64>, Fault> {
+    let room = keep(PART);
+    let r = parts(s, a, b, size, p, from, to, room);
+    give_back(room);
+    r
+}
+fn parts<S: Sys>(s: &S, a: u64, b: u64, size: u64, p: Progress, from: u64, to: u64, room: u64) -> Result<Result<u64, u64>, Fault> {
+    let mut p = p;
+    let (mut at, mut part) = (0u64, 0u64);
+    if p.kind != 0 { match told(s, p, 3, size, 0, 0, 0, from, to)? { 0 => {} 3 => p.kind = 0, end => return Ok(Ok(end)) } }
+    loop {
+        if p.cancel != 0 && s.r32(p.cancel)? != 0 { return Ok(Ok(1)); }
+        let n = match s.read(a, room, PART, Some(at)) { Ok(n) => n, Err(e) => return Ok(Err(from_host(e))) };
+        if n == 0 { break; }
+        if p.kind == 2 { match told(s, p, 1, size, at, part, n, from, to)? { 0 => {} 3 => p.kind = 0, end => return Ok(Ok(end)) } }
+        match s.write(b, room, n, Some(at)) { Ok(m) if m == n => {} Ok(_) => return Ok(Err(DISK_FULL)), Err(e) => return Ok(Err(from_host(e))) }
+        at += n;
+        if p.kind != 0 { match told(s, p, 2, size, at, part, n, from, to)? { 0 => {} 3 => p.kind = 0, end => return Ok(Ok(end)) } }
+        part += 1;
+    }
+    if p.kind != 0 { match told(s, p, 4, size, at, 0, 0, from, to)? { 0 | 3 => {} end => return Ok(Ok(end)) } }
+    Ok(Ok(0))
+}
+/// Copies a file. The answer is 0, or 1 or 2 if the program ended it, see `copy_parts`.
+fn copy_file<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool, p: Progress) -> Result<Result<u64, u64>, Fault> {
+    let source = match opened(s, from, 0x80000000, file::ONLY_FILE) { Ok(h) => h, Err(e) => return Ok(Err(e)) };
+    let r = copy_from(s, source, to, only_new, p);
     object::close(s, source);
     r
 }
-pub fn copied<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Answer {
-    match copy_file(s, from, to, only_new) { Ok(()) => Ok(1), Err(OBJECT_NAME_COLLISION) => fail(s, if only_new { ERROR_FILE_EXISTS } else { ERROR_DENIED }), Err(e) => refuse(s, e) }
+fn copy_from<S: Sys>(s: &S, source: u64, to: Wide, only_new: bool, p: Progress) -> Result<Result<u64, u64>, Fault> {
+    let a = match file_of(s, source) { Ok(a) => a, Err(e) => return Ok(Err(e)) };
+    let spot = match path::resolve(s, to) { Ok(spot) => spot, Err(e) => return Ok(Err(e)) };
+    let h = match file::create(s, spot, 0x40000000 | file::DELETE, 0, 0, if only_new { file::CREATE } else { file::OVERWRITE_IF }, file::ONLY_FILE) { Ok((h, _)) => h, Err(e) => return Ok(Err(e)) };
+    let b = match file_of(s, h) { Ok(b) => b, Err(e) => return Ok(Err(e)) };
+    let stat = s.stat_open(peek(a + file::FD));
+    let r = if p.kind == 0 && p.cancel == 0 {
+        Ok(match file::copy_all(s, peek(a + file::FD), peek(b + file::FD)) { Ok(_) => Ok(0), Err(e) => Err(from_host(e)) })
+    } else {
+        copy_parts(s, peek(a + file::FD), peek(b + file::FD), match &stat { Ok(x) => x.size, Err(_) => 0 }, p, source, h)
+    };
+    // A copy has the date of the last write and the attributes of what it was made from, and half of one goes.
+    let stays = match &r { Ok(Ok(end)) => *end != 1, _ => false };
+    if !stays { poke(b + file::STATE, peek(b + file::STATE) | file::DELETE_LATER); }
+    if let Ok(stat) = stat {
+        s.set_times(peek(b + file::FD), s.now(), stat.written);
+        file::set_attributes(s, b, file::attributes(s, peek(a + file::ROOT), &stat));
+    }
+    object::close(s, h);
+    r
+}
+pub fn copied<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool) -> Answer { copied_with(s, from, to, only_new, QUIETLY) }
+pub fn copied_with<S: Sys>(s: &S, from: Wide, to: Wide, only_new: bool, p: Progress) -> Answer {
+    match copy_file(s, from, to, only_new, p)? {
+        Ok(0) => Ok(1),
+        // ERROR_REQUEST_ABORTED.
+        Ok(_) => fail(s, 1235),
+        Err(OBJECT_NAME_COLLISION) => fail(s, if only_new { ERROR_FILE_EXISTS } else { ERROR_DENIED }),
+        Err(e) => refuse(s, e),
+    }
 }
 pub fn CopyFileW<S: Sys>(s: &S, from: u64, to: u64, only_new: u64) -> Answer { let (a, b) = (name_of(s, from, false)?, name_of(s, to, false)?); copied(s, a, b, only_new != 0) }
 pub fn CopyFileA<S: Sys>(s: &S, from: u64, to: u64, only_new: u64) -> Answer { let (a, b) = (name_of(s, from, true)?, name_of(s, to, true)?); copied(s, a, b, only_new != 0) }
-pub fn moved<S: Sys>(s: &S, from: Wide, to: Wide, flags: u64) -> Answer {
+pub fn moved<S: Sys>(s: &S, from: Wide, to: Wide, flags: u64) -> Answer { moved_with(s, from, to, flags, QUIETLY) }
+fn moved_with<S: Sys>(s: &S, from: Wide, to: Wide, flags: u64, p: Progress) -> Answer {
     let spot = match path::resolve(s, to) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
     let h = match opened(s, from, file::DELETE | 0x80, 0) { Ok(h) => h, Err(e) => return refuse(s, e) };
     let r = match file_of(s, h) { Ok(o) => if peek(o + file::DEVICE) != 0 { Err(ACCESS_DENIED) } else { file::rename(s, o, spot, flags & 1 != 0) }, Err(e) => Err(e) };
     object::close(s, h);
     if r == Err(NOT_SAME_DEVICE) && flags & 2 != 0 {
-        return match copy_file(s, from, to, flags & 1 == 0) {
-            // The page has it that the move succeeds if the copy does, whether or not the original goes.
-            Ok(()) => { delete_file(s, from)?; Ok(1) }
+        // The program's routine may call functions that use the room that a name is in.
+        let name = keep_wide(from);
+        let r = copy_file(s, from, to, flags & 1 == 0, p);
+        let r = match r { Ok(r) => r, Err(e) => { give_back(name.at); return Err(e); } };
+        // The page has it that the move succeeds if the copy does, whether or not the original goes.
+        if r == Ok(0) { let _ = delete_file(s, name); }
+        give_back(name.at);
+        return match r {
+            Ok(0) => Ok(1),
+            Ok(_) => fail(s, 1235),
             Err(e) => refuse(s, e),
         };
     }
     settle(s, r)
 }
-pub fn MoveFileExW<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { let a = name_of(s, from, false)?; if to == 0 { return fail(s, ERROR_CALL_NOT_IMPLEMENTED); } let b = name_of(s, to, false)?; moved(s, a, b, flags) }
-pub fn MoveFileExA<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { let a = name_of(s, from, true)?; if to == 0 { return fail(s, ERROR_CALL_NOT_IMPLEMENTED); } let b = name_of(s, to, true)?; moved(s, a, b, flags) }
+/// MOVEFILE_DELAY_UNTIL_REBOOT 4: a computer that starts anew is a container that no process is left in. What is to be done
+/// then is where Windows has it, pairs of texts in PendingFileRenameOperations: a path, and the new one or nothing.
+fn move_ex<S: Sys>(s: &S, from: u64, to: u64, flags: u64, narrow: bool) -> Answer {
+    let a = name_of(s, from, narrow)?;
+    if flags & 4 == 0 && to == 0 || flags & 6 == 6 { return fail(s, ERROR_BAD_PARAMETER); }
+    if flags & 4 == 0 { let b = name_of(s, to, narrow)?; return moved(s, a, b, flags); }
+    if !crate::token::elevated(crate::token::own(s)) { return fail(s, ERROR_DENIED); }
+    let b = if to == 0 { Wide { at: 0, count: 0 } } else { path::full(s, name_of(s, to, narrow)?) };
+    if let Err(e) = found(s, a) { return refuse(s, e); }
+    if at_next_start(s, path::full(s, a), b) { Ok(1) } else { fail(s, ERROR_DENIED) }
+}
+pub fn MoveFileExW<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { move_ex(s, from, to, flags, false) }
+pub fn MoveFileExA<S: Sys>(s: &S, from: u64, to: u64, flags: u64) -> Answer { move_ex(s, from, to, flags, true) }
+const WAITING: &[u8] = b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Session Manager";
+pub fn waiting<S: Sys>(s: &S) -> Wide {
+    let Ok(k) = crate::registry::open(s, 0, ascii(s, WAITING)) else { return Wide { at: 0, count: 0 }; };
+    match crate::registry::get(k, ascii(s, b"PendingFileRenameOperations")) { Ok(v) => Wide { at: peek(v + crate::registry::DATA), count: peek(v + crate::registry::SIZE) / 2 }, Err(_) => Wide { at: 0, count: 0 } }
+}
+/// Has a file moved, or deleted if there is no new path, when nothing uses the container any more.
+pub fn at_next_start<S: Sys>(s: &S, from: Wide, to: Wide) -> bool {
+    let Ok((k, _)) = crate::registry::create(s, 0, ascii(s, WAITING), false) else { return false; };
+    let old = waiting(s);
+    let mut b = Buffer::new(s);
+    if old.count > 1 { b.wide(old.first(old.count - 1)); }
+    b.ascii(b"\\??\\");
+    b.wide(from);
+    b.unit(0);
+    if to.count != 0 { b.ascii(b"!\\??\\"); b.wide(to); }
+    b.unit(0);
+    b.unit(0);
+    crate::registry::set(s, k, ascii(s, b"PendingFileRenameOperations"), 7, b.at, b.size).is_ok()
+}
+/// Does what waited, as the last process of a container ends.
+pub fn do_waiting<S: Sys>(s: &S) {
+    if waiting(s).count < 2 || !crate::registry::alone(s) { return; }
+    let list = keep_wide(waiting(s));
+    let mut w = list;
+    while w.count > 2 {
+        let a = w.first(w.find(0));
+        let rest = w.from(a.count + 1);
+        let b = rest.first(rest.find(0));
+        w = rest.from(b.count + 1);
+        let (a, b) = (plain_path(a), plain_path(b));
+        if a.count == 0 { continue; }
+        let _ = if b.count != 0 { moved(s, a, b, 3) } else if folder_exists(s, a) { remove_folder(s, a) } else { delete_file(s, a) };
+    }
+    give_back(list.at);
+    if let Ok(k) = crate::registry::open(s, 0, ascii(s, WAITING)) { let _ = crate::registry::unset(s, k, ascii(s, b"PendingFileRenameOperations")); }
+}
+fn plain_path(w: Wide) -> Wide { let w = if w.get(0) == 33 { w.from(1) } else { w }; if w.starts(b"\\??\\") { w.from(4) } else { w } }
 pub fn linked<S: Sys>(s: &S, new: Wide, old: Wide) -> Answer {
     let of = match path::resolve(s, old) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
     let to = match path::resolve(s, new) { Ok(spot) => spot, Err(e) => return refuse(s, e) };
@@ -752,8 +874,6 @@ pub fn SetConsoleCP<S: Sys>(s: &S, page: u64) -> Answer { if !text::known(page) 
 pub fn SetConsoleOutputCP<S: Sys>(s: &S, page: u64) -> Answer { if !text::known(page) { return fail(s, ERROR_BAD_PARAMETER); } s.set_p(OUTPUT_PAGE, page); Ok(1) }
 /// The handlers are kept, but Control-C ends the program as without one until it can run on a thread of its own.
 pub fn GetConsoleWindow<S: Sys>(_s: &S) -> Answer { Ok(0) }
-pub fn AllocConsole<S: Sys>(s: &S) -> Answer { fail(s, ERROR_DENIED) }
-pub fn FreeConsole<S: Sys>(_s: &S) -> Answer { Ok(1) }
 pub fn GetConsoleScreenBufferInfo<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     match console_of(s, h) {
         Ok((o, path::CONSOLE_OUT)) => {
@@ -828,10 +948,17 @@ pub fn GetLogicalDriveStringsW<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
     s.give(to, b.at, b.size)?;
     Ok(units)
 }
-/// Partial: the progress routine isn't called; a move within a volume has nothing to tell.
-pub fn MoveFileWithProgressW<S: Sys>(s: &S, from: u64, to: u64, _progress: u64, _data: u64, flags: u64) -> Answer { MoveFileExW(s, from, to, flags) }
+/// MoveFileWithProgress: the routine hears of a move to another volume, which is a copy. One within a volume has no parts.
+fn move_told<S: Sys>(s: &S, from: u64, to: u64, narrow: bool, progress: u64, data: u64, flags: u64) -> Answer {
+    let a = name_of(s, from, narrow)?;
+    if to == 0 { return fail(s, ERROR_CALL_NOT_IMPLEMENTED); }
+    let b = name_of(s, to, narrow)?;
+    moved_with(s, a, b, flags, Progress { kind: if progress != 0 { 1 } else { 0 }, f: progress, data, cancel: 0 })
+}
+pub fn MoveFileWithProgressW<S: Sys>(s: &S, from: u64, to: u64, progress: u64, data: u64, flags: u64) -> Answer { move_told(s, from, to, false, progress, data, flags) }
+pub fn MoveFileWithProgressA<S: Sys>(s: &S, from: u64, to: u64, progress: u64, data: u64, flags: u64) -> Answer { move_told(s, from, to, true, progress, data, flags) }
 /// The transacted functions: partial, what they do is done at once, and isn't undone with the transaction.
-pub fn MoveFileTransactedW<S: Sys>(s: &S, from: u64, to: u64, _progress: u64, _data: u64, flags: u64, _transaction: u64) -> Answer { MoveFileExW(s, from, to, flags) }
+pub fn MoveFileTransactedW<S: Sys>(s: &S, from: u64, to: u64, progress: u64, data: u64, flags: u64, _transaction: u64) -> Answer { MoveFileWithProgressW(s, from, to, progress, data, flags) }
 pub fn DeleteFileTransactedW<S: Sys>(s: &S, name: u64, _transaction: u64) -> Answer { DeleteFileW(s, name) }
 /// Partial: names stay in the ANSI code page.
 pub fn SetFileApisToOEM<S: Sys>(_s: &S) -> Answer { Ok(0) }
@@ -981,16 +1108,16 @@ fn build_dcb<S: Sys>(s: &S, text: Wide, dcb: u64) -> Answer {
 pub fn BuildCommDCBW<S: Sys>(s: &S, text: u64, dcb: u64) -> Answer { let w = s.wide(text)?; build_dcb(s, w, dcb) }
 pub fn BuildCommDCBA<S: Sys>(s: &S, text: u64, dcb: u64) -> Answer { let w = narrow_in(s, text)?; build_dcb(s, w, dcb) }
 
-/// The progress routine isn't called: a copy is one step. COPY_FILE_FAIL_IF_EXISTS is the flag that counts.
-pub fn CopyFileExW<S: Sys>(s: &S, from: u64, to: u64, _progress: u64, _data: u64, cancel: u64, flags: u64) -> Answer {
+/// CopyFileEx: COPY_FILE_FAIL_IF_EXISTS 1 is the flag that counts. One that was stopped starts anew.
+pub fn CopyFileExW<S: Sys>(s: &S, from: u64, to: u64, progress: u64, data: u64, cancel: u64, flags: u64) -> Answer {
     if cancel != 0 && s.r32(cancel)? != 0 { return fail(s, 1235); }
     let (a, b) = (name_of(s, from, false)?, name_of(s, to, false)?);
-    copied(s, a, b, flags & 1 != 0)
+    copied_with(s, a, b, flags & 1 != 0, Progress { kind: if progress != 0 { 1 } else { 0 }, f: progress, data, cancel })
 }
-pub fn CopyFileExA<S: Sys>(s: &S, from: u64, to: u64, _progress: u64, _data: u64, cancel: u64, flags: u64) -> Answer {
+pub fn CopyFileExA<S: Sys>(s: &S, from: u64, to: u64, progress: u64, data: u64, cancel: u64, flags: u64) -> Answer {
     if cancel != 0 && s.r32(cancel)? != 0 { return fail(s, 1235); }
     let (a, b) = (name_of(s, from, true)?, name_of(s, to, true)?);
-    copied(s, a, b, flags & 1 != 0)
+    copied_with(s, a, b, flags & 1 != 0, Progress { kind: if progress != 0 { 1 } else { 0 }, f: progress, data, cancel })
 }
 /// The replaced file goes to the backup, if one is named, and the replacement takes its place.
 fn replaced<S: Sys>(s: &S, old: Wide, new: Wide, backup: Wide) -> Answer {

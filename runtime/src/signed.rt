@@ -7,6 +7,7 @@
 //! WinVerifyTrust says that a file is trusted only if its signature was checked, up to a root that is trusted. The DLLs that
 //! are Mast's own have none; they are part of the system, which Windows takes for signed by a catalog, so they pass.
 
+use crate::cfb;
 use crate::chains;
 use crate::crypt32::*;
 use crate::effects::*;
@@ -265,6 +266,104 @@ pub fn file_hash<S: Sys>(s: &S, b: u64, table: u64, checksum: u64, entry: u64, k
     copy(start, b, checksum);
     s.digest(kind, 0, 0, start, end - (start - b), to)
 }
+
+// Cabinets. Their header has 20 bytes of its own set aside, which say where the signature is and how long, right behind the cabinet. What
+// is hashed is the cabinet without the four bytes at 4, and without the number in its set and what is said about the bytes set
+// aside, 34 to 56. (Found by trying which bytes give the hash in Microsoft's signed cabinets.)
+
+/// Where the signature of a cabinet is, and how long.
+pub fn cabinet_signature(b: u64, size: u64) -> Option<(u64, u64, u64, u64)> {
+    if size < 60 || peek32(b) != 0x4643534D || peek16(b + 30) & 4 == 0 || peek16(b + 36) < 20 { return None; }
+    let (at, n) = (peek32(b + 44), peek32(b + 48));
+    if at < 60 || n < 8 || at != peek32(b + 8) || at + n > size { return None; }
+    Some((b + at, n, 0, 0))
+}
+/// The hash. The header in memory is changed by it.
+fn cabinet_hash<S: Sys>(s: &S, b: u64, table: u64, kind: u64, to: u64) -> u64 {
+    let t = scratch(s, 32);
+    copy(t, b, 4);
+    copy(t + 4, b + 8, 26);
+    copy(b + 26, t, 30);
+    s.digest(kind, 0, 0, b + 26, table - b - 26, to)
+}
+
+// Compound files: packages of the Windows Installer. The signature is the root's stream "\x05DigitalSignature", and what is hashed is
+// every other stream's bytes, in the order of their names' bytes, with each storage's class after what is in it. With a stream
+// "\x05MsiDigitalSignatureEx" that hash begins with the stream's bytes, which are a hash of the names, sizes, classes and times.
+// Microsoft has no page about it; the packages of its redistributables, whose signatures come out right, are the check.
+
+struct Pile { at: u64, n: u64, room: u64, full: bool }
+fn pile(p: &mut Pile, from: u64, n: u64) {
+    if p.full || n > p.room - p.n { p.full = true; return; }
+    copy(p.at + p.n, from, n);
+    p.n += n;
+}
+fn named(n: u64, text: &[u8]) -> bool { cfb::name(n).is(text) }
+fn part_of(root: u64, text: &[u8]) -> u64 {
+    let mut c = peek(root + cfb::N_CHILD);
+    while c != 0 { if peek(c + cfb::N_KIND) == cfb::STREAM && named(c, text) { return c; } c = peek(c + cfb::N_NEXT); }
+    0
+}
+const PART_SIGNATURE: &[u8] = b"\x05DigitalSignature";
+const PART_MORE: &[u8] = b"\x05MsiDigitalSignatureEx";
+/// Whether a name's bytes, the low one of each unit first, come before another's.
+fn comes_before(a: Wide, b: Wide) -> bool {
+    let mut i = 0u64;
+    while i < a.count && i < b.count {
+        let (x, y) = (a.get(i), b.get(i));
+        if x & 0xFF != y & 0xFF { return x & 0xFF < y & 0xFF; }
+        if x != y { return x < y; }
+        i += 1;
+    }
+    a.count < b.count
+}
+/// The child after `last` in that order, or the first after 0.
+fn following(parent: u64, last: u64) -> u64 {
+    let mut best = 0u64;
+    let mut c = peek(parent + cfb::N_CHILD);
+    while c != 0 {
+        if c != last && (last == 0 || comes_before(cfb::name(last), cfb::name(c))) && (best == 0 || comes_before(cfb::name(c), cfb::name(best))) { best = c; }
+        c = peek(c + cfb::N_NEXT);
+    }
+    best
+}
+fn pile_contents(p: &mut Pile, node: u64, facts: bool, depth: u64) {
+    if depth > 32 { p.full = true; return; }
+    let kind = peek(node + cfb::N_KIND);
+    if facts {
+        let w = cfb::name(node);
+        if kind != cfb::ROOT { pile(p, w.at, 2 * w.count); }
+        if kind == cfb::STREAM { pile(p, node + cfb::N_SIZE, 4); } else { pile(p, node + cfb::N_CLASS, 16); }
+        pile(p, node + cfb::N_BITS, 4);
+        if kind != cfb::ROOT { pile(p, node + cfb::N_MADE, 8); pile(p, node + cfb::N_CHANGED, 8); }
+    }
+    if kind == cfb::STREAM { if !facts { pile(p, peek(node + cfb::N_DATA), peek(node + cfb::N_SIZE)); } return; }
+    let mut c = following(node, 0);
+    while c != 0 {
+        if kind != cfb::ROOT || !named(c, PART_SIGNATURE) && !named(c, PART_MORE) { pile_contents(p, c, facts, depth + 1); }
+        c = following(node, c);
+    }
+    if !facts { pile(p, node + cfb::N_CLASS, 16); }
+}
+/// The hash of a package for its signature, and how long it is; 0 if it breaks the form.
+fn package_hash<S: Sys>(s: &S, root: u64, size: u64, kind: u64, to: u64) -> u64 {
+    let room = size + 0x100000;
+    let mut p = Pile { at: keep(room), n: 0, room, full: false };
+    if p.at == 0 { return 0; }
+    let more = part_of(root, PART_MORE);
+    if more != 0 {
+        pile_contents(&mut p, root, true, 0);
+        let n = s.digest(kind, 0, 0, p.at, p.n, to);
+        if p.full || n != peek(more + cfb::N_SIZE) || !same(to, peek(more + cfb::N_DATA), n) { give_back(p.at); return 0; }
+        p.n = 0;
+        pile(&mut p, to, n);
+    }
+    pile_contents(&mut p, root, false, 0);
+    let n = if p.full { 0 } else { s.digest(kind, 0, 0, p.at, p.n, to) };
+    give_back(p.at);
+    n
+}
+
 /// The hash that SpcIndirectDataContent says a file has: its kind, and where it is and how long.
 fn said(m: &Message) -> Option<(u64, u64, u64)> {
     if !oid(m.kind, m.kind_size, b"1.3.6.1.4.1.311.2.1.4") || m.content == 0 { return None; }
@@ -296,7 +395,20 @@ fn check<S: Sys>(s: &S, name: Wide, flags: u64) -> Result<Verdict, Fault> {
     Ok(r)
 }
 fn check_bytes<S: Sys>(s: &S, b: u64, size: u64, flags: u64, r: &mut Verdict) -> Result<(), Fault> {
-    let Some((at, n, checksum, entry)) = signature(b, size) else { return Ok(()); };
+    if cfb::is_file(b, size) {
+        let Some((root, _)) = cfb::read(b, size) else { return Ok(()); };
+        let part = part_of(root, PART_SIGNATURE);
+        let e = if part == 0 { Ok(()) } else { check_message(s, b, size, (peek(part + cfb::N_DATA), peek(part + cfb::N_SIZE), 0, 0), root, flags, r) };
+        cfb::end(root);
+        return e;
+    }
+    let found = match signature(b, size) { Some(p) => Some(p), None => cabinet_signature(b, size) };
+    let Some(place) = found else { return Ok(()); };
+    check_message(s, b, size, place, 0, flags, r)
+}
+/// The message at a place that `signature` gives, of a PE file, of a cabinet, which has no entry, or of a package with the root of its tree.
+fn check_message<S: Sys>(s: &S, b: u64, size: u64, place: (u64, u64, u64, u64), root: u64, flags: u64, r: &mut Verdict) -> Result<(), Fault> {
+    let (at, n, checksum, entry) = place;
     let Some(m) = read(at, n) else { return Ok(()); };
     let Some((kind, wanted, length)) = said(&m) else { return Ok(()); };
     let Some((0x30, g, gl, _)) = tlv(m.signers, m.signers + m.signers_size) else { return Ok(()); };
@@ -305,7 +417,8 @@ fn check_bytes<S: Sys>(s: &S, b: u64, size: u64, flags: u64, r: &mut Verdict) ->
     add_certificates(s, &m, r.store);
     r.block = certificate_of(s, r.store, &by);
     let d = scratch(s, 64);
-    if file_hash(s, b, at, checksum, entry, kind, d) != length || !same(d, wanted, length) { r.error = TRUST_E_BAD_DIGEST; return Ok(()); }
+    let hashed = if root != 0 { package_hash(s, root, size, kind, d) } else if entry == 0 { cabinet_hash(s, b, at, kind, d) } else { file_hash(s, b, at, checksum, entry, kind, d) };
+    if hashed != length || !same(d, wanted, length) { r.error = TRUST_E_BAD_DIGEST; return Ok(()); }
     r.error = signed_right(s, &by, r.block, m.content, m.content_size);
     if r.error != 0 { return Ok(()); }
     // The certificate has to have been good when the file was signed, if that is known, or else now.
@@ -413,8 +526,9 @@ pub fn WinVerifyTrust<S: Sys>(s: &S, _window: u64, action: u64, data: u64) -> An
     // WTD_CACHE_ONLY_URL_RETRIEVAL 0x1000
     let flags = if checks == 1 || provided & 0xC0 != 0 { 0x40000000 } else if provided & 0x20 != 0 { 0x10000000 } else { 0 } | if provided & 0x1000 != 0 { 0x80000004 } else { 0 };
     let r = check(s, name, flags)?;
-    // CERT_E_REVOCATION_FAILURE is what it is here that nobody could be asked.
-    let e = if r.error == 0x80092012 { 0x800B010E } else { r.error };
+    // Nobody could be asked whether it was revoked: that passes, as with the flags that WintrustGetRegPolicyFlags gives by default,
+    // WTPF_OFFLINEOK_IND, _COM, WTPF_OFFLINEOKNBU_IND and _COM. One that is known to be revoked doesn't.
+    let e = if r.error == 0x80092012 || r.error == 0x80092013 { 0 } else { r.error };
     // WTD_STATEACTION_VERIFY 1
     if step == 1 { let g = state(s, &r, data)?; if g != 0 { s.w64(data + 56, g)?; return Ok(e); } }
     free(s, r.store, r.chain)?;
@@ -506,7 +620,7 @@ pub fn CryptCATAdminCalcHashFromFileHandle2<S: Sys>(s: &S, context: u64, h: u64,
 // CryptQueryObject.
 
 /// CryptQueryObject of a file, CERT_QUERY_OBJECT_FILE 1, or a CRYPT_DATA_BLOB 2. Partial: a certificate, a signed message and
-/// the one in a PE file, all in binary.
+/// the one in a PE file or a package, all in binary.
 pub fn CryptQueryObject<S: Sys>(s: &S, kind: u64, object: u64, content: u64, _format: u64, _flags: u64, encoding: u64, content_type: u64, format_type: u64, store: u64, message: u64, context: u64) -> Answer {
     for to in [store, message, context].iter() { s.wantp(*to, 0)?; }
     let (b, size, own) = if kind & 0xFFFFFFFF == 1 {
@@ -522,6 +636,15 @@ fn query<S: Sys>(s: &S, b: u64, size: u64, content: u64, encoding: u64, content_
     let mut found = 0u64;
     let (mut at, mut n) = (b, size);
     if content & 0x400 != 0 { if let Some((p, m, _, _)) = signature(b, size) { at = p; n = m; found = 10; } }
+    if content & 0x400 != 0 && found == 0 { if let Some((p, m, _, _)) = cabinet_signature(b, size) { at = p; n = m; found = 10; } }
+    let mut root = 0u64;
+    if content & 0x400 != 0 && found == 0 {
+        if let Some((tree, _)) = cfb::read(b, size) {
+            let part = part_of(tree, PART_SIGNATURE);
+            if part != 0 { at = peek(part + cfb::N_DATA); n = peek(part + cfb::N_SIZE); found = 10; }
+            root = tree;
+        }
+    }
     if found == 0 && content & 0x100 != 0 { found = 8; }
     let m = if found != 0 { read(at, n) } else { None };
     let st = new_store(s, false);
@@ -533,6 +656,7 @@ fn query<S: Sys>(s: &S, b: u64, size: u64, content: u64, encoding: u64, content_
         found = 0;
         if content & 2 != 0 { if let Some(c) = make_block(s, b, size, st) { found = 1; if context != 0 { hold(c); s.wp(context, context_of(c))?; } add_to(s, st, c, 4, 0)?; } }
     }
+    if root != 0 { cfb::end(root); }
     if found == 0 { CertCloseStore(s, st, 0)?; return fail(s, CRYPT_E_NO_MATCH); }
     if encoding != 0 { s.w32(encoding, 0x10001)?; }
     if content_type != 0 { s.w32(content_type, found)?; }

@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // host/draw.c: gdi32's drawing, behind mast_gdi(what, ...). Fills and blits with any raster operation, lines,
-// shapes and text, into a target of 32-bit pixels with clip rectangles. Shapes and text use Core Graphics and Core
-// Text; the rest is plain loops. Plain C, so that the runtime's tests use it too.
+// shapes and text, into a target of 32-bit pixels with clip rectangles. Shapes are paths, see paths.h, and text uses
+// Core Graphics and Core Text; the rest is plain loops. Plain C, so that the runtime's tests use it too.
 
+#include "added-fonts.h"
 #include "fonts.h"
+#include "paths.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
@@ -16,7 +18,8 @@
 #include <string.h>
 #include <math.h>
 
-enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE, G_OUTLINE = 13, G_FONT_FILE, G_FONT_FILES, G_FONT_ROOT };
+enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE, G_OUTLINE = 13, G_FONT_FILE, G_FONT_FILES, G_FONT_ROOT,
+    G_PATH, G_PATH_MAKE, G_PATH_ROWS, G_ARC, G_TEXT_PATH, G_BLIT_MAPPED, G_FONT_ADD, G_FONT_REMOVE, G_FAMILIES, G_FACES, G_FONT_OUTLINE, G_FONT_DATA };
 
 // Where drawing goes: 32-bit pixels (B, G, R, then a byte GDI leaves 0), clipped to rectangles of device
 // coordinates, each left, top, right and bottom.
@@ -131,14 +134,45 @@ static uint64_t decode(uint64_t data, uint64_t size, uint64_t *out) {
     out[0] = (uint64_t)pixels; out[1] = w; out[2] = h;
     return 1;
 }
+// What a blit makes of a pixel. `sp` is the source's, if there is one.
+typedef struct { uint64_t flags, rop; uint32_t text, back, key, alpha; int sourced, per_pixel; Brush *brush; } Mix;
+static Mix mix_of(const Blit *bl) {
+    return (Mix){ bl->flags, (bl->rop >> 16) & 0xFF, pixel_of(bl->text), pixel_of(bl->background), pixel_of(bl->key), (uint32_t)(bl->blend >> 16) & 0xFF,
+        bl->source != 0, (bl->blend >> 24) & 1, (Brush *)bl->brush };
+}
+static inline void mix(const Mix *m, uint32_t *at, int64_t px, int64_t py, uint32_t sp) {
+    uint32_t pp = 0, dp = *at;
+    if (m->sourced) {
+        if (m->flags & 8) {
+            // AlphaBlend: the source is premultiplied when it has alpha of its own.
+            uint32_t sca = m->alpha, sa = m->per_pixel ? (sp >> 24) * sca / 255 : sca;
+            uint32_t out = 0;
+            for (int ch = 0; ch < 24; ch += 8) {
+                uint32_t sc = (sp >> ch) & 0xFF, dc = (dp >> ch) & 0xFF;
+                uint32_t v = m->per_pixel ? (sc * sca / 255 + dc * (255 - sa) / 255) : (sc * sa + dc * (255 - sa)) / 255;
+                out |= (v > 255 ? 255 : v) << ch;
+            }
+            uint32_t da = (dp >> 24), oa = sa + da * (255 - sa) / 255;
+            *at = out | (oa << 24);
+            return;
+        }
+        if (m->flags & 4) { if ((sp & 0xFFFFFF) != m->key) *at = sp & 0xFFFFFF; return; }
+        if ((m->flags & 1) && !(m->flags & 2)) sp = (sp & 0xFFFFFF) ? m->back : m->text;
+        else if ((m->flags & 2) && !(m->flags & 1)) sp = ((sp & 0xFFFFFF) == m->back) ? 0xFFFFFF : 0;
+    }
+    if (m->brush) { if (!brush_pixel(m->brush, px, py, &pp)) pp = 0; }
+    uint32_t v = rop3(m->rop, pp, sp, dp);
+    if (m->flags & 2) v = v ? 0xFFFFFF : 0;
+    *at = v;
+}
 static void blit_now(Target *d, Blit *bl);
 // A source that shares the destination's pixels is copied first, so that overlapping rectangles move as one.
 static void blit(Target *d, Blit *bl) {
     Target *s = (Target *)bl->source;
     if (!s || s->pixels != d->pixels || bl->sw == 0 || bl->sh == 0) { blit_now(d, bl); return; }
     int64_t sx = bl->sx, sy = bl->sy, sw = bl->sw, sh = bl->sh;
-    if (sw < 0) { sx += sw; sw = -sw; }
-    if (sh < 0) { sy += sh; sh = -sh; }
+    if (sw < 0) { sx += sw; sw = 1 - sw; }
+    if (sh < 0) { sy += sh; sh = 1 - sh; }
     if (sx < 0) { sw += sx; sx = 0; }
     if (sy < 0) { sh += sy; sy = 0; }
     if (sx + sw > (int64_t)s->width) sw = (int64_t)s->width - sx;
@@ -162,55 +196,89 @@ static void blit_now(Target *d, Blit *bl) {
     if (h < 0) { y += h; h = -h; mirror_y = 1; }
     if (w == 0 || h == 0) return;
     int64_t sw = bl->sw, sh = bl->sh;
-    if (sw < 0) { mirror_x ^= 1; sw = -sw; }
-    if (sh < 0) { mirror_y ^= 1; sh = -sh; }
-    uint32_t text = pixel_of(bl->text), back = pixel_of(bl->background), key = pixel_of(bl->key);
-    uint64_t rop = (bl->rop >> 16) & 0xFF;
-    uint32_t sca = (bl->blend >> 16) & 0xFF;
-    int per_pixel = (bl->blend >> 24) & 1;
-    Brush *br = (Brush *)bl->brush;
+    // A source that goes to the left begins with its corner's own pixel, unless there is none.
+    int64_t left = bl->sx, top = bl->sy;
+    if (sw < 0) { mirror_x ^= 1; left += sw + (s && left < (int64_t)s->width); sw = -sw; }
+    if (sh < 0) { mirror_y ^= 1; top += sh + (s && top < (int64_t)s->height); sh = -sh; }
+    Mix how = mix_of(bl);
     clipped(d, x, y, x + w, y + h, ^(int64_t l, int64_t t, int64_t r, int64_t b) {
         for (int64_t py = t; py < b; py++) {
             int64_t sy = 0;
             if (s) {
                 int64_t oy = py - y;
                 if (mirror_y) oy = h - 1 - oy;
-                sy = bl->sy + oy * sh / h;
+                sy = top + oy * sh / h;
                 if (sy < 0 || sy >= (int64_t)s->height) continue;
             }
             uint32_t *row = pixel_at(d, 0, py);
             for (int64_t px = l; px < r; px++) {
-                uint32_t sp = 0, pp = 0, dp = row[px];
+                uint32_t sp = 0;
                 if (s) {
                     int64_t ox = px - x;
                     if (mirror_x) ox = w - 1 - ox;
-                    int64_t sx = bl->sx + ox * sw / w;
+                    int64_t sx = left + ox * sw / w;
                     if (sx < 0 || sx >= (int64_t)s->width) continue;
                     sp = *pixel_at(s, sx, sy);
-                    if (bl->flags & 8) {
-                        // AlphaBlend: the source is premultiplied when it has alpha of its own.
-                        uint32_t sa = per_pixel ? (sp >> 24) * sca / 255 : sca;
-                        uint32_t out = 0;
-                        for (int ch = 0; ch < 24; ch += 8) {
-                            uint32_t sc = (sp >> ch) & 0xFF, dc = (dp >> ch) & 0xFF;
-                            uint32_t v = per_pixel ? (sc * sca / 255 + dc * (255 - sa) / 255) : (sc * sa + dc * (255 - sa)) / 255;
-                            out |= (v > 255 ? 255 : v) << ch;
-                        }
-                        uint32_t da = (dp >> 24), oa = sa + da * (255 - sa) / 255;
-                        row[px] = out | (oa << 24);
-                        continue;
-                    }
-                    if (bl->flags & 4) { if ((sp & 0xFFFFFF) == key) continue; row[px] = sp & 0xFFFFFF; continue; }
-                    if ((bl->flags & 1) && !(bl->flags & 2)) sp = (sp & 0xFFFFFF) ? back : text;
-                    else if ((bl->flags & 2) && !(bl->flags & 1)) sp = ((sp & 0xFFFFFF) == back) ? 0xFFFFFF : 0;
                 }
-                if (br) { if (!brush_pixel(br, px, py, &pp)) pp = 0; }
-                uint32_t v = rop3(rop, pp, sp, dp);
-                if (bl->flags & 2) v = v ? 0xFFFFFF : 0;
-                row[px] = v;
+                mix(&how, row + px, px, py, sp);
             }
         }
     });
+}
+
+// A record of G_BLIT_MAPPED: a blit whose destination isn't an upright rectangle, or that has a mask. `m` takes the source's
+// rectangle as a square of 1 by 1 to the device: x's part of x, x's of y, y's of x, y's of y, and the shifts. The mask is a
+// monochrome Target, or 0, of which the rectangle at mx and my is laid over the source's; where it is black, the raster
+// operation is `other`, or if `keeps` nothing is drawn.
+typedef struct { Blit b; double m[6]; uint64_t mask; int64_t mx, my, mw, mh; uint64_t other, keeps; } Mapped;
+static void blit_mapped(Target *d, Mapped *q) {
+    Blit *bl = &q->b;
+    const double *m = q->m;
+    double det = m[0] * m[3] - m[1] * m[2];
+    if (fabs(det) < 1e-9) return;
+    Target s = { 0 }, k = { 0 };
+    uint32_t *copy = NULL;
+    if (bl->source) {
+        s = *(Target *)bl->source;
+        if (s.pixels == d->pixels) {
+            copy = malloc(s.width * s.height * 4);
+            if (!copy) return;
+            for (uint64_t y = 0; y < s.height; y++) memcpy(copy + y * s.width, pixel_at(&s, 0, (int64_t)y), s.width * 4);
+            s.pixels = (uint64_t)copy;
+            s.stride = s.width * 4;
+        }
+    }
+    if (q->mask) k = *(Target *)q->mask;
+    double l = m[4] + fmin(m[0], 0) + fmin(m[2], 0), r = m[4] + fmax(m[0], 0) + fmax(m[2], 0);
+    double t = m[5] + fmin(m[1], 0) + fmin(m[3], 0), b = m[5] + fmax(m[1], 0) + fmax(m[3], 0);
+    Mix on = mix_of(bl), off = on;
+    off.rop = (q->other >> 16) & 0xFF;
+    Target *src = &s, *mask = &k;
+    clipped(d, (int64_t)floor(fmax(l, -1e6)), (int64_t)floor(fmax(t, -1e6)), (int64_t)ceil(fmin(r, 1e6)) + 1, (int64_t)ceil(fmin(b, 1e6)) + 1, ^(int64_t cl, int64_t ct, int64_t cr, int64_t cb) {
+        for (int64_t py = ct; py < cb; py++) {
+            uint32_t *row = pixel_at(d, 0, py);
+            for (int64_t px = cl; px < cr; px++) {
+                // A whole number is an edge between pixels here, so a pixel's middle is half further.
+                double dx = px + 0.5 - m[4], dy = py + 0.5 - m[5];
+                double u = (dx * m[3] - dy * m[2]) / det, v = (dy * m[0] - dx * m[1]) / det;
+                if (u < 0 || v < 0 || u >= 1 || v >= 1) continue;
+                const Mix *how = &on;
+                if (q->mask) {
+                    int64_t kx = q->mx + (int64_t)(u * (double)q->mw), ky = q->my + (int64_t)(v * (double)q->mh);
+                    int white = kx >= 0 && ky >= 0 && kx < (int64_t)mask->width && ky < (int64_t)mask->height && (*pixel_at(mask, kx, ky) & 0xFFFFFF);
+                    if (!white) { if (q->keeps) continue; how = &off; }
+                }
+                uint32_t sp = 0;
+                if (bl->source) {
+                    int64_t sx = bl->sx + (int64_t)floor(u * (double)bl->sw), sy = bl->sy + (int64_t)floor(v * (double)bl->sh);
+                    if (sx < 0 || sy < 0 || sx >= (int64_t)src->width || sy >= (int64_t)src->height) continue;
+                    sp = *pixel_at(src, sx, sy);
+                }
+                mix(how, row + px, px, py, sp);
+            }
+        }
+    });
+    free(copy);
 }
 
 // Fills with a brush and a binary raster operation (R2_COPYPEN 13 for a plain fill).
@@ -284,110 +352,49 @@ static CGContextRef context(Target *t) {
     free(rects);
     return c;
 }
-static void set_color(CGContextRef c, uint64_t colorref, int stroke) {
-    CGFloat r = (colorref & 0xFF) / 255.0, g = ((colorref >> 8) & 0xFF) / 255.0, b = ((colorref >> 16) & 0xFF) / 255.0;
-    if (stroke) CGContextSetRGBStrokeColor(c, r, g, b, 1); else CGContextSetRGBFillColor(c, r, g, b, 1);
+static void set_color(CGContextRef c, uint64_t colorref) {
+    CGContextSetRGBFillColor(c, (colorref & 0xFF) / 255.0, ((colorref >> 8) & 0xFF) / 255.0, ((colorref >> 16) & 0xFF) / 255.0, 1);
 }
 
-// A record of G_SHAPE: its kind (1 ellipse, 2 rounded rectangle, 3 polygon, 4 polyline, 5 pie, 6 chord, 7 arc),
-// the bounding rectangle, the corner's width and height, the points (pairs of 64-bit numbers) and their count,
-// the pen and brush, the fill mode (1 alternate, 2 winding), and the start and end points of an arc's kinds.
-typedef struct {
-    uint64_t kind;
-    int64_t l, t, r, b, rw, rh;
-    uint64_t points, count, pen, brush, mode;
-    int64_t x1, y1, x2, y2;
-} Shape;
-
-static void shape(Target *t, Shape *sh) {
-    CGContextRef c = context(t);
-    if (!c) return;
-    CGContextSetShouldAntialias(c, false);
-    Pen *pen = (Pen *)sh->pen;
-    Brush *br = (Brush *)sh->brush;
-    CGMutablePathRef path = CGPathCreateMutable();
-    CGFloat inset = (pen && pen->style != 5) ? 0.5 : 0;
-    CGRect box = CGRectMake(sh->l + inset, sh->t + inset, sh->r - sh->l - 2 * inset, sh->b - sh->t - 2 * inset);
-    int closed = 1;
-    switch (sh->kind) {
-    case 1: CGPathAddEllipseInRect(path, NULL, box); break;
-    case 2: {
-        CGFloat rw = sh->rw / 2.0, rh = sh->rh / 2.0;
-        if (rw > box.size.width / 2) rw = box.size.width / 2;
-        if (rh > box.size.height / 2) rh = box.size.height / 2;
-        CGPathAddRoundedRect(path, NULL, box, rw < 0 ? 0 : rw, rh < 0 ? 0 : rh);
-        break;
+// Fills the inside of a path, and draws along it.
+static void fill_rows(Target *t, const PathPoint *p, size_t n, int winding, Brush *br, uint64_t code) {
+    if (!br || br->kind == 3) return;
+    path_rows(p, n, winding, 0, (int64_t)t->height, ^(int64_t y, int64_t l, int64_t r) { fill(t, l, y, r, y + 1, br, code); });
+}
+static void draw_path(Target *t, PathAsk *a) {
+    const PathPoint *p = (const PathPoint *)a->points;
+    uint64_t code = a->rop ? a->rop : 13;
+    if (a->brush) {
+        Points lines = flattened(p, a->count, a->x, a->y);
+        fill_rows(t, lines.at, lines.n, a->mode == 2, (Brush *)a->brush, code);
+        free(lines.at);
     }
-    case 3: case 4: {
-        int64_t *p = (int64_t *)sh->points;
-        for (uint64_t i = 0; i < sh->count; i++) {
-            if (i == 0) CGPathMoveToPoint(path, NULL, p[0] + 0.5, p[1] + 0.5);
-            else CGPathAddLineToPoint(path, NULL, p[2 * i] + 0.5, p[2 * i + 1] + 0.5);
-        }
-        if (sh->kind == 3) CGPathCloseSubpath(path); else closed = 0;
-        break;
+    Stroke *s = (Stroke *)a->stroke;
+    if (!s) return;
+    Brush plain = { 0, s->color };
+    Brush *br = s->brush ? (Brush *)s->brush : &plain;
+    if (s->thin) {
+        int64_t total = 0;
+        size_t dashes = s->dash_count > 16 ? 16 : s->dash_count;
+        for (size_t i = 0; i < dashes; i++) total += (int64_t)s->dashes[i];
+        thin_pixels(p, a->count, a->x, a->y, ^(int64_t x, int64_t y, int64_t step) {
+            if (!inside(t, x, y)) return;
+            Brush *with = br;
+            if (total) {
+                int64_t k = step % total;
+                size_t i = 0;
+                while (i + 1 < dashes && k >= (int64_t)s->dashes[i]) k -= (int64_t)s->dashes[i++];
+                if (i & 1) with = (Brush *)s->gaps;
+            }
+            uint32_t v, *at = pixel_at(t, x, y);
+            if (with && brush_pixel(with, x, y, &v)) *at = with != br || code == 13 ? v : rop2(code, v, *at);
+        });
+        return;
     }
-    case 5: case 6: case 7: {
-        CGFloat cx = (sh->l + sh->r) / 2.0, cy = (sh->t + sh->b) / 2.0, rx = (sh->r - sh->l) / 2.0, ry = (sh->b - sh->t) / 2.0;
-        if (rx <= 0 || ry <= 0) break;
-        CGFloat a1 = atan2((sh->y1 - cy) / ry, (sh->x1 - cx) / rx), a2 = atan2((sh->y2 - cy) / ry, (sh->x2 - cx) / rx);
-        CGAffineTransform m = CGAffineTransformMake(rx, 0, 0, ry, cx, cy);
-        // GDI goes counterclockwise on the screen, which is clockwise with y going down.
-        if (sh->kind == 5) CGPathMoveToPoint(path, &m, 0, 0);
-        CGPathAddArc(path, &m, 0, 0, 1, a1, a2, true);
-        if (sh->kind == 7) closed = 0; else CGPathCloseSubpath(path);
-        break;
-    }
-    }
-    if (closed && br && br->kind == 0) {
-        set_color(c, br->color, 0);
-        CGContextAddPath(c, path);
-        if (sh->mode == 2) CGContextFillPath(c); else CGContextEOFillPath(c);
-    } else if (closed && br && br->kind != 3) {
-        // A patterned or hatched brush: the shape's mask, then the brush through it.
-        CGContextSaveGState(c);
-        CGContextAddPath(c, path);
-        if (sh->mode == 2) CGContextClip(c); else CGContextEOClip(c);
-        CGRect bb = CGContextGetClipBoundingBox(c);
-        CGContextRestoreGState(c);
-        // Pixels of the mask: drawn white on black into a scratch target of the box's size.
-        int64_t bl = (int64_t)floor(bb.origin.x), bt = (int64_t)floor(bb.origin.y);
-        int64_t bw = (int64_t)ceil(bb.size.width) + 1, bh = (int64_t)ceil(bb.size.height) + 1;
-        if (bw > 0 && bh > 0 && bw < 16384 && bh < 16384) {
-            uint32_t *mask = calloc((size_t)(bw * bh), 4);
-            CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            CGContextRef mc = CGBitmapContextCreate(mask, bw, bh, 8, bw * 4, space, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-            CGColorSpaceRelease(space);
-            CGContextTranslateCTM(mc, -bl, (CGFloat)bh + bt);
-            CGContextScaleCTM(mc, 1, -1);
-            CGContextSetShouldAntialias(mc, false);
-            CGContextSetRGBFillColor(mc, 1, 1, 1, 1);
-            CGContextAddPath(mc, path);
-            if (sh->mode == 2) CGContextFillPath(mc); else CGContextEOFillPath(mc);
-            CGContextRelease(mc);
-            for (int64_t y = 0; y < bh; y++)
-                for (int64_t x = 0; x < bw; x++) {
-                    if (!(mask[(bh - 1 - y) * bw + x] & 0xFF)) continue;
-                    int64_t px = bl + x, py = bt + y;
-                    uint32_t v;
-                    if (inside(t, px, py) && brush_pixel(br, px, py, &v)) *pixel_at(t, px, py) = v;
-                }
-            free(mask);
-        }
-    }
-    if (pen && pen->style != 5) {
-        set_color(c, pen->color, 1);
-        CGContextSetLineWidth(c, pen->width > 1 ? (CGFloat)pen->width : 1);
-        if (pen->style >= 1 && pen->style <= 4 && pen->width <= 1) {
-            CGFloat d[6]; int n = 0;
-            for (int i = 0; i < 6 && dashes[pen->style][i]; i++) d[n++] = dashes[pen->style][i];
-            CGContextSetLineDash(c, 0, d, n);
-        }
-        CGContextAddPath(c, path);
-        CGContextStrokePath(c);
-    }
-    CGPathRelease(path);
-    CGContextRelease(c);
+    Points wide = widened(p, a->count, a->x, a->y, s), lines = flattened(wide.at, wide.n, 0, 0);
+    fill_rows(t, lines.at, lines.n, 1, br, code);
+    free(wide.at);
+    free(lines.at);
 }
 
 // Fonts: Core Text's, with the widths of characters rounded to whole pixels as GDI's are, kept as they are asked.
@@ -412,10 +419,24 @@ static const char *substitutes[][2] = {
 };
 
 // A record of G_FONT_NEW: LOGFONTW's height, width, weight, italic, underline, strike-out, pitch and family; the
-// face's UTF-16 and length.
-typedef struct { int64_t height, width, weight; uint64_t italic, underline, strike, pitch, face, face_count; } FontAsk;
+// face's UTF-16 and length; and by how much its characters are to be wider than their height makes them, a double, or 0.
+typedef struct { int64_t height, width, weight; uint64_t italic, underline, strike, pitch, face, face_count; double wider; } FontAsk;
 
+static CTFontRef stretched(CTFontRef base, CGFloat size, CGFloat wide, CGFloat slant) {
+    CGAffineTransform m = { wide, 0, slant, 1, 0, 0 };
+    CTFontRef made = CTFontCreateCopyWithAttributes(base, size, &m, NULL);
+    if (!made) return base;
+    CFRelease(base);
+    return made;
+}
 static CTFontRef make_font(CFStringRef face, CGFloat size, int64_t weight, uint64_t italic) {
+    int slanted_already = 0;
+    CTFontDescriptorRef brought = added_face(face, weight, italic != 0, 0, &slanted_already);
+    if (brought) {
+        CTFontRef own = CTFontCreateWithFontDescriptor(brought, size, NULL);
+        CFRelease(brought);
+        if (own) return italic && !slanted_already ? stretched(own, size, 1, 0.2) : own;
+    }
     CTFontSymbolicTraits traits = 0;
     if (weight >= 600) traits |= kCTFontBoldTrait;
     if (italic) traits |= kCTFontItalicTrait;
@@ -456,10 +477,12 @@ static void line_of(CTFontRef f, CGFloat *up, CGFloat *down) {
     if (d) CFRelease(d);
 }
 
-static uint64_t font_new(FontAsk *ask) {
+// The name to ask Core Text for, for one that a program gives, which it takes; or without `any`, NULL if there is no such face.
+static CFStringRef real_face(CFStringRef face, uint64_t pitch, int any) {
     mast_fonts();
-    CFStringRef face = ask->face_count ? CFStringCreateWithCharacters(NULL, (const UniChar *)ask->face, (CFIndex)ask->face_count)
-        : CFStringCreateWithCString(NULL, (ask->pitch & 3) == 1 ? "Courier New" : "Helvetica", kCFStringEncodingUTF8);
+    int unused;
+    CTFontDescriptorRef brought = added_face(face, 400, 0, !any, &unused);
+    if (brought) { CFRelease(brought); return face; }
     for (size_t i = 0; i < sizeof substitutes / sizeof *substitutes; i++) {
         CFStringRef from = CFStringCreateWithCString(NULL, substitutes[i][0], kCFStringEncodingUTF8);
         int same = CFStringCompare(face, from, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
@@ -472,14 +495,19 @@ static uint64_t font_new(FontAsk *ask) {
     if (!family || CFStringCompare(family, face, kCFCompareCaseInsensitive) != kCFCompareEqualTo) {
         CFRange space = CFStringFind(face, CFSTR(" "), 0);
         CFStringRef first = CFStringCreateWithSubstring(NULL, face, CFRangeMake(0, space.location == kCFNotFound ? CFStringGetLength(face) : space.location));
-        if (!family || !CFStringHasPrefix(family, first)) {
+        if (!any || !family || !CFStringHasPrefix(family, first)) {
             CFRelease(face);
-            face = CFStringCreateWithCString(NULL, (ask->pitch & 3) == 1 ? "Menlo" : "Helvetica", kCFStringEncodingUTF8);
+            face = any ? CFStringCreateWithCString(NULL, (pitch & 3) == 1 ? "Menlo" : "Helvetica", kCFStringEncodingUTF8) : NULL;
         }
         CFRelease(first);
     }
     if (family) CFRelease(family);
     if (probe) CFRelease(probe);
+    return face;
+}
+static uint64_t font_new(FontAsk *ask) {
+    CFStringRef face = real_face(ask->face_count ? CFStringCreateWithCharacters(NULL, (const UniChar *)ask->face, (CFIndex)ask->face_count)
+        : CFStringCreateWithCString(NULL, (ask->pitch & 3) == 1 ? "Courier New" : "Helvetica", kCFStringEncodingUTF8), ask->pitch, 1);
     int64_t h = ask->height;
     CGFloat size = 16;
     CTFontRef f = make_font(face, 100, ask->weight, ask->italic);
@@ -495,6 +523,17 @@ static uint64_t font_new(FontAsk *ask) {
     f = make_font(face, size, ask->weight, ask->italic);
     CFRelease(face);
     if (!f) return 0;
+    // A width asked for is the average character's, to which all are stretched.
+    CGFloat wider = ask->wider > 0 ? ask->wider : 1;
+    if (ask->width) {
+        UniChar one = 'x';
+        CGGlyph glyph;
+        CGSize step;
+        CTFontGetGlyphsForCharacters(f, &one, &glyph, 1);
+        CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &glyph, &step, 1);
+        if (step.width > 0) wider = llabs(ask->width) / step.width;
+    }
+    if (fabs(wider - 1) > 0.02) f = stretched(f, size, wider * CTFontGetMatrix(f).a, CTFontGetMatrix(f).c);
     Font *ft = calloc(1, sizeof(Font));
     ft->font = f;
     line_of(f, &up, &down);
@@ -522,12 +561,162 @@ static uint64_t font_new(FontAsk *ask) {
     CTFontGetGlyphsForCharacters(f, &x, &g, 1);
     CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &g, &adv, 1);
     ft->average = (int64_t)lround(adv.width);
-    if (ask->width > 0) ft->average = ask->width;
+    if (ask->width) ft->average = llabs(ask->width);
     UniChar m = 'W';
     CTFontGetGlyphsForCharacters(f, &m, &g, 1);
     CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &g, &adv, 1);
     ft->widest = (int64_t)lround(adv.width);
     return (uint64_t)ft;
+}
+
+// The names of the families that there are, each with a zero, into room for `room` units at `to`; how many units that takes.
+static CFComparisonResult name_order(const void *a, const void *b, void *unused) { (void)unused; return CFStringCompare(a, b, kCFCompareCaseInsensitive | kCFCompareLocalized); }
+static uint64_t families(UniChar *to, uint64_t room) {
+    mast_fonts();
+    CFMutableArrayRef all = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    CFArrayRef own = CTFontManagerCopyAvailableFontFamilyNames();
+    for (CFIndex i = 0; own && i < CFArrayGetCount(own); i++) {
+        CFStringRef n = CFArrayGetValueAtIndex(own, i);
+        // Names that begin with a dot are the Mac's own business.
+        if (CFStringGetLength(n) && CFStringGetLength(n) < 32 && CFStringGetCharacterAtIndex(n, 0) != '.') CFArrayAppendValue(all, n);
+    }
+    if (own) CFRelease(own);
+    for (size_t i = 0; i < sizeof substitutes / sizeof *substitutes; i++) {
+        CFStringRef n = CFStringCreateWithCString(NULL, substitutes[i][0], kCFStringEncodingUTF8);
+        CFArrayAppendValue(all, n);
+        CFRelease(n);
+    }
+    pthread_mutex_lock(&added_lock);
+    for (Added *a = added_fonts; a; a = a->next) for (size_t i = 0; !(a->flags & 0x20) && a->key && i < a->count; i++) if (CFStringGetLength(a->faces[i].family) < 32) CFArrayAppendValue(all, a->faces[i].family);
+    pthread_mutex_unlock(&added_lock);
+    CFIndex n = CFArrayGetCount(all);
+    CFArraySortValues(all, CFRangeMake(0, n), name_order, NULL);
+    uint64_t size = 0;
+    CFStringRef last = NULL;
+    for (CFIndex i = 0; i < n; i++) {
+        CFStringRef s = CFArrayGetValueAtIndex(all, i);
+        if (last && CFStringCompare(last, s, kCFCompareCaseInsensitive) == kCFCompareEqualTo) continue;
+        last = s;
+        CFIndex k = CFStringGetLength(s);
+        if (size + (uint64_t)k + 1 <= room) { CFStringGetCharacters(s, CFRangeMake(0, k), to + size); to[size + (uint64_t)k] = 0; }
+        size += (uint64_t)k + 1;
+    }
+    CFRelease(all);
+    return size;
+}
+// A record of G_FACES: the face's weight and whether it is italic; its height, ascent, descent, internal leading, average and
+// widest width at the size of 13 pixels; its pitch, whether it is a font of symbols; the em, the line's height and the average
+// width in the font's own units; the six words of a FONTSIGNATURE; and its whole name and its style's.
+typedef struct { int64_t weight, italic, height, ascent, descent, leading, average, widest, pitch, symbol, em, cell, wide; uint32_t signature[6]; UniChar full[64], style[32]; } FaceAsk;
+static void put_name(CFStringRef s, UniChar *to, CFIndex room) {
+    CFIndex n = s ? CFStringGetLength(s) : 0;
+    if (n >= room) n = room - 1;
+    if (n) CFStringGetCharacters(s, CFRangeMake(0, n), to);
+    to[n] = 0;
+    if (s) CFRelease(s);
+}
+static uint64_t faces(const UniChar *name, uint64_t count, FaceAsk *to, uint64_t room) {
+    CFStringRef asked = CFStringCreateWithCharacters(NULL, name, (CFIndex)count), face = real_face((CFStringRef)CFRetain(asked), 0, 0);
+    uint64_t n = 0;
+    for (int k = 0; face && k < 4 && n < room; k++) {
+        int64_t weight = k & 1 ? 700 : 400;
+        int italic = k >> 1, slanted = 0;
+        CTFontRef f = NULL;
+        CTFontDescriptorRef brought = added_face(face, weight, italic, 1, &slanted);
+        if (brought) { if (slanted == italic) f = CTFontCreateWithFontDescriptor(brought, 13, NULL); CFRelease(brought); }
+        else f = make_font(face, 13, weight, (uint64_t)italic);
+        if (!f) continue;
+        CTFontSymbolicTraits t = CTFontGetSymbolicTraits(f);
+        int bold = (t & kCTFontBoldTrait) != 0, is_italic = (t & kCTFontItalicTrait) != 0;
+        // A family that has nothing regular is known by what it has.
+        if (bold == (k & 1) && is_italic == italic) {
+            FaceAsk *o = &to[n++];
+            memset(o, 0, sizeof *o);
+            CGFloat up, down;
+            line_of(f, &up, &down);
+            CGGlyph g[2];
+            CGSize adv[2];
+            CTFontGetGlyphsForCharacters(f, (const UniChar[]){ 'x', 'W' }, g, 2);
+            CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, g, adv, 2);
+            o->weight = weight; o->italic = italic;
+            o->ascent = (int64_t)ceil(up); o->descent = (int64_t)ceil(down); o->height = o->ascent + o->descent;
+            o->leading = o->height > 13 ? o->height - 13 : 0;
+            o->average = lround(adv[0].width); o->widest = lround(adv[1].width);
+            o->pitch = t & kCTFontMonoSpaceTrait ? 1 : 2;
+            o->em = CTFontGetUnitsPerEm(f);
+            o->cell = llround((up + down) * o->em / 13);
+            o->wide = llround(adv[0].width * o->em / 13);
+            CFDataRef d = CTFontCopyTable(f, kCTFontTableOS2, kCTFontTableOptionNoOptions);
+            const UInt8 *p = d ? CFDataGetBytePtr(d) : NULL;
+            CFIndex size = d ? CFDataGetLength(d) : 0;
+            if (size >= 58) for (int i = 0; i < 4; i++) o->signature[i] = big16(p + 42 + 4 * i) << 16 | big16(p + 44 + 4 * i);
+            if (size >= 86) for (int i = 0; i < 2; i++) o->signature[4 + i] = big16(p + 78 + 4 * i) << 16 | big16(p + 80 + 4 * i);
+            if (size >= 6) o->weight = big16(p + 4);
+            if (d) CFRelease(d);
+            // The bit of the charset for symbols.
+            o->symbol = o->signature[4] >> 31;
+            put_name(windows_name(f, 4), o->full, 64);
+            put_name(windows_name(f, 2), o->style, 32);
+        }
+        CFRelease(f);
+    }
+    // One with other weights only.
+    if (face && !n && room) {
+        CTFontRef f = make_font(face, 13, 400, 0);
+        if (f) {
+            FaceAsk *o = to;
+            memset(o, 0, sizeof *o);
+            CGFloat up, down;
+            line_of(f, &up, &down);
+            o->weight = 400; o->ascent = (int64_t)ceil(up); o->descent = (int64_t)ceil(down); o->height = o->ascent + o->descent; o->leading = o->height > 13 ? o->height - 13 : 0;
+            o->average = 6; o->widest = 13; o->pitch = 2; o->em = CTFontGetUnitsPerEm(f); o->cell = o->em; o->wide = o->em / 2;
+            put_name(windows_name(f, 4), o->full, 64);
+            put_name(windows_name(f, 2), o->style, 32);
+            CFRelease(f);
+            n = 1;
+        }
+    }
+    if (face) CFRelease(face);
+    CFRelease(asked);
+    return n;
+}
+// What OUTLINETEXTMETRIC has more than TEXTMETRIC, in the order that its fields have, in pixels: PANOSE's ten bytes as one number
+// each at 0; the selection and the embedding's kind; the caret's rise and run and the italic angle in tenths of a degree; the em
+// in the font's units; the typographic ascent, descent and gap; the heights of capitals and of x; the box of all glyphs, left,
+// top, right and bottom; the Mac's ascent, descent and gap; the smallest size; the sizes and offsets of small characters below
+// and above, x and y; the lines through and under, size and place. The names after it: family, face, style and whole, 128 units
+// each.
+static void font_outline(Font *ft, int64_t *o, UniChar *names) {
+    CTFontRef f = ft->font;
+    double em = CTFontGetUnitsPerEm(f), k = CTFontGetSize(f) / em;
+    CFDataRef tables[4] = { CTFontCopyTable(f, kCTFontTableOS2, 0), CTFontCopyTable(f, kCTFontTableHhea, 0), CTFontCopyTable(f, kCTFontTableHead, 0), CTFontCopyTable(f, kCTFontTablePost, 0) };
+    static const UInt8 none[96];
+    static const CFIndex sizes[4] = { 78, 36, 54, 32 };
+    const UInt8 *t[4];
+    for (int i = 0; i < 4; i++) t[i] = tables[i] && CFDataGetLength(tables[i]) >= sizes[i] ? CFDataGetBytePtr(tables[i]) : none;
+    const UInt8 *os2 = t[0], *hhea = t[1], *head = t[2], *post = t[3];
+    #define PX(P) llround(big16s(P) * k)
+    memset(o, 0, 45 * sizeof *o);
+    for (int i = 0; i < 10; i++) o[i] = os2[32 + i];
+    o[10] = os2 == none ? 0x40 : big16(os2 + 62);
+    o[11] = big16(os2 + 8);
+    o[12] = hhea == none ? 1 : big16s(hhea + 18); o[13] = big16s(hhea + 20);
+    o[14] = llround((int32_t)(big16(post + 4) << 16 | big16(post + 6)) * 10.0 / 65536);
+    o[15] = (int64_t)em;
+    o[16] = os2 == none ? ft->ascent : PX(os2 + 68); o[17] = os2 == none ? -ft->descent : PX(os2 + 70); o[18] = PX(os2 + 72);
+    o[19] = llround(CTFontGetCapHeight(f)); o[20] = llround(CTFontGetXHeight(f));
+    o[21] = PX(head + 36); o[22] = PX(head + 42); o[23] = PX(head + 40); o[24] = PX(head + 38);
+    o[25] = PX(hhea + 4); o[26] = PX(hhea + 6); o[27] = PX(hhea + 8);
+    o[28] = big16(head + 46);
+    for (int i = 0; i < 8; i++) o[29 + i] = PX(os2 + 10 + 2 * i);
+    o[37] = PX(os2 + 26); o[38] = PX(os2 + 28);
+    o[39] = PX(post + 10); o[40] = PX(post + 8);
+    if (!o[37]) o[37] = 1;
+    if (!o[39]) o[39] = 1;
+    #undef PX
+    for (int i = 0; i < 4; i++) if (tables[i]) CFRelease(tables[i]);
+    static const unsigned ids[4] = { 1, 4, 2, 3 };
+    for (int i = 0; i < 4; i++) put_name(windows_name(f, ids[i]), names + 128 * i, 128);
 }
 
 // The font that draws a character, and its glyph: the font's own, or the Mac's choice for it.
@@ -575,20 +764,104 @@ typedef struct {
     uint64_t color, background, opaque;
     int64_t l, t, r, b;
     uint64_t flags, advances;
+    // Six numbers of 64 bits that take the text's own coordinates to the device's, or 0: x along the line and y down from the
+    // cell's top left, as the matrix of Mapped. The place above and the flags aren't looked at then.
+    uint64_t matrix;
 } Text;
 
-static void draw_text(Target *tg, Text *tx) {
-    Font *ft = (Font *)tx->font;
-    if (!ft) return;
-    const UniChar *s = (const UniChar *)tx->text;
+// Where each unit of the text ends, in memory of malloc's, and the whole width.
+static int64_t *ends_of(Text *tx, int64_t *total) {
     int64_t *ends = malloc(sizeof(int64_t) * (tx->count + 1));
-    int64_t total = extent(ft, s, tx->count, ends);
+    *total = extent((Font *)tx->font, (const UniChar *)tx->text, tx->count, ends);
     if (tx->advances) {
         int32_t *dx = (int32_t *)tx->advances;
         int64_t x = 0;
         for (uint64_t i = 0; i < tx->count; i++) { x += dx[i]; ends[i] = x; }
-        total = x;
+        *total = x;
     }
+    return ends;
+}
+static CGAffineTransform text_matrix(Text *tx) {
+    if (!tx->matrix) return CGAffineTransformMakeTranslation(tx->x, tx->y);
+    double *m = (double *)tx->matrix;
+    return CGAffineTransformMake(m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+static void add_box(CGMutablePathRef path, const CGAffineTransform *m, CGFloat l, CGFloat t, CGFloat w, CGFloat h) { CGPathAddRect(path, m, CGRectMake(l, t, w, h)); }
+// The outlines of text as a path. The middle of a pixel is a whole number there, and its edge in a font's outline.
+static Points text_path(Text *tx) {
+    Points out = { 0 };
+    Font *ft = (Font *)tx->font;
+    if (!ft) return out;
+    const UniChar *s = (const UniChar *)tx->text;
+    int64_t total, *ends = ends_of(tx, &total);
+    CGAffineTransform m = CGAffineTransformConcat(text_matrix(tx), CGAffineTransformMakeTranslation(-0.5, -0.5));
+    CGMutablePathRef all = CGPathCreateMutable();
+    if (tx->opaque) add_box(all, &m, 0, 0, total, ft->height);
+    for (uint64_t i = 0; i < tx->count; i++) {
+        int n = (s[i] >= 0xD800 && s[i] < 0xDC00 && i + 1 < tx->count) ? 2 : 1;
+        CGGlyph g[2];
+        if (s[i] >= 32 && s[i] != 0x7F) {
+            CTFontRef f = glyph_of(ft, s + i, n, g);
+            CGAffineTransform up = CGAffineTransformConcat(CGAffineTransformMake(1, 0, 0, -1, i ? ends[i - 1] : 0, ft->ascent), m);
+            CGPathRef one = g[0] ? CTFontCreatePathForGlyph(f, g[0], &up) : NULL;
+            if (one) { CGPathAddPath(all, NULL, one); CGPathRelease(one); }
+            CFRelease(f);
+        }
+        i += n - 1;
+    }
+    if (ft->underline) add_box(all, &m, 0, ft->ascent + 1, total, 1);
+    if (ft->strike) add_box(all, &m, 0, ft->ascent - ft->ascent / 3, total, 1);
+    CGPathApply(all, &out, add_points);
+    CGPathRelease(all);
+    free(ends);
+    return out;
+}
+static void draw_turned(Target *t, Text *tx) {
+    Font *ft = (Font *)tx->font;
+    const UniChar *s = (const UniChar *)tx->text;
+    int64_t total, *ends = ends_of(tx, &total);
+    CGAffineTransform m = text_matrix(tx);
+    if (tx->opaque) {
+        CGMutablePathRef box = CGPathCreateMutable();
+        CGAffineTransform middle = CGAffineTransformConcat(m, CGAffineTransformMakeTranslation(-0.5, -0.5));
+        add_box(box, &middle, 0, 0, total, ft->height);
+        Points p = { 0 };
+        CGPathApply(box, &p, add_points);
+        CGPathRelease(box);
+        Brush b = { 0, tx->background };
+        fill_rows(t, p.at, p.n, 1, &b, 13);
+        free(p.at);
+    }
+    CGContextRef c = context(t);
+    if (c) {
+        CGContextSetShouldSmoothFonts(c, false);
+        CGContextConcatCTM(c, m);
+        CGContextSetTextMatrix(c, CGAffineTransformMakeScale(1, -1));
+        set_color(c, tx->color);
+        for (uint64_t i = 0; i < tx->count; i++) {
+            int n = (s[i] >= 0xD800 && s[i] < 0xDC00 && i + 1 < tx->count) ? 2 : 1;
+            CGGlyph g[2];
+            if (s[i] >= 32 && s[i] != 0x7F) {
+                CTFontRef f = glyph_of(ft, s + i, n, g);
+                CGPoint p = CGPointMake(i ? ends[i - 1] : 0, -ft->ascent);
+                if (g[0]) CTFontDrawGlyphs(f, g, &p, 1, c);
+                CFRelease(f);
+            }
+            i += n - 1;
+        }
+        if (ft->underline) CGContextFillRect(c, CGRectMake(0, ft->ascent + 1, total, 1));
+        if (ft->strike) CGContextFillRect(c, CGRectMake(0, ft->ascent - ft->ascent / 3, total, 1));
+        CGContextRelease(c);
+    }
+    free(ends);
+}
+
+static void draw_text(Target *tg, Text *tx) {
+    Font *ft = (Font *)tx->font;
+    if (!ft) return;
+    if (tx->matrix) { draw_turned(tg, tx); return; }
+    const UniChar *s = (const UniChar *)tx->text;
+    int64_t total, *ends = ends_of(tx, &total);
     if (tx->flags & 2) {
         Brush b = { 0, tx->background };
         fill(tg, tx->l, tx->t, tx->r, tx->b, &b, 13);
@@ -618,7 +891,7 @@ static void draw_text(Target *tg, Text *tx) {
         CGContextSetShouldSubpixelPositionFonts(c, false);
         CGContextSetShouldSubpixelQuantizeFonts(c, true);
         CGContextSetTextMatrix(c, CGAffineTransformMakeScale(1, -1));
-        set_color(c, tx->color, 0);
+        set_color(c, tx->color);
         int64_t baseline = tx->y + ft->ascent;
         int64_t x = tx->x;
         for (uint64_t i = 0; i < tx->count; i++) {
@@ -822,14 +1095,54 @@ uint64_t mast_gdi(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
         // that the gaps of a styled pen get, or 0 (TRANSPARENT).
         int64_t *p = (int64_t *)b;
         Pen *pen = (Pen *)c;
-        if (pen->width <= 1) { draw_line((Target *)a, p[0], p[1], p[2], p[3], pen, d ? d : 13, (Brush *)e); return 1; }
-        Shape s = { 4 };
-        int64_t pts[4] = { p[0], p[1], p[2], p[3] };
-        s.points = (uint64_t)pts; s.count = 2; s.pen = c;
-        shape((Target *)a, &s);
+        draw_line((Target *)a, p[0], p[1], p[2], p[3], pen, d ? d : 13, (Brush *)e);
         return 1;
     }
-    case G_SHAPE: shape((Target *)a, (Shape *)b); return 1;
+    case G_PATH: draw_path((Target *)a, (PathAsk *)b); return 1;
+    case G_PATH_MAKE: {
+        // a: a PathAsk, whose path is widened by its stroke, or without one made of lines only; b: gets where its points are, in
+        // memory of malloc's, and how many.
+        PathAsk *q = (PathAsk *)a;
+        Points p = q->stroke ? widened((PathPoint *)q->points, q->count, q->x, q->y, (Stroke *)q->stroke) : flattened((PathPoint *)q->points, q->count, q->x, q->y);
+        ((uint64_t *)b)[0] = (uint64_t)p.at;
+        ((uint64_t *)b)[1] = p.n;
+        return 1;
+    }
+    case G_PATH_ROWS: return path_rectangles((PathAsk *)a, (int64_t *)b, (uint64_t *)c);
+    case G_ARC: return arc_points((double *)a, b, c != 0, (PathPoint *)d);
+    case G_TEXT_PATH: {
+        // a: a Text; b as for G_PATH_MAKE.
+        Points p = text_path((Text *)a);
+        ((uint64_t *)b)[0] = (uint64_t)p.at;
+        ((uint64_t *)b)[1] = p.n;
+        return 1;
+    }
+    case G_FONT_ADD: {
+        // a: a file's bytes, b of them; c: AddFontResourceEx's flags; d: the file on the Mac as a C string, or 0; e: gets how many
+        // fonts there are; f: the name that they are taken away by, UTF-16 with a zero, or 0. The number of the addition, or 0.
+        size_t n = 0;
+        while (f && ((const UniChar *)f)[n]) n++;
+        CFStringRef key = f ? CFStringCreateWithCharacters(NULL, (const UniChar *)f, (CFIndex)n) : NULL;
+        uint64_t id = add_font((const void *)a, b, c, (const char *)d, key, (uint64_t *)e);
+        if (key) CFRelease(key);
+        return id;
+    }
+    case G_FONT_REMOVE: {
+        // a: the number, for fonts of memory; or b: the name, UTF-16 with a zero, and c: the flags. Whether there were such fonts.
+        size_t n = 0;
+        while (b && ((const UniChar *)b)[n]) n++;
+        CFStringRef key = b ? CFStringCreateWithCharacters(NULL, (const UniChar *)b, (CFIndex)n) : NULL;
+        int was = remove_font(a, key, c);
+        if (key) CFRelease(key);
+        return (uint64_t)was;
+    }
+    case G_FAMILIES: return families((UniChar *)a, b);
+    case G_FACES: return faces((const UniChar *)a, b, (FaceAsk *)c, d);
+    // a: the font; b: a table's name, its first letter in the low byte, or 0 for a file of all of them; c gets it, in memory
+    // of malloc's. Its size, or 0 for a table that the font hasn't got.
+    case G_FONT_DATA: return a ? font_data(((Font *)a)->font, (uint32_t)b, (void **)c) : 0;
+    case G_FONT_OUTLINE: if (!a) return 0; font_outline((Font *)a, (int64_t *)b, (UniChar *)c); return 1;
+    case G_BLIT_MAPPED: blit_mapped((Target *)a, (Mapped *)b); return 1;
     case G_FONT_NEW: return font_new((FontAsk *)a);
     case G_FONT_FREE: {
         Font *ft = (Font *)a;

@@ -1,0 +1,153 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Mac's file panel, for comdlg32's file dialogs and the shell's: what a program asks for, and what the user chose.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, give_back, keep};
+use crate::state::*;
+use crate::window;
+
+// The host's record, see host/panel.h.
+const KIND: u64 = 0;
+const TITLE: u64 = 8;
+const FOLDER: u64 = 24;
+const NAME: u64 = 32;
+const MANY: u64 = 40;
+const TO: u64 = 48;
+const ROOM: u64 = 56;
+const ANSWER: u64 = 64;
+const TYPES: u64 = 72;
+const TYPE_COUNT: u64 = 80;
+const CHOSEN: u64 = 88;
+const ACCEPT: u64 = 96;
+const NAME_LABEL: u64 = 112;
+const CONTROLS: u64 = 128;
+const CONTROL_COUNT: u64 = 136;
+const PRESSED: u64 = 144;
+const SIZE: u64 = 152;
+/// One of the program's controls there.
+pub const P_KIND: u64 = 0;
+pub const P_ENABLED: u64 = 8;
+pub const P_SHOWN: u64 = 16;
+pub const P_LABEL: u64 = 24;
+pub const P_TEXT: u64 = 40;
+pub const P_VALUE: u64 = 56;
+pub const P_ITEMS: u64 = 64;
+pub const P_ITEM_COUNT: u64 = 72;
+pub const P_ROOM_AT: u64 = 80;
+pub const P_ROOM: u64 = 88;
+pub const P_COUNT: u64 = 96;
+pub const P_SIZE: u64 = 104;
+
+pub const OPEN: u64 = 0;
+pub const SAVE: u64 = 1;
+pub const PICK_FOLDER: u64 = 2;
+
+/// Kinds of files to choose from: a list of 24 bytes each, a name's place and count, and the extensions as a C string, 0 for any.
+pub struct Types { pub list: u64, pub count: u64, room: u64 }
+pub fn types() -> Types { Types { list: 0, count: 0, room: 0 } }
+/// Adds a kind: its name, and its patterns, as `*.txt;*.log`.
+pub fn add<S: Sys>(s: &S, t: &mut Types, name: Wide, patterns: Wide) {
+    if t.count == t.room {
+        t.room = 2 * t.room + 8;
+        let more = keep(24 * t.room);
+        if t.list != 0 { copy(more, t.list, 24 * t.count); give_back(t.list); }
+        t.list = more;
+    }
+    let at = t.list + 24 * t.count;
+    let text = if name.count == 0 { patterns } else { name };
+    let kept = keep(2 * text.count + 2);
+    copy(kept, text.at, 2 * text.count);
+    poke(at, kept);
+    poke(at + 8, text.count);
+    let (e, n, ok) = extensions(s, patterns);
+    poke(at + 16, if ok && n != 0 { keep_bytes(e, n) } else { 0 });
+    t.count += 1;
+}
+pub fn drop_types(t: &Types) {
+    let mut i = 0u64;
+    while i < t.count {
+        give_back(peek(t.list + 24 * i));
+        if peek(t.list + 24 * i + 16) != 0 { give_back(peek(t.list + 24 * i + 16)); }
+        i += 1;
+    }
+    if t.list != 0 { give_back(t.list); }
+}
+/// Bytes with a zero after them.
+pub fn keep_bytes(at: u64, n: u64) -> u64 { let k = keep(n + 1); copy(k, at, n); poke8(k + n, 0); k }
+/// A text for the host, as a C string in UTF-8; 0 for none.
+pub fn keep_c<S: Sys>(s: &S, w: Wide) -> u64 {
+    if w.count == 0 { return 0; }
+    let (at, n, _) = crate::text::narrow(s, crate::text::UTF8, w, 63);
+    keep_bytes(at, n)
+}
+/// The Mac's path of a folder, as a C string; 0 if there is none.
+pub fn keep_folder<S: Sys>(s: &S, w: Wide) -> u64 {
+    if w.count == 0 { return 0; }
+    match crate::grants::mac_of(s, w) {
+        Some(p) => { let mut n = 0u64; while peek8(p + n) != 0 { n += 1; } keep_bytes(p, n) }
+        None => 0,
+    }
+}
+/// The extensions of a filter's patterns, `*.txt;*.log` as `txt;log`; false for one that allows all.
+fn extensions<S: Sys>(s: &S, patterns: Wide) -> (u64, u64, bool) {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < patterns.count {
+        let mut end = i;
+        while end < patterns.count && patterns.get(end) != 59 { end += 1; }
+        let one = patterns.from(i).first(end - i);
+        let mut a = 0u64;
+        while a < one.count && one.get(a) == 32 { a += 1; }
+        let one = one.from(a);
+        if one.is(b"*") || one.is(b"*.*") { return (0, 0, false); }
+        if one.count > 2 && one.get(0) == 42 && one.get(1) == 46 {
+            // The panel knows the last part of `*.tar.gz` only, and none with a `?` or another `*` in it.
+            let last = one.after_last(46);
+            let mut plain = last < one.count;
+            let mut k = last;
+            while k < one.count { let c = one.get(k); if c == 42 || c == 63 || c == 32 || c > 127 { plain = false; } k += 1; }
+            if !plain { return (0, 0, false); }
+            if b.size != 0 { b.byte(59); }
+            k = last;
+            while k < one.count { b.byte(one.get(k)); k += 1; }
+        }
+        i = end + 1;
+    }
+    (b.at, b.size, true)
+}
+
+/// What a panel is asked for. `folder` and `name` are C strings, or 0; `controls` are the program's own, see P_KIND, `control_count` many.
+pub struct Ask { pub kind: u64, pub title: Wide, pub folder: u64, pub name: u64, pub many: bool, pub accept: Wide, pub name_label: Wide, pub controls: u64, pub control_count: u64 }
+/// What came: 1 with paths, as C strings and an empty one after them at `paths`, which the caller gives back; 2 for a button of the
+/// program's, whose number is `pressed`; 0 for Cancel. `chosen` is the kind of files, from 1 on.
+pub struct Came { pub answer: u64, pub paths: u64, pub chosen: u64, pub pressed: u64 }
+pub fn show<S: Sys>(s: &S, ask: &Ask, t: &Types, chosen: u64) -> Came {
+    let r = keep(SIZE);
+    let room = 65536u64;
+    let paths = keep(room);
+    poke(r + KIND, ask.kind);
+    poke(r + TITLE, ask.title.at);
+    poke(r + TITLE + 8, ask.title.count);
+    poke(r + FOLDER, ask.folder);
+    poke(r + NAME, ask.name);
+    poke(r + MANY, if ask.many { 1 } else { 0 });
+    poke(r + TO, paths);
+    poke(r + ROOM, room);
+    poke(r + TYPES, t.list);
+    poke(r + TYPE_COUNT, t.count);
+    poke(r + CHOSEN, if chosen == 0 || chosen > t.count { 1 } else { chosen });
+    poke(r + ACCEPT, ask.accept.at);
+    poke(r + ACCEPT + 8, ask.accept.count);
+    poke(r + NAME_LABEL, ask.name_label.at);
+    poke(r + NAME_LABEL + 8, ask.name_label.count);
+    poke(r + CONTROLS, ask.controls);
+    poke(r + CONTROL_COUNT, ask.control_count);
+    window::ready(s);
+    window::present(s);
+    s.ui(window::UI_PANEL, r, 0, 0, 0, 0, 0);
+    let came = Came { answer: peek(r + ANSWER), paths, chosen: peek(r + CHOSEN), pressed: peek(r + PRESSED) };
+    give_back(r);
+    came
+}

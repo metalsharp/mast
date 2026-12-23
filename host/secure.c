@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "microsoft-roots.h"
 #include "tls.h"
 
 #define P(x) ((void *)(uintptr_t)(x))
@@ -29,7 +30,8 @@
 
 // Trust.
 
-typedef struct { SecTrustRef trust; uint64_t error; } verdict;
+// `old`: a root that the Mac takes for no root, after `below` of its chain, see `join`.
+typedef struct { SecTrustRef trust; uint64_t error; SecCertificateRef old; CFIndex below; } verdict;
 
 // Certificates one after the other in memory: 8 bytes with the size, then the DER, up to the next multiple of 8.
 static CFMutableArrayRef certificates(const uint8_t *at, uint64_t count) {
@@ -47,11 +49,19 @@ static CFMutableArrayRef certificates(const uint8_t *at, uint64_t count) {
     return list;
 }
 static void complete(SecTrustRef *trust, CFMutableArrayRef list, SecPolicyRef policy);
+static void join(verdict *v, int trusted);
 // Judges the first of the certificates with the help of the others. `how`: 1 for a TLS server, 2 for a signer of code,
 // 0 for any use; 16 if it may ask the network; 32 if only the given roots count; from bit 32 on the time in seconds since 1970, or 0 for now.
 static verdict *judge(const uint8_t *at, uint64_t count, const char *host, uint64_t how, const uint8_t *roots, uint64_t root_count) {
     CFMutableArrayRef list = certificates(at, count);
     if (!list) return NULL;
+    // Signatures leave Microsoft's roots out. They only help to build the chain here; `chains.rt` says which of them to trust.
+    if ((how & 15) != 1) for (size_t i = 0; i < sizeof microsoft_roots / sizeof *microsoft_roots; i++) {
+        CFDataRef d = CFDataCreate(NULL, microsoft_roots[i].at, microsoft_roots[i].size);
+        SecCertificateRef c = SecCertificateCreateWithData(NULL, d);
+        if (c) { CFArrayAppendValue(list, c); CFRelease(c); }
+        CFRelease(d);
+    }
     SecPolicyRef policy = NULL;
     if ((how & 15) == 1) {
         CFStringRef name = host && *host ? CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8) : NULL;
@@ -65,8 +75,12 @@ static verdict *judge(const uint8_t *at, uint64_t count, const char *host, uint6
     if (how & 16) complete(&v->trust, list, policy);
     CFRelease(list);
     CFRelease(policy);
+    int oldest = 0;
     if (root_count) {
         CFMutableArrayRef anchors = certificates(roots, root_count);
+        uint64_t size;
+        memcpy(&size, roots, 8);
+        oldest = root_count == 1 && (how & 32) && size == sizeof root_3 && !memcmp(roots + 8, root_3, size);
         if (anchors) { SecTrustSetAnchorCertificates(v->trust, anchors); SecTrustSetAnchorCertificatesOnly(v->trust, (how & 32) != 0); CFRelease(anchors); }
     }
     SecTrustSetNetworkFetchAllowed(v->trust, (how & 16) != 0);
@@ -81,15 +95,17 @@ static verdict *judge(const uint8_t *at, uint64_t count, const char *host, uint6
         if (!v->error) v->error = (uint32_t)errSecNotTrusted;
     }
     if (why) CFRelease(why);
+    if (v->error && (how & 15) != 1) join(v, oldest);
     return v;
 }
-static uint64_t certificate(SecTrustRef trust, uint64_t i, void *to, uint64_t room) {
-    if (!trust) return 0;
-    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+static uint64_t certificate(const verdict *v, uint64_t i, void *to, uint64_t room) {
+    if (!v || !v->trust) return 0;
+    CFArrayRef chain = SecTrustCopyCertificateChain(v->trust);
     if (!chain) return 0;
     uint64_t size = 0;
-    if ((CFIndex)i < CFArrayGetCount(chain)) {
-        CFDataRef d = SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(chain, (CFIndex)i));
+    int last = v->old && (CFIndex)i == v->below;
+    if (last || (CFIndex)i < (v->old ? v->below : CFArrayGetCount(chain))) {
+        CFDataRef d = SecCertificateCopyData(last ? v->old : (SecCertificateRef)CFArrayGetValueAtIndex(chain, (CFIndex)i));
         size = (uint64_t)CFDataGetLength(d);
         if (to && size <= room) memcpy(to, CFDataGetBytePtr(d), size);
         CFRelease(d);
@@ -116,6 +132,57 @@ static int next(const uint8_t *p, const uint8_t *end, der *d) {
     d->at = p;
     d->end = p + n;
     return 1;
+}
+static int is(der d, const char *oid, size_t n);
+// Microsoft Root Authority of 1997 has no basic constraints, and no identifier of its key, so that the Mac makes no chain with it.
+// Whether a certificate is signed by it, sha1WithRSAEncryption or by its older number 1.3.14.3.2.29, is looked at here. If it is the one to trust, what it signed stands
+// for it with the Mac, which judges all below.
+static int signed_by(SecCertificateRef c, SecCertificateRef root) {
+    CFDataRef a = SecCertificateCopyNormalizedIssuerSequence(c), b = SecCertificateCopyNormalizedSubjectSequence(root), d = SecCertificateCopyData(c);
+    int good = a && b && CFEqual(a, b);
+    const uint8_t *p = CFDataGetBytePtr(d);
+    der all, body, kind, name, bits;
+    good = good && next(p, p + CFDataGetLength(d), &all) && next(all.at, all.end, &body) && next(body.end, all.end, &kind) && next(kind.at, kind.end, &name)
+        && (is(name, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05", 9) || is(name, "\x2b\x0e\x03\x02\x1d", 5)) && next(kind.end, all.end, &bits) && bits.tag == 3 && bits.end - bits.at > 1;
+    if (good) {
+        SecKeyRef key = SecCertificateCopyKey(root);
+        CFDataRef text = CFDataCreate(NULL, body.start, body.end - body.start), mark = CFDataCreate(NULL, bits.at + 1, bits.end - bits.at - 1);
+        good = key && SecKeyVerifySignature(key, kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1, text, mark, NULL);
+        CFRelease(text);
+        CFRelease(mark);
+        if (key) CFRelease(key);
+    }
+    if (a) CFRelease(a);
+    if (b) CFRelease(b);
+    CFRelease(d);
+    return good;
+}
+static void join(verdict *v, int trusted) {
+    CFArrayRef chain = SecTrustCopyCertificateChain(v->trust);
+    CFIndex n = chain ? CFArrayGetCount(chain) : 0;
+    CFDataRef d = CFDataCreate(NULL, root_3, sizeof root_3);
+    SecCertificateRef root = SecCertificateCreateWithData(NULL, d);
+    CFRelease(d);
+    if (n > 1 && root && CFEqual(CFArrayGetValueAtIndex(chain, n - 1), root)) n--;
+    if (n && root) {
+        SecCertificateRef top = (SecCertificateRef)CFArrayGetValueAtIndex(chain, n - 1);
+        if (!CFEqual(top, root) && signed_by(top, root)) {
+            v->old = (SecCertificateRef)CFRetain(root);
+            v->below = n;
+            if (trusted) {
+                CFArrayRef one = CFArrayCreate(NULL, (const void **)&top, 1, &kCFTypeArrayCallBacks);
+                SecTrustSetAnchorCertificates(v->trust, one);
+                SecTrustSetAnchorCertificatesOnly(v->trust, true);
+                CFRelease(one);
+                CFErrorRef why = NULL;
+                v->error = 0;
+                if (!SecTrustEvaluateWithError(v->trust, &why)) { v->error = why ? (uint32_t)CFErrorGetCode(why) : 0; if (!v->error) v->error = (uint32_t)errSecNotTrusted; }
+                if (why) CFRelease(why);
+            }
+        }
+    }
+    if (root) CFRelease(root);
+    if (chain) CFRelease(chain);
 }
 static int is(der d, const char *oid, size_t n) { return d.tag == 6 && (size_t)(d.end - d.at) == n && !memcmp(d.at, oid, n); }
 // The parts of a certificate that this needs: its number, and its extensions.
@@ -546,14 +613,14 @@ static uint64_t gcm(const gcm_call *c) {
 typedef struct { uint64_t password, password_size, salt, salt_size, hash, rounds, to, size; } derive_call;
 
 uint64_t mast_secure(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
-    if (what < 12) return mast_tls(what, a, b, c, d, e, f);
+    if (what < 13) return mast_tls(what, a, b, c, d, e, f);
     verdict *v = P(a);
     SecKeyRef key = P(a);
     switch (what) {
     case 20: return N(judge(P(a), b, P(c), d, P(e), f));
     case 21: return v->error;
-    case 22: return certificate(v->trust, b, P(c), d);
-    case 23: CFRelease(v->trust); free(v); return 0;
+    case 22: return certificate(v, b, P(c), d);
+    case 23: CFRelease(v->trust); if (v->old) CFRelease(v->old); free(v); return 0;
     case 24: return asked(v->trust, b);
     // A key from its bytes: 0 RSA, 2 a curve, and 1 for a private one; and the number of its bits.
     case 30: {

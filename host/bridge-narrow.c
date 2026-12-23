@@ -691,7 +691,10 @@ Result narrow_call(uint32_t function, const Types *types, const uint64_t *values
             char *to = lend(&l, many * near + 1);
             if (!to) break;
             w = lent[i] = (uint32_t)(uint64_t)to;
-            if (a->way != 'o') for (uint32_t k = 0; k < many; k++) structure_shrink(a->structure, (char *)v + k * far, to + k * near, &near_maker, NULL, 0);
+            // The function sees what the bridge has there, as on Windows, so that a zero that it writes counts as a change. What
+            // can't be shown as it is has a pattern instead, which nobody writes.
+            if (a->way == 'o') { if (structure_same(a->structure)) memcpy(to, (void *)v, many * near); else memset(to, 0xCD, many * near); }
+            else for (uint32_t k = 0; k < many; k++) structure_shrink(a->structure, (char *)v + k * far, to + k * near, &near_maker, NULL, 0);
             // What the function doesn't change stays as the bridge had it.
             if (a->way != 'i') { before[i] = room_get(&room, many * near); memcpy(before[i], to, many * near); }
             break;

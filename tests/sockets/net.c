@@ -393,6 +393,53 @@ static void extensions(void) {
     CloseHandle(port);
 }
 
+static DWORD WINAPI receiver(void *given) {
+    SOCKET s = *(SOCKET *)given;
+    static char all[600000];
+    int n = 0, r;
+    while ((r = recv(s, all + n, (int)sizeof all - n, 0)) > 0) n += r;
+    int good = n == 300009 && !memcmp(all, "head", 4) && !memcmp(all + 300004, "tail!", 5);
+    for (int i = 0; good && i < 300000; i++) good = all[4 + i] == (char)(i * 7 + i / 251);
+    return good;
+}
+// TransmitFile: a head, a file larger than what a socket holds, and a tail; then a part of it as a request with an offset.
+static void files(void) {
+    SOCKET c, s;
+    CHECK(pair(AF_INET, &c, &s));
+    HANDLE f = CreateFileA("transmit.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    static char data[300000];
+    for (int i = 0; i < 300000; i++) data[i] = (char)(i * 7 + i / 251);
+    DWORD n;
+    CHECK(WriteFile(f, data, sizeof data, &n, NULL));
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    HANDLE t = CreateThread(NULL, 0, receiver, &s, 0, NULL);
+    TRANSMIT_FILE_BUFFERS around = { (void *)"head", 4, (void *)"tail!", 5 };
+    u_long on = 1;
+    ioctlsocket(c, FIONBIO, &on);
+    CHECK(TransmitFile(c, f, 0, 0, NULL, &around, TF_DISCONNECT));
+    WaitForSingleObject(t, 20000);
+    DWORD good = 0;
+    GetExitCodeThread(t, &good);
+    CHECK(good == 1);
+    CloseHandle(t);
+    closesocket(c);
+    closesocket(s);
+    CHECK(pair(AF_INET, &c, &s));
+    WSAOVERLAPPED o = {0};
+    o.Offset = 1000;
+    CHECK(TransmitFile(c, f, 10, 0, &o, NULL, 0) || WSAGetLastError() == ERROR_IO_PENDING);
+    DWORD flags;
+    CHECK(WSAGetOverlappedResult(c, &o, &n, TRUE, &flags) && n == 10);
+    char b[20];
+    CHECK(recv(s, b, sizeof b, 0) == 10 && !memcmp(b, data + 1000, 10));
+    shutdown(c, SD_BOTH);
+    closesocket(c);
+    CHECK(!TransmitFile(c, f, 0, 0, NULL, NULL, 0) && WSAGetLastError() == WSAENOTSOCK);
+    closesocket(s);
+    CloseHandle(f);
+}
+
 static void names(void) {
     struct addrinfo hints = {0}, *list = NULL;
     hints.ai_family = AF_INET;
@@ -430,6 +477,12 @@ static void names(void) {
     char me[256];
     CHECK(!gethostname(me, sizeof me) && me[0] && !strchr(me, '.') == !strstr(me, ".local"));
     CHECK(gethostname(me, 1) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    DWORD here = htonl(INADDR_LOOPBACK);
+    struct in6_addr this_one = IN6ADDR_LOOPBACK_INIT;
+    struct hostent *named = gethostbyaddr((char *)&here, 4, AF_INET);
+    CHECK(named && !strcmp(named->h_name, "localhost") && named->h_length == 4 && *(DWORD *)named->h_addr_list[0] == here && !named->h_addr_list[1]);
+    named = gethostbyaddr((char *)&this_one, 16, AF_INET6);
+    CHECK(named && !strcmp(named->h_name, "localhost") && named->h_addrtype == AF_INET6 && !memcmp(named->h_addr_list[0], &this_one, 16));
     struct hostent *h = gethostbyname("localhost");
     CHECK(h && h->h_addrtype == AF_INET && h->h_length == 4 && h->h_addr_list[0] && *(u_long *)h->h_addr_list[0] == htonl(INADDR_LOOPBACK));
     struct servent *sv = getservbyname("http", "tcp");
@@ -541,7 +594,7 @@ int main(int argc, char **argv) {
     struct { const char *name; void (*run)(void); } checks[] = {
         {"streams", streams}, {"ipv6", ipv6}, {"nonblocking", nonblocking}, {"datagrams", datagrams},
         {"options", options}, {"overlapped", overlapped_port}, {"routines", routines_and_events},
-        {"extensions", extensions}, {"names", names}, {"children", children}, {"news", news},
+        {"extensions", extensions}, {"files", files}, {"names", names}, {"children", children}, {"news", news},
     };
     for (unsigned i = 0; i < sizeof checks / sizeof *checks; i++) {
         if (argc > 1 ? strcmp(argv[1], checks[i].name) : checks[i].run == news) continue;

@@ -132,6 +132,8 @@ pub fn set_screen<S: Sys>(s: &S, w: u64, h: u64, rate: u64) -> Result<(), Fault>
         s.set_p(DISPLAY_RATE, rate);
     }
     let (nw, nh) = window::screen_size(s);
+    let count = crate::k_process::kept(s, CHANGES);
+    poke(count, peek(count) + 1);
     window::tell_all(s, 0x7E, 32, (nw as u64 & 0xFFFF) | (nh as u64 & 0xFFFF) << 16)?;
     cover_all(s);
     Ok(())
@@ -384,13 +386,15 @@ pub fn DisplayConfigSetDeviceInfo<S: Sys>(_s: &S, at: u64) -> Answer { Ok(if at 
 /// Partial: only a test of the configuration there is, or its use, succeeds.
 pub fn SetDisplayConfig<S: Sys>(_s: &S, _paths: u64, _path_at: u64, _modes: u64, _mode_at: u64, _flags: u64) -> Answer { Ok(0) }
 
-// Gamma. Partial: the ramp is kept and given back, and the display doesn't change.
+// Gamma. The display has the program's ramp while it is in front in full screen, see host/dock.m, so that the rest of the Mac keeps
+// its own.
 
 pub fn SetDeviceGammaRamp<S: Sys>(s: &S, dc: u64, ramp: u64) -> Answer {
     if dc == 0 || ramp == 0 { return Ok(0); }
     let from = s.span(ramp, 1536, READ)?;
     if s.p(GAMMA) == 0 { s.set_p(GAMMA, keep(1536)); }
     copy(s.p(GAMMA), from, 1536);
+    s.ui(window::UI_DOCK, 3, s.p(GAMMA), 0, 0, 0, 0);
     Ok(1)
 }
 pub fn GetDeviceGammaRamp<S: Sys>(s: &S, dc: u64, ramp: u64) -> Answer {
@@ -488,26 +492,49 @@ pub fn device_changed<S: Sys>(s: &S, path: u64, came: bool) {
 const HID: u64 = 0x11CFF16F4D1E55B2;
 const HID_REST: u64 = 0x300000111100CB88;
 fn is_hid(n: u64) -> bool { peek(n + N_CLASS) == HID && peek(n + N_CLASS + 8) == HID_REST }
-/// Partial: the settings' first values aren't sent, and what changes on the Mac isn't told.
-pub fn RegisterPowerSettingNotification<S: Sys>(s: &S, _recipient: u64, setting: u64, _flags: u64) -> Answer {
-    s.r64(setting)?;
+/// A setting's value now, and how long it is: 4 bytes, or a GUID. None for one that Mast doesn't know.
+fn power_setting<S: Sys>(s: &S, id: (u64, u64)) -> Option<(u64, u64, u64)> {
+    let status = crate::k_power::battery(s);
+    Some(match id {
+        // GUID_ACDC_POWER_SOURCE: on mains 0, on the battery 1.
+        (0x4B00E9D55D3E9A59, 0x486551FF34FFBDA6) => (if status.1 { 0 } else { 1 }, 0, 4),
+        // GUID_BATTERY_PERCENTAGE_REMAINING.
+        (0x4CAEB45AA7AD8041, 0xE1A968B4CBEEA387) => (if status.0 { status.3 } else { 100 }, 0, 4),
+        // GUID_CONSOLE_DISPLAY_STATE, GUID_MONITOR_POWER_ON and GUID_SESSION_DISPLAY_STATUS: it is on.
+        (0x47A0704A6FE69556, 0x47DA6F938DC2248F) | (0x4526451002731015, 0xEA1ABD7EA1E5E699) | (0x4DDFAD232B84C20E, 0xA5FC7EBDFF05DB93) => (1, 0, 4),
+        // GUID_SESSION_USER_PRESENCE: someone is there. GUID_SYSTEM_AWAYMODE and GUID_POWER_SAVING_STATUS: off.
+        (0x4C4DC03F3C0F4548, 0x766368DE7E23F2B9) | (0x48AA01F798A7F580, 0xC0E5292C35440F9C) | (0x4ACEC213E00958C0, 0xA5EE2EEDCCFE77AC) => (0, 0, 4),
+        // GUID_POWERSCHEME_PERSONALITY: the balanced plan.
+        (0x44223943245D8541, 0xB779F684A71325B0) => (0x41F0F694381B4222, 0x2EDF60B25BFF8596, 16),
+        _ => return None,
+    })
+}
+/// RegisterPowerSettingNotification: the window gets the value that a setting has now, as WM_POWERBROADCAST 0x218 with
+/// PBT_POWERSETTINGCHANGE 0x8013. Partial: what changes later isn't told.
+pub fn RegisterPowerSettingNotification<S: Sys>(s: &S, recipient: u64, setting: u64, flags: u64) -> Answer {
+    let id = (s.r64(setting)?, s.r64(setting + 8)?);
     let n = new_notice(s, 0);
+    let w = window::record(s, recipient);
+    if flags & 0xFFFFFFFF == 0 && w != 0 {
+        if let Some((low, high, size)) = power_setting(s, id) {
+            // POWERBROADCAST_SETTING. The message is taken later, so it stays.
+            let at = crate::process::guest_keep(s, 40);
+            if at != 0 {
+                s.w64(at, id.0)?;
+                s.w64(at + 8, id.1)?;
+                s.w32(at + 16, size)?;
+                s.w64(at + 20, low)?;
+                s.w64(at + 28, high)?;
+                window::post(s, w, 0x218, 0x8013, at);
+            }
+        }
+    }
     Ok(peek(n + N_HANDLE))
 }
 pub fn UnregisterPowerSettingNotification<S: Sys>(s: &S, h: u64) -> Answer { UnregisterDeviceNotification(s, h) }
 /// Partial: as RegisterPowerSettingNotification.
 pub fn RegisterSuspendResumeNotification<S: Sys>(s: &S, _recipient: u64, _flags: u64) -> Answer { let n = new_notice(s, 0); Ok(peek(n + N_HANDLE)) }
 pub fn UnregisterSuspendResumeNotification<S: Sys>(s: &S, h: u64) -> Answer { UnregisterDeviceNotification(s, h) }
-
-// Events for accessibility. Partial: the hook is taken and never called.
-
-pub fn SetWinEventHook<S: Sys>(s: &S, first: u64, last: u64, _module: u64, proc: u64, _process: u64, _thread: u64, flags: u64) -> Answer {
-    if proc == 0 { set_last_error(s, 1427); return Ok(0); }
-    if first & 0xFFFFFFFF > last & 0xFFFFFFFF || flags & 0xFFFFFFFF > 7 { set_last_error(s, 87); return Ok(0); }
-    let n = new_notice(s, 0);
-    Ok(peek(n + N_HANDLE))
-}
-pub fn UnhookWinEvent<S: Sys>(s: &S, h: u64) -> Answer { UnregisterDeviceNotification(s, h) }
 
 // Touch and pens: there are none.
 
@@ -532,21 +559,22 @@ pub fn GetPointerPenInfo<S: Sys>(s: &S, _id: u64, _to: u64) -> Answer { crate::k
 pub fn EnableMouseInPointer<S: Sys>(s: &S, _on: u64) -> Answer { crate::k_base::fail(s, 5) }
 pub fn IsMouseInPointerEnabled<S: Sys>(_s: &S) -> Answer { Ok(0) }
 
-// Keyboard layouts: the one there is, see `user::LAYOUT`, and the keys' names.
+// Keyboard layouts: the Mac's, see `keyboard`, and the keys' names.
 
-pub fn GetKeyboardLayoutNameW<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return crate::k_base::fail(s, 87); } s.give_wide(to, ascii(s, b"00000409"))?; Ok(1) }
+pub fn GetKeyboardLayoutNameW<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return crate::k_base::fail(s, 87); } s.give_wide(to, crate::keyboard::name(s))?; Ok(1) }
 pub fn GetKeyboardLayoutNameA<S: Sys>(s: &S, to: u64) -> Answer {
     if to == 0 { return crate::k_base::fail(s, 87); }
     let b = s.span(to, 9, WRITE)?;
-    let n = b"00000409";
-    for i in 0..8usize { poke8(b + i as u64, n[i] as u64); }
+    let n = crate::keyboard::name(s);
+    for i in 0..8u64 { poke8(b + i, n.get(i)); }
     poke8(b + 8, 0);
     Ok(1)
 }
-pub fn ActivateKeyboardLayout<S: Sys>(_s: &S, _layout: u64, _flags: u64) -> Answer { Ok(crate::user::LAYOUT) }
-/// Partial: whichever is asked for, the US keyboard's comes.
-pub fn LoadKeyboardLayoutW<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { s.wide(name)?; Ok(crate::user::LAYOUT) }
-pub fn LoadKeyboardLayoutA<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { s.length(name, 1)?; Ok(crate::user::LAYOUT) }
+/// ActivateKeyboardLayout: partial, the layout in use stays the Mac's own.
+pub fn ActivateKeyboardLayout<S: Sys>(s: &S, _layout: u64, _flags: u64) -> Answer { Ok(crate::keyboard::current(s)) }
+/// Partial: one that the Mac doesn't have among its own is the one in use.
+pub fn LoadKeyboardLayoutW<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { let w = s.wide(name)?; Ok(crate::keyboard::load(s, w)) }
+pub fn LoadKeyboardLayoutA<S: Sys>(s: &S, name: u64, _flags: u64) -> Answer { let w = crate::k_base::narrow_in(s, name)?; Ok(crate::keyboard::load(s, w)) }
 pub fn UnloadKeyboardLayout<S: Sys>(_s: &S, _layout: u64) -> Answer { Ok(1) }
 
 /// The names of keys that aren't their character, by scan code, with 0x100 for those with the prefix E0.
@@ -575,7 +603,7 @@ fn name_of_key<S: Sys>(s: &S, l: u64) -> Result<Wide, Fault> {
     let vk = if scan >= 0x100 { 0 } else { crate::user::MapVirtualKeyW(s, scan, 1)? };
     let c = if vk == 0 { 0 } else { crate::user::MapVirtualKeyW(s, vk, 2)? & 0xFFFF };
     let mut b = Buffer::new(s);
-    if c > 32 { b.unit(c); }
+    if c > 32 { b.unit(crate::text::upper(c)); }
     Ok(b.done())
 }
 pub fn GetKeyNameTextW<S: Sys>(s: &S, l: u64, to: u64, room: u64) -> Answer {
@@ -591,9 +619,7 @@ pub fn GetKeyNameTextA<S: Sys>(s: &S, l: u64, to: u64, room: u64) -> Answer {
     let room = room & 0xFFFFFFFF;
     if room == 0 || n.count == 0 { return Ok(0); }
     let n = n.first(room - 1);
-    let b = s.span(to, n.count + 1, WRITE)?;
-    for i in 0..n.count { poke8(b + i, n.get(i)); }
-    poke8(b + n.count, 0);
+    crate::k_base::put_narrow(s, to, n.count + 1, n)?;
     Ok(n.count)
 }
 
@@ -621,3 +647,7 @@ pub fn GetGUIThreadInfo<S: Sys>(s: &S, _thread: u64, to: u64) -> Answer {
     poke(b + 24, window::handle(s.p(CAPTURE)));
     Ok(1)
 }
+/// How often the displays' settings have changed, among the settings of `k_process`.
+const CHANGES: u64 = 1680;
+/// GdiEntry13, which is DdQueryDisplaySettingsUniqueness: a number that is another one after each change of the displays' settings.
+pub fn GdiEntry13<S: Sys>(s: &S) -> Answer { Ok(peek(crate::k_process::kept(s, CHANGES)) + 1) }
