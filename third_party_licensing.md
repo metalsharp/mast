@@ -36,7 +36,7 @@ Each is a dylib of its own in `Bridges/`, which anyone can replace.
 
 | Engine | Licence | Copyright | Repository |
 | --- | --- | --- | --- |
-| Mullion | LGPL-2.1-or-later | MetalSharp, on the work of the DXMT project | https://github.com/aaf2tbz/mullion |
+| Mullion | LGPL-2.1-or-later | Drttv, on the work of the DXMT project | https://github.com/aaf2tbz/mullion |
 | MetalVulkan | Apache-2.0, as MoltenVK is; the repository's own files AGPL-3.0 | The Brenwill Workshop Ltd. and MoltenVK's contributors; changes by MetalSharp | https://github.com/metalsharp/MetalVulkan |
 | DXVK, on MetalVulkan | Zlib; the parts from Mullion LGPL-2.1-or-later | 2017 Philip Rebohle, 2019 Joshua Ashton, 2019 Robin Kertels, 2023 Jeffrey Ellison; changes by MetalSharp | https://github.com/metalsharp/MetalVulkan, folder `dxvk` |
 | WineMetalGL | LGPL-3.0-or-later | MetalSharp | https://github.com/metalsharp/MetalSharp-Wine, branch `source/winemetalgl` |
