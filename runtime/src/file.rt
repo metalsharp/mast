@@ -9,7 +9,7 @@
 //! comes back, so that a new folder doesn't show what the old one had in the system layer.
 
 use crate::effects::*;
-use crate::object::{self, FILE};
+use crate::object::{self, COUNT, FILE};
 use crate::own::{Buffer, Wide, copy, give_back, keep, keep_wide, scratch};
 use crate::path::{self, CONSOLE, CONSOLE_IN, CONSOLE_OUT, DISK_DEVICE, NULL_DEVICE, Spot};
 use crate::state::*;
@@ -622,6 +622,9 @@ pub fn set_attributes<S: Sys>(s: &S, o: u64, bits: u64) -> Result<(), u64> {
 pub const HERE: u64 = 0xFFFFFFFFFFFFFFFE;
 pub const END: u64 = 0xFFFFFFFFFFFFFFFF;
 
+/// From this size on a read of a file goes without the runtime's lock.
+pub const APART: u64 = 4096;
+
 /// Reads into memory that was checked. END_OF_FILE is an error, as NtReadFile has it.
 pub fn read<S: Sys>(s: &S, o: u64, to: u64, count: u64, offset: Option<u64>) -> Result<u64, u64> {
     if peek(o + ACCESS) & (READ_DATA | 0x20) == 0 { return Err(ACCESS_DENIED); }
@@ -640,8 +643,23 @@ pub fn read<S: Sys>(s: &S, o: u64, to: u64, count: u64, offset: Option<u64>) -> 
     }
     let at = match offset { Some(x) => if x == HERE { position(s, o) } else { x }, None => position(s, o) };
     if negative(at) { return Err(INVALID_PARAMETER); }
-    let n = s.read(peek(o + FD), to, count, Some(at)).map_err(from_host)?;
-    set_position(s, o, at + n);
+    if count < APART {
+        let n = s.read(peek(o + FD), to, count, Some(at)).map_err(from_host)?;
+        set_position(s, o, at + n);
+        if n == 0 && count != 0 { return Err(END_OF_FILE); }
+        return Ok(n);
+    }
+    // Other threads run while this one reads much. One may close the file: it stays until here. One may read on in it, and
+    // gets what follows, so the place moves before, as far as the file goes, and is put right if there was less after all.
+    let along = at == position(s, o) && peek(o + STATE) & (STANDARD_STREAM | HOST_POSITION) == 0;
+    let end = if along { most(at, least(at + count, s.stat_open(peek(o + FD)).map_err(from_host)?.size)) } else { 0 };
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    if along { poke(o + POSITION, end); }
+    let got = s.read(peek(o + FD), to, count, Some(at));
+    let n = match got { Ok(n) => n, Err(_) => 0 };
+    if !along { if got.is_ok() { set_position(s, o, at + n); } } else if at + n != end && peek(o + POSITION) == end { poke(o + POSITION, at + n); }
+    object::release(s, o);
+    got.map_err(from_host)?;
     if n == 0 && count != 0 { Err(END_OF_FILE) } else { Ok(n) }
 }
 

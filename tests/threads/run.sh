@@ -33,6 +33,13 @@ for compiler in x86_64 i686; do
   echo "quick, $compiler"
   (cd "$out" && "$mast" run "quick-$compiler.exe" 20000 times) || failed=$((failed + 1))
   (cd "$out" && MAST_INTERPRET=1 "$mast" run "quick-$compiler.exe" 500) || failed=$((failed + 1))
+  $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/text.c -o "$out/text-$compiler.exe"
+  echo "text and memory, $compiler"
+  (cd "$out" && "$mast" run "text-$compiler.exe") || failed=$((failed + 1))
+  (cd "$out" && MAST_INTERPRET=1 "$mast" run "text-$compiler.exe") || failed=$((failed + 1))
+  $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/files.c -o "$out/files-$compiler.exe"
+  echo "one file read by many threads, $compiler"
+  (cd "$out" && "$mast" run "files-$compiler.exe") || failed=$((failed + 1))
   $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/heap.c -o "$out/heap-$compiler.exe"
   echo "heap, $compiler"
   (cd "$out" && "$mast" run "heap-$compiler.exe" 20000 times) || failed=$((failed + 1))

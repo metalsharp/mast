@@ -18,8 +18,17 @@ _mast_runtime_lock:
     add x0, x0, Lruntime@PAGEOFF
     b _os_unfair_lock_lock
 
+// Whom the holder woke is really woken here, once it has let go: a thread that wakes wants the lock first of all, and the
+// Mac takes longer to wake it than most calls take. See `mast_wake` in host/share.c.
 .globl _mast_runtime_unlock
 _mast_runtime_unlock:
+    adrp x8, _mast_waking@PAGE
+    ldr w8, [x8, _mast_waking@PAGEOFF]
+    cbz w8, Lplain
+    b _mast_unlock_waking
+.globl _mast_plain_unlock
+_mast_plain_unlock:
+Lplain:
     adrp x0, Lruntime@PAGE
     add x0, x0, Lruntime@PAGEOFF
     b _os_unfair_lock_unlock

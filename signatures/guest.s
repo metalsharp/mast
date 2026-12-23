@@ -105,26 +105,50 @@ QUICK \name
 .endr
 
 // The first 64 slots are in the TEB.
+// The slots from 64 on are a block of the thread's, once it wrote to one.
 QUICK TlsGetValue
-    cmp ecx, 64
-    jae 9f
-    mov dword ptr gs:[0x68], 0
     mov eax, ecx
+    cmp ecx, 64
+    jae 1f
+    mov dword ptr gs:[0x68], 0
     mov rax, gs:[rax * 8 + 0x1480]
+    ret
+1:  cmp ecx, 1088
+    jae 9f
+    mov rdx, gs:[0x1780]
+    test rdx, rdx
+    jz 9f
+    mov dword ptr gs:[0x68], 0
+    mov rax, [rdx + rax * 8 - 512]
     ret
 9:
 QUICK TlsGetValue2
-    cmp ecx, 64
-    jae 9f
     mov eax, ecx
+    cmp ecx, 64
+    jae 1f
     mov rax, gs:[rax * 8 + 0x1480]
+    ret
+1:  cmp ecx, 1088
+    jae 9f
+    mov rdx, gs:[0x1780]
+    test rdx, rdx
+    jz 9f
+    mov rax, [rdx + rax * 8 - 512]
     ret
 9:
 QUICK TlsSetValue
-    cmp ecx, 64
-    jae 9f
     mov eax, ecx
+    cmp ecx, 64
+    jae 1f
     mov gs:[rax * 8 + 0x1480], rdx
+    mov eax, 1
+    ret
+1:  cmp ecx, 1088
+    jae 9f
+    mov r8, gs:[0x1780]
+    test r8, r8
+    jz 9f
+    mov [r8 + rax * 8 - 512], rdx
     mov eax, 1
     ret
 9:
@@ -450,3 +474,293 @@ QUICK \name
     ret
 9:
 .endr
+
+// Text, memory and numbers, as runtime/src/crt_text.rt and crt_math.rt have them. What these read is read by the program, so
+// a pointer to nothing is the program's own fault here too. The 16 bytes that a look at text takes are never in two pages.
+QUICK strlen
+    mov r9, rcx
+    mov r8, rcx
+    and r8, -16
+    pxor xmm0, xmm0
+    movdqa xmm1, [r8]
+    pcmpeqb xmm1, xmm0
+    pmovmskb eax, xmm1
+    and ecx, 15
+    shr eax, cl
+    test eax, eax
+    jz 1f
+    bsf eax, eax
+    ret
+1:  add r8, 16
+    movdqa xmm1, [r8]
+    pcmpeqb xmm1, xmm0
+    pmovmskb eax, xmm1
+    test eax, eax
+    jz 1b
+    bsf eax, eax
+    add rax, r8
+    sub rax, r9
+    ret
+QUICK wcslen
+    test cl, 1
+    jnz 9f
+    mov r9, rcx
+    mov r8, rcx
+    and r8, -16
+    pxor xmm0, xmm0
+    movdqa xmm1, [r8]
+    pcmpeqw xmm1, xmm0
+    pmovmskb eax, xmm1
+    and ecx, 15
+    shr eax, cl
+    test eax, eax
+    jz 1f
+    bsf eax, eax
+    shr eax, 1
+    ret
+1:  add r8, 16
+    movdqa xmm1, [r8]
+    pcmpeqw xmm1, xmm0
+    pmovmskb eax, xmm1
+    test eax, eax
+    jz 1b
+    bsf eax, eax
+    add rax, r8
+    sub rax, r9
+    shr rax, 1
+    ret
+9:
+QUICK strcmp
+1:  movzx eax, byte ptr [rcx]
+    movzx r8d, byte ptr [rdx]
+    cmp eax, r8d
+    jne 2f
+    inc rcx
+    inc rdx
+    test eax, eax
+    jnz 1b
+    ret
+2:  sbb eax, eax
+    or eax, 1
+    ret
+QUICK wcscmp
+1:  movzx eax, word ptr [rcx]
+    movzx r8d, word ptr [rdx]
+    cmp eax, r8d
+    jne 2f
+    add rcx, 2
+    add rdx, 2
+    test eax, eax
+    jnz 1b
+    ret
+2:  sbb eax, eax
+    or eax, 1
+    ret
+QUICK strncmp
+1:  test r8, r8
+    jz 3f
+    movzx eax, byte ptr [rcx]
+    movzx r9d, byte ptr [rdx]
+    cmp eax, r9d
+    jne 2f
+    inc rcx
+    inc rdx
+    dec r8
+    test eax, eax
+    jnz 1b
+3:  xor eax, eax
+    ret
+2:  sbb eax, eax
+    or eax, 1
+    ret
+// From some size on the Mac's own functions are worth the lock.
+QUICK memcmp
+    cmp r8, 128
+    ja 9f
+1:  cmp r8, 8
+    jb 2f
+    mov rax, [rcx]
+    mov r9, [rdx]
+    cmp rax, r9
+    jne 3f
+    add rcx, 8
+    add rdx, 8
+    sub r8, 8
+    jmp 1b
+3:  bswap rax
+    bswap r9
+    cmp rax, r9
+    sbb eax, eax
+    or eax, 1
+    ret
+2:  test r8, r8
+    jz 4f
+    movzx eax, byte ptr [rcx]
+    movzx r9d, byte ptr [rdx]
+    cmp eax, r9d
+    jne 5f
+    inc rcx
+    inc rdx
+    dec r8
+    jmp 2b
+4:  xor eax, eax
+    ret
+5:  sbb eax, eax
+    or eax, 1
+    ret
+9:
+// The end is read before anything is written, and each part before it is, so that the places may overlap as long as the
+// target doesn't begin within the source.
+.irp name, memcpy, memmove
+QUICK \name
+    cmp r8, 32
+    ja 3f
+    mov rax, rcx
+    cmp r8, 16
+    jae 2f
+    cmp r8, 8
+    jae 1f
+    cmp r8, 4
+    jae 0f
+    test r8, r8
+    jz 5f
+    // One to three bytes: the first, the middle one and the last, which may be the same.
+    mov r11, r8
+    shr r11, 1
+    movzx r9d, byte ptr [rdx]
+    movzx r10d, byte ptr [rdx + r8 - 1]
+    movzx edx, byte ptr [rdx + r11]
+    mov [rcx], r9b
+    mov [rcx + r11], dl
+    mov [rcx + r8 - 1], r10b
+5:  ret
+0:  mov r9d, [rdx]
+    mov r10d, [rdx + r8 - 4]
+    mov [rcx], r9d
+    mov [rcx + r8 - 4], r10d
+    ret
+1:  mov r9, [rdx]
+    mov r10, [rdx + r8 - 8]
+    mov [rcx], r9
+    mov [rcx + r8 - 8], r10
+    ret
+2:  movdqu xmm0, [rdx]
+    movdqu xmm1, [rdx + r8 - 16]
+    movdqu [rcx], xmm0
+    movdqu [rcx + r8 - 16], xmm1
+    ret
+3:  cmp r8, 512
+    ja 9f
+    mov rax, rcx
+    sub rax, rdx
+    cmp rax, r8
+    jb 9f
+    mov rax, rcx
+    movdqu xmm4, [rdx + r8 - 32]
+    movdqu xmm5, [rdx + r8 - 16]
+    lea r9, [rcx + r8 - 32]
+4:  movdqu xmm0, [rdx]
+    movdqu xmm1, [rdx + 16]
+    movdqu [rcx], xmm0
+    movdqu [rcx + 16], xmm1
+    add rdx, 32
+    add rcx, 32
+    cmp rcx, r9
+    jb 4b
+    movdqu [r9], xmm4
+    movdqu [r9 + 16], xmm5
+    ret
+9:
+.endr
+QUICK memset
+    cmp r8, 512
+    ja 9f
+    movzx eax, dl
+    mov r9, 0x0101010101010101
+    imul r9, rax
+    mov rax, rcx
+    cmp r8, 16
+    jae 2f
+    cmp r8, 8
+    jae 1f
+    cmp r8, 4
+    jae 0f
+    test r8, r8
+    jz 5f
+    mov r11, r8
+    shr r11, 1
+    mov [rcx], r9b
+    mov [rcx + r11], r9b
+    mov [rcx + r8 - 1], r9b
+5:  ret
+0:  mov [rcx], r9d
+    mov [rcx + r8 - 4], r9d
+    ret
+1:  mov [rcx], r9
+    mov [rcx + r8 - 8], r9
+    ret
+2:  movq xmm0, r9
+    punpcklqdq xmm0, xmm0
+    lea r9, [rcx + r8 - 16]
+3:  movdqu [rcx], xmm0
+    add rcx, 16
+    cmp rcx, r9
+    jb 3b
+    movdqu [r9], xmm0
+    ret
+9:
+.irp name, strchr, wcschr
+QUICK \name
+    .ifc \name, strchr
+    movzx edx, dl
+1:  movzx eax, byte ptr [rcx]
+    .else
+    movzx edx, dx
+1:  movzx eax, word ptr [rcx]
+    .endif
+    cmp eax, edx
+    je 2f
+    .ifc \name, strchr
+    inc rcx
+    .else
+    add rcx, 2
+    .endif
+    test eax, eax
+    jnz 1b
+    ret
+2:  mov rax, rcx
+    ret
+.endr
+QUICK _finite
+    movq rax, xmm0
+    add rax, rax
+    mov rcx, 0xFFE0000000000000
+    cmp rax, rcx
+    sbb eax, eax
+    neg eax
+    ret
+QUICK _isnan
+    movq rcx, xmm0
+    add rcx, rcx
+    mov rdx, 0xFFE0000000000000
+    xor eax, eax
+    cmp rcx, rdx
+    seta al
+    ret
+QUICK wcsncmp
+1:  test r8, r8
+    jz 3f
+    movzx eax, word ptr [rcx]
+    movzx r9d, word ptr [rdx]
+    cmp eax, r9d
+    jne 2f
+    add rcx, 2
+    add rdx, 2
+    dec r8
+    test eax, eax
+    jnz 1b
+3:  xor eax, eax
+    ret
+2:  sbb eax, eax
+    or eax, 1
+    ret

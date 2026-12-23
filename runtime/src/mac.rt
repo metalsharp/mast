@@ -50,7 +50,25 @@ impl Vm for Mac {
     fn decommit(&self, at: u64, size: u64) { reserve(at, size); }
     fn forget_code(&self, at: u64, size: u64) { host::x86_forget(self.thread, at, size); }
     fn cache_full(&self) -> bool { host::x86_wants_collect() != 0 }
-    fn collect_code(&self) { host::x86_collect(self.thread); }
+    fn collect_code(&self, waited: u64, last: u64) {
+        let (from, before) = (self.ticks(), host::x86_cache(1));
+        host::x86_collect(self.thread);
+        if host::x86_counts() == 0 { return; }
+        // With MAST_JIT_STATS: how long the program stood still, and where the last thread was that didn't.
+        let mut b = Buffer::new(self);
+        b.text(b"code cache full: ");
+        b.number(waited / 10, false);
+        b.text(b" us until all threads stood");
+        if last != 0 { b.text(b", the last thread "); b.number(peek(last + THREAD_ID), false); b.text(b" at 0x"); b.hex(peek(last + RIP), 12, false); }
+        b.text(b", ");
+        b.number((self.ticks() - from) / 10, false);
+        b.text(b" us to drop ");
+        b.number(host::x86_cache(1) - before, false);
+        b.text(b" blocks, ");
+        b.number(host::x86_cache(3), false);
+        b.text(b" stay");
+        self.tell(b.at, b.size);
+    }
     fn loaded_images(&self, from: u64) { crate::translations::loaded_later(self, from); }
     fn map_file(&self, at: u64, size: u64, file: u64, offset: u64, shared: bool) -> bool {
         // MAP_SHARED.
@@ -99,8 +117,10 @@ impl Fs for Mac {
     fn open_granted(&self, path: u64, flags: u64) -> Done { open_path(path, flags) }
     fn close(&self, file: u64) { host::close(file); }
     fn read(&self, file: u64, to: u64, size: u64, offset: Option<u64>) -> Done {
-        // A pipe or a terminal may make a thread wait long, and the others go on meanwhile.
-        let apart = offset == None && self.t(LOCKS) != 0;
+        // A pipe or a terminal may make a thread wait long, and a drive some, and the others go on meanwhile. What reads a
+        // little of a file at a time mostly gets it from the Mac's memory, sooner than the lock could change hands. `file::read`
+        // keeps the file open meanwhile.
+        let apart = (offset == None || size >= crate::file::APART) && self.t(LOCKS) != 0;
         if apart { host::mast_runtime_unlock(); }
         let r = loop {
             let r = done(match offset { Some(o) => host::pread(file, to, size, o), None => host::read(file, to, size) });
@@ -507,7 +527,7 @@ impl Threads for Mac {
         host::mast_runtime_lock();
         peek32(at) != 0
     }
-    fn wake(&self, at: u64) { self.set_p(WAKES, self.p(WAKES) + 1); host::os_sync_wake_by_address_any(at, 4, 0); }
+    fn wake(&self, at: u64) { self.set_p(WAKES, self.p(WAKES) + 1); host::mast_wake(at); }
     fn exchange(&self, at: u64, size: u64, old: u64, new: u64) -> bool { host::mast_exchange(at, size, old, new) != 0 }
     fn folder_begin(&self, kind: u64) -> u64 { host::mast_folder_begin(kind) }
     fn folder_block(&self, folder: u64, data: u64, packed: u64, plain: u64) -> u64 { host::mast_folder_block(folder, data, packed, plain) }
@@ -533,8 +553,11 @@ impl Threads for Mac {
     fn end_thread(&self) -> ! { host::mast_end_thread(); loop {} }
     fn host_thread(&self) -> u64 { host::pthread_self() }
     fn set_priority(&self, level: u64) {
-        // See host/priority.c.
+        // See host/priority.c. It is about this thread alone, and takes the Mac some microseconds.
+        let apart = self.t(LOCKS) != 0;
+        if apart { host::mast_runtime_unlock(); }
         host::mast_thread_level(level & 0xFFFFFFFF);
+        if apart { host::mast_runtime_lock(); }
     }
     fn set_name(&self, text: u64) { host::pthread_setname_np(text); }
     fn thread_times(&self, thread: u64) -> (u64, u64) {

@@ -61,8 +61,11 @@ Lrun:
     ldr x1, [x19, #THREAD_GATE]
     bl _x86_run
     mov x20, x0
+    // Out of guest code already while it waits for the lock: whoever stops the threads need not wait until this one gets it,
+    // among all that want it, and it does nothing before it has it.
+    add x10, x19, #THREAD_IN_GUEST
+    stlr xzr, [x10]
     bl _mast_runtime_lock
-    str xzr, [x19, #THREAD_IN_GUEST]
     mov x0, x20
     cmp x0, #STOP_SYSCALL
     b.ne Lstopped
@@ -366,6 +369,21 @@ _mast_direct:
 1:  lsr w16, w8, #30
     cmp w16, #1
     b.eq Lfree
+    b.lo 3f
+    // An export of Mast's that needs no lock either has bit 62 in its row, and 1 to 3 for what it is.
+    and w17, w8, #0x3FFFFFFF
+    adrp x16, _mast_export_limit@PAGE
+    ldr x16, [x16, _mast_export_limit@PAGEOFF]
+    cmp x17, x16
+    b.hs 3f
+    adrp x16, _mast_exports@PAGE
+    add x16, x16, _mast_exports@PAGEOFF
+    add x16, x16, x17, lsl #5
+    ldr x16, [x16, #24]
+    lsr x16, x16, #62
+    cmp x16, #1
+    b.eq Lfree
+3:
     stp x29, x30, [sp, #-48]!
     mov x29, sp
     stp x28, x9, [sp, #DIRECT_THREAD]
@@ -387,8 +405,10 @@ _mast_direct:
     str x10, [x19, #0x58]
 2:
 Llocked:
+    // As above. All of the thread's registers are there.
+    add x10, x19, #THREAD_IN_GUEST
+    stlr xzr, [x10]
     bl _mast_runtime_lock
-    str xzr, [x19, #THREAD_IN_GUEST]
     ldr w22, [x19, #RAX]
     str x22, [x19, #THREAD_EXPORT]
     ldr x9, [x19, #THREAD_PROCESS]
@@ -425,10 +445,12 @@ Lfree:
     // All of the thread's registers are there for who sees that it isn't in guest code.
     add x10, x19, #THREAD_IN_GUEST
     stlr xzr, [x10]
+    tbnz w22, #31, Lpure
     mov x0, x19
     and w1, w22, #0x3FFFFFFF
     bl _mast_native_free
     cbnz x0, Llocked
+Lfreed:
     mov x9, #1
     str x9, [x19, #THREAD_IN_GUEST]
     dmb ish
@@ -453,6 +475,36 @@ Lfree:
     stlr xzr, [x10]
     bl _mast_runtime_lock
     b _mast_returned
+
+// Mathematics, which only has registers to do with, and SwitchToThread. A result that isn't finite may be an error, which the
+// program hears of with the lock: the function is called again.
+Lpure:
+    and w9, w22, #0x3FFFFFFF
+    adrp x23, _mast_exports@PAGE
+    add x23, x23, _mast_exports@PAGEOFF
+    add x23, x23, x9, lsl #5
+    ldr x21, [x23, #8]
+    ldr w23, [x23, #24]
+    cmp w23, #3
+    b.eq 2f
+    ldr d0, [x19, #XMM0]
+    ldr d1, [x19, #XMM0 + 16]
+    bl _mast_call_host
+    fmov x9, d0
+    fmov w10, s0
+    ubfx x9, x9, #52, #11
+    ubfx w10, w10, #23, #8
+    add w10, w10, #0x700
+    cmp w23, #1
+    csel w9, w9, w10, eq
+    cmp w9, #0x7FF
+    b.eq Llocked
+    str q0, [x19, #XMM0]
+    b Lfreed
+2:  bl _sched_yield
+    mov x9, #1
+    str x9, [x19, #RAX]
+    b Lfreed
 
 // From _mast_returned, with the runtime's lock held, and any safepoint passed.
 Ldirect_back:

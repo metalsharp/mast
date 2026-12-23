@@ -280,28 +280,34 @@ fn hold<S: Sys>(s: &S) {
 
 /// What a thread does at a safepoint, which another thread asked for, or the translator when its cache is full.
 pub fn safepoint<S: Sys>(s: &S) {
-    if s.cache_full() { collect_code(s); }
+    // One thread is enough: the others that found the cache full stand still for it, as all do.
+    if s.cache_full() && s.p(COLLECTOR) == 0 { collect_code(s); }
     hold(s);
 }
 
 /// What the count of a thread that was stopped for a collection has more, above all that the program counts itself.
 const COLLECTING: u64 = 1 << 32;
 /// Drops the oldest generation of the code cache, see `cpu::jit::collect`. Every other thread is suspended and
-/// asked to stop, and this waits, holding the runtime's lock between looks, until none runs guest code. A thread
+/// asked to stop, and this waits, holding the runtime's lock for each look, until none runs guest code. A thread
 /// that returns from a call of the API needs the lock to go on and then stops at its safepoint, so none can be in
-/// guest code while the lock is held.
+/// guest code while the lock is held. One that is about to call the API is out of guest code before it waits for the
+/// lock: many want it here, and this thread would wait for that one's turn.
 fn collect_code<S: Sys>(s: &S) {
     let me = s.thread();
-    let mut t = s.p(THREADS);
-    while t != 0 { if t != me { poke(t + SUSPENDED, peek(t + SUSPENDED) + COLLECTING); ask(s, t); } t = peek(t + NEXT_THREAD); }
+    s.set_p(COLLECTOR, me);
+    let (from, mut last) = (s.ticks(), 0u64);
     loop {
-        let mut busy = false;
+        // All are asked before one is looked at. Some may only have begun while this one waited.
         let mut t = s.p(THREADS);
-        while t != 0 { if t != me && !out_of_guest(s, t) { busy = true; } t = peek(t + NEXT_THREAD); }
+        while t != 0 { if t != me && peek(t + SUSPENDED) < COLLECTING { poke(t + SUSPENDED, peek(t + SUSPENDED) + COLLECTING); ask(s, t); } t = peek(t + NEXT_THREAD); }
+        let mut busy = false;
+        t = s.p(THREADS);
+        while t != 0 { if t != me && !out_of_guest(s, t) { busy = true; last = t; } t = peek(t + NEXT_THREAD); }
         if !busy { break; }
         s.give_way();
     }
-    s.collect_code();
+    s.collect_code(s.ticks() - from, last);
+    s.set_p(COLLECTOR, 0);
     let mut t = s.p(THREADS);
     while t != 0 {
         if t != me {

@@ -439,27 +439,47 @@ QUICK \name
     ret 4
 .endr
 
+// The slots from 64 on are a block of the thread's, once it wrote to one.
+.macro HIGHSLOT
+    cmp edx, 1088
+    jae 9f
+    mov ecx, fs:[0xF94]
+    test ecx, ecx
+    jz 9f
+.endm
 QUICK TlsGetValue
     mov edx, [esp + 4]
     cmp edx, 64
-    jae 9f
+    jae 1f
     mov dword ptr fs:[0x34], 0
     mov eax, fs:[edx * 4 + 0xE10]
+    ret 4
+1:  HIGHSLOT
+    mov dword ptr fs:[0x34], 0
+    mov eax, [ecx + edx * 4 - 256]
     ret 4
 9:
 QUICK TlsGetValue2
     mov edx, [esp + 4]
     cmp edx, 64
-    jae 9f
+    jae 1f
     mov eax, fs:[edx * 4 + 0xE10]
+    ret 4
+1:  HIGHSLOT
+    mov eax, [ecx + edx * 4 - 256]
     ret 4
 9:
 QUICK TlsSetValue
     mov edx, [esp + 4]
     cmp edx, 64
-    jae 9f
+    jae 1f
     mov eax, [esp + 8]
     mov fs:[edx * 4 + 0xE10], eax
+    mov eax, 1
+    ret 8
+1:  HIGHSLOT
+    mov eax, [esp + 8]
+    mov [ecx + edx * 4 - 256], eax
     mov eax, 1
     ret 8
 9:
@@ -848,3 +868,145 @@ QUICK \name
     ret 16
 9:
 .endr
+
+// Text, memory and numbers, as in guest.s.
+QUICK strlen
+    mov edx, [esp + 4]
+    mov ecx, edx
+    and edx, -16
+    pxor xmm0, xmm0
+    movdqa xmm1, [edx]
+    pcmpeqb xmm1, xmm0
+    pmovmskb eax, xmm1
+    and ecx, 15
+    shr eax, cl
+    test eax, eax
+    jz 1f
+    bsf eax, eax
+    ret
+1:  add edx, 16
+    movdqa xmm1, [edx]
+    pcmpeqb xmm1, xmm0
+    pmovmskb eax, xmm1
+    test eax, eax
+    jz 1b
+    bsf eax, eax
+    add eax, edx
+    sub eax, [esp + 4]
+    ret
+QUICK wcslen
+    mov edx, [esp + 4]
+    test dl, 1
+    jnz 9f
+    mov ecx, edx
+    and edx, -16
+    pxor xmm0, xmm0
+    movdqa xmm1, [edx]
+    pcmpeqw xmm1, xmm0
+    pmovmskb eax, xmm1
+    and ecx, 15
+    shr eax, cl
+    test eax, eax
+    jz 1f
+    bsf eax, eax
+    shr eax, 1
+    ret
+1:  add edx, 16
+    movdqa xmm1, [edx]
+    pcmpeqw xmm1, xmm0
+    pmovmskb eax, xmm1
+    test eax, eax
+    jz 1b
+    bsf eax, eax
+    add eax, edx
+    sub eax, [esp + 4]
+    shr eax, 1
+    ret
+9:
+.irp name, strcmp, wcscmp
+QUICK \name
+    push esi
+    mov ecx, [esp + 8]
+    mov edx, [esp + 12]
+    .ifc \name, strcmp
+1:  movzx eax, byte ptr [ecx]
+    movzx esi, byte ptr [edx]
+    inc ecx
+    inc edx
+    .else
+1:  movzx eax, word ptr [ecx]
+    movzx esi, word ptr [edx]
+    add ecx, 2
+    add edx, 2
+    .endif
+    cmp eax, esi
+    jne 2f
+    test eax, eax
+    jnz 1b
+    pop esi
+    ret
+2:  sbb eax, eax
+    or eax, 1
+    pop esi
+    ret
+.endr
+.irp name, memcpy, memmove
+QUICK \name
+    mov edx, [esp + 12]
+    cmp edx, 512
+    ja 9f
+    mov eax, [esp + 4]
+    mov ecx, [esp + 8]
+    cmp edx, 16
+    jb 2f
+    sub eax, ecx
+    cmp eax, edx
+    jb 9f
+    mov eax, [esp + 4]
+    movdqu xmm1, [ecx + edx - 16]
+    lea edx, [eax + edx - 16]
+1:  movdqu xmm0, [ecx]
+    movdqu [eax], xmm0
+    add ecx, 16
+    add eax, 16
+    cmp eax, edx
+    jb 1b
+    movdqu [edx], xmm1
+    mov eax, [esp + 4]
+    ret
+2:  cmp edx, 8
+    jb 3f
+    movq xmm0, qword ptr [ecx]
+    movq xmm1, qword ptr [ecx + edx - 8]
+    movq qword ptr [eax], xmm0
+    movq qword ptr [eax + edx - 8], xmm1
+    ret
+3:  cmp edx, 4
+    jb 4f
+    movd xmm0, dword ptr [ecx]
+    movd xmm1, dword ptr [ecx + edx - 4]
+    movd dword ptr [eax], xmm0
+    movd dword ptr [eax + edx - 4], xmm1
+    ret
+4:  test edx, edx
+    jnz 9f
+    ret
+9:
+.endr
+QUICK _finite
+    mov eax, [esp + 8]
+    and eax, 0x7FF00000
+    cmp eax, 0x7FF00000
+    sbb eax, eax
+    neg eax
+    ret
+QUICK _isnan
+    mov eax, [esp + 8]
+    and eax, 0x7FFFFFFF
+    xor ecx, ecx
+    cmp ecx, [esp + 4]
+    adc eax, 0
+    cmp eax, 0x7FF00001
+    sbb eax, eax
+    inc eax
+    ret

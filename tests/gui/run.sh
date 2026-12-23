@@ -23,6 +23,7 @@ i686-w64-mingw32-gcc -O1 "$here/folders.c" -lcomdlg32 -lshell32 -lole32 -luuid -
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/embedded.c" -o "$out/program/embedded.exe"
 x86_64-w64-mingw32-gcc -O1 -municode "$here/rich.c" -lgdi32 -o "$out/program/rich.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/classes.c" -lgdi32 -o "$out/program/classes.exe"
+x86_64-w64-mingw32-gcc -O1 "$here/gone.c" -o "$out/program/gone.exe"
 clang -fno-objc-arc -Wall -F build -framework mast -framework AppKit -framework QuartzCore -Wl,-rpath,"$PWD/build" "$here/embed.m" -o "$out/embed"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/m4.c" -lole32 -luuid -lshell32 -lshlwapi -lbcrypt -lwininet -lsensapi -lgdi32 -o "$out/program/m4.exe"
 # A pasteboard of its own, so the test doesn't touch the user's.
@@ -34,6 +35,7 @@ grep -q "^name=Mast GUI Test icon=32x32" "$out/identity.log" || { echo "FAIL: th
 MAST_IDENTITY_LOG="$PWD/$out/identity-bare.log" MAST_PASTEBOARD=mast.test.$$ MAST_CONTAINERS="$PWD/$out/containers" "$mast" run --env MAST_PASTEBOARD=mast.test.$$ "$out/program/comctl.exe" || code=$((code + $?))
 # comctl32's classes for a program that doesn't load it.
 MAST_CONTAINERS="$PWD/$out/containers" "$mast" run "$out/program/classes.exe" || code=$((code + $?))
+MAST_CONTAINERS="$PWD/$out/containers" "$mast" run "$out/program/gone.exe" || code=$((code + $?))
 # The rich edit control's pictures.
 MAST_CONTAINERS="$PWD/$out/containers" "$mast" run "$out/program/rich.exe" || code=$((code + $?))
 # The notification area, clicked by a script, which waits for the program's words in the host's log.
