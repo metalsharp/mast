@@ -18,10 +18,12 @@ FindTextW handle(ptr) implemented
 FindTextA handle(ptr) implemented
 ReplaceTextW handle(ptr) implemented
 ReplaceTextA handle(ptr) implemented
+module printing commdlg
 PrintDlgW bool(ptr) partial
 PrintDlgA bool(ptr) partial
 PrintDlgExW i32(ptr) partial
 PrintDlgExA i32(ptr) partial
 PageSetupDlgW bool(ptr) partial
 PageSetupDlgA bool(ptr) partial
+module comdlg commdlg
 MastFindReplaceProc i64(handle,u32,u64,i64) implemented -

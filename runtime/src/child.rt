@@ -43,12 +43,12 @@ pub const TOKEN_OF: u64 = 208;
 pub fn number_of(host_id: u64) -> u64 { (host_id & 0xFFFFF) << 12 }
 
 // Flags of CreateProcess.
-const CREATE_SUSPENDED: u64 = 4;
+pub const CREATE_SUSPENDED: u64 = 4;
 const CREATE_UNICODE_ENVIRONMENT: u64 = 0x400;
-const EXTENDED_STARTUPINFO_PRESENT: u64 = 0x80000;
+pub const EXTENDED_STARTUPINFO_PRESENT: u64 = 0x80000;
 const STARTF_USESTDHANDLES: u64 = 0x100;
 /// PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-const HANDLE_LIST: u64 = 0x20002;
+pub const HANDLE_LIST: u64 = 0x20002;
 /// PROC_THREAD_ATTRIBUTE_JOB_LIST.
 const JOB_LIST: u64 = 0x2000D;
 const PSEUDO_CONSOLE: u64 = 0x20016;
@@ -145,22 +145,38 @@ pub fn look<S: Sys>(s: &S, name: Wide, search: bool) -> Option<Wide> {
 }
 
 /// The program that a command line starts: the first word, in quotes or up to a space. Without quotes, Windows
-/// tries the words up to each space in turn, for a path with spaces.
-fn image_of<S: Sys>(s: &S, line: Wide) -> Option<Wide> {
+/// tries the words up to each space in turn, for a path with spaces. What follows it comes along.
+fn image_of<S: Sys>(s: &S, line: Wide) -> Option<(Wide, Wide)> {
     let mut i = 0u64;
     while i < line.count && (line.get(i) == 32 || line.get(i) == 9) { i += 1; }
     let line = line.from(i);
     if line.get(0) == 34 {
         let rest = line.from(1);
-        return look(s, rest.first(rest.find(34)), true);
+        let n = rest.find(34);
+        return look(s, rest.first(n), true).map(|w| (w, rest.from(n + 1)));
     }
     let mut end = 0u64;
     loop {
         while end < line.count && line.get(end) != 32 && line.get(end) != 9 { end += 1; }
-        match look(s, line.first(end), true) { Some(w) => return Some(w), None => {} }
+        match look(s, line.first(end), true) { Some(w) => return Some((w, line.from(end))), None => {} }
         if end >= line.count { return None; }
         end += 1;
     }
+}
+
+fn is_batch(path: Wide) -> bool {
+    let end = path.from(path.after_last(46));
+    end.count + 1 < path.count && (end.is(b"bat") || end.is(b"cmd"))
+}
+/// The command line that has cmd.exe run a batch file: `cmd.exe /c ""FILE" ARGUMENTS"`, whose outer quotes cmd takes off.
+fn batch_line<S: Sys>(s: &S, file: Wide, arguments: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"cmd.exe /c \"\"");
+    b.wide(file);
+    b.unit(34);
+    b.wide(arguments);
+    b.unit(34);
+    b.done()
 }
 
 /// Whether a program is one that mast-host runs: an x64 program of Windows.
@@ -233,14 +249,40 @@ fn listed<S: Sys>(s: &S, list: Option<(u64, u64)>, h: u64) -> Result<bool, Fault
 
 /// Starts another process. The error is a status.
 pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
-    let image = if start.image.count != 0 {
-        match look(s, start.image, false) { Some(w) => w, None => return Err(OBJECT_NAME_NOT_FOUND) }
+    let (mut image, arguments) = if start.image.count != 0 {
+        // The line's first word is the program's name for itself, whatever it is.
+        let quoted = start.line.get(0) == 34;
+        let mut end = if quoted { 1 + start.line.from(1).find(34) + 1 } else { 0 };
+        while end < start.line.count && start.line.get(end) != 32 && start.line.get(end) != 9 { end += 1; }
+        match look(s, start.image, false) { Some(w) => (w, start.line.from(end)), None => return Err(OBJECT_NAME_NOT_FOUND) }
     } else {
         match image_of(s, start.line) { Some(w) => w, None => return Err(OBJECT_NAME_NOT_FOUND) }
     };
+    // A batch file is run by cmd.exe. The page asks programs to say so themselves, but Steam relies on Windows doing it.
+    let mut given = start.line;
+    if is_batch(image) {
+        given = batch_line(s, image, arguments);
+        image = match look(s, ascii(s, b"C:\\Windows\\System32\\cmd.exe"), false) { Some(w) => w, None => return Err(OBJECT_NAME_NOT_FOUND) };
+    }
+    // A person may have a game start with another of its programs.
+    let own = scratch(s, 1032);
+    let size = crate::bridge::mac_path(s, { let mut w = Buffer::new(s); w.wide(image); w.done().at }, own, 1025);
+    if size != 0 && size < 1025 {
+        if let Some(w) = crate::choices::instead(s, s.p(HOST_ENVIRONMENT), own, image) {
+            if let Some(w) = look(s, w, false) {
+                let mut b = Buffer::new(s);
+                b.unit(34);
+                b.wide(w);
+                b.unit(34);
+                b.wide(arguments);
+                image = w;
+                given = b.done();
+            }
+        }
+    }
     let (game, narrow) = runnable(s, image)?;
     crate::door::open(s);
-    let line = if start.line.count != 0 { start.line } else {
+    let line = if given.count != 0 { given } else {
         let mut b = Buffer::new(s);
         b.unit(34);
         b.wide(image);
@@ -358,7 +400,7 @@ pub fn create<S: Sys>(s: &S, start: &Start) -> Result<Started, u64> {
     fds.u64(3);
     fds.u64(birth_out);
     fds.u64(4);
-    let id = spawn(s, fds.at, fds.size / 16, game);
+    let id = spawn(s, image, fds.at, fds.size / 16, game);
     if nothing != crate::door::NO_FD { s.close(nothing); }
     s.close(report_in);
     s.close(birth_out);
@@ -421,7 +463,7 @@ fn helper<S: Sys>(s: &S, own: u64, game: bool) -> u64 {
     b.ended()
 }
 /// Starts mast-host for another process, with the drives of this one.
-fn spawn<S: Sys>(s: &S, fds: u64, count: u64, game: bool) -> Result<u64, u64> {
+fn spawn<S: Sys>(s: &S, image: Wide, fds: u64, count: u64, game: bool) -> Result<u64, u64> {
     let given = s.p(HOST_ARGUMENTS);
     if given == 0 { return Err(NOT_SUPPORTED); }
     let mut a = Buffer::new(s);
@@ -439,9 +481,12 @@ fn spawn<S: Sys>(s: &S, fds: u64, count: u64, game: bool) -> Result<u64, u64> {
     let child = { let mut w = Buffer::new(s); w.text(b"MAST_CHILD=4"); w.ended() };
     e.u64(child);
     e.u64(0);
+    let program = scratch(s, 1032);
+    let size = crate::bridge::mac_path(s, { let mut w = Buffer::new(s); w.wide(image); w.done().at }, program, 1025);
+    let e = if size != 0 && size < 1025 { crate::choices::environment(s, e.at, program, false, false) } else { e.at };
     // argv[0] is a name only: the path is the executable's own, or the one beside it for games.
     let path = helper(s, s.own_path().map_err(|_| NOT_SUPPORTED)?, game);
-    s.spawn(path, a.at, e.at, fds, count).map_err(from_host)
+    s.spawn(path, a.at, e, fds, count).map_err(from_host)
 }
 
 fn unlink<S: Sys>(s: &S, p: u64) {

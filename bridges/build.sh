@@ -11,7 +11,7 @@ mkdir -p "$out" "$work"
 # The headers of what third_party/build.sh made. The bridges open the libraries themselves, from Libraries/Bundled.
 third=${MAST_THIRD_PARTY:-$PWD/build/third_party}
 # Those whose types say which way each pointer goes, as 32-bit programs need it, see include/mbi.hpp.
-strict="input audio net gdiplus drawing services media"
+strict="input audio net gdiplus drawing services media ddraw"
 build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/common
   local name=$1 library=$2; shift 2
   local objects=() f o frameworks=()
@@ -35,3 +35,4 @@ build gdiplus libmast-gdiplus.dylib CoreFoundation CoreGraphics CoreText ImageIO
 build drawing libmast-drawing.dylib CoreFoundation CoreGraphics CoreText ImageIO Metal QuartzCore Foundation
 build services libmast-services.dylib Foundation CoreFoundation AudioToolbox CoreAudio
 build media libmast-media.dylib CoreFoundation
+build ddraw libmast-ddraw.dylib Metal QuartzCore Foundation

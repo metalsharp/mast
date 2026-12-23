@@ -384,9 +384,10 @@ fn of_system<S: Sys>(s: &S, name: Wide) -> bool {
 }
 
 /// What came of checking a file: the store of its certificates, the chain, when it was signed.
-struct Verdict { error: u64, store: u64, chain: u64, block: u64, time: u64 }
-fn check<S: Sys>(s: &S, name: Wide, flags: u64) -> Result<Verdict, Fault> {
-    let mut r = Verdict { error: TRUST_E_NOSIGNATURE, store: 0, chain: 0, block: 0, time: 0 };
+/// `which` is the signature to check: 0 the file's own, and from 1 those that are in it, `others` of them.
+struct Verdict { error: u64, store: u64, chain: u64, block: u64, time: u64, which: u64, others: u64 }
+fn check<S: Sys>(s: &S, name: Wide, flags: u64, which: u64) -> Result<Verdict, Fault> {
+    let mut r = Verdict { error: TRUST_E_NOSIGNATURE, store: 0, chain: 0, block: 0, time: 0, which, others: 0 };
     if of_system(s, name) { r.error = 0; return Ok(r); }
     let Ok((b, size)) = whole_file(s, name) else { r.error = CRYPT_E_FILE_ERROR; return Ok(r); };
     let e = check_bytes(s, b, size, flags, &mut r);
@@ -406,6 +407,27 @@ fn check_bytes<S: Sys>(s: &S, b: u64, size: u64, flags: u64, r: &mut Verdict) ->
     let Some(place) = found else { return Ok(()); };
     check_message(s, b, size, place, 0, flags, r)
 }
+/// The further signatures of a file, each a signed message of its own over the same file, which its first signer has among
+/// the attributes that aren't signed (szOID_NESTED_SIGNATURE): how many, and where the one of a number from 1 is and its size.
+fn within(by: &Signer, which: u64) -> (u64, u64, u64) {
+    let (mut p, end) = (by.more, by.more + by.more_size);
+    let (mut count, mut at, mut size) = (0u64, 0u64, 0u64);
+    while p < end {
+        let Some((0x30, c, l, next)) = tlv(p, end) else { break; };
+        p = next;
+        let Some((6, o, n, values)) = tlv(c, c + l) else { break; };
+        if !oid(o, n, b"1.3.6.1.4.1.311.2.4.1") { continue; }
+        let Some((0x31, v, vl, _)) = tlv(values, c + l) else { break; };
+        let (mut q, stop) = (v, v + vl);
+        while q < stop {
+            let Some((_, _, _, after)) = tlv(q, stop) else { break; };
+            count += 1;
+            if count == which { at = q; size = after - q; }
+            q = after;
+        }
+    }
+    (count, at, size)
+}
 /// The message at a place that `signature` gives, of a PE file, of a cabinet, which has no entry, or of a package with the root of its tree.
 fn check_message<S: Sys>(s: &S, b: u64, size: u64, place: (u64, u64, u64, u64), root: u64, flags: u64, r: &mut Verdict) -> Result<(), Fault> {
     let (at, n, checksum, entry) = place;
@@ -413,6 +435,16 @@ fn check_message<S: Sys>(s: &S, b: u64, size: u64, place: (u64, u64, u64, u64), 
     let Some((kind, wanted, length)) = said(&m) else { return Ok(()); };
     let Some((0x30, g, gl, _)) = tlv(m.signers, m.signers + m.signers_size) else { return Ok(()); };
     let Some(by) = signer(g, gl) else { return Ok(()); };
+    r.others = within(&by, 0).0;
+    let (m, kind, wanted, length, by) = if r.which == 0 { (m, kind, wanted, length, by) } else {
+        let (_, v, n) = within(&by, r.which);
+        if n == 0 { return Ok(()); }
+        let Some(m) = read(v, n) else { return Ok(()); };
+        let Some((kind, wanted, length)) = said(&m) else { return Ok(()); };
+        let Some((0x30, g, gl, _)) = tlv(m.signers, m.signers + m.signers_size) else { return Ok(()); };
+        let Some(by) = signer(g, gl) else { return Ok(()); };
+        (m, kind, wanted, length, by)
+    };
     r.store = new_store(s, false);
     add_certificates(s, &m, r.store);
     r.block = certificate_of(s, r.store, &by);
@@ -500,7 +532,8 @@ fn free<S: Sys>(s: &S, store: u64, chain: u64) -> Result<(), Fault> {
     Ok(())
 }
 /// WinVerifyTrust with WINTRUST_ACTION_GENERIC_VERIFY_V2 and DRIVER_ACTION_VERIFY for a file. Partial: catalogs, blobs and
-/// certificates aren't checked, which says that there is no signature, and nothing is shown to the user.
+/// certificates aren't checked, which says that there is no signature, nothing is shown to the user, and the policy of a
+/// WINTRUST_SIGNATURE_SETTINGS isn't looked at: without a number it is the first signature that is checked.
 pub fn WinVerifyTrust<S: Sys>(s: &S, _window: u64, action: u64, data: u64) -> Answer {
     let first = s.r32(action)?;
     if first != 0x00AAC56B && first != 0xF750E6C3 { return Ok(TRUST_E_PROVIDER_UNKNOWN); }
@@ -525,7 +558,16 @@ pub fn WinVerifyTrust<S: Sys>(s: &S, _window: u64, action: u64, data: u64) -> An
     // WTD_REVOKE_WHOLECHAIN 1, WTD_REVOCATION_CHECK_END_CERT 0x20, _CHAIN 0x40, _CHAIN_EXCLUDE_ROOT 0x80, and
     // WTD_CACHE_ONLY_URL_RETRIEVAL 0x1000
     let flags = if checks == 1 || provided & 0xC0 != 0 { 0x40000000 } else if provided & 0x20 != 0 { 0x10000000 } else { 0 } | if provided & 0x1000 != 0 { 0x80000004 } else { 0 };
-    let r = check(s, name, flags)?;
+    // A WINTRUST_SIGNATURE_SETTINGS, which WINTRUST_DATA has at its end since Windows 8: WSS_VERIFY_SPECIFIC 1 asks for the
+    // signature of a number, and WSS_GET_SECONDARY_SIG_COUNT 2 for how many there are besides the first.
+    let settings = if s.r32(data)? >= 88 { s.r64(data + 80)? } else { 0 };
+    let asked = if settings == 0 { 0 } else { s.r32(settings + 8)? };
+    let which = if asked & 1 != 0 { s.r32(settings + 4)? } else { 0 };
+    let r = check(s, name, flags, which)?;
+    if settings != 0 {
+        if asked & 2 != 0 { s.w32(settings + 12, r.others)?; }
+        s.w32(settings + 16, which)?;
+    }
     // Nobody could be asked whether it was revoked: that passes, as with the flags that WintrustGetRegPolicyFlags gives by default,
     // WTPF_OFFLINEOK_IND, _COM, WTPF_OFFLINEOKNBU_IND and _COM. One that is known to be revoked doesn't.
     let e = if r.error == 0x80092012 || r.error == 0x80092013 { 0 } else { r.error };

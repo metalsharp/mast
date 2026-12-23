@@ -8,8 +8,9 @@ use crate::memory::{EXECUTE, allowed, check, peek};
 use crate::ops::{INVALID, NOP};
 use crate::state::{Cpu, FORMS, FS, GS, ILLEGAL, OPCODES, PAGES, PROTECTION, RIP, Stop, signed};
 
-/// How many entries the table of 64-bit code has. That of 32-bit code follows it.
+/// How many entries the table of 64-bit code has. That of 32-bit code follows it, and then that of what has a VEX prefix.
 const WIDE_ENTRIES: u64 = 1 << 18;
+const VEX_START: u64 = 3 << 17;
 
 /// Where an operand is, as in `tables.py`.
 pub const NOWHERE: u64 = 0;
@@ -68,6 +69,12 @@ pub struct Insn {
     pub seg: u64,
     /// Where the instruction starts.
     pub at: u64,
+    /// 0 without a VEX prefix, 1 with one for 128 bits, one lane or a general register, and 2 for 256 bits.
+    pub vex: u64,
+    /// The register with the first operand of an instruction of the SIMD unit: VEX.vvvv where that is one, and else
+    /// `reg`. Where VEX.vvvv is the destination, it is that. For BLENDV with a VEX prefix `own` is the mask, and for
+    /// GATHER the vector of indices.
+    pub v: u64,
 }
 
 impl Insn {
@@ -85,7 +92,7 @@ impl Insn {
 pub const BLANK: Insn = Insn {
     op: 0, sub: 0, x: 0, size: 0, a: 0, b: 0, imm: 0, reg: 0, rm: 0, own: 0, direct: false, address: 0, stacked: false, next: 0,
     rex: false, lock: false, rep: 0, narrow: false, short: false, low: false, segment: 0, opcode: 0, modrm: 0, mmx: false, base: 0, index: 0, scale: 0,
-    displacement: 0, seg: 0, at: 0,
+    displacement: 0, seg: 0, at: 0, vex: 0, v: 0,
 };
 
 pub const NO_REGISTER: u64 = 16;
@@ -142,6 +149,14 @@ impl Bytes {
     }
 }
 
+/// The description at a place of the tables, with `digit` for ModRM.reg where that is a part of the opcode.
+fn form_at(cpu: Cpu, index: u64, digit: u64) -> u64 {
+    let number = unsafe { load(cpu.get(OPCODES).wrapping_add(index << 1) as usize as *const u16) } as u64;
+    let at = cpu.get(FORMS).wrapping_add(number << 3);
+    let form = unsafe { load(at as usize as *const u64) };
+    if (form >> 49) & 1 == 0 { form } else { unsafe { load(at.wrapping_add(8).wrapping_add(digit << 3) as usize as *const u64) } }
+}
+
 pub fn decode(cpu: Cpu) -> Result<Insn, Stop> { decode_at(cpu, cpu.get(RIP)) }
 
 /// Works out `segment` and `address` again, with the registers as they are now.
@@ -188,7 +203,36 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
     }
     let mut map = 0u64;
     let mut opcode = bytes.byte(i);
-    if opcode == 0x0F {
+    // C4 and C5 start a VEX prefix. In 32-bit code they are LES and LDS, unless what would be their ModRM byte has a
+    // register, which those don't take. SDM 2 2.3.5.
+    let mut vex = false;
+    // VEX.vvvv, and W, L and the prefix as the table of VEX has them.
+    let (mut v, mut kind) = (0u64, 0u64);
+    if opcode & 0xFE == 0xC4 {
+        bytes.need(cpu, i.wrapping_add(2))?;
+        vex = !low || bytes.byte(i.wrapping_add(1)) >= 0xC0;
+    }
+    if vex {
+        if small || lock || rep != 0 || rex != 0 { return Err(ILLEGAL); }
+        let first = bytes.byte(i.wrapping_add(1));
+        let mut last = first;
+        map = 1;
+        rex = (!first >> 5) & 4;
+        if opcode == 0xC4 {
+            bytes.need(cpu, i.wrapping_add(3))?;
+            last = bytes.byte(i.wrapping_add(2));
+            map = first & 31;
+            rex = ((!first >> 5) & 7) | ((last >> 4) & 8);
+            i = i.wrapping_add(1);
+        }
+        if map == 0 || map > 3 { return Err(ILLEGAL); }
+        if low { rex &= 8; }
+        v = (!last >> 3) & if low { 7 } else { 15 };
+        kind = ((last & 3) << 3) | ((rex >> 3) << 2) | ((last >> 1) & 2);
+        i = i.wrapping_add(2);
+        bytes.need(cpu, i.wrapping_add(1))?;
+        opcode = bytes.byte(i);
+    } else if opcode == 0x0F {
         i = i.wrapping_add(1);
         bytes.need(cpu, i.wrapping_add(1))?;
         opcode = bytes.byte(i);
@@ -205,9 +249,14 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
     let prefix = if rep == 0 { small as u64 } else if small { rep.wrapping_add(2) } else { rep };
     let row = (((map << 8) | opcode) << 6) | (prefix << 3) | ((modrm >> 3) & 7);
     let direct = (modrm >> 6 == 3) as u64;
-    let index = if low { WIDE_ENTRIES | (row << 1) | direct } else { (row << 2) | (direct << 1) | ((rex >> 3) & 1) };
-    let number = unsafe { load(cpu.get(OPCODES).wrapping_add(index << 1) as usize as *const u16) } as u64;
-    let form = unsafe { load(cpu.get(FORMS).wrapping_add(number << 3) as usize as *const u64) };
+    let index = if vex { VEX_START.wrapping_add((((map.wrapping_sub(1) << 8) | opcode) << 5) | kind | direct) }
+        else if low { WIDE_ENTRIES | (row << 1) | direct } else { (row << 2) | (direct << 1) | ((rex >> 3) & 1) };
+    let mut form = form_at(cpu, index, (modrm >> 3) & 7);
+    if (form >> 48) & 1 != 0 && low && rex & 8 != 0 {
+        // The size of a general register, which 32-bit code has one of.
+        rex = 0;
+        form = form_at(cpu, index & !4, (modrm >> 3) & 7);
+    }
     let mut op = form & 0xFF;
     if op == INVALID || (lock && (form >> 40) & 1 == 0) {
         return Err(ILLEGAL);
@@ -215,13 +264,18 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
     if map == 0 && opcode == 0x90 && rex & 1 == 0 {
         op = NOP;
     }
+    // VEX.vvvv has to be all ones where it is no operand.
+    if v != 0 && (form >> 44) & 3 == 0 { return Err(ILLEGAL); }
+    // The general instructions with a VEX prefix have no `ah` to `bh`, as those with a REX prefix.
+    let plain = rex != 0 || vex;
     let mut insn = Insn {
         op: op, sub: (form >> 8) & 0xFF, x: (form >> 16) & 0xFF, size: (form >> 24) & 0xF,
         a: (form >> 28) & 0xF, b: (form >> 32) & 0xF, imm: 0, reg: 0, rm: 0,
-        own: (opcode & 7) | ((rex & 1) << 3), direct: false, address: 0, stacked: false, next: 0, rex: rex != 0, lock: lock,
+        own: (opcode & 7) | ((rex & 1) << 3), direct: false, address: 0, stacked: false, next: 0, rex: plain, lock: lock,
         rep: rep, narrow: narrow || low, short: narrow && low, low: low, segment: if segment == 0 { 0 } else { cpu.get(segment) }, opcode: opcode,
         modrm: modrm, mmx: (form >> 41) & 1 != 0,
         base: NO_REGISTER, index: NO_REGISTER, scale: 0, displacement: 0, seg: segment, at: rip,
+        vex: (form >> 42) & 3, v: v,
     };
     let mut relative = false;
     if (form >> 39) & 1 != 0 {
@@ -229,6 +283,10 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
         bytes.need(cpu, i)?;
         insn.reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
         insn.rm = (modrm & 7) | ((rex & 1) << 3);
+        if (form >> 44) & 3 == 0 { insn.v = insn.reg; }
+        // An address with a vector of indices needs the byte that names it, SIB.
+        let indexed = (form >> 46) & 1 != 0;
+        if indexed && (modrm & 7 != 4 || insn.short) { return Err(ILLEGAL); }
         let mode = modrm >> 6;
         insn.direct = mode == 3;
         if mode != 3 && insn.short {
@@ -253,7 +311,10 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
                 bytes.need(cpu, i)?;
                 let sib = bytes.byte(i.wrapping_sub(1));
                 let index = ((sib >> 3) & 7) | ((rex & 2) << 2);
-                if index != 4 {
+                if indexed {
+                    insn.own = index;
+                    insn.scale = sib >> 6;
+                } else if index != 4 {
                     sum = cpu.reg(index) << ((sib >> 6) as u32);
                     insn.index = index;
                     insn.scale = sib >> 6;
@@ -283,7 +344,7 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
             insn.address = sum;
         }
     }
-    let mut kind = (form >> 36) & 7;
+    kind = (form >> 36) & 7;
     if insn.narrow && (insn.a == ABSOLUTE || insn.b == ABSOLUTE) {
         // A constant that is an address has as many bytes.
         let size = insn.part();
@@ -310,6 +371,7 @@ pub fn decode_at(cpu: Cpu, rip: u64) -> Result<Insn, Stop> {
         insn.imm = signed(bytes.number(i, size), size);
         i = end;
     }
+    if (form >> 47) & 1 != 0 { insn.own = (insn.imm >> 4) & if low { 7 } else { 15 }; }
     insn.next = insn.wrap(rip.wrapping_add(i));
     if relative {
         insn.address = insn.address.wrapping_add(insn.next);

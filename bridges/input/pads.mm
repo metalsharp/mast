@@ -26,8 +26,11 @@ void say(mbi_log_level level, const char *format, ...) __attribute__((format(pri
 @interface MastMotor : NSObject {
     CHHapticEngine *_engine;
     id<CHHapticAdvancedPatternPlayer> _player;
+    GCDeviceHaptics *_haptics;
+    GCHapticsLocality _place;
     float _strength, _sharpness;
     BOOL _playing;
+    CFAbsoluteTime _rests;          // no try before then: the engine raised an exception
 }
 - (instancetype)initWith:(GCDeviceHaptics *)haptics at:(GCHapticsLocality)place sharpness:(float)sharpness;
 - (void)strength:(float)strength;
@@ -37,18 +40,24 @@ void say(mbi_log_level level, const char *format, ...) __attribute__((format(pri
 - (instancetype)initWith:(GCDeviceHaptics *)haptics at:(GCHapticsLocality)place sharpness:(float)sharpness {
     if (!(self = [super init])) return nil;
     _sharpness = sharpness;
-    _engine = [haptics createEngineWithLocality:place];
-    if (!_engine) return nil;
+    _haptics = haptics;
+    _place = place;
+    return [self make] ? self : nil;
+}
+- (BOOL)make {
+    _engine = [_haptics createEngineWithLocality:_place];
+    if (!_engine) return NO;
     _engine.playsHapticsOnly = YES;
     __weak MastMotor *weak = self;
     _engine.resetHandler = ^{ [weak again]; };
     _engine.stoppedHandler = ^(CHHapticEngineStoppedReason) { [weak stopped]; };
-    return self;
+    return YES;
 }
 - (void)stopped { @synchronized(self) { _player = nil; _playing = NO; } }
 - (void)again { float s; @synchronized(self) { s = _strength; _strength = 0; _player = nil; _playing = NO; } [self strength:s]; }
 - (BOOL)begin {
     if (_player) return YES;
+    if (!_engine && (CFAbsoluteTimeGetCurrent() < _rests || ![self make])) return NO;
     if (![_engine startAndReturnError:nil]) return NO;
     NSArray *how = @[ [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1],
                       [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:_sharpness] ];
@@ -58,7 +67,15 @@ void say(mbi_log_level level, const char *format, ...) __attribute__((format(pri
     _player.loopEnabled = YES;
     return _player != nil;
 }
+// Core Haptics doesn't only give errors: an engine that has lost the controller or its server raises an exception when it is
+// used. A motor that doesn't turn is no reason to end the program, so such an engine goes, and a new one is made later.
 - (void)strength:(float)strength {
+    @try { [self turn:strength]; }
+    @catch (NSException *e) {
+        @synchronized(self) { _engine = nil; _player = nil; _playing = NO; _strength = 0; _rests = CFAbsoluteTimeGetCurrent() + 5; }
+    }
+}
+- (void)turn:(float)strength {
     @synchronized(self) {
         if (strength == _strength) return;
         _strength = strength;

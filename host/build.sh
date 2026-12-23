@@ -33,11 +33,15 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declaratio
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/bundles.m -o build/host/bundles.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/locale.m -o build/host/locale.o
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/print.m -o build/host/print.o
 compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
 compile -Wall -Werror -O2 -c host/translations.c -o build/host/translations.o
 compile -Wall -Werror -O2 -I "$third/native/include" -c host/tls.c -o build/host/tls.o
 compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
+# The readers in Blood: a library with nothing to be seen from outside.
+bash readers/build.sh
+compile -Wall -Werror -O2 -I . -c host/readers.c -o build/host/readers.o
 compile -Wall -Werror -O2 -c host/sockets.c -o build/host/sockets.o
 compile -Wall -Werror -O2 -c host/share.c -o build/host/share.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
@@ -51,11 +55,11 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declaratio
 # All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.
 sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > build/host/visible
 printf '_mast_host_main\n_mast_command\n' >> build/host/visible
-compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/runtime.o build/cpu.o \
+compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/runtime.o build/cpu.o build/readers/libreaders.a \
   -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip \
   -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
   -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework CoreServices -framework Metal \
-  -framework IOKit -framework IOSurface -framework Carbon
+  -framework IOKit -framework IOSurface -framework Carbon -lcups
 compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
   -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
 # The kernel sets the __GUEST segment aside before anything else gets memory, so that programs find their usual
@@ -76,7 +80,7 @@ bash bridges/build.sh "$version/Bridges"
 bash third_party/bundle.sh "$third" "$version"
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
-cp resources/Info.plist LICENSE "$version/Resources/"
+cp resources/Info.plist resources/features LICENSE "$version/Resources/"
 bash third_party/licences.sh "$version/Resources/Licenses"
 python3 tools/hive.py resources/registry.txt build/resources/system.hive
 cp -R build/resources/system build/resources/system.hive build/resources/signatures.db "$version/Resources/"
@@ -113,7 +117,8 @@ xattr -cr "$framework"
 sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$@" 2>&1 | grep -v 'replacing existing signature' || true; }
 sign "$version/Libraries/libmast.dylib"
 for library in "$version"/Libraries/Bundled/*.dylib "$version"/Libraries/Bundled/gstreamer-1.0/*.dylib; do sign "$library"; done
-for library in "$version"/Bridges/*/*.dylib; do sign "$library"; done
+# Apple's Metal Shader Converter keeps Apple's signature: its licence allows no change.
+for library in "$version"/Bridges/*/*.dylib; do case $library in */libmetalirconverter.dylib) ;; *) sign "$library" ;; esac; done
 sign --entitlements "$work/entitlements.plist" "$app"
 # The same again for games: Game Mode is for the process that owns the window, by what its own app says of itself.
 game=$version/Helpers/mast-host-game.app

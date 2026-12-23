@@ -288,6 +288,40 @@ static void transforms(void) {
     DeleteObject(f); DeleteObject(b);
 }
 
+// The way that Unreal's games draw their splash screen: a picture without a width and a height.
+static void states(void) {
+    const COLORREF red = 0xFF0000, blue = 0x0000FF;
+    HDC from = CreateCompatibleDC(dc);
+    HBITMAP picture = CreateCompatibleBitmap(dc, 40, 30);
+    HGDIOBJ old = SelectObject(from, picture);
+    HBRUSH brush = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(from, &(RECT){ 0, 0, 40, 30 }, brush);
+    SetPixel(from, 39, 29, RGB(0, 0, 255));
+    SelectObject(from, old);
+    clear();
+    check(DrawStateW(dc, 0, 0, (LPARAM)picture, 0, 10, 20, 0, 0, DST_BITMAP | DSS_NORMAL), "DrawState of a picture without a size");
+    check(at(10, 20) == red && at(49, 49) == blue && at(50, 49) == WHITE && at(9, 20) == WHITE && count(red) == 1199, "all of the picture");
+    clear();
+    check(DrawStateW(dc, 0, 0, (LPARAM)picture, 0, 0, 0, 10, 0, DST_BITMAP) && count(red) == 300, "DrawState with a width alone");
+    check(!DrawStateW(dc, 0, 0, 0x1234, 0, 0, 0, 0, 0, DST_BITMAP), "DrawState of no picture");
+    DeleteObject(picture); DeleteObject(brush); DeleteDC(from);
+    // A picture's file, 2 x 2 in 24 bits, from the bottom: red and blue, then white and red.
+    static const BYTE file[] = { 'B', 'M', 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 16, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0 };
+    wchar_t path[MAX_PATH]; DWORD n; DIBSECTION d; BITMAP m;
+    GetTempPathW(MAX_PATH, path); wcscat(path, L"states.bmp");
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    WriteFile(f, file, sizeof file, &n, 0); CloseHandle(f);
+    HANDLE section = LoadImageW(0, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION);
+    check(GetObjectW(section, sizeof d, &d) == sizeof d && d.dsBm.bmBits && d.dsBm.bmBitsPixel == 24 && d.dsBmih.biHeight == 2, "LR_CREATEDIBSECTION's bitmap");
+    check(d.dsBm.bmBits && !memcmp(d.dsBm.bmBits, file + 54, 16), "its pixels");
+    HANDLE copy = CopyImage(section, IMAGE_BITMAP, 4, 4, LR_CREATEDIBSECTION);
+    check(GetObjectW(copy, sizeof d, &d) == sizeof d && d.dsBm.bmBits && d.dsBm.bmWidth == 4 && d.dsBm.bmBitsPixel == 24, "CopyImage's with LR_CREATEDIBSECTION");
+    HANDLE plain = LoadImageW(0, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE);
+    check(GetObjectW(plain, sizeof m, &m) == sizeof m && !m.bmBits && m.bmBitsPixel == 32, "a bitmap without it");
+    DeleteObject(section); DeleteObject(copy); DeleteObject(plain); DeleteFileW(path);
+}
+
 static void pens(void) {
     LOGBRUSH lb = { BS_SOLID, BLUE, 0 };
     SaveDC(dc);
@@ -679,17 +713,41 @@ static void show(void) {
     pump(4000);
 }
 
+// A splash screen: drawn once, by a program that then loads for long and asks for no message.
+static LRESULT CALLBACK splash(HWND w, UINT m, WPARAM a, LPARAM b) {
+    if (m != WM_PAINT) return DefWindowProcW(w, m, a, b);
+    PAINTSTRUCT ps;
+    HDC to = BeginPaint(w, &ps);
+    HBRUSH brush = CreateSolidBrush(RGB(0, 0, 255));
+    FillRect(to, &(RECT){ 0, 0, 300, 100 }, brush);
+    EndPaint(w, &ps);
+    DeleteObject(brush);
+    return 0;
+}
+static void busy(void) {
+    WNDCLASSW c = { .lpfnWndProc = splash, .hInstance = GetModuleHandleW(0), .lpszClassName = L"Busy", .hbrBackground = GetStockObject(WHITE_BRUSH) };
+    RegisterClassW(&c);
+    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, L"Busy", L"Busy", WS_POPUP, 100, 100, 300, 200, 0, 0, c.hInstance, 0);
+    ShowWindow(w, SW_SHOW);
+    UpdateWindow(w);
+    Sleep(300);
+    // And without WM_PAINT.
+    HDC to = GetDC(w);
+    HBRUSH brush = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(to, &(RECT){ 0, 100, 300, 200 }, brush);
+    ReleaseDC(w, to);
+    Sleep(4000);
+}
 int main(int argc, char **argv) {
-    (void)argv;
     setvbuf(stdout, 0, _IONBF, 0);
     GetModuleFileNameW(0, folder, MAX_PATH);
     WCHAR *e = folder + lstrlenW(folder); while (e > folder && e[-1] != '\\') e--; *e = 0;
-    if (argc > 1) { show(); return 0; }
+    if (argc > 1) { if (!strcmp(argv[1], "busy")) busy(); else show(); return 0; }
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB } };
     dc = CreateCompatibleDC(0);
     HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, 0, 0);
     SelectObject(dc, bm);
-    paths(); transforms(); pens(); masks(); fonts(); texts(); windows_();
+    paths(); transforms(); pens(); states(); masks(); fonts(); texts(); windows_();
     printf("drawing (%d bits): %d of %d checks passed\n", (int)sizeof(void *) * 8, checks - failures, checks);
     return failures != 0;
 }

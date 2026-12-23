@@ -1,0 +1,958 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Printing: the Mac's printers, as winspool.drv, GDI's documents and comdlg32's dialogs show them. After them comes a printer
+//! that makes a PDF, by the name that Windows' own has.
+//!
+//! A printer's device context draws on a picture of the page, at 300 dots an inch, so everything GDI has works there as it does on
+//! a bitmap. EndPage puts the picture into a PDF, and EndDoc gives that to the Mac's print system or to a file. Text is dots there
+//! and can't be searched. PrintDlg and PageSetupDlg are the Mac's own panels: hooks and templates of the program's aren't used, and
+//! SetAbortProc's procedure isn't called, as nothing is sent before EndDoc.
+
+use crate::comdlg::set_error;
+use crate::effects::*;
+use crate::gdi;
+use crate::k_base::{LocalAlloc, LocalFree, LocalLock, LocalSize, LocalUnlock, fail, narrow_in};
+use crate::object;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
+use crate::panel;
+use crate::state::*;
+use crate::text;
+
+// What host/print.m answers, see host/print.h.
+const P_COUNT: u64 = 40;
+const P_ABOUT: u64 = 41;
+const P_LETTER: u64 = 42;
+const P_BEGIN: u64 = 43;
+const P_PAGE: u64 = 44;
+const P_END: u64 = 45;
+const P_ABORT: u64 = 46;
+const P_CHOSEN: u64 = 47;
+const P_RAW: u64 = 48;
+const P_RAW_NEW: u64 = 49;
+const P_RAW_WRITE: u64 = 50;
+const P_RAW_CLOSE: u64 = 51;
+const P_ASK: u64 = 52;
+
+const ERROR_FILE_NOT_FOUND: u64 = 2;
+const ERROR_ACCESS_DENIED: u64 = 5;
+const ERROR_INVALID_HANDLE: u64 = 6;
+const ERROR_OUTOFMEMORY: u64 = 8;
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
+const ERROR_INVALID_LEVEL: u64 = 124;
+const ERROR_INVALID_PRINTER_NAME: u64 = 1801;
+const ERROR_INVALID_DATATYPE: u64 = 1804;
+const ERROR_CANCELLED: u64 = 1223;
+const ERROR_INVALID_FORM_NAME: u64 = 1902;
+const ERROR_SPL_NO_STARTDOC: u64 = 3003;
+
+const PDF: &[u8] = b"Microsoft Print to PDF";
+const PDF_PORT: &[u8] = b"PORTPROMPT:";
+const PORT: &[u8] = b"MAC:";
+const DRIVER: &[u8] = b"Mac Printer";
+const DOTS: u64 = 300;
+
+// Printers.
+
+struct About { name: Wide, place: Wide, default: bool, color: bool, duplex: bool, state: u64, pdf: bool }
+
+/// How many printers the Mac has. The one that makes a PDF is one more, and its number is this.
+fn count<S: Sys>(s: &S) -> u64 { s.gdi(P_COUNT, 0, 0, 0, 0, 0, 0) }
+fn about<S: Sys>(s: &S, i: u64) -> About {
+    let room = 512u64;
+    let (b, to) = (scratch(s, 2 * room), scratch(s, 48));
+    if s.gdi(P_ABOUT, i, b, room, to, 0, 0) == 0 {
+        return About { name: ascii(s, PDF), place: ascii(s, b""), default: false, color: true, duplex: false, state: 3, pdf: true };
+    }
+    let n = peek(to);
+    About { name: Wide { at: b, count: n }, place: Wide { at: b + 2 * n + 2, count: peek(to + 8) }, default: peek(to + 16) != 0, color: peek(to + 24) != 0, duplex: peek(to + 32) != 0, state: peek(to + 40), pdf: false }
+}
+fn port_of(a: &About) -> &'static [u8] { if a.pdf { PDF_PORT } else { PORT } }
+fn driver_of(a: &About) -> &'static [u8] { if a.pdf { PDF } else { DRIVER } }
+/// The Mac's default printer, else its first, else the PDF.
+fn default_printer<S: Sys>(s: &S) -> u64 {
+    let n = count(s);
+    let mut i = 0u64;
+    while i < n { if about(s, i).default { return i; } i += 1; }
+    0
+}
+fn named<S: Sys>(s: &S, name: Wide) -> Option<u64> {
+    let n = count(s);
+    let mut i = 0u64;
+    while i <= n { if text::same(about(s, i).name, name) { return Some(i); } i += 1; }
+    None
+}
+fn given<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if at == 0 { Ok(Wide { at: 0, count: 0 }) } else if narrow { narrow_in(s, at) } else { s.wide(at) } }
+
+// Paper: DMPAPER_ numbers, their names, and their width and height in tenths of a millimetre.
+const PAPERS: [(u64, &[u8], u64, u64); 13] = [
+    (1, b"Letter", 2159, 2794), (3, b"Tabloid", 2794, 4318), (5, b"Legal", 2159, 3556), (7, b"Executive", 1842, 2667),
+    (8, b"A3", 2970, 4200), (9, b"A4", 2100, 2970), (11, b"A5", 1480, 2100), (12, b"B4 (JIS)", 2570, 3640), (13, b"B5 (JIS)", 1820, 2570),
+    (20, b"Envelope #10", 1048, 2413), (27, b"Envelope DL", 1100, 2200), (28, b"Envelope C5", 1620, 2290), (70, b"A6", 1050, 1480),
+];
+fn paper_size(id: u64) -> Option<(u64, u64)> {
+    let mut i = 0usize;
+    while i < PAPERS.len() { if PAPERS[i].0 == id { return Some((PAPERS[i].2, PAPERS[i].3)); } i += 1; }
+    None
+}
+/// The known paper of a size, within a millimetre, or DMPAPER_USER, 256.
+fn paper_of(w: u64, h: u64) -> u64 {
+    let near = |a: u64, b: u64| -> bool { a + 10 >= b && b + 10 >= a };
+    let mut i = 0usize;
+    while i < PAPERS.len() { if near(PAPERS[i].2, w) && near(PAPERS[i].3, h) { return PAPERS[i].0; } i += 1; }
+    256
+}
+
+/// What a DEVMODE says of a document.
+#[derive(Clone, Copy)]
+struct Mode { paper: u64, w: u64, h: u64, landscape: bool, copies: u64, color: bool, duplex: u64, collate: bool }
+fn usual<S: Sys>(s: &S, a: &About) -> Mode {
+    let paper = if s.gdi(P_LETTER, 0, 0, 0, 0, 0, 0) != 0 { 1 } else { 9 };
+    let (w, h) = match paper_size(paper) { Some(x) => x, None => (2100, 2970) };
+    Mode { paper, w, h, landscape: false, copies: 1, color: a.color, duplex: 1, collate: true }
+}
+const MODE_SIZE: u64 = 220;
+const MODE_SIZE_A: u64 = 156;
+fn mode_size(narrow: bool) -> u64 { if narrow { MODE_SIZE_A } else { MODE_SIZE } }
+/// A DEVMODE's fields over what a mode has. The texts of the narrow form are half as long.
+fn read_mode<S: Sys>(s: &S, at: u64, narrow: bool, m: &mut Mode) -> Result<(), Fault> {
+    if at == 0 { return Ok(()); }
+    let b = if narrow { at + 32 } else { at + 64 };
+    if s.r16(b + 4)? < 40 { return Ok(()); }
+    let f = s.r32(b + 8)?;
+    if f & 1 != 0 { m.landscape = s.r16(b + 12)? == 2; }
+    if f & 2 != 0 {
+        let id = s.r16(b + 14)?;
+        if let Some((w, h)) = paper_size(id) { m.paper = id; m.w = w; m.h = h; }
+    }
+    // DM_PAPERLENGTH and DM_PAPERWIDTH go over the paper's number.
+    let (l, w) = (s.r16(b + 16)?, s.r16(b + 18)?);
+    if f & 4 != 0 && l != 0 { m.h = l; m.paper = paper_of(m.w, m.h); }
+    if f & 8 != 0 && w != 0 { m.w = w; m.paper = paper_of(m.w, m.h); }
+    if f & 0x100 != 0 { m.copies = most(s.r16(b + 22)?, 1); }
+    if f & 0x800 != 0 { m.color = s.r16(b + 28)? != 1; }
+    if f & 0x1000 != 0 { let d = s.r16(b + 30)?; if d >= 1 && d <= 3 { m.duplex = d; } }
+    if f & 0x8000 != 0 { m.collate = s.r16(b + 36)? != 0; }
+    Ok(())
+}
+fn write_mode<S: Sys>(s: &S, to: u64, name: Wide, m: &Mode, narrow: bool) -> Result<(), Fault> {
+    s.clear(to, mode_size(narrow))?;
+    put(s, to, name.first(31), narrow)?;
+    let b = if narrow { to + 32 } else { to + 64 };
+    s.w16(b, 0x401)?;
+    s.w16(b + 2, 0x401)?;
+    s.w16(b + 4, mode_size(narrow))?;
+    // Orientation, size, length, width, copies, source, quality, colour, duplex, resolution, collate and the form's name.
+    s.w32(b + 8, 0x1BF0F)?;
+    s.w16(b + 12, if m.landscape { 2 } else { 1 })?;
+    s.w16(b + 14, m.paper)?;
+    s.w16(b + 16, m.h)?;
+    s.w16(b + 18, m.w)?;
+    s.w16(b + 20, 100)?;
+    s.w16(b + 22, m.copies)?;
+    s.w16(b + 24, 15)?;
+    s.w16(b + 26, DOTS)?;
+    s.w16(b + 28, if m.color { 2 } else { 1 })?;
+    s.w16(b + 30, m.duplex)?;
+    s.w16(b + 32, DOTS)?;
+    s.w16(b + 34, 2)?;
+    s.w16(b + 36, if m.collate { 1 } else { 0 })?;
+    let mut i = 0usize;
+    while i < PAPERS.len() { if PAPERS[i].0 == m.paper { put(s, b + 38, ascii(s, PAPERS[i].1), narrow)?; } i += 1; }
+    Ok(())
+}
+/// Text with a zero after it; how many bytes that took.
+fn put<S: Sys>(s: &S, to: u64, w: Wide, narrow: bool) -> Result<u64, Fault> {
+    if narrow {
+        let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)?;
+        return Ok(n + 1);
+    }
+    s.give_wide(to, w)?;
+    Ok(2 * w.count + 2)
+}
+
+/// Records with pointers to texts, which come after all of them in the program's buffer. With `to` 0 it only counts.
+struct Pack<'a, S> { s: &'a S, narrow: bool, word: u64, to: u64, at: u64, tail: u64 }
+impl<'a, S: Sys> Pack<'a, S> {
+    fn align(&mut self, by: u64) { self.at = (self.at + by - 1) & !(by - 1); }
+    fn pointer(&mut self, value: u64) -> Result<(), Fault> {
+        self.align(self.word);
+        if self.to != 0 { self.s.wp(self.to + self.at, value)?; }
+        self.at += self.word;
+        Ok(())
+    }
+    fn none(&mut self) -> Result<(), Fault> { self.pointer(0) }
+    fn text(&mut self, w: Wide) -> Result<(), Fault> {
+        self.tail = (self.tail + 1) & !1;
+        let (to, tail) = (self.to, self.tail);
+        self.pointer(to + tail)?;
+        self.tail += if to != 0 { put(self.s, to + tail, w, self.narrow)? } else { 2 * w.count + 2 };
+        Ok(())
+    }
+    fn mode(&mut self, name: Wide, m: &Mode) -> Result<(), Fault> {
+        self.tail = (self.tail + 7) & !7;
+        let (to, tail) = (self.to, self.tail);
+        self.pointer(to + tail)?;
+        if to != 0 { write_mode(self.s, to + tail, name, m, self.narrow)?; }
+        self.tail += mode_size(self.narrow);
+        Ok(())
+    }
+    fn number(&mut self, value: u64) -> Result<(), Fault> {
+        self.align(4);
+        if self.to != 0 { self.s.w32(self.to + self.at, value)?; }
+        self.at += 4;
+        Ok(())
+    }
+}
+/// Gives `n` records as the functions with a size and a needed size do.
+fn records<S: Sys>(s: &S, to: u64, size: u64, needed: u64, came: u64, n: u64, narrow: bool, one: impl Fn(&mut Pack<S>, u64) -> Result<(), Fault>) -> Answer {
+    let word = if s.narrow() { 4u64 } else { 8 };
+    let mut p = Pack { s, narrow, word, to: 0, at: 0, tail: 0 };
+    let mut i = 0u64;
+    while i < n { one(&mut p, i)?; p.align(word); i += 1; }
+    let fixed = p.at;
+    let all = if n == 0 { 0 } else { (fixed + 7 & !7) + p.tail };
+    s.want32(needed, all)?;
+    s.want32(came, 0)?;
+    if size & 0xFFFFFFFF < all || (to == 0 && all != 0) { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    let mut p = Pack { s, narrow, word, to, at: 0, tail: fixed + 7 & !7 };
+    i = 0;
+    while i < n { one(&mut p, i)?; p.align(word); i += 1; }
+    s.want32(came, n)?;
+    Ok(1)
+}
+
+// winspool.drv.
+
+const ATTRIBUTE_DEFAULT: u64 = 4;
+const ATTRIBUTE_LOCAL: u64 = 0x40;
+/// A PRINTER_INFO_N; false for a level that there isn't.
+fn info<S: Sys>(p: &mut Pack<S>, i: u64, level: u64, default: u64) -> Result<(), Fault> {
+    let s = p.s;
+    let a = about(s, i);
+    let attributes = ATTRIBUTE_LOCAL | if i == default { ATTRIBUTE_DEFAULT } else { 0 };
+    let (port, driver, nothing) = (ascii(s, port_of(&a)), ascii(s, driver_of(&a)), ascii(s, b""));
+    // PRINTER_STATUS_PAUSED where the Mac's queue is stopped, PRINTER_STATUS_PRINTING while it works.
+    let status = match a.state { 5 => 1, 4 => 0x400, _ => 0 };
+    match level {
+        1 => {
+            p.number(0x800000)?;
+            let mut b = Buffer::new(s);
+            b.wide(a.name); b.unit(44); b.wide(driver); b.unit(44); b.wide(a.place);
+            p.text(b.done())?;
+            p.text(a.name)?;
+            p.text(nothing)
+        }
+        4 => { p.text(a.name)?; p.none()?; p.number(attributes) }
+        5 => { p.text(a.name)?; p.text(port)?; p.number(attributes)?; p.number(15000)?; p.number(45000) }
+        // PRINTER_INFO_6, 8 and 9: a status, and a DEVMODE.
+        6 => p.number(status),
+        8 | 9 => { let m = usual(s, &a); p.mode(a.name, &m) }
+        _ => {
+            p.none()?;
+            p.text(a.name)?;
+            p.text(nothing)?;
+            p.text(port)?;
+            p.text(driver)?;
+            p.text(nothing)?;
+            p.text(a.place)?;
+            let m = usual(s, &a);
+            p.mode(a.name, &m)?;
+            p.text(nothing)?;
+            p.text(ascii(s, b"winprint"))?;
+            p.text(ascii(s, b"RAW"))?;
+            p.text(nothing)?;
+            p.none()?;
+            p.number(attributes)?;
+            p.number(1)?; p.number(0)?; p.number(0)?; p.number(0)?;
+            p.number(status)?;
+            p.number(0)?;
+            p.number(0)
+        }
+    }
+}
+/// EnumPrinters: PRINTER_ENUM_LOCAL 2 and PRINTER_ENUM_DEFAULT 1 have printers here, PRINTER_ENUM_CONNECTIONS 4 and the network none.
+fn enum_printers<S: Sys>(s: &S, flags: u64, level: u64, to: u64, size: u64, needed: u64, came: u64, narrow: bool) -> Answer {
+    let level = level & 0xFFFFFFFF;
+    if needed == 0 || came == 0 { return fail(s, 1784); }
+    if level != 1 && level != 2 && level != 4 && level != 5 { return fail(s, ERROR_INVALID_LEVEL); }
+    let default = default_printer(s);
+    if flags & 2 != 0 { return records(s, to, size, needed, came, count(s) + 1, narrow, |p, i| info(p, i, level, default)); }
+    if flags & 1 != 0 { return records(s, to, size, needed, came, 1, narrow, |p, _| info(p, default, level, default)); }
+    records(s, to, size, needed, came, 0, narrow, |_, _| Ok(()))
+}
+pub fn EnumPrintersW<S: Sys>(s: &S, flags: u64, _name: u64, level: u64, to: u64, size: u64, needed: u64, came: u64) -> Answer { enum_printers(s, flags, level, to, size, needed, came, false) }
+pub fn EnumPrintersA<S: Sys>(s: &S, flags: u64, _name: u64, level: u64, to: u64, size: u64, needed: u64, came: u64) -> Answer { enum_printers(s, flags, level, to, size, needed, came, true) }
+
+// A printer's handle: HELD_NEXT is one more than the printer's number, 0 for the server. A raw document's file is after that.
+const RAW: u64 = 48;
+const RAW_PATH: u64 = 56;
+const RAW_TITLE: u64 = 64;
+const RAW_TITLE_COUNT: u64 = 72;
+fn held<S: Sys>(s: &S, h: u64) -> Option<u64> { match object::get_held(s, h, object::HELD_PRINTER) { Ok(o) => Some(o), Err(_) => None } }
+fn printer_of<S: Sys>(s: &S, h: u64) -> Option<u64> { match held(s, h) { Some(o) if peek(o + object::HELD_NEXT) != 0 => Some(peek(o + object::HELD_NEXT) - 1), _ => None } }
+fn open_printer<S: Sys>(s: &S, name: u64, to: u64, narrow: bool) -> Answer {
+    s.span(to, s.word(to), WRITE)?;
+    let mut which = 0u64;
+    if name != 0 {
+        let n = given(s, name, narrow)?;
+        // `NAME,Job 5` and `NAME,XcvPort` are of the printer's port and jobs, which there aren't.
+        match named(s, n) { Some(i) => which = i + 1, None => { s.wp(to, 0)?; return fail(s, ERROR_INVALID_PRINTER_NAME); } }
+    }
+    let o = object::held(s, object::HELD_PRINTER);
+    poke(o + object::HELD_NEXT, which);
+    let h = object::open(s, o)?;
+    crate::layout::set_handle(s, to, h)?;
+    Ok(1)
+}
+pub fn OpenPrinterW<S: Sys>(s: &S, name: u64, to: u64, _defaults: u64) -> Answer { open_printer(s, name, to, false) }
+pub fn OpenPrinterA<S: Sys>(s: &S, name: u64, to: u64, _defaults: u64) -> Answer { open_printer(s, name, to, true) }
+fn drop_raw<S: Sys>(s: &S, o: u64, unlink: bool) {
+    if peek(o + RAW) == 0 { return; }
+    s.gdi(P_RAW_CLOSE, peek(o + RAW) - 1, if unlink { peek(o + RAW_PATH) } else { 0 }, 0, 0, 0, 0);
+    if unlink { forget_raw(o); }
+}
+fn forget_raw(o: u64) { give_back(peek(o + RAW_PATH)); give_back(peek(o + RAW_TITLE)); poke(o + RAW, 0); poke(o + RAW_PATH, 0); poke(o + RAW_TITLE, 0); }
+pub fn ClosePrinter<S: Sys>(s: &S, h: u64) -> Answer {
+    match held(s, h) { Some(o) => drop_raw(s, o, true), None => return fail(s, ERROR_INVALID_HANDLE) }
+    object::close(s, h);
+    Ok(1)
+}
+fn get_printer<S: Sys>(s: &S, h: u64, level: u64, to: u64, size: u64, needed: u64, narrow: bool) -> Answer {
+    let i = match printer_of(s, h) { Some(i) => i, None => { s.want32(needed, 0)?; return fail(s, ERROR_INVALID_HANDLE); } };
+    let level = level & 0xFFFFFFFF;
+    if ![1u64, 2, 4, 5, 6, 8, 9].contains(&level) { return fail(s, ERROR_INVALID_LEVEL); }
+    let default = default_printer(s);
+    records(s, to, size, needed, 0, 1, narrow, |p, _| info(p, i, level, default))
+}
+pub fn GetPrinterW<S: Sys>(s: &S, h: u64, level: u64, to: u64, size: u64, needed: u64) -> Answer { get_printer(s, h, level, to, size, needed, false) }
+pub fn GetPrinterA<S: Sys>(s: &S, h: u64, level: u64, to: u64, size: u64, needed: u64) -> Answer { get_printer(s, h, level, to, size, needed, true) }
+fn get_default<S: Sys>(s: &S, to: u64, size: u64, narrow: bool) -> Answer {
+    if size == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let w = about(s, default_printer(s)).name;
+    let room = s.r32(size)?;
+    let need = if narrow { text::narrow(s, text::ANSI, w, 63).1 + 1 } else { w.count + 1 };
+    s.w32(size, need)?;
+    if to == 0 || room < need { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+    put(s, to, w, narrow)?;
+    Ok(1)
+}
+pub fn GetDefaultPrinterW<S: Sys>(s: &S, to: u64, size: u64) -> Answer { get_default(s, to, size, false) }
+pub fn GetDefaultPrinterA<S: Sys>(s: &S, to: u64, size: u64) -> Answer { get_default(s, to, size, true) }
+/// SetDefaultPrinter: the default is the Mac's, which programs don't change; naming the one it is succeeds.
+fn set_default<S: Sys>(s: &S, name: u64, narrow: bool) -> Answer {
+    match named(s, given(s, name, narrow)?) { Some(i) if i == default_printer(s) => Ok(1), Some(_) => fail(s, ERROR_ACCESS_DENIED), None => if name == 0 { Ok(1) } else { fail(s, ERROR_INVALID_PRINTER_NAME) } }
+}
+pub fn SetDefaultPrinterW<S: Sys>(s: &S, name: u64) -> Answer { set_default(s, name, false) }
+pub fn SetDefaultPrinterA<S: Sys>(s: &S, name: u64) -> Answer { set_default(s, name, true) }
+/// GetPrinterDriver: DRIVER_INFO_1 has the driver's name alone. There are no files of one, so the other levels aren't there.
+fn get_driver<S: Sys>(s: &S, h: u64, level: u64, to: u64, size: u64, needed: u64, narrow: bool) -> Answer {
+    let i = match printer_of(s, h) { Some(i) => i, None => { s.want32(needed, 0)?; return fail(s, ERROR_INVALID_HANDLE); } };
+    if level & 0xFFFFFFFF != 1 { s.want32(needed, 0)?; return fail(s, ERROR_INVALID_LEVEL); }
+    records(s, to, size, needed, 0, 1, narrow, |p, _| { let a = about(p.s, i); let w = ascii(p.s, driver_of(&a)); p.text(w) })
+}
+pub fn GetPrinterDriverW<S: Sys>(s: &S, h: u64, _environment: u64, level: u64, to: u64, size: u64, needed: u64) -> Answer { get_driver(s, h, level, to, size, needed, false) }
+pub fn GetPrinterDriverA<S: Sys>(s: &S, h: u64, _environment: u64, level: u64, to: u64, size: u64, needed: u64) -> Answer { get_driver(s, h, level, to, size, needed, true) }
+
+/// FORM_INFO_1: flags FORM_BUILTIN, a name, a size and the area that can be printed on, in thousandths of a millimetre.
+fn form<S: Sys>(p: &mut Pack<S>, i: usize) -> Result<(), Fault> {
+    let (_, name, w, h) = PAPERS[i];
+    p.number(1)?;
+    let t = ascii(p.s, name);
+    p.text(t)?;
+    p.number(100 * w)?; p.number(100 * h)?;
+    p.number(0)?; p.number(0)?; p.number(100 * w)?; p.number(100 * h)
+}
+fn enum_forms<S: Sys>(s: &S, h: u64, level: u64, to: u64, size: u64, needed: u64, came: u64, narrow: bool) -> Answer {
+    if held(s, h).is_none() { return fail(s, ERROR_INVALID_HANDLE); }
+    if level & 0xFFFFFFFF != 1 { return fail(s, ERROR_INVALID_LEVEL); }
+    records(s, to, size, needed, came, PAPERS.len() as u64, narrow, |p, i| form(p, i as usize))
+}
+pub fn EnumFormsW<S: Sys>(s: &S, h: u64, level: u64, to: u64, size: u64, needed: u64, came: u64) -> Answer { enum_forms(s, h, level, to, size, needed, came, false) }
+pub fn EnumFormsA<S: Sys>(s: &S, h: u64, level: u64, to: u64, size: u64, needed: u64, came: u64) -> Answer { enum_forms(s, h, level, to, size, needed, came, true) }
+fn get_form<S: Sys>(s: &S, h: u64, name: u64, level: u64, to: u64, size: u64, needed: u64, narrow: bool) -> Answer {
+    if held(s, h).is_none() { return fail(s, ERROR_INVALID_HANDLE); }
+    if level & 0xFFFFFFFF != 1 { return fail(s, ERROR_INVALID_LEVEL); }
+    let n = given(s, name, narrow)?;
+    let mut i = 0usize;
+    while i < PAPERS.len() {
+        if n.is(PAPERS[i].1) { return records(s, to, size, needed, 0, 1, narrow, |p, _| form(p, i)); }
+        i += 1;
+    }
+    fail(s, ERROR_INVALID_FORM_NAME)
+}
+pub fn GetFormW<S: Sys>(s: &S, h: u64, name: u64, level: u64, to: u64, size: u64, needed: u64) -> Answer { get_form(s, h, name, level, to, size, needed, false) }
+pub fn GetFormA<S: Sys>(s: &S, h: u64, name: u64, level: u64, to: u64, size: u64, needed: u64) -> Answer { get_form(s, h, name, level, to, size, needed, true) }
+/// EnumJobs: the Mac's queue isn't told of, so there are none.
+pub fn EnumJobsW<S: Sys>(s: &S, h: u64, _first: u64, _most: u64, _level: u64, _to: u64, _size: u64, needed: u64, came: u64) -> Answer {
+    if printer_of(s, h).is_none() { return fail(s, ERROR_INVALID_HANDLE); }
+    s.want32(needed, 0)?;
+    s.want32(came, 0)?;
+    Ok(1)
+}
+pub fn EnumJobsA<S: Sys>(s: &S, h: u64, first: u64, most: u64, level: u64, to: u64, size: u64, needed: u64, came: u64) -> Answer { EnumJobsW(s, h, first, most, level, to, size, needed, came) }
+
+/// DeviceCapabilities: how many there are, or a number; the list itself where the program gives room.
+fn capabilities<S: Sys>(s: &S, device: u64, what: u64, to: u64, mode: u64, narrow: bool) -> Answer {
+    const NONE: u64 = 0xFFFFFFFF;
+    let i = match named(s, given(s, device, narrow)?) { Some(i) => i, None => { fail(s, ERROR_INVALID_PRINTER_NAME)?; return Ok(NONE); } };
+    let a = about(s, i);
+    let mut m = usual(s, &a);
+    read_mode(s, mode, narrow, &mut m)?;
+    let n = PAPERS.len() as u64;
+    let unit = if narrow { 1u64 } else { 2 };
+    Ok(match what & 0xFFFF {
+        1 => 0x1BF0F,
+        2 | 3 | 16 => {
+            let mut k = 0u64;
+            while to != 0 && k < n {
+                let (id, name, w, h) = PAPERS[k as usize];
+                match what & 0xFFFF {
+                    2 => s.w16(to + 2 * k, id)?,
+                    3 => { s.w32(to + 8 * k, w)?; s.w32(to + 8 * k + 4, h)?; }
+                    _ => { s.clear(to + 64 * unit * k, 64 * unit)?; put(s, to + 64 * unit * k, ascii(s, name), narrow)?; }
+                }
+                k += 1;
+            }
+            n
+        }
+        4 => 762 << 16 | 762,
+        5 => 4318 << 16 | 2970,
+        // One bin, DMBIN_FORMSOURCE.
+        6 => { if to != 0 { s.w16(to, 15)?; } 1 }
+        12 => { if to != 0 { s.clear(to, 24 * unit)?; put(s, to, ascii(s, b"Automatically Select"), narrow)?; } 1 }
+        7 => if a.duplex { 1 } else { 0 },
+        8 => mode_size(narrow),
+        9 => 0,
+        10 | 11 => 0x401,
+        13 => { if to != 0 { s.w32(to, DOTS)?; s.w32(to + 4, DOTS)?; } 1 }
+        14 => 0,
+        // DCTT_BITMAP
+        15 => 1,
+        17 => 90,
+        18 => 999,
+        22 => 1,
+        32 => if a.color { 1 } else { 0 },
+        _ => NONE,
+    })
+}
+pub fn DeviceCapabilitiesW<S: Sys>(s: &S, device: u64, _port: u64, what: u64, to: u64, mode: u64) -> Answer { capabilities(s, device, what, to, mode, false) }
+pub fn DeviceCapabilitiesA<S: Sys>(s: &S, device: u64, _port: u64, what: u64, to: u64, mode: u64) -> Answer { capabilities(s, device, what, to, mode, true) }
+/// DocumentProperties: the size of a DEVMODE for no flags; else DM_IN_BUFFER 8 is put into DM_OUT_BUFFER 2, after the Mac's page
+/// panel with DM_IN_PROMPT 4. IDOK 1, IDCANCEL 2.
+fn properties<S: Sys>(s: &S, h: u64, name: u64, to: u64, from: u64, how: u64, narrow: bool) -> Answer {
+    let i = match printer_of(s, h) {
+        Some(i) => i,
+        None => match named(s, given(s, name, narrow)?) { Some(i) => i, None => { fail(s, ERROR_INVALID_HANDLE)?; return Ok(0xFFFFFFFF); } },
+    };
+    if how & 0xFFFFFFFF == 0 || to == 0 && how & 4 == 0 { return Ok(mode_size(narrow)); }
+    let a = about(s, i);
+    let mut m = usual(s, &a);
+    if how & 8 != 0 { read_mode(s, from, narrow, &mut m)?; }
+    if how & 4 != 0 {
+        let q = question(true, i, &m);
+        let came = show(s, q, &mut m);
+        give_back(q);
+        if !came { return Ok(2); }
+    }
+    if how & 2 != 0 && to != 0 { write_mode(s, to, a.name, &m, narrow)?; }
+    Ok(1)
+}
+pub fn DocumentPropertiesW<S: Sys>(s: &S, _window: u64, h: u64, name: u64, to: u64, from: u64, how: u64) -> Answer { properties(s, h, name, to, from, how, false) }
+pub fn DocumentPropertiesA<S: Sys>(s: &S, _window: u64, h: u64, name: u64, to: u64, from: u64, how: u64) -> Answer { properties(s, h, name, to, from, how, true) }
+
+// Documents in the printer's own language, as label printers get them.
+
+fn start_raw<S: Sys>(s: &S, h: u64, level: u64, doc: u64, narrow: bool) -> Answer {
+    let o = match held(s, h) { Some(o) if peek(o + object::HELD_NEXT) != 0 => o, _ => return fail(s, ERROR_INVALID_HANDLE) };
+    if level & 0xFFFFFFFF != 1 { return fail(s, ERROR_INVALID_LEVEL); }
+    if peek(o + RAW) != 0 { return fail(s, 5023); }
+    let word = s.word(doc);
+    let title = given(s, s.rp(doc)?, narrow)?;
+    let kind = given(s, s.rp(doc + 2 * word)?, narrow)?;
+    // What is in a program's own words for GDI's records isn't understood; nor does the PDF take a printer's language.
+    if kind.count != 0 && !kind.is(b"RAW") && !kind.is(b"TEXT") && !kind.is(b"XPS_PASS") || peek(o + object::HELD_NEXT) > count(s) { return fail(s, ERROR_INVALID_DATATYPE); }
+    let path = keep(1024);
+    let f = s.gdi(P_RAW_NEW, path, 1024, 0, 0, 0, 0);
+    if f == 0 { give_back(path); return fail(s, ERROR_ACCESS_DENIED); }
+    let t = keep(2 * title.count + 2);
+    copy(t, title.at, 2 * title.count);
+    poke(o + RAW, f);
+    poke(o + RAW_PATH, path);
+    poke(o + RAW_TITLE, t);
+    poke(o + RAW_TITLE_COUNT, title.count);
+    Ok(1)
+}
+pub fn StartDocPrinterW<S: Sys>(s: &S, h: u64, level: u64, doc: u64) -> Answer { start_raw(s, h, level, doc, false) }
+pub fn StartDocPrinterA<S: Sys>(s: &S, h: u64, level: u64, doc: u64) -> Answer { start_raw(s, h, level, doc, true) }
+fn raw_of<S: Sys>(s: &S, h: u64) -> Result<u64, u64> { match held(s, h) { Some(o) if peek(o + RAW) != 0 => Ok(o), Some(_) => Err(ERROR_SPL_NO_STARTDOC), None => Err(ERROR_INVALID_HANDLE) } }
+pub fn StartPagePrinter<S: Sys>(s: &S, h: u64) -> Answer { match raw_of(s, h) { Ok(_) => Ok(1), Err(e) => fail(s, e) } }
+pub fn EndPagePrinter<S: Sys>(s: &S, h: u64) -> Answer { StartPagePrinter(s, h) }
+pub fn WritePrinter<S: Sys>(s: &S, h: u64, from: u64, size: u64, wrote: u64) -> Answer {
+    let o = match raw_of(s, h) { Ok(o) => o, Err(e) => return fail(s, e) };
+    let size = size & 0xFFFFFFFF;
+    s.w32(wrote, 0)?;
+    if size != 0 && s.gdi(P_RAW_WRITE, peek(o + RAW) - 1, s.span(from, size, READ)?, size, 0, 0, 0) == 0 { return fail(s, 112); }
+    s.w32(wrote, size)?;
+    Ok(1)
+}
+pub fn EndDocPrinter<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = match raw_of(s, h) { Ok(o) => o, Err(e) => return fail(s, e) };
+    drop_raw(s, o, false);
+    let id = s.gdi(P_RAW, peek(o + RAW_PATH), peek(o + object::HELD_NEXT) - 1, peek(o + RAW_TITLE), peek(o + RAW_TITLE_COUNT), 0, 0);
+    forget_raw(o);
+    if id == 0 { return fail(s, ERROR_ACCESS_DENIED); }
+    Ok(1)
+}
+pub fn AbortPrinter<S: Sys>(s: &S, h: u64) -> Answer { match raw_of(s, h) { Ok(o) => { drop_raw(s, o, true); Ok(1) } Err(e) => fail(s, e) } }
+
+// Device contexts. A record behind each: the printer, the page's size in dots without its margins and where that is on the paper, the
+// paper's in dots and tenths of a millimetre, the document and its file, and what the DEVMODE said.
+
+const R_PRINTER: u64 = 0;
+const R_W: u64 = 8;
+const R_H: u64 = 16;
+const R_MARGIN: u64 = 24;
+const R_PAPER_W: u64 = 32;
+const R_PAPER_H: u64 = 40;
+const R_WIDTH: u64 = 48;
+const R_HEIGHT: u64 = 56;
+const R_JOB: u64 = 64;
+const R_PATH: u64 = 72;
+const R_PAGE: u64 = 80;
+const R_OPTIONS: u64 = 88;
+const R_COLOR: u64 = 144;
+const R_SIZE: u64 = 152;
+
+fn measure(r: u64, m: &Mode) {
+    let (w, h) = if m.landscape { (m.h, m.w) } else { (m.w, m.h) };
+    let margin = peek(r + R_MARGIN);
+    let dots = |v: u64| -> u64 { (v * DOTS + 127) / 254 };
+    poke(r + R_WIDTH, w); poke(r + R_HEIGHT, h);
+    poke(r + R_PAPER_W, dots(w)); poke(r + R_PAPER_H, dots(h));
+    poke(r + R_W, most(dots(w), 2 * margin + 1) - 2 * margin);
+    poke(r + R_H, most(dots(h), 2 * margin + 1) - 2 * margin);
+    let o = r + R_OPTIONS;
+    poke(o, m.paper); poke(o + 8, m.w); poke(o + 16, m.h); poke(o + 24, m.copies); poke(o + 32, m.duplex);
+    poke(o + 40, if m.color { 1 } else { 0 }); poke(o + 48, if m.collate { 1 } else { 0 });
+}
+fn context<S: Sys>(s: &S, i: u64, m: &Mode) -> u64 {
+    let r = keep(R_SIZE);
+    poke(r + R_PRINTER, i);
+    // Most printers leave a sixth of an inch free; a PDF has no such border.
+    poke(r + R_MARGIN, if about(s, i).pdf { 0 } else { DOTS / 6 });
+    measure(r, m);
+    gdi::printer_dc(s, r)
+}
+/// CreateDC and CreateIC: a printer's, by its name; None for a display's.
+pub fn create<S: Sys>(s: &S, driver: u64, device: u64, mode: u64, narrow: bool) -> Result<Option<u64>, Fault> {
+    let kind = given(s, driver, narrow)?;
+    if kind.is(b"DISPLAY") { return Ok(None); }
+    let name = given(s, device, narrow)?;
+    if name.count == 0 { return Ok(if kind.is(b"WINSPOOL") { fail(s, ERROR_INVALID_PARAMETER)?; Some(0) } else { None }); }
+    if name.get(0) == 92 && name.starts(b"\\\\.\\") { return Ok(None); }
+    let i = match named(s, name) { Some(i) => i, None => { fail(s, ERROR_INVALID_PRINTER_NAME)?; return Ok(Some(0)); } };
+    let mut m = usual(s, &about(s, i));
+    read_mode(s, mode, narrow, &mut m)?;
+    Ok(Some(context(s, i, &m)))
+}
+/// ResetDC: another DEVMODE from the next page on.
+pub fn reset<S: Sys>(s: &S, r: u64, mode: u64, narrow: bool) -> Result<bool, Fault> {
+    if peek(r + R_PAGE) != 0 { return Ok(false); }
+    let mut m = usual(s, &about(s, peek(r + R_PRINTER)));
+    read_mode(s, mode, narrow, &mut m)?;
+    measure(r, &m);
+    Ok(true)
+}
+/// Its device context is gone.
+pub fn gone<S: Sys>(s: &S, r: u64) {
+    if peek(r + R_JOB) != 0 { s.gdi(P_ABORT, peek(r + R_JOB), 0, 0, 0, 0, 0); }
+    end_document(r);
+    give_back(r);
+}
+fn end_document(r: u64) {
+    if peek(r + R_PATH) != 0 { give_back(peek(r + R_PATH)); }
+    poke(r + R_JOB, 0); poke(r + R_PATH, 0); poke(r + R_PAGE, 0);
+}
+pub fn size_of(r: u64) -> (u64, u64) { (peek(r + R_W), peek(r + R_H)) }
+pub const fn dots() -> u64 { DOTS }
+/// GetDeviceCaps of a printer: DT_RASPRINTER, lengths in millimetres, and the paper around what can be drawn on.
+pub fn caps(r: u64, index: u64) -> u64 {
+    let color = peek(r + R_OPTIONS + 40) != 0;
+    match index & 0xFFFFFFFF {
+        0 => 0x4000, 2 => 2,
+        4 => (254 * peek(r + R_W) / DOTS + 5) / 10, 6 => (254 * peek(r + R_H) / DOTS + 5) / 10,
+        8 => peek(r + R_W), 10 => peek(r + R_H),
+        12 => if color { 24 } else { 8 }, 14 => 1, 16 | 18 | 24 => 0xFFFFFFFF,
+        28 => 0xFF, 30 => 0xFE, 32 => 0xFF, 34 => 0x7807, 36 => 1, 38 => 0x7E99,
+        40 => 36, 42 => 36, 44 => 51, 88 | 90 => DOTS, 106 => 0, 108 => 24,
+        110 => peek(r + R_PAPER_W), 111 => peek(r + R_PAPER_H), 112 | 113 => peek(r + R_MARGIN),
+        120 => 0x1FF,
+        _ => 0,
+    }
+}
+
+const SP_ERROR: u64 = 0xFFFFFFFF;
+/// The document's printer record, or 0.
+fn record<S: Sys>(s: &S, h: u64) -> u64 { let d = gdi::dc_of(s, h); if d == 0 { 0 } else { gdi::printer_of(d) } }
+fn refuse<S: Sys>(s: &S, e: u64) -> Answer { fail(s, e)?; Ok(SP_ERROR) }
+/// A path of the program's as the Mac's, for a file that need not be there: C text to give back, or 0.
+fn mac_file<S: Sys>(s: &S, w: Wide) -> u64 {
+    match crate::grants::mac_of(s, w) { Some(p) => { let mut n = 0u64; while peek8(p + n) != 0 { n += 1; } panel::keep_bytes(p, n) } None => 0 }
+}
+/// Where a PDF goes that nobody has named: the Mac's panel asks. 0 for Cancel.
+fn ask_path<S: Sys>(s: &S, title: Wide) -> u64 {
+    let mut b = Buffer::new(s);
+    // A title may be a path; what stays of it is the file's name, without its ending.
+    let name = title.from(most(title.after_last(92), title.after_last(47)));
+    let dot = name.after_last(46);
+    let name = if dot > 1 { name.first(dot - 1) } else { name };
+    if name.count == 0 { b.ascii(b"Document"); } else { b.wide(name.first(120)); }
+    b.ascii(b".pdf");
+    let w = b.done();
+    let mut types = panel::types();
+    panel::add(s, &mut types, ascii(s, b"PDF"), ascii(s, b"*.pdf"));
+    let nothing = Wide { at: 0, count: 0 };
+    let ask = panel::Ask { kind: panel::SAVE, title: nothing, folder: 0, name: panel::keep_c(s, w), many: false, accept: nothing, name_label: nothing, controls: 0, control_count: 0 };
+    let came = panel::show(s, &ask, &types, 1);
+    let mut n = 0u64;
+    while came.answer == 1 && peek8(came.paths + n) != 0 { n += 1; }
+    let path = if n != 0 { panel::keep_bytes(came.paths, n) } else { 0 };
+    panel::drop_types(&types);
+    give_back(came.paths);
+    give_back(ask.name);
+    path
+}
+/// StartDoc: DOCINFO has the document's name at 8 and a file to print to at 16, which is a PDF here for each printer.
+fn start_doc<S: Sys>(s: &S, h: u64, doc: u64, narrow: bool) -> Answer {
+    let r = record(s, h);
+    if r == 0 { return refuse(s, ERROR_INVALID_HANDLE); }
+    if peek(r + R_JOB) != 0 { return refuse(s, ERROR_INVALID_PARAMETER); }
+    let (title, out) = if doc == 0 { (given(s, 0, false)?, given(s, 0, false)?) } else { (given(s, s.r64(doc + 8)?, narrow)?, given(s, s.r64(doc + 16)?, narrow)?) };
+    let asks = out.is(b"FILE:") || out.is(PDF_PORT);
+    if out.count != 0 && !asks && !out.is(PORT) {
+        let p = mac_file(s, out);
+        if p == 0 { return refuse(s, ERROR_INVALID_PARAMETER); }
+        poke(r + R_PATH, p);
+    } else if asks || peek(r + R_PRINTER) >= count(s) && s.gdi(P_CHOSEN, 0, 0, 0, 0, 0, 0) == 0 {
+        let p = ask_path(s, title);
+        if p == 0 { return refuse(s, ERROR_CANCELLED); }
+        poke(r + R_PATH, p);
+    }
+    let job = s.gdi(P_BEGIN, title.at, title.count, 0, 0, 0, 0);
+    if job == 0 { end_document(r); return refuse(s, ERROR_ACCESS_DENIED); }
+    poke(r + R_JOB, job);
+    Ok(1)
+}
+pub fn StartDocW<S: Sys>(s: &S, h: u64, doc: u64) -> Answer { start_doc(s, h, doc, false) }
+pub fn StartDocA<S: Sys>(s: &S, h: u64, doc: u64) -> Answer { start_doc(s, h, doc, true) }
+/// StartPage: a white page. The context's pen, fonts and mapping stay as they were.
+pub fn StartPage<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s, h);
+    if r == 0 || peek(r + R_JOB) == 0 { return refuse(s, ERROR_INVALID_HANDLE); }
+    if peek(r + R_PAGE) != 0 { return refuse(s, ERROR_INVALID_PARAMETER); }
+    if !gdi::new_page(s, h, peek(r + R_W), peek(r + R_H)) { return refuse(s, ERROR_OUTOFMEMORY); }
+    poke(r + R_PAGE, 1);
+    Ok(1)
+}
+pub fn EndPage<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s, h);
+    if r == 0 || peek(r + R_JOB) == 0 { return refuse(s, ERROR_INVALID_HANDLE); }
+    if peek(r + R_PAGE) == 0 { return refuse(s, ERROR_INVALID_PARAMETER); }
+    let p = scratch(s, 72);
+    let (w, height) = size_of(r);
+    poke(p, gdi::page_pixels(s, h)); poke(p + 8, w); poke(p + 16, height); poke(p + 24, 4 * w);
+    poke(p + 32, peek(r + R_PAPER_W)); poke(p + 40, peek(r + R_PAPER_H));
+    poke(p + 48, peek(r + R_MARGIN)); poke(p + 56, peek(r + R_MARGIN)); poke(p + 64, DOTS);
+    let good = s.gdi(P_PAGE, peek(r + R_JOB), p, 0, 0, 0, 0) != 0;
+    gdi::drop_page(s, h);
+    poke(r + R_PAGE, 0);
+    if good { Ok(1) } else { refuse(s, ERROR_OUTOFMEMORY) }
+}
+pub fn EndDoc<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s, h);
+    if r == 0 || peek(r + R_JOB) == 0 { return refuse(s, ERROR_INVALID_HANDLE); }
+    if peek(r + R_PAGE) != 0 { EndPage(s, h)?; }
+    let good = s.gdi(P_END, peek(r + R_JOB), peek(r + R_PRINTER), r + R_OPTIONS, peek(r + R_PATH), 0, 0);
+    end_document(r);
+    if good == 0 { return refuse(s, ERROR_ACCESS_DENIED); }
+    Ok(1)
+}
+pub fn AbortDoc<S: Sys>(s: &S, h: u64) -> Answer {
+    let r = record(s, h);
+    if r == 0 || peek(r + R_JOB) == 0 { return refuse(s, ERROR_INVALID_HANDLE); }
+    s.gdi(P_ABORT, peek(r + R_JOB), 0, 0, 0, 0, 0);
+    gdi::drop_page(s, h);
+    end_document(r);
+    Ok(1)
+}
+pub fn SetAbortProc<S: Sys>(s: &S, h: u64, _procedure: u64) -> Answer { if record(s, h) == 0 { return refuse(s, ERROR_INVALID_HANDLE); } Ok(1) }
+/// Escape: the old names of the functions above. QUERYESCSUPPORT 8 says which there are.
+pub fn Escape<S: Sys>(s: &S, h: u64, what: u64, _size: u64, from: u64, to: u64) -> Answer {
+    let r = record(s, h);
+    if r == 0 { return Ok(0); }
+    let give = |x: u64, y: u64| -> Answer { s.w32(to, x)?; s.w32(to + 4, y)?; Ok(1) };
+    match what & 0xFFFFFFFF {
+        // NEWFRAME 1: the end of a page and the start of the next.
+        1 => { if peek(r + R_PAGE) == 0 { StartPage(s, h)?; } EndPage(s, h)?; StartPage(s, h) }
+        2 => AbortDoc(s, h),
+        8 => Ok(match s.r32(from)? { 1 | 2 | 8 | 9 | 10 | 11 | 12 | 13 | 14 => 1, _ => 0 }),
+        9 => SetAbortProc(s, h, from),
+        // STARTDOC gets the name alone.
+        10 => {
+            let title = given(s, from, true)?;
+            if peek(r + R_JOB) != 0 { return refuse(s, ERROR_INVALID_PARAMETER); }
+            if peek(r + R_PRINTER) >= count(s) && s.gdi(P_CHOSEN, 0, 0, 0, 0, 0, 0) == 0 { let p = ask_path(s, title); if p == 0 { return refuse(s, ERROR_CANCELLED); } poke(r + R_PATH, p); }
+            let job = s.gdi(P_BEGIN, title.at, title.count, 0, 0, 0, 0);
+            if job == 0 { end_document(r); return refuse(s, ERROR_ACCESS_DENIED); }
+            poke(r + R_JOB, job);
+            StartPage(s, h)
+        }
+        11 => EndDoc(s, h),
+        12 => give(peek(r + R_PAPER_W), peek(r + R_PAPER_H)),
+        13 => give(peek(r + R_MARGIN), peek(r + R_MARGIN)),
+        14 => give(0, 0),
+        _ => Ok(0),
+    }
+}
+pub fn ExtEscape<S: Sys>(s: &S, h: u64, what: u64, size: u64, from: u64, _room: u64, to: u64) -> Answer { if what & 0xFFFFFFFF == 8 && size & 0xFFFFFFFF >= 4 { Escape(s, h, what, size, from, to) } else { Ok(0) } }
+
+// The dialogs. host/print.h's PrintAsk.
+
+const Q_SETUP: u64 = 0;
+const Q_PRINTER: u64 = 8;
+const Q_PAPER: u64 = 16;
+const Q_WIDTH: u64 = 24;
+const Q_HEIGHT: u64 = 32;
+const Q_LANDSCAPE: u64 = 40;
+const Q_COPIES: u64 = 48;
+const Q_COLLATE: u64 = 56;
+const Q_RANGED: u64 = 64;
+const Q_FROM: u64 = 72;
+const Q_TO: u64 = 80;
+const Q_PAGES: u64 = 88;
+const Q_ANSWER: u64 = 96;
+const Q_MARGINS: u64 = 112;
+const Q_SIZE: u64 = 144;
+
+fn question(setup: bool, i: u64, m: &Mode) -> u64 {
+    let q = keep(Q_SIZE);
+    poke(q + Q_SETUP, if setup { 1 } else { 0 });
+    poke(q + Q_PRINTER, i);
+    poke(q + Q_PAPER, m.paper);
+    poke(q + Q_WIDTH, m.w);
+    poke(q + Q_HEIGHT, m.h);
+    poke(q + Q_LANDSCAPE, if m.landscape { 1 } else { 0 });
+    poke(q + Q_COPIES, m.copies);
+    poke(q + Q_COLLATE, if m.collate { 1 } else { 0 });
+    q
+}
+/// Shows it and puts what was chosen into the mode; false for Cancel.
+fn show<S: Sys>(s: &S, q: u64, m: &mut Mode) -> bool {
+    crate::window::ready(s);
+    crate::window::present(s);
+    s.gdi(P_ASK, q, 0, 0, 0, 0, 0);
+    if peek(q + Q_ANSWER) == 0 { return false; }
+    if let Some((w, h)) = paper_size(peek(q + Q_PAPER)) { m.paper = peek(q + Q_PAPER); m.w = w; m.h = h; }
+    if peek(q + Q_WIDTH) != 0 && peek(q + Q_HEIGHT) != 0 {
+        m.paper = paper_of(peek(q + Q_WIDTH), peek(q + Q_HEIGHT));
+        match paper_size(m.paper) { Some((w, h)) => { m.w = w; m.h = h; } None => { m.w = peek(q + Q_WIDTH); m.h = peek(q + Q_HEIGHT); } }
+    }
+    m.landscape = peek(q + Q_LANDSCAPE) != 0;
+    m.copies = most(peek(q + Q_COPIES), 1);
+    m.collate = peek(q + Q_COLLATE) != 0;
+    true
+}
+
+/// The printer and the mode of a dialog's hDevNames and hDevMode, the default ones where they are 0.
+fn asked<S: Sys>(s: &S, modes: u64, names: u64, narrow: bool) -> Result<(u64, Mode), Fault> {
+    let mut i = default_printer(s);
+    if names != 0 {
+        let at = LocalLock(s, names)?;
+        if at != 0 {
+            let unit = if narrow { 1u64 } else { 2 };
+            let n = given(s, at + unit * s.r16(at + 2)?, narrow)?;
+            if let Some(k) = named(s, n) { i = k; }
+            LocalUnlock(s, names)?;
+        }
+    }
+    let mut m = usual(s, &about(s, i));
+    if modes != 0 {
+        let at = LocalLock(s, modes)?;
+        if at != 0 {
+            if names == 0 { if let Some(k) = named(s, given(s, at, narrow)?) { i = k; m = usual(s, &about(s, i)); } }
+            read_mode(s, at, narrow, &mut m)?;
+            LocalUnlock(s, modes)?;
+        }
+    }
+    Ok((i, m))
+}
+/// Memory of the program's of at least this size, in place of what it gave.
+fn room_for<S: Sys>(s: &S, h: u64, size: u64) -> Answer {
+    if h != 0 {
+        if LocalSize(s, h)? >= size { return Ok(h); }
+        LocalFree(s, h)?;
+    }
+    // GMEM_MOVEABLE and GMEM_ZEROINIT.
+    LocalAlloc(s, 0x42, size)
+}
+/// Writes DEVMODE and DEVNAMES over the handles at these two places of a dialog's structure.
+fn answer_with<S: Sys>(s: &S, mode_at: u64, i: u64, m: &Mode, narrow: bool) -> Result<bool, Fault> {
+    let a = about(s, i);
+    let unit = if narrow { 1u64 } else { 2 };
+    let h = room_for(s, s.r64(mode_at)?, mode_size(narrow))?;
+    s.w64(mode_at, h)?;
+    if h == 0 { return Ok(false); }
+    write_mode(s, LocalLock(s, h)?, a.name, m, narrow)?;
+    LocalUnlock(s, h)?;
+    let (driver, port) = (ascii(s, b"winspool"), ascii(s, port_of(&a)));
+    let n = room_for(s, s.r64(mode_at + 8)?, 8 + 2 * (driver.count + a.name.count + port.count + 3))?;
+    s.w64(mode_at + 8, n)?;
+    if n == 0 { return Ok(false); }
+    let at = LocalLock(s, n)?;
+    // DEVNAMES: where the driver's, the device's and the port's names are, in characters, and DN_DEFAULTPRN.
+    let first = 8 / unit;
+    let mut to = at + 8;
+    s.w16(at, first)?;
+    to += put(s, to, driver, narrow)?;
+    s.w16(at + 2, (to - at) / unit)?;
+    to += put(s, to, a.name, narrow)?;
+    s.w16(at + 4, (to - at) / unit)?;
+    put(s, to, port, narrow)?;
+    s.w16(at + 6, if i == default_printer(s) { 1 } else { 0 })?;
+    LocalUnlock(s, n)?;
+    Ok(true)
+}
+
+const PD_PAGENUMS: u64 = 2;
+const PD_SELECTION: u64 = 1;
+const PD_NOPAGENUMS: u64 = 8;
+const PD_COLLATE: u64 = 0x10;
+const PD_PRINTTOFILE: u64 = 0x20;
+const PD_PRINTSETUP: u64 = 0x40;
+const PD_RETURNDC: u64 = 0x100;
+const PD_RETURNIC: u64 = 0x200;
+const PD_RETURNDEFAULT: u64 = 0x400;
+const PD_USEDEVMODECOPIES: u64 = 0x40000;
+const CDERR_STRUCTSIZE: u64 = 1;
+const CDERR_INITIALIZATION: u64 = 2;
+const CDERR_MEMALLOCFAILURE: u64 = 9;
+const PDERR_RETDEFFAILURE: u64 = 0x1003;
+
+/// PRINTDLG: hDevMode 16, hDevNames 24, hDC 32, Flags 40, nFromPage 44, nToPage 46, nMinPage 48, nMaxPage 50, nCopies 52.
+fn print_dialog<S: Sys>(s: &S, pd: u64, narrow: bool) -> Answer {
+    set_error(s, 0);
+    if pd == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    if s.r32(pd)? != 120 { set_error(s, CDERR_STRUCTSIZE); return Ok(0); }
+    let mut flags = s.r32(pd + 40)?;
+    let default = flags & PD_RETURNDEFAULT != 0;
+    if default && (s.r64(pd + 16)? != 0 || s.r64(pd + 24)? != 0) { set_error(s, PDERR_RETDEFFAILURE); return Ok(0); }
+    let (mut i, mut m) = asked(s, s.r64(pd + 16)?, s.r64(pd + 24)?, narrow)?;
+    if !default {
+        if flags & PD_USEDEVMODECOPIES == 0 { m.copies = most(s.r16(pd + 52)?, 1); }
+        let q = question(flags & PD_PRINTSETUP != 0, i, &m);
+        if flags & PD_NOPAGENUMS == 0 { poke(q + Q_PAGES, 1); poke(q + Q_FROM, s.r16(pd + 44)?); poke(q + Q_TO, s.r16(pd + 46)?); }
+        poke(q + Q_RANGED, if flags & PD_PAGENUMS != 0 { 1 } else { 0 });
+        let good = show(s, q, &mut m);
+        i = peek(q + Q_PRINTER);
+        let (ranged, from, to) = (peek(q + Q_RANGED) != 0, peek(q + Q_FROM), peek(q + Q_TO));
+        give_back(q);
+        if !good { return Ok(0); }
+        flags &= !(PD_PAGENUMS | PD_SELECTION | PD_COLLATE | PD_PRINTTOFILE);
+        if ranged && flags & PD_NOPAGENUMS == 0 {
+            flags |= PD_PAGENUMS;
+            // Within the pages that the program says there are.
+            let (low, high) = (s.r16(pd + 48)?, s.r16(pd + 50)?);
+            let within = |v: u64| -> u64 { if high >= low && high != 0 { least(most(v, low), high) } else { least(v, 0xFFFF) } };
+            s.w16(pd + 44, within(from))?;
+            s.w16(pd + 46, within(most(to, from)))?;
+        }
+        if flags & PD_USEDEVMODECOPIES != 0 { s.w16(pd + 52, 1)?; } else { s.w16(pd + 52, m.copies)?; if m.collate { flags |= PD_COLLATE; } m.copies = 1; }
+        s.w32(pd + 40, flags)?;
+    }
+    if !answer_with(s, pd + 16, i, &m, narrow)? { set_error(s, CDERR_MEMALLOCFAILURE); return Ok(0); }
+    if flags & (PD_RETURNDC | PD_RETURNIC) != 0 { s.w64(pd + 32, context(s, i, &m))?; }
+    Ok(1)
+}
+pub fn PrintDlgW<S: Sys>(s: &S, pd: u64) -> Answer { print_dialog(s, pd, false) }
+pub fn PrintDlgA<S: Sys>(s: &S, pd: u64) -> Answer { print_dialog(s, pd, true) }
+/// PRINTDLGEX: as PRINTDLG to Flags 40, nPageRanges 52, nMaxPageRanges 56, lpPageRanges 64, nMinPage 72, nMaxPage 76, nCopies 80 and
+/// dwResultAction 132: PD_RESULT_CANCEL 0 or PD_RESULT_PRINT 1.
+fn print_dialog_ex<S: Sys>(s: &S, pd: u64, narrow: bool) -> Answer {
+    set_error(s, 0);
+    if pd == 0 || s.r32(pd)? != 136 { return Ok(0x80070057); }
+    let mut flags = s.r32(pd + 40)?;
+    let default = flags & PD_RETURNDEFAULT != 0;
+    if default && (s.r64(pd + 16)? != 0 || s.r64(pd + 24)? != 0) { return Ok(0x80070057); }
+    s.w32(pd + 132, 0)?;
+    let (mut i, mut m) = asked(s, s.r64(pd + 16)?, s.r64(pd + 24)?, narrow)?;
+    if !default {
+        if flags & PD_USEDEVMODECOPIES == 0 { m.copies = most(s.r32(pd + 80)?, 1); }
+        let (ranges, room) = (s.r64(pd + 64)?, s.r32(pd + 56)?);
+        let pages = flags & PD_NOPAGENUMS == 0 && ranges != 0 && room != 0;
+        let q = question(false, i, &m);
+        if pages {
+            poke(q + Q_PAGES, 1);
+            if s.r32(pd + 52)? != 0 { poke(q + Q_FROM, s.r32(ranges)?); poke(q + Q_TO, s.r32(ranges + 4)?); }
+            poke(q + Q_RANGED, if flags & PD_PAGENUMS != 0 { 1 } else { 0 });
+        }
+        let good = show(s, q, &mut m);
+        i = peek(q + Q_PRINTER);
+        let (ranged, from, to) = (peek(q + Q_RANGED) != 0, peek(q + Q_FROM), peek(q + Q_TO));
+        give_back(q);
+        if !good { return Ok(0); }
+        flags &= !(PD_PAGENUMS | PD_SELECTION | PD_COLLATE | PD_PRINTTOFILE | 0x400000);
+        if ranged && pages { flags |= PD_PAGENUMS; s.w32(ranges, from)?; s.w32(ranges + 4, most(to, from))?; s.w32(pd + 52, 1)?; }
+        if flags & PD_USEDEVMODECOPIES != 0 { s.w32(pd + 80, 1)?; } else { s.w32(pd + 80, m.copies)?; if m.collate { flags |= PD_COLLATE; } m.copies = 1; }
+        s.w32(pd + 40, flags)?;
+        s.w32(pd + 132, 1)?;
+    }
+    if !answer_with(s, pd + 16, i, &m, narrow)? { return Ok(0x8007000E); }
+    if flags & (PD_RETURNDC | PD_RETURNIC) != 0 { s.w64(pd + 32, context(s, i, &m))?; }
+    Ok(0)
+}
+pub fn PrintDlgExW<S: Sys>(s: &S, pd: u64) -> Answer { print_dialog_ex(s, pd, false) }
+pub fn PrintDlgExA<S: Sys>(s: &S, pd: u64) -> Answer { print_dialog_ex(s, pd, true) }
+/// PAGESETUPDLG: hDevMode 16, hDevNames 24, Flags 32, ptPaperSize 36, rtMinMargin 44, rtMargin 60: left, top, right, bottom. Lengths
+/// are thousandths of an inch with PSD_INTHOUSANDTHSOFINCHES 4, hundredths of a millimetre with 8, and else what the place uses.
+fn page_dialog<S: Sys>(s: &S, pd: u64, narrow: bool) -> Answer {
+    set_error(s, 0);
+    if pd == 0 { set_error(s, CDERR_INITIALIZATION); return Ok(0); }
+    if s.r32(pd)? != 128 { set_error(s, CDERR_STRUCTSIZE); return Ok(0); }
+    let mut flags = s.r32(pd + 32)?;
+    let default = flags & PD_RETURNDEFAULT != 0;
+    if default && (s.r64(pd + 16)? != 0 || s.r64(pd + 24)? != 0) { set_error(s, PDERR_RETDEFFAILURE); return Ok(0); }
+    let (mut i, mut m) = asked(s, s.r64(pd + 16)?, s.r64(pd + 24)?, narrow)?;
+    let inches = flags & 4 != 0 || flags & 8 == 0 && s.gdi(P_LETTER, 0, 0, 0, 0, 0, 0) != 0;
+    // To tenths of a millimetre and back.
+    let tenths = |v: u64| -> u64 { if inches { (v * 254 + 500) / 1000 } else { (v + 5) / 10 } };
+    let units = |v: u64| -> u64 { if inches { (v * 1000 + 127) / 254 } else { v * 10 } };
+    let mut margins = [254u64; 4];
+    if flags & 2 != 0 { let mut k = 0u64; while k < 4 { margins[k as usize] = tenths(s.r32(pd + 60 + 4 * k)?); k += 1; } }
+    if !default {
+        let q = question(true, i, &m);
+        let mut k = 0u64;
+        while k < 4 { poke(q + Q_MARGINS + 8 * k, margins[k as usize]); k += 1; }
+        let good = show(s, q, &mut m);
+        i = peek(q + Q_PRINTER);
+        k = 0;
+        while k < 4 { margins[k as usize] = peek(q + Q_MARGINS + 8 * k); k += 1; }
+        give_back(q);
+        if !good { return Ok(0); }
+    }
+    flags = flags & !12 | if inches { 4 } else { 8 };
+    s.w32(pd + 32, flags)?;
+    let (w, h) = if m.landscape { (m.h, m.w) } else { (m.w, m.h) };
+    s.w32(pd + 36, units(w))?;
+    s.w32(pd + 40, units(h))?;
+    if flags & 1 == 0 { let mut k = 0u64; while k < 4 { s.w32(pd + 44 + 4 * k, units(42))?; k += 1; } }
+    let mut k = 0u64;
+    while k < 4 { s.w32(pd + 60 + 4 * k, units(margins[k as usize]))?; k += 1; }
+    if !answer_with(s, pd + 16, i, &m, narrow)? { set_error(s, CDERR_MEMALLOCFAILURE); return Ok(0); }
+    Ok(1)
+}
+pub fn PageSetupDlgW<S: Sys>(s: &S, pd: u64) -> Answer { page_dialog(s, pd, false) }
+pub fn PageSetupDlgA<S: Sys>(s: &S, pd: u64) -> Answer { page_dialog(s, pd, true) }

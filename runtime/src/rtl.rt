@@ -10,6 +10,7 @@ use crate::module;
 use crate::own::{Buffer, Wide, copy, fill, give_back, keep, scratch};
 use crate::path;
 use crate::process;
+use crate::options;
 use crate::state::*;
 use crate::status::*;
 use crate::sync;
@@ -146,7 +147,7 @@ pub fn RtlRandomEx<S: Sys>(s: &S, seed: u64) -> Answer { RtlUniform(s, seed) }
 pub fn RtlQueryElevationFlags<S: Sys>(s: &S, to: u64) -> Answer { s.w32(to, 7)?; Ok(0) }
 /// RtlGetDeviceFamilyInfoEnum: version 10.0 and the build, 16 bits each, on a desktop, 3, that has the form of one, 3.
 pub fn RtlGetDeviceFamilyInfoEnum<S: Sys>(s: &S, version: u64, family: u64, form: u64) -> Answer {
-    s.want64(version, 10 << 48 | process::BUILD << 16)?;
+    s.want64(version, options::major(s) << 48 | options::minor(s) << 32 | options::build(s) << 16)?;
     s.want32(family, 3)?;
     s.want32(form, 3)?;
     Ok(0)
@@ -155,16 +156,24 @@ pub fn RtlGetVersion<S: Sys>(s: &S, to: u64) -> Answer {
     let size = s.r32(to)?;
     let p = s.span(to, if size == 284 { 284 } else { 276 }, WRITE)?;
     fill(p + 4, 0, if size == 284 { 280 } else { 272 });
-    poke32(p + 4, 10);
-    poke32(p + 12, process::BUILD);
+    poke32(p + 4, options::major(s));
+    poke32(p + 8, options::minor(s));
+    poke32(p + 12, options::build(s));
     poke32(p + 16, 2);
-    if size == 284 { poke16(p + 280, 0x100); poke8(p + 282, 1); }
+    let pack = options::pack(s);
+    if pack != 0 { let t = crate::own::ascii(s, b"Service Pack "); crate::own::copy(p + 20, t.at, 26); poke16(p + 46, 48 + pack); }
+    if size == 284 { poke16(p + 276, pack); poke16(p + 280, 0x100); poke8(p + 282, 1); }
     Ok(SUCCESS)
 }
+/// RtlVerifyVersionInfo: whether this Windows is as the conditions say. The status for no is STATUS_REVISION_MISMATCH.
+pub fn RtlVerifyVersionInfo<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> Answer {
+    if which & 0xFF == 0 { return Ok(INVALID_PARAMETER); }
+    Ok(if crate::k_base::version_holds(s, from, which, mask)? { SUCCESS } else { 0xC0000059 })
+}
 pub fn RtlGetNtVersionNumbers<S: Sys>(s: &S, major: u64, minor: u64, build: u64) -> Answer {
-    s.want32(major, 10)?;
-    s.want32(minor, 0)?;
-    s.want32(build, process::BUILD | 0xF0000000)?;
+    s.want32(major, options::major(s))?;
+    s.want32(minor, options::minor(s))?;
+    s.want32(build, options::build(s) | 0xF0000000)?;
     Ok(0)
 }
 pub fn RtlGetLastWin32Error<S: Sys>(s: &S) -> Answer { Ok(last_error(s)) }
@@ -177,7 +186,7 @@ const HEAP_EXCEPTIONS: u64 = 4;
 fn heap_of<S: Sys>(s: &S, handle: u64) -> Result<u64, Fault> { match heap::of(s, handle) { Some(h) => Ok(h), None => Err(Fault::Raise(HEAP_CORRUPTION)) } }
 pub fn RtlAllocateHeap<S: Sys>(s: &S, handle: u64, flags: u64, size: u64) -> Answer {
     let h = heap_of(s, handle)?;
-    let at = heap::allocate(s, h, size, flags & heap::ZERO != 0);
+    let at = heap::allocate_and_stock(s, h, size, flags & heap::ZERO != 0);
     if at == 0 {
         if (flags | peek(h)) & HEAP_EXCEPTIONS != 0 { return Err(Fault::Raise(NO_MEMORY)); }
         set_last_error(s, ERROR_NOT_ENOUGH_MEMORY);
@@ -187,7 +196,7 @@ pub fn RtlAllocateHeap<S: Sys>(s: &S, handle: u64, flags: u64, size: u64) -> Ans
 pub fn RtlFreeHeap<S: Sys>(s: &S, handle: u64, _flags: u64, at: u64) -> Answer {
     if at == 0 { return Ok(1); }
     let h = heap_of(s, handle)?;
-    if !heap::free(s, h, at) { return Err(Fault::Raise(HEAP_CORRUPTION)); }
+    if !heap::free_and_stock(s, h, at) { return Err(Fault::Raise(HEAP_CORRUPTION)); }
     Ok(1)
 }
 pub fn RtlReAllocateHeap<S: Sys>(s: &S, handle: u64, flags: u64, at: u64, size: u64) -> Answer {
@@ -433,6 +442,10 @@ pub fn RtlDosPathNameToNtPathName_U<S: Sys>(s: &S, name: u64, to: u64, part: u64
     s.want64(part, if last == all.count { 0 } else { at + 2 * last })?;
     Ok(1)
 }
+/// The same with a status.
+pub fn RtlDosPathNameToNtPathName_U_WithStatus<S: Sys>(s: &S, name: u64, to: u64, part: u64, relative: u64) -> Answer {
+    Ok(if RtlDosPathNameToNtPathName_U(s, name, to, part, relative)? != 0 { SUCCESS } else { 0xC0000033 }) // STATUS_OBJECT_NAME_INVALID
+}
 pub fn RtlGetCurrentPeb<S: Sys>(s: &S) -> Answer { Ok(s.p(PEB)) }
 pub fn LdrLoadDll<S: Sys>(s: &S, _path: u64, _flags: u64, name: u64, out: u64) -> Answer {
     let w = s.unicode(name)?;
@@ -547,3 +560,37 @@ pub fn DbgPrintEx<S: Sys>(s: &S, _component: u64, _level: u64, format: u64) -> A
 pub fn vDbgPrintEx<S: Sys>(s: &S, _component: u64, _level: u64, format: u64, list: u64) -> Answer { debug_print(s, format, list) }
 /// DbgPrompt: no one answers.
 pub fn DbgPrompt<S: Sys>(s: &S, _prompt: u64, to: u64, room: u64) -> Answer { if to != 0 && room & 0xFFFFFFFF != 0 { s.w8(to, 0)?; } Ok(0) }
+
+/// DbgUiRemoteBreakin: the start of the thread that a debugger makes in a process to stop it there. No debugger can be there yet, so
+/// that the thread only ends. Programs that don't want to be stopped put a return at its start.
+pub fn DbgUiRemoteBreakin<S: Sys>(s: &S, _context: u64) -> Answer { crate::threads::end(s, 0) }
+/// RtlFindMessage: where a module has the entry of a message, a MESSAGE_RESOURCE_ENTRY. The table is always type 11 and the
+/// language the one that there is.
+pub fn RtlFindMessage<S: Sys>(s: &S, base: u64, _kind: u64, _language: u64, id: u64, out: u64) -> Answer {
+    let Some(m) = module::at_base(s, base) else { return Ok(INVALID_PARAMETER); };
+    // STATUS_MESSAGE_NOT_FOUND
+    let Some(e) = crate::k_base::table_entry(s, m, id & 0xFFFFFFFF) else { return Ok(0xC0000109); };
+    s.wp(out, e)?;
+    Ok(SUCCESS)
+}
+/// RtlFindCharInUnicodeString: the first character of `set` in a text, how many bytes are before it. The flags: from the
+/// end 1, the first that isn't in the set 2, and in any case 4.
+pub fn RtlFindCharInUnicodeString<S: Sys>(s: &S, flags: u64, at: u64, set: u64, out: u64) -> Answer {
+    if flags & 0xFFFFFFFF & !7 != 0 { return Ok(INVALID_PARAMETER); }
+    let (w, among) = (s.unicode(at)?, s.unicode(set)?);
+    s.w16(out, 0)?;
+    let mut i = 0u64;
+    while i < w.count {
+        let k = if flags & 1 != 0 { w.count - 1 - i } else { i };
+        let mut there = false;
+        let mut j = 0u64;
+        while j < among.count && !there {
+            let (a, b) = (w.get(k), among.get(j));
+            there = a == b || (flags & 4 != 0 && text::upper(a) == text::upper(b));
+            j += 1;
+        }
+        if there != (flags & 2 != 0) { s.w16(out, 2 * k)?; return Ok(SUCCESS); }
+        i += 1;
+    }
+    Ok(NOT_FOUND)
+}

@@ -162,7 +162,6 @@ GetTextFaceA i32(handle,i32,ptr) implemented
 GetTextCharset i32(handle) implemented
 GetTextCharsetInfo i32(handle,ptr,u32) implemented
 GetGlyphIndicesW u32(handle,ptr,i32,ptr,u32) implemented
-GetKerningPairsW u32(handle,u32,ptr) partial
 GetFontLanguageInfo u32(handle) partial
 TextOutW bool(handle,i32,i32,ptr,i32) implemented
 TextOutA bool(handle,i32,i32,ptr,i32) implemented
@@ -209,12 +208,13 @@ GetCharacterPlacementW u32(handle,ptr,i32,i32,ptr,u32) partial
 GetCharacterPlacementA u32(handle,ptr,i32,i32,ptr,u32) partial
 TranslateCharsetInfo bool(ptr,ptr,u32) implemented
 UpdateColors bool(handle) implemented
-StartDocW i32(handle,ptr) partial
-StartDocA i32(handle,ptr) partial
-EndDoc i32(handle) partial
-StartPage i32(handle) partial
-EndPage i32(handle) partial
-AbortDoc i32(handle) partial
+module printing wingdi
+StartDocW i32(handle,ptr) implemented
+StartDocA i32(handle,ptr) implemented
+EndDoc i32(handle) implemented
+StartPage i32(handle) implemented
+EndPage i32(handle) implemented
+AbortDoc i32(handle) implemented
 SetAbortProc i32(handle,ptr) partial
 module display wingdi
 ChoosePixelFormat i32(handle,ptr) implemented
@@ -317,8 +317,10 @@ GetCharABCWidthsI bool(handle,u32,u32,ptr,ptr) implemented
 GetCharWidthI bool(handle,u32,u32,ptr,ptr) implemented
 GetFontUnicodeRanges u32(handle,ptr) partial
 CancelDC bool(handle) implemented
-Escape i32(handle,i32,i32,ptr,ptr) implemented
-ExtEscape i32(handle,i32,i32,ptr,i32,ptr) implemented
+module printing wingdi
+Escape i32(handle,i32,i32,ptr,ptr) partial
+ExtEscape i32(handle,i32,i32,ptr,i32,ptr) partial
+module glyphs wingdi
 GetICMProfileW bool(handle,ptr,ptr) implemented
 GetICMProfileA bool(handle,ptr,ptr) implemented
 GetBoundsRect u32(handle,ptr,u32) partial
@@ -360,6 +362,8 @@ WidenPath bool(handle) implemented
 
 module gdi_fonts wingdi
 GetFontData u32(handle,u32,u32,ptr,u32) implemented
+GetKerningPairsW u32(handle,u32,ptr) implemented
+GetKerningPairsA u32(handle,u32,ptr) implemented
 GetOutlineTextMetricsW u32(handle,u32,ptr) implemented
 GetOutlineTextMetricsA u32(handle,u32,ptr) implemented
 EnumFontFamiliesExW i32(handle,ptr,ptr,i64,u32) implemented
@@ -387,8 +391,7 @@ CombineTransform bool(ptr,ptr,ptr) implemented
 LineDDA bool(i32,i32,i32,i32,ptr,i64) implemented
 PolyDraw bool(handle,ptr,ptr,i32) implemented
 GetGlyphIndicesA u32(handle,ptr,i32,ptr,u32) implemented
-GetKerningPairsA = gdi32.GetKerningPairsW
-GetKerningPairs = gdi32.GetKerningPairsW
+GetKerningPairs = gdi32.GetKerningPairsA
 PolyTextOutA bool(handle,ptr,i32) implemented
 GetCharABCWidthsFloatI bool(handle,u32,u32,ptr,ptr) implemented
 CreateFontIndirectExA handle(ptr) implemented

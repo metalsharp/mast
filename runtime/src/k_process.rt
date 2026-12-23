@@ -510,9 +510,9 @@ fn fatal_text<S: Sys>(s: &S, w: Wide) -> Answer {
 pub fn RaiseFailFastException<S: Sys>(s: &S, record: u64, context: u64, flags: u64) -> Answer {
     let r = scratch(s, crate::exception::RECORD_SIZE);
     fill(r, 0, crate::exception::RECORD_SIZE);
-    if record == 0 { poke32(r, 0xC0000602); poke(r + 16, s.t(RETURN)); } else {
+    if record == 0 { poke32(r, 0xC0000602); poke(r + 16, crate::module::caller(s)); } else {
         copy(r, s.span(record, crate::exception::RECORD_SIZE, READ)?, crate::exception::RECORD_SIZE);
-        if flags & 1 != 0 { poke(r + 16, s.t(RETURN)); }
+        if flags & 1 != 0 { poke(r + 16, crate::module::caller(s)); }
     }
     let c = if context == 0 { 0 } else { s.span(context, CONTEXT_SIZE, READ)? };
     crate::exception::fatal(s, r, c)
@@ -596,6 +596,8 @@ pub fn CreateSemaphoreExA<S: Sys>(s: &S, security: u64, first: u64, limit: u64, 
 
 const CONTEXT_SIZE: u64 = 1232;
 const EXTENDED: u64 = 64 + 256;
+/// The most that follows a CONTEXT that has them.
+pub const EXTRA: u64 = 32 + 64 + EXTENDED;
 /// CONTEXT_XSTATE without the processor's own flag.
 const XSTATE: u64 = 0x40;
 
@@ -611,6 +613,50 @@ fn extended<S: Sys>(s: &S, context: u64) -> Answer {
     if s.r32(context + at)? & (own | XSTATE) != own | XSTATE { return Ok(0); }
     Ok((context + size).wrapping_add(signed32(s.r32(context + size + 16)?)))
 }
+/// Writes the CONTEXT_EX after the `whole` bytes of a CONTEXT, and gives where the extended state is.
+fn lay_out(context: u64, whole: u64) -> u64 {
+    let ex = context + whole;
+    let state = round_up(ex + 24, 64);
+    poke32(ex, minus(whole));
+    poke32(ex + 4, state + EXTENDED - context);
+    poke32(ex + 8, minus(whole));
+    poke32(ex + 12, whole);
+    poke32(ex + 16, state - ex);
+    poke32(ex + 20, EXTENDED);
+    state
+}
+/// The upper halves of the ymm registers of this thread, after a CONTEXT with room for EXTRA bytes more, as an exception's
+/// has them.
+pub fn put_upper<S: Sys>(s: &S, context: u64) {
+    let (whole, at, _) = shape(s);
+    if features(s) & 4 == 0 { return; }
+    let state = lay_out(context, whole);
+    fill(state, 0, EXTENDED);
+    poke(state, 4);
+    copy(state + 64, s.thread() + UPPERS, if s.narrow() { 128 } else { 256 });
+    poke32(context + at, peek32(context + at) | XSTATE);
+}
+/// Where the extended state of a CONTEXT is that a program gave, or 0 if there is none: programs copy CONTEXTs without
+/// what follows them.
+fn followed<S: Sys>(s: &S, context: u64, need: u64) -> u64 {
+    let (whole, at, _) = shape(s);
+    if peek32(context + at) & XSTATE == 0 || features(s) & 4 == 0 { return 0; }
+    let Ok(ex) = s.span(context + whole, 24, READ) else { return 0; };
+    if signed32(peek32(ex)) != minus(whole) || signed32(peek32(ex + 8)) != minus(whole) || peek32(ex + 12) != whole || peek32(ex + 20) < EXTENDED { return 0; }
+    s.span((context + whole).wrapping_add(signed32(peek32(ex + 16))), EXTENDED, need).unwrap_or(0)
+}
+/// The upper halves of the thread with these records from a CONTEXT, if it has them. Those that its mask leaves out are 0.
+pub fn take_upper<S: Sys>(s: &S, thread: u64, context: u64) {
+    let state = followed(s, context, READ);
+    if state == 0 { return; }
+    let size = if s.narrow() { 128 } else { 256 };
+    if peek(state) & 4 != 0 { copy(thread + UPPERS, state + 64, size); } else { fill(thread + UPPERS, 0, size); }
+}
+/// And into one, if it asks for them.
+pub fn give_upper<S: Sys>(s: &S, thread: u64, context: u64) {
+    let state = followed(s, context, WRITE);
+    if state != 0 && peek(state) & 4 != 0 { copy(state + 64, thread + UPPERS, if s.narrow() { 128 } else { 256 }); }
+}
 pub fn InitializeContext2<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size: u64, _features: u64) -> Answer {
     let (whole, at, own) = shape(s);
     let more = flags & (own | XSTATE) == own | XSTATE;
@@ -623,14 +669,7 @@ pub fn InitializeContext2<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size
     fill(p, 0, need);
     s.w32(context + at, flags)?;
     if more {
-        let ex = context + whole;
-        let state = round_up(ex + 24, 64);
-        s.w32(ex, minus(whole))?;
-        s.w32(ex + 4, state + EXTENDED - context)?;
-        s.w32(ex + 8, minus(whole))?;
-        s.w32(ex + 12, whole)?;
-        s.w32(ex + 16, state - ex)?;
-        s.w32(ex + 20, EXTENDED)?;
+        lay_out(context, whole);
     }
     s.wp(out, context)?;
     Ok(1)

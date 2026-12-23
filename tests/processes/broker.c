@@ -124,6 +124,44 @@ static void inherits(char **a) {
     CHECK(SetEvent(back));
 }
 
+// A pipe that still listens as another process inherits it, which serves it from then on: how Crashpad starts its handler.
+
+static void serve(void) {
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE server = CreateNamedPipeA("\\\\.\\pipe\\Mast_Handed", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 2, 512, 512, 0, &sa);
+    HANDLE ready = CreateEventA(&sa, TRUE, FALSE, NULL), list[] = { server, ready };
+    CHECK(server != INVALID_HANDLE_VALUE && ready);
+    char line[60]; sprintf(line, "serves %x %x", N(server), N(ready));
+    PROCESS_INFORMATION pi; CHECK(start(line, 0, TRUE, list, 2, &pi));
+    CloseHandle(server);
+    CHECK(WaitForSingleObject(ready, WAIT) == WAIT_OBJECT_0);
+    // Both of its instances have a client at the same time.
+    HANDLE c[2]; DWORD mode = PIPE_READMODE_MESSAGE, n, code = 1; char b[20];
+    for (int i = 0; i < 2; i++) { CHECK(WaitNamedPipeA("\\\\.\\pipe\\Mast_Handed", 1000)); c[i] = CreateFileA("\\\\.\\pipe\\mast_handed", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL); CHECK(c[i] != INVALID_HANDLE_VALUE && SetNamedPipeHandleState(c[i], &mode, NULL, NULL)); }
+    for (int i = 0; i < 2; i++) { b[0] = (char)(65 + i); CHECK(TransactNamedPipe(c[i], b, 1, b, sizeof b, &n, NULL) && n == 2 && b[0] == 65 + i && b[1] == '!'); CloseHandle(c[i]); }
+    CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+    // Nobody serves it any more, and the name is free.
+    CHECK(CreateFileA("\\\\.\\pipe\\Mast_Handed", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    server = CreateNamedPipeA("\\\\.\\pipe\\Mast_Handed", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE, 1, 512, 512, 0, NULL); CHECK(server != INVALID_HANDLE_VALUE); CloseHandle(server);
+}
+static DWORD WINAPI answer(void *pipe) {
+    char b[20]; DWORD n = 0;
+    CHECK(ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED);
+    CHECK(ReadFile(pipe, b, sizeof b, &n, NULL) && n == 1); b[1] = '!'; CHECK(WriteFile(pipe, b, 2, &n, NULL)); FlushFileBuffers(pipe);
+    ReadFile(pipe, b, 1, &n, NULL); CloseHandle(pipe);
+    return 0;
+}
+static void serves(char **a) {
+    HANDLE pipe = number(a[0]), ready = number(a[1]); DWORD flags = 0, most = 0, room[80]; WCHAR *name = (WCHAR *)(room + 1);
+    CHECK(GetFileType(pipe) == FILE_TYPE_PIPE);
+    CHECK(GetFileInformationByHandleEx(pipe, FileNameInfo, room, sizeof room) && room[0] == 24 && !memcmp(name, L"\\Mast_Handed", 24));
+    CHECK(GetNamedPipeInfo(pipe, &flags, NULL, NULL, &most) && flags == (PIPE_SERVER_END | PIPE_TYPE_MESSAGE) && most == 2);
+    HANDLE more = CreateNamedPipeA("\\\\.\\pipe\\Mast_Handed", PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 2, 512, 512, 0, NULL); CHECK(more != INVALID_HANDLE_VALUE);
+    HANDLE t[2] = { CreateThread(NULL, 0, answer, pipe, 0, NULL), CreateThread(NULL, 0, answer, more, 0, NULL) };
+    Sleep(50); SetEvent(ready);
+    CHECK(WaitForMultipleObjects(2, t, TRUE, WAIT) == WAIT_OBJECT_0);
+}
+
 // A process that was started suspended.
 
 typedef NTSTATUS (NTAPI *map_type)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, DWORD, ULONG, ULONG);
@@ -314,12 +352,14 @@ int main(int count, char **a) {
     if (count > 1) {
         role = a[1];
         if (!strcmp(role, "inherits") && count == 12) inherits(a + 2);
+        else if (!strcmp(role, "serves") && count == 4) serves(a + 2);
         else if (!strcmp(role, "target")) target();
         else if (!strcmp(role, "restricted")) as_restricted();
         else failures = 50;
         return failures;
     }
     inherit();
+    serve();
     suspended();
     restricted();
     printf("broker: done, %d failed\n", failures);

@@ -22,6 +22,7 @@ typedef struct Structure Structure;
 typedef struct Name { const char *name; const mbi_structure *of; Structure *made; const mbi_interface *interface; struct Name *next; } Name;
 typedef struct Scope { Name *names[1024]; Table by_tag; } Scope;
 void scope_structures(Scope *s, const mbi_structure *of, size_t count);
+Scope *scope_home(const mbi_interface *of, Scope *else_);
 void scope_interfaces(Scope *s, const mbi_interface *of, size_t count);
 const mbi_interface *scope_interface(const Scope *s, const char *name, size_t length);
 // How many bytes a structure has in the bridge, or 0 if it is not described.

@@ -20,7 +20,7 @@ TOP = 2**32 if NARROW else 2**64
 BASES = {None: 0, 0x64: GIVEN - 0x800 if NARROW else 0x40, 0x65: 0x20}
 # What only the dispatcher can finish, or what the interpreter lacks. FXSAVE needs more memory.
 ELSEWHERE = {"UNSUPPORTED", "SYSCALL", "INT", "INT1", "INT3", "CPUID", "RDTSC", "SEG_LOAD", "SEG_STORE",
-             "FXSAVE", "FXRSTOR"} - ({"SEG_LOAD", "SEG_STORE"} if NARROW else set())
+             "FXSAVE", "FXRSTOR", "SYSTEM_STORE"} - ({"SEG_LOAD", "SEG_STORE"} if NARROW else set())
 # IRET asks the model for more than its `finish` has.
 SKIPPED = {"NARROW_IRET"}
 
@@ -179,6 +179,9 @@ def main():
             if op == "NARROW":
                 op += "_" + tables.NARROW[fields["sub"]]
             if op in ELSEWHERE or op in SKIPPED or len(sys.argv) > 4 and not op.startswith(sys.argv[4]):
+                continue
+            # The model's processor has no LZCNT and TZCNT, and takes them for BSR and BSF. tests/translator/avx.c has them.
+            if op == "SCAN" and pfx in (2, 4):
                 continue
             floating = op.startswith("F") or op.startswith("INT_TO")
             regs = [general(r) % TOP if i < 8 or not NARROW else 0 for i in range(16)]

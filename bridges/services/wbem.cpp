@@ -223,7 +223,7 @@ public:
     HRESULT Next(int32_t, ULONG count, mbi::out<IWbemClassObject *, mbi::times(2)> to, ULONG *got) override {
         if (got) *got = 0;
         if (!to || !count) return INVALID_PARAMETER;
-        for (ULONG i = 0; i < count; i++) to[i] = nullptr;
+        // What the caller had there stays when there are no more: programs release their last object after the loop.
         if (error < 0) return error;
         ULONG n = 0;
         for (; n < count && next < all.size(); n++) {

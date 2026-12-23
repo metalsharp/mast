@@ -118,6 +118,16 @@ static int32_t wait_for(mbi_handle h, uint32_t milliseconds) {
     host->object_close(e);
     return r;
 }
+// Signals whatever the handle has now, as an engine does with an event that the program closed since.
+static int32_t signal_any(mbi_handle h) {
+    mbi_object *o;
+    if (host->object_open(h, &o)) return -1;
+    host->event_set(o);
+    host->event_reset(o);
+    int32_t released = host->semaphore_release(o, 1) == MBI_OK;
+    host->object_close(o);
+    return released;
+}
 
 // Memory.
 static uint32_t *metal_memory(uint32_t count) {
@@ -365,6 +375,7 @@ static const mbi_export exports[] = {
     { "MakeThing", make_thing, "iiqQ", 0, 0 }, { "GiveThing", give_thing, "Oi", to_thing, 0 },
     { "CallTyped", call_typed, "dci", typed, 0 }, { "CallPlain", call_plain, "lppl", 0, 0 }, { "CallOnThread", call_on_thread, "lpp", 0, 0 },
     { "CallLater", call_later, "LppL", 0, 0 }, { "MakeEvent", make_event, "L", 0, 0 }, { "WaitFor", wait_for, "iLI", 0, 0 },
+    { "SignalAny", signal_any, "iL", 0, 0 },
     { "MetalMemory", metal_memory, "pI", 0, 0 }, { "OwnMemory", own_memory, "pi", 0, 0 }, { "Text", text, "p", 0, 0 },
     { "GetFunction", get_function, "Lp", 0, 0 }, { "Facts", facts, "ipI", 0, 0 }, { "CallBackThrough", call_back_through, "Lpp", 0, 0 },
     { NULL, added, "lll", 0, 42 },

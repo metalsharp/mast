@@ -66,7 +66,12 @@ std::vector<float> matrix(uint32_t in, uint32_t in_mask, uint32_t out, uint32_t 
 
 // Devices.
 
-static bool pretend() { static const bool p = [] { const char *v = getenv("MAST_AUDIO"); return v && !strcmp(v, "null"); }(); return p; }
+// MAST_AUDIO=silent, for tests: the Mac's own devices and their clocks, which get silence, and what they would have played goes
+// to MAST_AUDIO_FILE.
+static bool silent() { static const bool is = [] { const char *v = getenv("MAST_AUDIO"); return v && !strcmp(v, "silent"); }(); return is; }
+// MAST_AUDIO=null, or null:RATE or null:RATE:CHANNELS for a device with those.
+static const char *pretended_as() { static const char *const p = [] { const char *v = getenv("MAST_AUDIO"); return v && !strncmp(v, "null", 4) && (!v[4] || v[4] == ':') ? v + 4 : nullptr; }(); return p; }
+static bool pretend() { return pretended_as() != nullptr; }
 
 static std::string text_of(AudioObjectID o, AudioObjectPropertySelector what) {
     AudioObjectPropertyAddress a = { what, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
@@ -124,6 +129,9 @@ static Device pretended(bool input) {
     d.maker = "Mast";
     d.input = input;
     d.channels = input ? 1 : 2;
+    unsigned rate = 0, channels = 0;
+    if (sscanf(pretended_as(), ":%u:%u", &rate, &channels) > 0 && rate >= 8000 && rate <= 384000) d.rate = rate;
+    if (!input && channels && channels <= 8) d.channels = channels;
     d.mask = default_mask(d.channels);
     return d;
 }
@@ -202,6 +210,9 @@ static std::vector<Flow *> flows;
 static dispatch_semaphore_t bell;
 static void ring_bell() { if (bell) dispatch_semaphore_signal(bell); }
 
+static void keep(const float *frames, size_t bytes, const Device &d);
+static void ran_dry(uint32_t reserve, const Device &d);
+
 // Endpoints.
 
 class Endpoint {
@@ -237,7 +248,7 @@ public:
     Format format;
     bool input, loopback;
     std::vector<uint8_t> ring;
-    uint32_t frames;
+    uint32_t frames, size;                      // what the client knows of, and what there is with the reserve
     std::atomic<uint64_t> head{0}, tail{0};     // frames put in, and taken out
     std::atomic<bool> live{false}, rung{false};
     std::atomic<double> speed;                  // the frames of the ring for one of the device's
@@ -254,9 +265,17 @@ public:
     std::vector<float> window, scratch;
     double at = 0;                              // where in `window` the next frame is
     uint32_t held = 0;                          // the frames in `window`
+    // The reserve of a lenient stream, in frames of the ring: what is to wait there beyond what the client is told, and the most
+    // of it. The device's thread sets it: up by how long a hole was, down when there was much more than needed for 20 s.
+    std::atomic<uint32_t> reserve{0};
+    uint32_t most = 0;
+    uint32_t hole = 0;                          // the device's frames since the stream ran dry
+    bool broken = false;                        // it fell silent, and comes back
+    bool flowing = false;                       // it has played something since it was started or ran dry
+    uint32_t least = UINT32_MAX, watched = 0;   // the fewest frames that waited after a turn, and over how many of the device's
 
     Flow(std::shared_ptr<Endpoint> e, const Format &f, uint32_t count, bool loop)
-        : end(std::move(e)), format(f), input(end->device.input || loop), loopback(loop), ring(static_cast<size_t>(count) * f.frame()), frames(count), gains(f.channels), peaks(f.channels) {
+        : end(std::move(e)), format(f), input(end->device.input || loop), loopback(loop), ring(static_cast<size_t>(count) * f.frame()), frames(count), size(count), gains(f.channels), peaks(f.channels) {
         for (auto &g : gains) g = 1;
         for (auto &p : peaks) p = 0;
         last.assign(f.channels, 1);
@@ -282,6 +301,8 @@ public:
         if (!live) return;
         end->remove(this);
         live = false;
+        hole = 0;
+        flowing = false;
         os_unfair_lock_lock(&clock);
         before += in_turn;
         in_turn = 0;
@@ -294,35 +315,51 @@ public:
         in_turn = 0;
         held = 0;
         at = 0;
+        hole = 0;
+        flowing = false;
         os_unfair_lock_unlock(&clock);
     }
-    uint32_t waiting() const override { return static_cast<uint32_t>(head.load(std::memory_order_acquire) - tail.load(std::memory_order_acquire)); }
+    uint32_t filled() const { return static_cast<uint32_t>(head.load(std::memory_order_acquire) - tail.load(std::memory_order_acquire)); }
+    uint32_t waiting() const override { uint32_t n = filled(), r = reserve; return n > r ? std::min(n - r, frames) : 0; }
     uint32_t room() const override { return frames; }
+    bool dry() const override { return !filled(); }
+    void lenient() override {
+        if (input || live || most) return;
+        most = format.rate * 80 / 1000;
+        size += most;
+        ring.resize(static_cast<size_t>(size) * format.frame());
+    }
     void copy_in(const void *from, uint32_t count) {
         uint64_t h = head.load(std::memory_order_relaxed);
-        uint32_t size = format.frame();
+        uint32_t each = format.frame();
         for (uint32_t done = 0; done < count;) {
-            auto place = static_cast<uint32_t>((h + done) % frames);
-            uint32_t n = std::min(count - done, frames - place);
-            uint8_t *to = &ring[static_cast<size_t>(place) * size];
-            if (from) memcpy(to, static_cast<const uint8_t *>(from) + static_cast<size_t>(done) * size, static_cast<size_t>(n) * size);
-            else memset(to, format.sample == Sample::u8 ? 0x80 : 0, static_cast<size_t>(n) * size);
+            auto place = static_cast<uint32_t>((h + done) % size);
+            uint32_t n = std::min(count - done, size - place);
+            uint8_t *to = &ring[static_cast<size_t>(place) * each];
+            if (from) memcpy(to, static_cast<const uint8_t *>(from) + static_cast<size_t>(done) * each, static_cast<size_t>(n) * each);
+            else memset(to, format.sample == Sample::u8 ? 0x80 : 0, static_cast<size_t>(n) * each);
             done += n;
         }
         head.store(h + count, std::memory_order_release);
     }
     void copy_out(void *to, uint32_t count) {
         uint64_t t = tail.load(std::memory_order_relaxed);
-        uint32_t size = format.frame();
+        uint32_t each = format.frame();
         for (uint32_t done = 0; done < count;) {
-            auto place = static_cast<uint32_t>((t + done) % frames);
-            uint32_t n = std::min(count - done, frames - place);
-            if (to) memcpy(static_cast<uint8_t *>(to) + static_cast<size_t>(done) * size, &ring[static_cast<size_t>(place) * size], static_cast<size_t>(n) * size);
+            auto place = static_cast<uint32_t>((t + done) % size);
+            uint32_t n = std::min(count - done, size - place);
+            if (to) memcpy(static_cast<uint8_t *>(to) + static_cast<size_t>(done) * each, &ring[static_cast<size_t>(place) * each], static_cast<size_t>(n) * each);
             done += n;
         }
         tail.store(t + count, std::memory_order_release);
     }
-    uint32_t write(const void *from, uint32_t count) override { count = std::min(count, frames - waiting()); copy_in(from, count); return count; }
+    uint32_t write(const void *from, uint32_t count) override { 
+        count = std::min(count, frames - waiting());
+        copy_in(from, count);
+        // One that writes a turn's frames each time it is told to is told again until the reserve is full.
+        if (count && reserve && !waiting()) { rung = true; ring_bell(); }
+        return count;
+    }
     uint32_t read(void *to, uint32_t count) override { count = std::min(count, waiting()); copy_out(to, count); return count; }
     uint64_t position(uint64_t *when) const override {
         os_unfair_lock_lock(&clock);
@@ -350,6 +387,7 @@ public:
     }
     // On the device's thread: the next `count` frames of the device's rate, added to `out`.
     void play(float *out, uint32_t out_channels, uint32_t count) {
+        if (most) judge(count);
         uint32_t c = format.channels;
         double step = speed;
         // What the frames need of the ring. Each comes from the two before it and the two after.
@@ -358,7 +396,7 @@ public:
         need = std::min(need, static_cast<uint32_t>(window.size() / c));
         uint32_t taken = 0;
         if (need > held) {
-            taken = std::min(need - held, waiting());
+            taken = std::min(need - held, filled());
             if (taken) {
                 copy_out(scratch.data(), taken);
                 to_float(format.sample, scratch.data(), window.data() + static_cast<size_t>(held) * c, static_cast<size_t>(taken) * c);
@@ -392,6 +430,16 @@ public:
         at = held ? next - used : 0;
         took(taken);
         if (!made) return;
+        // A stream that runs dry now and then falls silent and comes back without a click.
+        if (most && reserve && made < count && !filled()) {
+            uint32_t n = std::min(made, 96u);
+            for (uint32_t i = 0; i < n; i++) for (uint32_t k = 0; k < c; k++) s[static_cast<size_t>(made - 1 - i) * c + k] *= static_cast<float>(i) / static_cast<float>(n);
+            broken = true;
+        } else if (broken) {
+            uint32_t n = std::min(made, 96u);
+            for (uint32_t i = 0; i < n; i++) for (uint32_t k = 0; k < c; k++) s[static_cast<size_t>(i) * c + k] *= static_cast<float>(i) / static_cast<float>(n);
+            broken = false;
+        }
         // The volume goes to its new value over the turn, without a click.
         float gain[32];
         for (uint32_t k = 0; k < c && k < 32; k++) gain[k] = gains[k] * whole;
@@ -406,6 +454,33 @@ public:
                 float g = mix[static_cast<size_t>(o) * c + k];
                 if (g != 0) for (uint32_t i = 0; i < made; i++) out[static_cast<size_t>(i) * out_channels + o] += g * s[static_cast<size_t>(i) * c + k];
             }
+    }
+    // On the device's thread, before a turn of `count` frames: whether the reserve is right.
+    void judge(uint32_t count) {
+        uint32_t n = filled(), r = reserve;
+        if (!n && flowing) {
+            if (!hole) ran_dry(r, end->device);
+            hole += count; if (hole > end->device.rate / 4) { flowing = false; hole = 0; }
+            return;
+        }
+        if (n && hole) {
+            // It was late, not at its end. The hole, and half a turn more.
+            uint32_t more = static_cast<uint32_t>((hole + count / 2) * speed.load());
+            reserve = std::min(most, r + more);
+            hole = watched = 0;
+            least = UINT32_MAX;
+            return;
+        }
+        if (n) flowing = true;
+        if (!r) return;
+        least = std::min(least, n);
+        watched += count;
+        if (watched < 20 * end->device.rate) return;
+        // What was never used goes, a turn at a time.
+        auto turn = static_cast<uint32_t>(count * speed.load());
+        if (least > 3 * turn) reserve = r > turn ? r - turn : 0;
+        watched = 0;
+        least = UINT32_MAX;
     }
     // What the device recorded, or played, to the ring. What doesn't fit is lost, the oldest first.
     void record(const float *in, uint32_t in_channels, uint32_t count) {
@@ -553,6 +628,19 @@ OSStatus Endpoint::io(AudioObjectID, const AudioTimeStamp *, const AudioBufferLi
         return 0;
     }
     if (!out || !out->mNumberBuffers) return 0;
+    if (silent()) {
+        for (UInt32 i = 0; i < out->mNumberBuffers; i++) if (out->mBuffers[i].mData) memset(out->mBuffers[i].mData, 0, out->mBuffers[i].mDataByteSize);
+        uint32_t all = 0;
+        for (UInt32 i = 0; i < out->mNumberBuffers; i++) all += out->mBuffers[i].mNumberChannels;
+        if (!all) return 0;
+        uint32_t n = out->mBuffers[0].mDataByteSize / 4 / std::max(out->mBuffers[0].mNumberChannels, 1u), channels = e->device.channels;
+        auto *b = new std::vector<float>(static_cast<size_t>(n) * channels);
+        e->work(nullptr, 0, b->data(), channels, n);
+        static dispatch_queue_t writer = dispatch_queue_create("mast.audio.file", DISPATCH_QUEUE_SERIAL);
+        Device d = e->device;
+        dispatch_async(writer, ^{ keep(b->data(), b->size() * 4, d); delete b; });
+        return 0;
+    }
     for (UInt32 i = 0; i < out->mNumberBuffers; i++) if (out->mBuffers[i].mData) memset(out->mBuffers[i].mData, 0, out->mBuffers[i].mDataByteSize);
     AudioBuffer &b = out->mBuffers[0];
     if (!b.mData || !b.mNumberChannels) return 0;
@@ -573,6 +661,15 @@ OSStatus Endpoint::io(AudioObjectID, const AudioTimeStamp *, const AudioBufferLi
     return 0;
 }
 
+// With MAST_AUDIO_FILE, FILE.dry has when a stream had nothing to play, in seconds of the file, and its reserve in frames: a
+// silence in the file that isn't told here is the program's own.
+static std::atomic<uint64_t> kept_frames;
+static void ran_dry(uint32_t reserve, const Device &d) {
+    static const char *to = getenv("MAST_AUDIO_FILE");
+    if (!to || !*to) return;
+    static FILE *f = fopen((std::string(to) + ".dry").c_str(), "w");
+    if (f) { fprintf(f, "%.4f reserve %u\n", static_cast<double>(kept_frames.load()) / d.rate, reserve); fflush(f); }
+}
 // The file that a pretended device plays to: a WAV of 32-bit floats, whose sizes are written at the end.
 static std::mutex file_lock;
 static FILE *file;
@@ -588,6 +685,7 @@ static void keep(const float *frames, size_t bytes, const Device &d) {
     }
     fwrite(frames, 1, bytes, file);
     file_size += static_cast<uint32_t>(bytes);
+    kept_frames += bytes / 4 / d.channels;
 }
 void leave() {
     std::lock_guard g(file_lock);

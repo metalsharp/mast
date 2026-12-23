@@ -1,0 +1,800 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The templates of instructions with a VEX prefix, and of AES, pclmulqdq, tzcnt, lzcnt and movbe.
+//!
+//! Lower halves of the ymm registers are v0 to v15, as xmm registers are everywhere. The upper halves are in the state,
+//! and an instruction of 256 bits is mostly the template of its 128 bits twice: first on the upper halves, into a
+//! register that isn't the guest's, then on the lower ones. So whatever goes to the interpreter does it before anything
+//! of the guest has changed. The new upper half is stored after that.
+//!
+//! In 64-bit code v16 to v23 keep upper halves that the block has seen, as `T::uppers` says; the state always has them
+//! too. In 32-bit code those registers are x87's and MMX's, and each instruction loads what it needs. `T::cleared` has a
+//! bit for each upper half that is known to be 0, so that the many instructions of 128 bits or one lane, which make it 0,
+//! store that once a block.
+
+use crate::decode::{Insn, RM};
+use crate::emit::*;
+use crate::ops;
+use crate::state::UPPERS;
+use crate::translate::*;
+
+/// No guest's register.
+pub const NONE: u64 = 16;
+/// Where the result for an upper half goes in 32-bit code, and one of its operands before that.
+const HALF: u64 = 29;
+const READ: u64 = 1;
+const WRITE: u64 = 2;
+
+fn place_of(g: u64) -> u64 { UPPERS.wrapping_add(g << 4) }
+
+/// A register for an upper half, which this instruction hasn't used.
+fn free(t: &mut T) -> u64 {
+    if t.low { return HALF; }
+    loop {
+        t.turn = t.turn.wrapping_add(1) & 7;
+        if (t.busy >> (t.turn as u32)) & 1 == 0 { break; }
+    }
+    t.busy |= 1 << (t.turn as u32);
+    t.uppers[t.turn as usize] = NONE;
+    16 + t.turn
+}
+/// The register that has the upper half of the guest's `g`: in 32-bit code `spare`.
+fn upper(t: &mut T, g: u64, spare: u64) -> u64 {
+    let mut q = spare;
+    if !t.low {
+        let mut i = 0u64;
+        while i < 8 {
+            if t.uppers[i as usize] == g { t.busy |= 1 << (i as u32); return 16 + i; }
+            i = i.wrapping_add(1);
+        }
+        q = free(t);
+        t.uppers[(q - 16) as usize] = g;
+    }
+    if (t.cleared >> (g as u32)) & 1 != 0 { t.put(v_zero(q)); } else { t.put(fp_memory(4, true, q, STATE, place_of(g))); }
+    q
+}
+fn forget(t: &mut T, g: u64) {
+    let mut i = 0u64;
+    while i < 8 { if t.uppers[i as usize] == g { t.uppers[i as usize] = NONE; } i = i.wrapping_add(1); }
+}
+/// The upper half of `g` is now what `q` has, any register.
+fn store_upper(t: &mut T, g: u64, q: u64) {
+    forget(t, g);
+    t.put(fp_memory(4, false, q, STATE, place_of(g)));
+    t.cleared &= !(1 << (g as u32));
+}
+/// The same with one that `free` gave, which goes on to have it.
+fn set_upper(t: &mut T, g: u64, q: u64) {
+    store_upper(t, g, q);
+    if !t.low { t.uppers[(q - 16) as usize] = g; }
+}
+fn clear_upper(t: &mut T, g: u64) {
+    if (t.cleared >> (g as u32)) & 1 != 0 { return; }
+    t.put(v_zero(HALF));
+    store_upper(t, g, HALF);
+    t.cleared |= 1 << (g as u32);
+}
+
+/// vzeroupper, and vzeroall.
+fn clear(t: &mut T, insn: &Insn) -> bool {
+    let all = if t.low { 0xFF } else { 0xFFFF };
+    if insn.sub != 0 {
+        let mut i = 0u64;
+        while i < if t.low { 8 } else { 16 } { t.put(v_zero(i)); i = i.wrapping_add(1); }
+    }
+    if t.cleared == all { return true; }
+    t.put(v_zero(HALF));
+    // By pairs, from the page after the state's first.
+    t.put(add_sub_imm(true, false, false, AT, STATE, UPPERS >> 12, true));
+    let mut i = 0u64;
+    while i < if t.low { 4 } else { 8 } {
+        if (t.cleared >> ((i << 1) as u32)) & 3 != 3 { t.put(fp_pair(false, HALF, HALF, AT, i << 5)); }
+        i = i.wrapping_add(1);
+    }
+    t.cleared = all;
+    let mut i = 0u64;
+    while i < 8 { t.uppers[i as usize] = NONE; i = i.wrapping_add(1); }
+    true
+}
+
+pub fn translate(t: &mut T, insn: &Insn) -> bool {
+    t.busy = 0;
+    let wide = insn.vex == 2;
+    match insn.op {
+        ops::ANDN | ops::LOWEST_BIT | ops::ZERO_HIGH | ops::BIT_FIELD | ops::SHIFT_PLAIN | ops::MULX => return bits_of_vex(t, insn),
+        ops::DEPOSIT | ops::GATHER_BITS | ops::AES_KEY => return false,
+        ops::GATHER => return gather(t, insn),
+        ops::CLEAR_UPPER => return clear(t, insn),
+        ops::AES | ops::CARRYLESS => {
+            if !cipher(t, insn) { return false; }
+            clear_upper(t, insn.reg);
+            return true;
+        }
+        ops::BROADCAST => return broadcast(t, insn),
+        ops::TEST_SIGNS => return test_bits(t, insn),
+        ops::PERMUTE_WORDS => return permute_words(t, insn),
+        ops::PERMUTE_QUADS => return permute_quads(t, insn),
+        ops::PERMUTE_HALVES => return permute_halves(t, insn),
+        ops::INSERT_HALF => return insert_half(t, insn),
+        ops::EXTRACT_HALF => return extract_half(t, insn),
+        ops::MASKED_MOVE => return masked(t, insn),
+        ops::FROM_HALF_FLOAT => return from_half(t, insn),
+        ops::TO_HALF_FLOAT => return to_half(t, insn),
+        _ => {}
+    }
+    if wide {
+        return match insn.op {
+            ops::VMOV | ops::VSTORE => move_both(t, insn),
+            ops::PTEST => test_bits(t, insn),
+            ops::PMOVMSKB | ops::MOVMSK => {
+                if !insn.direct { return false; }
+                let high = upper(t, insn.rm, HALF);
+                sign_mask(t, A, high, insn.op == ops::PMOVMSKB, insn.size);
+                sign_mask(t, B, insn.rm, insn.op == ops::PMOVMSKB, insn.size);
+                t.put(logic(true, ORR, false, host(insn.reg), B, A, LSL, 16 >> (insn.size as u32)));
+                true
+            }
+            ops::WIDEN => widen(t, insn),
+            ops::INT_TO_FLOATS if insn.size == 3 => {
+                let b = low_vector_source(t, insn, 4);
+                let n = free(t);
+                t.put(high_half(v_widen(true, 2, n, b)));
+                t.put(v2(V_SCVTF, 1, n, n));
+                t.put(v_widen(true, 2, insn.reg, b));
+                t.put(v2(V_SCVTF, 1, insn.reg, insn.reg));
+                set_upper(t, insn.reg, n);
+                true
+            }
+            ops::FLOAT_TO_FLOAT if insn.size == 2 => {
+                t.plain_mxcsr(insn.at);
+                let b = low_vector_source(t, insn, 4);
+                vector_range(t, b, false, 1, 255, true, insn.at);
+                let n = free(t);
+                t.put(v_narrow(V_FCVTL, true, 1, n, b));
+                t.put(v_narrow(V_FCVTL, false, 1, insn.reg, b));
+                set_upper(t, insn.reg, n);
+                true
+            }
+            _ => {
+                if !by_halves(t, insn) { return false; }
+                true
+            }
+        };
+    }
+    // Of 128 bits, or one lane.
+    let target = match insn.op {
+        ops::SCALAR_STORE | ops::HALF_STORE | ops::TO_GPR | ops::EXTRACT | ops::VSTORE | ops::PTEST | ops::MOVMSK | ops::PMOVMSKB | ops::FCOMI
+            | ops::FLOAT_TO_GPR | ops::LDMXCSR | ops::STMXCSR => return unprefixed(t, insn),
+        ops::PCMPSTR => { if insn.sub != 0 { return unprefixed(t, insn); } 0 }
+        ops::SCALAR_MERGE | ops::MOVQ | ops::VMOV => if insn.x != 0 { insn.rm } else { insn.reg },
+        ops::SHIFT_BYTES => insn.v,
+        ops::VSHIFT => if insn.x != 0 { insn.v } else { insn.reg },
+        _ => insn.reg,
+    };
+    if !one_half(t, insn) { return false; }
+    clear_upper(t, target);
+    true
+}
+
+/// The template of 128 bits. Its registers may be any of the host's.
+fn one_half(t: &mut T, insn: &Insn) -> bool {
+    match insn.op {
+        ops::PERMUTE_LANES => permute_lanes(t, insn),
+        ops::SHIFT_EACH => shift_each(t, insn),
+        ops::FUSED => fused(t, insn),
+        _ => unprefixed(t, insn),
+    }
+}
+
+/// Whether the instruction has one operand and its result, so that `v` says nothing.
+fn alone(insn: &Insn) -> bool {
+    match insn.op {
+        ops::PSHUF | ops::FSQRT | ops::FROUND | ops::FESTIMATE | ops::INT_TO_FLOATS | ops::FLOATS_TO_INTS | ops::FLOAT_TO_FLOAT | ops::DUPLICATE => true,
+        ops::PACKED => insn.sub == ops::PABS,
+        ops::PERMUTE_LANES => insn.x != 0,
+        _ => false,
+    }
+}
+
+/// An instruction of 256 bits that does the same in each half: the upper one first. Doubles made narrower are 128 bits.
+fn by_halves(t: &mut T, insn: &Insn) -> bool {
+    let shifts = insn.op == ops::VSHIFT;
+    // A shift by a constant has its source in ModRM and its destination in VEX.vvvv, and one by a register takes the same
+    // 128 bits for both halves.
+    let constant = insn.op == ops::SHIFT_BYTES || (shifts && insn.x != 0);
+    let same = shifts && insn.x == 0;
+    let target = if constant { insn.v } else { insn.reg };
+    let narrower = (insn.op == ops::FLOAT_TO_FLOAT || insn.op == ops::FLOATS_TO_INTS) && insn.size == 3;
+    if !insn.direct {
+        t.address(insn, true);
+        t.check(insn, if same { 4 } else { 5 }, READ);
+        t.put(fp_memory(4, true, QS, AT, if same { 0 } else { 16 }));
+    }
+    let mut o = *insn;
+    o.direct = true;
+    o.rm = if !insn.direct { QS } else if same { insn.rm } else { upper(t, insn.rm, QS) };
+    if !alone(insn) && !constant { o.v = upper(t, insn.v, HALF); }
+    if insn.op == ops::BLENDV { o.own = upper(t, insn.own, Q2); }
+    if insn.op == ops::FUSED { o.own = upper(t, insn.reg, Q2); }
+    let n = free(t);
+    if constant { o.v = n; } else { o.reg = n; if alone(insn) { o.v = n; } }
+    // vpermilpd has the bits of its upper lanes after those of the lower ones too.
+    o.imm = if insn.op == ops::PERMUTE_LANES && insn.size == 3 { (insn.imm & 0xFF) >> 2 } else { crate::vex::upper_constant(insn, insn.imm & 0xFF) };
+    if !one_half(t, &o) { return false; }
+    let mut o = *insn;
+    if !insn.direct {
+        if !same { t.put(fp_memory(4, true, QS, AT, 0)); }
+        o.direct = true;
+        o.rm = QS;
+    }
+    if insn.op == ops::FUSED { o.own = insn.reg; }
+    if !one_half(t, &o) { return false; }
+    if narrower {
+        t.put(v_insert_lane(3, target, 1, n, 0));
+        clear_upper(t, target);
+    } else { set_upper(t, target, n); }
+    true
+}
+
+/// The moves of 32 bytes. Those that say that their memory is aligned go to the interpreter if it isn't.
+fn move_both(t: &mut T, insn: &Insn) -> bool {
+    if insn.direct {
+        if insn.op == ops::VSTORE { return false; }
+        let (from, to) = if insn.x != 0 { (insn.reg, insn.rm) } else { (insn.rm, insn.reg) };
+        let q = upper(t, from, HALF);
+        store_upper(t, to, q);
+        vector_copy(t, to, from);
+        return true;
+    }
+    if insn.op == ops::VMOV && insn.x != 0 { return false; }
+    let stores = insn.op == ops::VSTORE;
+    let q = if stores { upper(t, insn.reg, HALF) } else { free(t) };
+    t.address(insn, true);
+    if insn.sub != 0 {
+        t.put(extract(true, false, T2, AT, 0, 5));
+        t.slow_zero(T2, true, insn.at);
+    }
+    t.check(insn, 5, if stores { WRITE } else { READ });
+    t.put(fp_pair(!stores, insn.reg, q, AT, 0));
+    if !stores { set_upper(t, insn.reg, q); }
+    true
+}
+
+/// The same 1 to 16 bytes everywhere.
+fn broadcast(t: &mut T, insn: &Insn) -> bool {
+    let d = insn.reg;
+    if insn.direct {
+        if insn.size > 3 { return false; }
+        t.put(v_dup_lane(insn.size, d, insn.rm, 0));
+    } else {
+        t.address(insn, true);
+        t.check(insn, insn.size, READ);
+        t.put(if insn.size > 3 { fp_memory(4, true, d, AT, 0) } else { v_load_all(insn.size, d, AT) });
+    }
+    if insn.vex == 2 {
+        let n = free(t);
+        vector_copy(t, n, d);
+        set_upper(t, d, n);
+    } else { clear_upper(t, d); }
+    true
+}
+
+/// vptest of 256 bits, and vtestps and vtestpd, which look at the signs alone.
+fn test_bits(t: &mut T, insn: &Insn) -> bool {
+    let wide = insn.vex == 2;
+    if !insn.direct {
+        t.address(insn, true);
+        t.check(insn, if wide { 5 } else { 4 }, READ);
+        t.put(fp_memory(4, true, QS, AT, 0));
+    }
+    let b = if insn.direct { insn.rm } else { QS };
+    t.put(v_logic(VAND, Q2, b, insn.reg));
+    t.put(v_logic(VBIC, Q3, b, insn.reg));
+    if wide {
+        let b = if insn.direct { upper(t, insn.rm, QS) } else { t.put(fp_memory(4, true, QS, AT, 16)); QS };
+        let a = upper(t, insn.reg, HALF);
+        t.put(v_logic(VAND, QR, b, a));
+        t.put(v_logic(VBIC, Q4, b, a));
+        t.put(v_logic(VORR, Q2, Q2, QR));
+        t.put(v_logic(VORR, Q3, Q3, Q4));
+    }
+    if insn.op == ops::TEST_SIGNS {
+        t.put(v2(V_CMLT_ZERO, insn.size, Q2, Q2));
+        t.put(v2(V_CMLT_ZERO, insn.size, Q3, Q3));
+    }
+    test_flags(t);
+    true
+}
+
+fn widen(t: &mut T, insn: &Insn) -> bool {
+    let (from, size, signed) = (insn.x, insn.size, insn.sub != 0);
+    let part = 5u64.wrapping_sub(size.wrapping_sub(from));
+    let b = low_vector_source(t, insn, part);
+    let n = free(t);
+    let mut k = from.wrapping_add(1);
+    if part == 4 { t.put(high_half(v_widen(signed, from, n, b))); }
+    else {
+        t.put(v_extract(n, b, b, 1 << ((part - 1) as u32)));
+        t.put(v_widen(signed, from, n, n));
+    }
+    t.put(v_widen(signed, from, insn.reg, b));
+    while k < size {
+        t.put(v_widen(signed, k, n, n));
+        t.put(v_widen(signed, k, insn.reg, insn.reg));
+        k = k.wrapping_add(1);
+    }
+    set_upper(t, insn.reg, n);
+    true
+}
+
+/// The index bytes for `tbl` in Q4, from the numbers of words in the low `count` bits of the words of `by`.
+fn word_indices(t: &mut T, by: u64, count: u64) {
+    t.put(v_shift_left(2, Q4, by, 32 - count));
+    t.put(v_shift_right(false, 2, Q4, Q4, 30 - count));
+    t.constant(T1, 0x01010101);
+    t.put(v_dup(2, QX, T1));
+    t.put(v3(V_MUL, 2, Q4, Q4, QX));
+    t.constant(T1, 0x03020100);
+    t.put(v_dup(2, QX, T1));
+    t.put(v3(V_ADD, 2, Q4, Q4, QX));
+}
+
+/// vpermilps and vpermilpd, by a constant or a register.
+fn permute_lanes(t: &mut T, insn: &Insn) -> bool {
+    let b = vector_source(t, insn);
+    let d = insn.reg;
+    if insn.x != 0 {
+        if insn.size == 2 { shuffle_words(t, d, b, insn.imm & 0xFF); return true; }
+        match insn.imm & 3 {
+            0 => t.put(v_dup_lane(3, d, b, 0)),
+            1 => t.put(v_extract(d, b, b, 8)),
+            2 => vector_copy(t, d, b),
+            _ => t.put(v_dup_lane(3, d, b, 1)),
+        }
+        return true;
+    }
+    if insn.size == 2 {
+        word_indices(t, b, 2);
+        t.put(v_table(false, d, insn.v, Q4));
+        return true;
+    }
+    // Bit 1 of each.
+    t.put(v_shift_left(3, Q2, b, 62));
+    t.put(v2(V_CMLT_ZERO, 3, Q2, Q2));
+    t.put(v_dup_lane(3, Q3, insn.v, 1));
+    t.put(v_dup_lane(3, Q4, insn.v, 0));
+    t.put(v_logic(VBSL, Q2, Q3, Q4));
+    vector_copy(t, d, Q2);
+    true
+}
+
+/// Both halves of the operand in ModRM, in two registers one after the other, for `tbl`.
+fn both_halves(t: &mut T, insn: &Insn) {
+    if insn.direct {
+        vector_copy(t, Q2, insn.rm);
+        let q = upper(t, insn.rm, Q3);
+        vector_copy(t, Q3, q);
+    } else {
+        t.address(insn, true);
+        t.check(insn, 5, READ);
+        t.put(fp_pair(true, Q2, Q3, AT, 0));
+    }
+}
+/// vpermd and vpermps.
+fn permute_words(t: &mut T, insn: &Insn) -> bool {
+    both_halves(t, insn);
+    let by = upper(t, insn.v, HALF);
+    word_indices(t, by, 3);
+    let n = free(t);
+    t.put(v_table(true, n, Q2, Q4));
+    word_indices(t, insn.v, 3);
+    t.put(v_table(true, insn.reg, Q2, Q4));
+    set_upper(t, insn.reg, n);
+    true
+}
+/// vpermq and vpermpd.
+fn permute_quads(t: &mut T, insn: &Insn) -> bool {
+    both_halves(t, insn);
+    let n = free(t);
+    pick_quads(t, n, (insn.imm >> 4) & 15);
+    pick_quads(t, insn.reg, insn.imm & 15);
+    set_upper(t, insn.reg, n);
+    true
+}
+/// Two quads of Q2 and Q3, by two bits each.
+fn pick_quads(t: &mut T, d: u64, how: u64) {
+    let (x, y) = (Q2 + ((how >> 1) & 1), Q2 + ((how >> 3) & 1));
+    match (how & 1) | ((how >> 1) & 2) {
+        0 => t.put(v_permute(V_ZIP1, 3, d, x, y)),
+        1 => t.put(v_extract(d, x, y, 8)),
+        2 => if x == y { vector_copy(t, d, x); } else { vector_copy(t, d, y); t.put(v_insert_lane(3, d, 0, x, 0)); },
+        _ => t.put(v_permute(V_ZIP2, 3, d, x, y)),
+    }
+}
+
+/// One half of the two operands, by the low four bits of `which`, into `d`.
+fn pick_half(t: &mut T, insn: &Insn, d: u64, which: u64) {
+    if which & 8 != 0 { t.put(v_zero(d)); return; }
+    match which & 3 {
+        0 => vector_copy(t, d, insn.v),
+        1 => { let q = upper(t, insn.v, d); vector_copy(t, d, q); }
+        k => {
+            if !insn.direct { t.put(fp_memory(4, true, d, AT, (k & 1) << 4)); }
+            else if k == 2 { vector_copy(t, d, insn.rm); }
+            else { let q = upper(t, insn.rm, d); vector_copy(t, d, q); }
+        }
+    }
+}
+/// vperm2f128 and vperm2i128.
+fn permute_halves(t: &mut T, insn: &Insn) -> bool {
+    if !insn.direct { t.address(insn, true); t.check(insn, 5, READ); }
+    let n = free(t);
+    pick_half(t, insn, n, insn.imm >> 4);
+    pick_half(t, insn, QR, insn.imm);
+    vector_copy(t, insn.reg, QR);
+    set_upper(t, insn.reg, n);
+    true
+}
+fn insert_half(t: &mut T, insn: &Insn) -> bool {
+    let b = low_vector_source(t, insn, 4);
+    if insn.imm & 1 != 0 {
+        let n = free(t);
+        vector_copy(t, n, b);
+        vector_copy(t, insn.reg, insn.v);
+        set_upper(t, insn.reg, n);
+    } else {
+        let q = upper(t, insn.v, HALF);
+        if insn.reg != insn.v { store_upper(t, insn.reg, q); }
+        vector_copy(t, insn.reg, b);
+    }
+    true
+}
+fn extract_half(t: &mut T, insn: &Insn) -> bool {
+    let q = if insn.imm & 1 != 0 { upper(t, insn.reg, HALF) } else { insn.reg };
+    if insn.direct {
+        vector_copy(t, insn.rm, q);
+        clear_upper(t, insn.rm);
+    } else {
+        t.address(insn, true);
+        t.check(insn, 4, WRITE);
+        t.put(fp_memory(4, false, q, AT, 0));
+    }
+    true
+}
+
+/// vmaskmovps and the like. Where all of the memory may be read, or written, nothing can fault.
+fn masked(t: &mut T, insn: &Insn) -> bool {
+    if insn.direct { return false; }
+    let (size, wide) = (insn.size, insn.vex == 2);
+    t.address(insn, true);
+    t.check(insn, if wide { 5 } else { 4 }, if insn.x != 0 { WRITE } else { READ });
+    if insn.x == 0 {
+        if wide {
+            let mask = upper(t, insn.v, HALF);
+            t.put(v2(V_CMLT_ZERO, size, Q2, mask));
+            t.put(fp_memory(4, true, QS, AT, 16));
+        }
+        let n = if wide { free(t) } else { HALF };
+        if wide { t.put(v_logic(VAND, n, QS, Q2)); }
+        t.put(v2(V_CMLT_ZERO, size, Q2, insn.v));
+        t.put(fp_memory(4, true, QS, AT, 0));
+        t.put(v_logic(VAND, insn.reg, QS, Q2));
+        if wide { set_upper(t, insn.reg, n); } else { clear_upper(t, insn.reg); }
+        return true;
+    }
+    let mut h = 0u64;
+    while h < insn.vex {
+        let (mask, from) = if h == 0 { (insn.v, insn.reg) } else { (upper(t, insn.v, HALF), upper(t, insn.reg, QS)) };
+        let mut i = 0u64;
+        while i < 16 >> (size as u32) {
+            // Other threads must not see the lanes that the mask leaves out written.
+            t.put(v_lane_to(size, T3, mask, i));
+            let at = t.c.here();
+            t.put(branch_bit(at, at + 12, T3, (8 << (size as u32)) - 1, false));
+            t.put(v_lane_to(size, T3, from, i));
+            t.put(memory(size, STORE, T3, AT, (h << 4) + (i << (size as u32))));
+            i = i.wrapping_add(1);
+        }
+        h = h.wrapping_add(1);
+    }
+    true
+}
+
+/// vpgatherdd and the like. Where a lane's memory can't be read the interpreter does all of it again, and leaves the lanes
+/// before that one as x86 does.
+fn gather(t: &mut T, insn: &Insn) -> bool {
+    let (d, v, own) = (insn.reg, insn.v, insn.own);
+    if insn.direct || insn.narrow || insn.short || d == v || d == own || v == own { return false; }
+    let (size, index) = (insn.size, insn.sub.wrapping_add(2));
+    let wide = insn.vex == 2;
+    let lanes = (insn.vex << 4) >> ((if size > index { size } else { index }) as u32);
+    t.address(insn, true);
+    t.put(mov(true, B, AT));
+    vector_copy(t, QR, d);
+    let masks = [v, if wide { upper(t, v, HALF) } else { v }];
+    let indices = [own, if wide { upper(t, own, Q2) } else { own }];
+    if wide { let q = upper(t, d, Q3); vector_copy(t, Q3, q); }
+    let mut i = 0u64;
+    while i < lanes {
+        let (h, k) = ((i << (size as u32)) >> 4, i & ((16 >> (size as u32)) - 1));
+        t.put(v_lane_to(size, T3, masks[h as usize], k));
+        let at = t.c.here();
+        t.put(0);
+        t.put(v_signed_to(index, T3, indices[((i << (index as u32)) >> 4) as usize], i & ((16 >> (index as u32)) - 1)));
+        t.put(add_sub(!insn.low, false, false, AT, B, T3, LSL, insn.scale));
+        t.check(insn, size, READ);
+        t.put(memory(size, LOAD, T3, AT, 0));
+        t.put(v_insert_general(size, if h == 0 { QR } else { Q3 }, k, T3));
+        patch(at, branch_bit(at, t.c.here(), T3, (8 << (size as u32)) - 1, false));
+        i = i.wrapping_add(1);
+    }
+    let bytes = lanes << (size as u32);
+    if bytes == 8 { t.put(fp_move(d, QR)); } else { vector_copy(t, d, QR); }
+    if bytes == 32 { let n = free(t); vector_copy(t, n, Q3); set_upper(t, d, n); } else { clear_upper(t, d); }
+    t.put(v_zero(v));
+    clear_upper(t, v);
+    true
+}
+
+/// vpsllvd and the like: ushl and sshl take a signed number from each lane's low byte, and x86 all of the lane.
+fn shift_each(t: &mut T, insn: &Insn) -> bool {
+    let b = vector_source(t, insn);
+    let (d, a, size) = (insn.reg, insn.v, insn.size);
+    let left = insn.sub == 0;
+    t.put(movz(true, false, T1, 8 << (size as u32), 0));
+    t.put(v_dup(size, Q3, T1));
+    let mut by = b;
+    if size == 2 { t.put(v3(V_UMIN, 2, Q2, b, Q3)); by = Q2; }
+    if !left { t.put(v2(V_NEG, size, Q2, by)); by = Q2; }
+    if size == 2 { t.put(v3(if insn.sub == 2 { V_SSHL } else { V_USHL }, 2, d, a, by)); return true; }
+    // There is no umin of quads: what goes past the end is made 0.
+    t.put(v3(V_CMHI, 3, Q3, Q3, b));
+    t.put(v3(V_USHL, 3, Q2, a, by));
+    t.put(v_logic(VAND, d, Q2, Q3));
+    true
+}
+
+/// FMA, as `vex::fused` has it: `own` is the register that the first operand is in, which is the destination for the
+/// lower halves. With FPCR.AH the host has x86's rules for NaNs, and gives one of a product of 0 and infinity too.
+/// Elsewhere only numbers go through whose product and sum are normal ones.
+fn fused(t: &mut T, insn: &Insn) -> bool {
+    let (size, rip, d) = (insn.size, insn.at, insn.reg);
+    let double = size == 3;
+    let first = if insn.vex == 2 { insn.own } else { d };
+    t.plain_mxcsr(rip);
+    let third = if insn.x != 0 { vector_source(t, insn) } else { low_vector_source(t, insn, size) };
+    let second = insn.v;
+    let (x, y, z) = match insn.sub >> 3 { 0 => (first, third, second), 1 => (second, first, third), _ => (second, third, first) };
+    let kind = insn.sub & 7;
+    let (low, high, least, most) = if double { (1023 - 400, 1023 + 400, 54, 2046) } else { (127 - 30, 127 + 30, 25, 254) };
+    if insn.x == 0 {
+        if !t.alternate {
+            t.put(fp_to(double, A, x));
+            t.in_range(A, double, low, high, true, rip);
+            t.put(fp_to(double, A, y));
+            t.in_range(A, double, low, high, true, rip);
+            t.put(fp_to(double, A, z));
+            t.in_range(A, double, least, most, true, rip);
+        }
+        t.put(fp_fused(double, kind, QR, x, y, z));
+        t.put(v_insert_low(size, d, QR));
+        return true;
+    }
+    vector_range(t, x, double, low, high, true, rip);
+    vector_range(t, y, double, low, high, true, rip);
+    vector_range(t, z, double, least, most, true, rip);
+    let s = if double { 1 } else { 0 };
+    let sum = if d == x || d == y { QR } else { d };
+    match kind {
+        0 | 2 => vector_copy(t, sum, z),
+        // With FPCR.AH this leaves a NaN its sign.
+        1 | 3 => t.put(v2(V_FNEG, 2 | s, sum, z)),
+        _ => {
+            // Ones where it subtracts: in the even lanes for 4, in the odd ones for 5.
+            if double {
+                t.put(v_ones_low(Q4));
+                if kind == 5 { t.put(v_extract(Q4, Q4, Q4, 8)); }
+            } else {
+                t.constant(T1, if kind == 4 { 0xFFFFFFFF } else { 0xFFFFFFFF00000000 });
+                t.put(v_dup(3, Q4, T1));
+            }
+            t.put(v2(V_FNEG, 2 | s, Q3, z));
+            t.put(v_logic(VBSL, Q4, Q3, z));
+            vector_copy(t, sum, Q4);
+        }
+    }
+    t.put(v3(V_FMLA, if kind == 2 || kind == 3 { 2 | s } else { s }, sum, x, y));
+    vector_copy(t, d, sum);
+    true
+}
+
+/// vcvtph2ps, which is exact.
+fn from_half(t: &mut T, insn: &Insn) -> bool {
+    if !t.alternate { return false; }
+    t.plain_mxcsr(insn.at);
+    let wide = insn.vex == 2;
+    let b = low_vector_source(t, insn, if wide { 4 } else { 3 });
+    let n = if wide { free(t) } else { HALF };
+    if wide { t.put(v_narrow(V_FCVTL, true, 0, n, b)); }
+    t.put(v_narrow(V_FCVTL, false, 0, insn.reg, b));
+    if wide { set_upper(t, insn.reg, n); } else { clear_upper(t, insn.reg); }
+    true
+}
+/// vcvtps2ph, rounded as the constant says or MXCSR.
+fn to_half(t: &mut T, insn: &Insn) -> bool {
+    if !t.alternate { return false; }
+    let wide = insn.vex == 2;
+    t.plain_mxcsr(insn.at);
+    if !insn.direct { t.address(insn, true); t.check(insn, if wide { 4 } else { 3 }, WRITE); }
+    let high = if wide { upper(t, insn.reg, HALF) } else { HALF };
+    let own = insn.imm & 4 == 0;
+    if own {
+        // x86 counts: nearest, down, up, zero. Arm: nearest, up, down, zero.
+        t.put(read_control(T4));
+        t.put(mov(true, T1, T4));
+        t.put(movz(true, false, T2, match insn.imm & 3 { 0 => 0, 1 => 2, 2 => 1, _ => 3 }, 0));
+        t.put(insert(true, T1, T2, 22, 2));
+        t.put(write_control(T1));
+    }
+    t.put(v_narrow(V_FCVTN, false, 0, QR, insn.reg));
+    if wide { t.put(v_narrow(V_FCVTN, true, 0, QR, high)); }
+    if own { t.put(write_control(T4)); }
+    if insn.direct { vector_copy(t, insn.rm, QR); clear_upper(t, insn.rm); }
+    else { t.put(fp_memory(if wide { 4 } else { 3 }, false, QR, AT, 0)); }
+    true
+}
+
+/// AES's rounds and pclmulqdq, with a prefix or without. The host adds the key before a round and x86 after it.
+pub fn cipher(t: &mut T, insn: &Insn) -> bool {
+    if insn.op == ops::AES_KEY { return false; }
+    let b = vector_source(t, insn);
+    let (d, a) = (insn.reg, insn.v);
+    if insn.op == ops::CARRYLESS {
+        let (i, j) = (insn.imm & 1, (insn.imm >> 4) & 1);
+        if i == j { t.put(v_carryless(i != 0, d, a, b)); return true; }
+        t.put(v_dup_lane(3, Q2, a, i));
+        t.put(v_carryless(j != 0, d, Q2, b));
+        return true;
+    }
+    if insn.sub == 4 { t.put(v_cipher(3, d, b)); return true; }
+    let back = insn.sub >> 1;
+    vector_copy(t, QR, a);
+    t.put(v_zero(Q2));
+    t.put(v_cipher(back, QR, Q2));
+    if insn.sub & 1 == 0 { t.put(v_cipher(2 + back, QR, QR)); }
+    t.put(v_logic(VEOR, d, QR, b));
+    true
+}
+
+/// The operand of tzcnt, or of an instruction of BMI, in a register that has nothing above it.
+fn operand(t: &mut T, insn: &Insn) -> u64 { source(t, insn, RM, B) }
+
+/// The flags of BMI, by a result in `r` whose upper bits are 0: SF and ZF, and CF from bit 0 of `carry`, if it isn't ZR.
+fn flags_of(t: &mut T, wide: bool, r: u64, carry: u64) {
+    t.put(logic(wide, ANDS, false, ZR, r, r, LSL, 0));
+    if carry != ZR { t.put(rmif(carry, 63, 2)); }
+    t.put(movz(true, false, PF, 1, 0));
+    t.put(movz(true, false, AF, 0, 0));
+}
+
+/// BMI1 and BMI2, but for pdep and pext, which the host has nothing like.
+fn bits_of_vex(t: &mut T, insn: &Insn) -> bool {
+    let (size, wide) = (insn.size, insn.size == 3);
+    let n = 8u64 << (size as u32);
+    let b = operand(t, insn);
+    let (d, v) = (host(insn.reg), host(insn.v));
+    let flags = !t.flags_dead;
+    match insn.op {
+        ops::SHIFT_PLAIN => {
+            if insn.x != 0 { t.put(extract_pair(wide, d, b, b, insn.imm & (n - 1))); }
+            else { t.put(shift_by(wide, match insn.sub { 4 => LSLV, 5 => LSRV, _ => ASRV }, d, b, v)); }
+        }
+        ops::MULX => {
+            if wide {
+                t.put(multiply(true, T1, host(2), b, ZR));
+                t.put(umulh(T2, host(2), b));
+            } else {
+                t.put(umull(T1, host(2), b));
+                t.put(lsr_imm(true, T2, T1, 32));
+            }
+            t.put(mov(wide, v, T1));
+            t.put(mov(wide, d, T2));
+        }
+        ops::ANDN => {
+            t.put(logic(wide, AND, true, d, b, v, LSL, 0));
+            if flags { flags_of(t, wide, d, ZR); }
+        }
+        ops::LOWEST_BIT => {
+            // clz has its top bit for 0 alone.
+            if flags {
+                t.put(unary(wide, 4, T4, b));
+                t.put(lsr_imm(true, T4, T4, if wide { 6 } else { 5 }));
+            }
+            if insn.sub == 2 {
+                if flags { t.put(movz(true, false, T2, 1, 0)); t.put(logic(true, EOR, false, T4, T4, T2, LSL, 0)); }
+                t.put(add_sub(wide, true, false, T3, ZR, b, LSL, 0));
+            } else { t.put(add_sub_imm(wide, true, false, T3, b, 1, false)); }
+            t.put(logic(wide, if insn.sub == 1 { EOR } else { AND }, false, v, b, T3, LSL, 0));
+            if flags { flags_of(t, wide, v, T4); }
+        }
+        ops::ZERO_HIGH => {
+            t.put(extract(true, false, T1, v, 0, 8));
+            t.put(ones(T3));
+            t.put(shift_by(wide, LSLV, T2, T3, T1));
+            t.put(logic(wide, AND, true, T2, b, T2, LSL, 0));
+            // Whether the count is past the end, in bit 0 of T4, without the flags, which may still count.
+            t.put(lsr_imm(true, T4, T1, if wide { 6 } else { 5 }));
+            choose(t, wide, T4, T2, b);
+            t.put(mov(wide, d, T2));
+            if flags { t.put(any_bit(T4)); t.put(lsr_imm(true, T4, T4, 63)); flags_of(t, wide, d, T4); }
+        }
+        _ => {
+            t.put(extract(true, false, T1, v, 0, 8));
+            t.put(shift_by(wide, LSRV, T2, b, T1));
+            t.put(lsr_imm(true, T4, T1, if wide { 6 } else { 5 }));
+            choose(t, wide, T4, T2, ZR);
+            t.put(extract(true, false, T1, v, 8, 8));
+            t.put(ones(T3));
+            t.put(shift_by(wide, LSLV, T3, T3, T1));
+            t.put(logic(wide, AND, true, T3, T2, T3, LSL, 0));
+            t.put(lsr_imm(true, T4, T1, if wide { 6 } else { 5 }));
+            choose(t, wide, T4, T3, T2);
+            t.put(mov(wide, d, T3));
+            if flags { flags_of(t, wide, d, ZR); }
+        }
+    }
+    true
+}
+/// `other` in `r` if `c` isn't 0. The flags stay.
+fn choose(t: &mut T, wide: bool, c: u64, r: u64, other: u64) {
+    let at = t.c.here();
+    t.put(branch_zero(at, at + 8, c, false));
+    t.put(mov(wide, r, other));
+}
+/// Every bit.
+fn ones(d: u64) -> u64 { logic(true, ORR, true, d, ZR, ZR, LSL, 0) }
+/// Bit 63 if there is any bit in a small number.
+fn any_bit(r: u64) -> u64 { add_sub(true, true, false, r, ZR, r, LSL, 0) }
+
+/// tzcnt and lzcnt, which give the width for 0, with CF.
+pub fn count_zeros(t: &mut T, insn: &Insn) -> bool {
+    let (size, wide) = (insn.size, insn.size == 3);
+    let mut b = operand(t, insn);
+    let d = host(insn.reg);
+    if size < 2 {
+        // With a one after its 16 bits, which stops the count there.
+        t.put(movz(true, false, T3, 1, 0));
+        if insn.sub == 0 { t.put(insert(true, T3, T3, 16, 1)); t.put(insert(true, T3, b, 0, 16)); }
+        else { t.put(insert(true, T3, T3, 15, 1)); t.put(insert(true, T3, b, 16, 16)); }
+        b = T3;
+    }
+    if insn.sub == 0 { t.put(unary(wide, 0, T4, b)); t.put(unary(wide, 4, T4, T4)); } else { t.put(unary(wide, 4, T4, b)); }
+    if size < 2 { t.put(insert(true, d, T4, 0, 16)); } else { t.put(mov(wide, d, T4)); }
+    if t.flags_dead { return true; }
+    t.put(logic(true, ANDS, false, ZR, T4, T4, LSL, 0));
+    t.put(lsr_imm(true, T4, T4, if wide { 6 } else if size == 2 { 5 } else { 4 }));
+    t.put(rmif(T4, 63, 2));
+    t.put(movz(true, false, PF, 1, 0));
+    t.put(movz(true, false, AF, 0, 0));
+    true
+}
+
+pub fn move_turned(t: &mut T, insn: &Insn) -> bool {
+    let size = insn.size;
+    let how = if size == 3 { 3 } else if size == 2 { 2 } else { 1 };
+    if insn.direct || size < 1 { return false; }
+    if insn.x != 0 {
+        t.put(unary(size == 3, how, B, host(insn.reg)));
+        t.address(insn, true);
+        t.check(insn, size, WRITE);
+        t.put(memory(size, STORE, B, AT, 0));
+        return true;
+    }
+    t.address(insn, true);
+    t.check(insn, size, READ);
+    t.put(memory(size, LOAD, B, AT, 0));
+    if size == 1 { t.put(unary(false, how, B, B)); t.put(insert(true, host(insn.reg), B, 0, 16)); }
+    else { t.put(unary(size == 3, how, host(insn.reg), B)); }
+    true
+}

@@ -53,6 +53,14 @@ static int pair(int family, SOCKET *client, SOCKET *server) {
     return *server != INVALID_SOCKET;
 }
 
+// Whether the process takes next to no processor time for so many milliseconds.
+static int quiet_for(DWORD ms) {
+    FILETIME a, b, k[2], u[2];
+    GetProcessTimes(GetCurrentProcess(), &a, &b, &k[0], &u[0]);
+    Sleep(ms);
+    GetProcessTimes(GetCurrentProcess(), &a, &b, &k[1], &u[1]);
+    return (k[1].dwLowDateTime - k[0].dwLowDateTime) + (u[1].dwLowDateTime - u[0].dwLowDateTime) < ms * 10000 / 5;
+}
 static void streams(void) {
     SOCKET c, s;
     CHECK(pair(AF_INET, &c, &s));
@@ -126,6 +134,11 @@ static void nonblocking(void) {
     FD_ZERO(&rd); FD_SET(c, &rd);
     struct timeval quick = {0, 20000};
     CHECK(select(0, &rd, NULL, NULL, &quick) == 0 && rd.fd_count == 0);
+    // Nor does an error end the wait that doesn't come: the socket can send all the time, and nobody asked for that.
+    struct timeval while_ = {0, 200000};
+    FD_ZERO(&rd); FD_SET(c, &rd); FD_ZERO(&e); FD_SET(c, &e);
+    ULONGLONG began = GetTickCount64();
+    CHECK(select(0, &rd, NULL, &e, &while_) == 0 && !rd.fd_count && !e.fd_count && GetTickCount64() - began >= 150);
     send(s, "now", 3, 0);
     FD_ZERO(&rd); FD_SET(c, &rd);
     CHECK(select(0, &rd, NULL, NULL, &t) == 1);
@@ -138,10 +151,28 @@ static void nonblocking(void) {
     closesocket(l);
     SOCKET d = socket(AF_INET, SOCK_STREAM, 0);
     ioctlsocket(d, FIONBIO, &on);
-    connect(d, (struct sockaddr *)&a, n);
-    FD_ZERO(&w); FD_ZERO(&e);
-    FD_SET(d, &w); FD_SET(d, &e);
-    CHECK(select(0, NULL, &w, &e, &t) == 1 && FD_ISSET(d, &e));
+    CHECK(connect(d, (struct sockaddr *)&a, n) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    for (int i = 0; i < 2; i++) {
+        FD_ZERO(&w); FD_ZERO(&e);
+        FD_SET(d, &w); FD_SET(d, &e);
+        CHECK(select(0, NULL, &w, &e, &t) == 1 && FD_ISSET(d, &e) && !FD_ISSET(d, &w));
+    }
+    // The other end went: whoever waits for errors alone waits on.
+    shutdown(s, SD_SEND);
+    FD_ZERO(&rd); FD_SET(c, &rd);
+    CHECK(select(0, &rd, NULL, NULL, &t) == 1);
+    FD_ZERO(&e); FD_SET(c, &e);
+    began = GetTickCount64();
+    CHECK(select(0, NULL, NULL, &e, &while_) == 0 && GetTickCount64() - began >= 150);
+    // And still sees what comes meanwhile on another socket.
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in ua = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int un = sizeof ua;
+    CHECK(!bind(u, (struct sockaddr *)&ua, un) && !getsockname(u, (struct sockaddr *)&ua, &un));
+    sendto(u, "x", 1, 0, (struct sockaddr *)&ua, un);
+    FD_ZERO(&rd); FD_SET(u, &rd);
+    CHECK(select(0, &rd, NULL, &e, &t) == 1 && FD_ISSET(u, &rd));
+    closesocket(u);
     int error = 0, size = sizeof error;
     CHECK(!getsockopt(d, SOL_SOCKET, SO_ERROR, (char *)&error, &size) && error == WSAECONNREFUSED);
     closesocket(d);
@@ -306,6 +337,8 @@ static void routines_and_events(void) {
     send(c, "sel", 3, 0);
     CHECK(WSAWaitForMultipleEvents(1, &ev, FALSE, 5000, FALSE) == WSA_WAIT_EVENT_0);
     CHECK(!WSAEnumNetworkEvents(s, ev, &ne) && (ne.lNetworkEvents & FD_READ) && ne.iErrorCode[FD_READ_BIT] == 0);
+    // With all told, something unread and room to send, nothing is left to watch for: no time goes by on that.
+    CHECK(quiet_for(300));
     // It made the socket one that doesn't block, and it can't be undone while events are selected.
     u_long off = 0;
     CHECK(ioctlsocket(s, FIONBIO, &off) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
@@ -329,7 +362,16 @@ static void routines_and_events(void) {
     CHECK(!WSAEnumNetworkEvents(l, le, &ne) && (ne.lNetworkEvents & FD_ACCEPT));
     SOCKET t = accept(l, NULL, NULL);
     CHECK(t != INVALID_SOCKET);
+    CHECK(quiet_for(300));
+    // Only the close is wanted: it comes after what was sent before it was received.
+    CHECK(!WSAEventSelect(d, ce, FD_CLOSE));
+    send(t, "last", 4, 0);
     closesocket(t);
+    CHECK(WSAWaitForMultipleEvents(1, &ce, FALSE, 200, FALSE) == WSA_WAIT_TIMEOUT);
+    CHECK(quiet_for(300));
+    CHECK(recv(d, b, sizeof b, 0) == 4);
+    CHECK(WSAWaitForMultipleEvents(1, &ce, FALSE, 5000, FALSE) == WSA_WAIT_EVENT_0);
+    CHECK(!WSAEnumNetworkEvents(d, ce, &ne) && ne.lNetworkEvents == FD_CLOSE);
     closesocket(d);
     closesocket(l);
     WSACloseEvent(le);

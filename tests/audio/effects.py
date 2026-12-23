@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # effects.py FILE.wav NAME: whether a tone of 1000 Hz at 0.25, of half a second and on the left only, came out of the
-# DirectSound effect NAME as older.cpp set it.
+# DirectSound effect NAME as older.cpp set it; or for `late`, whether a tone of 3 s has no holes but the first.
 import array, math, struct, sys
 
 data, name = open(sys.argv[1], 'rb').read(), sys.argv[2]
@@ -63,6 +63,11 @@ elif name in ('room', 'waves'):     # it sounds on when the tone is over, and le
     true('after the tone', a, a > 0.003)
     true('later', b, 0 < b < a / 1.5)
     true('the other side', c, c > 0.003)
+elif name == 'late':                # holes at the first of four stops at most: later ones are bridged
+    parts = [loud(left, t, t + 2) for t in range(0, 2900, 2)]
+    holes = [2 * i for i in range(1, len(parts)) if parts[i] < 0.02 <= parts[i - 1]]
+    true('holes', len(holes), len(holes) <= 2 and (not holes or holes[-1] < 1300))
+    print('  at', holes)
 else: sys.exit('no such effect: ' + name)
 print('  ' + ', '.join(seen))
 if wrong: sys.exit('  ' + ', '.join(wrong))

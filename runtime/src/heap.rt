@@ -4,6 +4,12 @@
 //! The guest's heaps. Blocks are in guest memory, 16 bytes after a header that says how large they are. All else
 //! is the host's, and a header is only believed with the right check in it, so a program that writes past a block
 //! can hurt no memory of the runtime's.
+//!
+//! Most calls of a game are for small blocks, from many threads at once. So each thread has a stock of free blocks for
+//! the first few heaps of its process, and signatures/guest.s takes and gives them without the runtime and its lock.
+//! The stock is in the TEB's pages past what Windows has there: for each of these heaps its handle, a list for each
+//! class up to 1024 bytes and how long each is. A block in a stock has the next in its header; what the program left in
+//! it stays as it was. The runtime fills a list that is empty and halves one that is full.
 
 use crate::effects::*;
 use crate::own::{copy, fill, give_back, keep};
@@ -25,6 +31,8 @@ const PIECE_ROOM: u64 = 64;
 /// The guest's name for the heap, a page of its own.
 pub const HANDLE: u64 = 72;
 const LIMIT: u64 = 80;
+/// Which of the thread's stocks is this heap's: its place in the TEB, or 0.
+const STOCK: u64 = 96;
 const USED: u64 = 88;
 /// For each class of size the free blocks: a list, its length and room.
 const CLASSES: u64 = 128;
@@ -46,8 +54,106 @@ fn class(size: u64) -> (u64, u64) {
     (number + quarter - 1, base + quarter * step)
 }
 
-fn check_of(heap: u64, at: u64, size: u64, used: bool) -> u64 {
-    (at ^ peek(heap + COOKIE)).wrapping_mul(0x9E3779B97F4A7C15) ^ size.wrapping_mul(2).wrapping_add(if used { 1 } else { 0 })
+fn check_of(heap: u64, at: u64, size: u64, used: bool) -> u64 { at ^ peek(heap + COOKIE) ^ size.wrapping_mul(2).wrapping_add(if used { 1 } else { 0 }) }
+
+/// In a heap's page, which is the program's: the cookie and the place of the stock, for signatures/guest.s.
+const OF_PAGE: u64 = 0xF00;
+/// The stocks in the TEB: how many, where, and how large one is. A 32-bit program's are past its own TEB.
+const STOCKS: u64 = 3;
+const STOCK_AT: u64 = 0x1900;
+const NARROW_STOCK_AT: u64 = 0x3000;
+const STOCK_SIZE: u64 = 592;
+const LISTS: u64 = 8;
+const LENGTHS: u64 = LISTS + 8 * STOCK_CLASSES;
+const STOCK_CLASSES: u64 = 64;
+/// How many blocks a list has at most.
+pub const FULL: u64 = 32;
+
+/// A stock's place in the TEB by its number, and the calling thread's stock for a heap, which it gets here if it is new.
+fn stock_place<S: Sys>(s: &S, i: u64) -> u64 { (if s.narrow() { NARROW_STOCK_AT } else { STOCK_AT }) + i * STOCK_SIZE }
+fn stock_of<S: Sys>(s: &S, heap: u64) -> u64 {
+    if peek(heap + STOCK) == 0 || s.t(TEB) == 0 { return 0; }
+    let k = s.t(TEB) + peek(heap + STOCK);
+    if peek(k) != peek(heap + HANDLE) { fill(k, 0, STOCK_SIZE); poke(k, peek(heap + HANDLE)); }
+    k
+}
+/// The header of a block in a stock: the next one, and its class in the top byte.
+fn put_in_stock(heap: u64, k: u64, class: u64, at: u64) {
+    let word = peek(k + LISTS + 8 * class) | class << 56;
+    poke(at - 16, word);
+    poke(at - 8, !(at ^ peek(heap + COOKIE) ^ word));
+    poke(k + LISTS + 8 * class, at);
+    poke8(k + LENGTHS + class, peek8(k + LENGTHS + class) + 1);
+}
+/// Takes the first block off a stock's list, or gives 0. One whose header the program wrote over ends the list.
+fn take_from_stock<S: Sys>(s: &S, heap: u64, k: u64, class: u64) -> u64 {
+    let at = peek(k + LISTS + 8 * class);
+    if at == 0 { poke8(k + LENGTHS + class, 0); return 0; }
+    let sound = match s.span(at.wrapping_sub(16), 16, READ) {
+        Ok(h) => at & 15 == 0 && peek(h + 8) == !(at ^ peek(heap + COOKIE) ^ peek(h)) && peek(h) >> 56 == class,
+        Err(_) => false,
+    };
+    if !sound { poke(k + LISTS + 8 * class, 0); poke8(k + LENGTHS + class, 0); return 0; }
+    poke(k + LISTS + 8 * class, peek(at - 16) & 0xFFFFFFFFFFFFFF);
+    let n = peek8(k + LENGTHS + class);
+    if n != 0 { poke8(k + LENGTHS + class, n - 1); }
+    at
+}
+/// A block from a stock to the heap's own free ones.
+fn hand_back<S: Sys>(s: &S, heap: u64, k: u64, class: u64) -> bool {
+    let at = take_from_stock(s, heap, k, class);
+    if at == 0 { return false; }
+    let size = 16 * (class + 1);
+    poke(at - 16, size);
+    poke(at - 8, check_of(heap, at, size, false));
+    push(heap + CLASSES + 24 * class, at);
+    true
+}
+
+/// HeapAlloc of the calling thread, whose stock had none: a block, and more of its class for the next calls.
+pub fn allocate_and_stock<S: Sys>(s: &S, heap: u64, size: u64, zero: bool) -> u64 {
+    let at = allocate(s, heap, size, zero);
+    if at == 0 || size > 16 * STOCK_CLASSES { return at; }
+    let k = stock_of(s, heap);
+    if k == 0 { return at; }
+    let (class, room) = class(size);
+    // A list that the quick code didn't take from, though it isn't empty, is damaged, or the call was the runtime's.
+    let mut i = peek8(k + LENGTHS + class);
+    let most = least(FULL / 2, most(2048 / room, 2));
+    while i < most {
+        let more = allocate(s, heap, room, false);
+        if more == 0 { break; }
+        put_in_stock(heap, k, class, more);
+        i += 1;
+    }
+    at
+}
+/// HeapFree of the calling thread, whose stock was full: half of it goes back too. False if it isn't a block in use.
+pub fn free_and_stock<S: Sys>(s: &S, heap: u64, at: u64) -> bool {
+    let Some(size) = size(s, heap, at) else { return false; };
+    if size <= 16 * STOCK_CLASSES {
+        let k = stock_of(s, heap);
+        if k != 0 {
+            let (class, _) = class(size);
+            if peek8(k + LENGTHS + class) >= FULL { let mut i = 0u64; while i < FULL / 2 && hand_back(s, heap, k, class) { i += 1; } }
+        }
+    }
+    free(s, heap, at)
+}
+/// The end of a thread, whose TEB goes: its stocks' blocks are the heaps' again.
+pub fn end_stocks<S: Sys>(s: &S) {
+    let mut i = 0u64;
+    while i < STOCKS {
+        let k = s.t(TEB) + stock_place(s, i);
+        if peek(k) != 0 {
+            if let Some(heap) = of(s, peek(k)) {
+                let mut class = 0u64;
+                while class < STOCK_CLASSES { while hand_back(s, heap, k, class) {} class += 1; }
+            }
+            poke(k, 0);
+        }
+        i += 1;
+    }
 }
 
 /// Adds to a list whose place, length and room are at `list`.
@@ -77,6 +183,19 @@ pub fn create<S: Sys>(s: &S, flags: u64, limit: u64) -> Option<u64> {
     poke(heap + GROWTH, 0x10000);
     poke(heap + LIMIT, limit);
     s.random(heap + COOKIE, 8);
+    if s.narrow() { poke(heap + COOKIE, peek32(heap + COOKIE)); }
+    if limit == 0 {
+        // The first stock that no heap has.
+        let mut i = 0u64;
+        while i < STOCKS {
+            let mut other = s.p(HEAPS);
+            while other != 0 && peek(other + STOCK) != stock_place(s, i) { other = peek(other + NEXT); }
+            if other == 0 { poke(heap + STOCK, stock_place(s, i)); break; }
+            i += 1;
+        }
+        poke(page + OF_PAGE, peek(heap + COOKIE));
+        poke(page + OF_PAGE + 8, peek(heap + STOCK));
+    }
     poke(heap + NEXT, s.p(HEAPS));
     s.set_p(HEAPS, heap);
     Some(heap)
@@ -213,9 +332,13 @@ pub fn walk<S: Sys>(s: &S, heap: u64, previous: u64) -> Option<(u64, u64, bool, 
 fn header<S: Sys>(s: &S, heap: u64, at: u64) -> Option<(u64, bool, u64)> {
     if at & 15 != 0 || at < 16 { return None; }
     let Ok(h) = s.span(at - 16, 16, READ) else { return None; };
-    let size = peek(h);
+    let mut size = peek(h);
     let used = peek(h + 8) == check_of(heap, at, size, true);
-    if !used && peek(h + 8) != check_of(heap, at, size, false) { return None; }
+    if !used && peek(h + 8) != check_of(heap, at, size, false) {
+        // One in a thread's stock.
+        if peek(h + 8) != !(at ^ peek(heap + COOKIE) ^ size) { return None; }
+        size = 16 * ((size >> 56) + 1);
+    }
     Some((size, used, if size > LARGE { round_up(size + 16, 4096) - 16 } else { class(size).1 }))
 }
 
@@ -223,6 +346,11 @@ pub fn destroy<S: Sys>(s: &S, heap: u64) {
     let mut link = s.t(PROCESS) + HEAPS;
     while peek(link) != heap { link = peek(link) + NEXT; }
     poke(link, peek(heap + NEXT));
+    // No thread's stock may have its blocks when another heap has its handle.
+    if peek(heap + STOCK) != 0 {
+        let mut t = s.p(THREADS);
+        while t != 0 { if peek(t + TEB) != 0 && peek(peek(t + TEB) + peek(heap + STOCK)) == peek(heap + HANDLE) { poke(peek(t + TEB) + peek(heap + STOCK), 0); } t = peek(t + NEXT_THREAD); }
+    }
     let mut i = 0u64;
     while i < peek(heap + PIECE_COUNT) { let _ = vm::release(s, peek(peek(heap + PIECES) + 8 * i), 0, vm::MEM_RELEASE); i += 1; }
     if peek(heap + PIECE_ROOM) != 0 { give_back(peek(heap + PIECES)); }

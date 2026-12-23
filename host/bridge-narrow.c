@@ -86,6 +86,7 @@ static Methods *methods_of(const mbi_interface *of, Scope *scope) {
     if (there) return (Methods *)*there;
     Methods *m = calloc(1, sizeof *m + of->method_count * sizeof *m->types);
     m->of = of;
+    scope = scope_home(of, scope);
     for (uint32_t i = 0; i < of->method_count; i++) m->types[i] = bridge_types(of->methods[i].types, of->methods[i].refs, scope);
     table_put(&by_interface, (uint64_t)of, (uint64_t)m);
     return m;
@@ -188,9 +189,9 @@ uint64_t narrow_object_in(uint32_t at, const mbi_interface *of, Scope *scope) {
     Face *f = there ? (Face *)*there : NULL;
     if (!f) {
         f = malloc(sizeof *f);
-        *f = (Face){ mast_faces, of ? of : &unknown, scope, at };
+        *f = (Face){ mast_faces, of ? of : &unknown, scope_home(of, scope), at };
         table_put(&faces, at, (uint64_t)f);
-    } else if (of && relation(f->of, of)) { f->scope = scope; __atomic_store_n(&f->of, of, __ATOMIC_RELEASE); }
+    } else if (of && relation(f->of, of)) { f->scope = scope_home(of, scope); __atomic_store_n(&f->of, of, __ATOMIC_RELEASE); }
     bridge_unlock();
     return (uint64_t)f;
 }

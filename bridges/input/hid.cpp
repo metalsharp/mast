@@ -276,7 +276,8 @@ void add(std::shared_ptr<Device> d) {
     i.size = sizeof i;
     i.vendor = d->vendor; i.product = d->model; i.version = d->version;
     i.usage_page = p->page; i.usage = p->usage;
-    i.path = d->path.c_str(); i.preparsed = p; i.preparsed_size = p->size;
+    auto path = spelled(d->path);           // as GetRawInputDeviceInfo gives it
+    i.path = path.c_str(); i.preparsed = p; i.preparsed_size = p->size;
     d->raw = host->input_device(&i);
     HANDLE pipe = new_pipe(*d);
     { std::lock_guard g(lock); all.push_back(d); }
@@ -490,6 +491,12 @@ void start() {
 } // namespace
 
 std::vector<std::shared_ptr<Device>> devices() { start(); std::lock_guard g(lock); return all; }
+std::string spelled(const std::string &path) {
+    auto end = path.find("#{");
+    auto s = path;
+    for (size_t i = 0; i < std::min(end, s.size()); i++) s[i] = static_cast<char>(toupper(static_cast<unsigned char>(s[i])));
+    return s;
+}
 std::shared_ptr<Device> by_path(const std::string &path) {
     auto want = lower(path);
     auto at = want.find("hid#");

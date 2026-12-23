@@ -1,40 +1,52 @@
-# winspool.drv: printers, of which there are none. Others than that a printer's name must be right say ERROR_INVALID_HANDLE.
+# winspool.drv: the Mac's printers and one that makes a PDF. What changes the printers there are, or their jobs, is refused.
 dll winspool.drv 0x186E00000
 
-module small winspool
+module printing winspool
 EnumPrintersW bool(u32,wstr,u32,ptr,u32,ptr,ptr) implemented
 EnumPrintersA bool(u32,str,u32,ptr,u32,ptr,ptr) implemented
 OpenPrinterW bool(wstr,ptr,ptr) implemented
 OpenPrinterA bool(str,ptr,ptr) implemented
 ClosePrinter bool(handle) implemented
 GetPrinterW bool(handle,u32,ptr,u32,ptr) implemented
+GetPrinterDriverW bool(handle,wstr,u32,ptr,u32,ptr) partial
+GetDefaultPrinterW bool(ptr,ptr) @203 implemented
+GetDefaultPrinterA bool(ptr,ptr) @201 implemented
+DeviceCapabilitiesW i32(wstr,wstr,u16,ptr,ptr) implemented
+DeviceCapabilitiesA i32(str,str,u16,ptr,ptr) implemented
+DocumentPropertiesW i32(handle,handle,wstr,ptr,ptr,u32) implemented
+DocumentPropertiesA i32(handle,handle,str,ptr,ptr,u32) implemented
+EnumJobsW bool(handle,u32,u32,u32,ptr,u32,ptr,ptr) partial
+EnumJobsA bool(handle,u32,u32,u32,ptr,u32,ptr,ptr) partial
+GetPrinterA bool(handle,u32,ptr,u32,ptr) implemented
+StartDocPrinterW u32(handle,u32,ptr) implemented
+StartDocPrinterA u32(handle,u32,ptr) implemented
+GetPrinterDriverA bool(handle,str,u32,ptr,u32,ptr) partial
+EnumFormsW bool(handle,u32,ptr,u32,ptr,ptr) implemented
+EnumFormsA bool(handle,u32,ptr,u32,ptr,ptr) implemented
+GetFormW bool(handle,wstr,u32,ptr,u32,ptr) implemented
+GetFormA bool(handle,str,u32,ptr,u32,ptr) implemented
+SetDefaultPrinterW bool(wstr) partial
+SetDefaultPrinterA bool(str) partial
+StartPagePrinter bool(handle) implemented
+EndPagePrinter bool(handle) implemented
+EndDocPrinter bool(handle) implemented
+AbortPrinter bool(handle) implemented
+WritePrinter bool(handle,ptr,u32,ptr) implemented
+
+module small winspool
 GetJobW bool(handle,u32,u32,ptr,u32,ptr) implemented
 FindFirstPrinterChangeNotification handle(handle,u32,u32,ptr) implemented
 FindNextPrinterChangeNotification bool(handle,ptr,ptr,ptr) implemented
 FindClosePrinterChangeNotification bool(handle) implemented
-GetPrinterDriverW bool(handle,wstr,u32,ptr,u32,ptr) implemented
-GetDefaultPrinterW bool(ptr,ptr) @203 implemented
-GetDefaultPrinterA bool(ptr,ptr) @201 implemented
-DeviceCapabilitiesW i32(wstr,wstr,u16,ptr,ptr) stub -1 1801
-DeviceCapabilitiesA i32(str,str,u16,ptr,ptr) stub -1 1801
-DocumentPropertiesW i32(handle,handle,wstr,ptr,ptr,u32) stub -1 6
-DocumentPropertiesA i32(handle,handle,str,ptr,ptr,u32) stub -1 6
-
-module small winspool
 GetJobA bool(handle,u32,u32,ptr,u32,ptr) stub 0 6
 SetJobW bool(handle,u32,u32,ptr,u32) stub 0 6
 SetJobA bool(handle,u32,u32,ptr,u32) stub 0 6
 AddJobW bool(handle,u32,ptr,u32,ptr) stub 0 6
 AddJobA bool(handle,u32,ptr,u32,ptr) stub 0 6
-EnumJobsW bool(handle,u32,u32,u32,ptr,u32,ptr,ptr) stub 0 6
-EnumJobsA bool(handle,u32,u32,u32,ptr,u32,ptr,ptr) stub 0 6
-GetPrinterA bool(handle,u32,ptr,u32,ptr) stub 0 6
 SetPrinterW bool(handle,u32,ptr,u32) stub 0 6
 SetPrinterA bool(handle,u32,ptr,u32) stub 0 6
 ResetPrinterW bool(handle,ptr) stub 0 6
 ResetPrinterA bool(handle,ptr) stub 0 6
-StartDocPrinterW u32(handle,u32,ptr) stub 0 6
-StartDocPrinterA u32(handle,u32,ptr) stub 0 6
 GetPrinterDataW u32(handle,wstr,ptr,ptr,u32,ptr) stub 6 -
 GetPrinterDataA u32(handle,str,ptr,ptr,u32,ptr) stub 6 -
 GetPrinterDataExW u32(handle,wstr,wstr,ptr,ptr,u32,ptr) stub 6 -
@@ -47,13 +59,8 @@ EnumPrinterDataW u32(handle,u32,ptr,u32,ptr,ptr,ptr,u32,ptr) stub 6 -
 EnumPrinterDataA u32(handle,u32,ptr,u32,ptr,ptr,ptr,u32,ptr) stub 6 -
 DeletePrinterDataW u32(handle,wstr) stub 6 -
 DeletePrinterDataA u32(handle,str) stub 6 -
-GetPrinterDriverA bool(handle,str,u32,ptr,u32,ptr) stub 0 6
 AdvancedDocumentPropertiesW i32(handle,handle,wstr,ptr,ptr) stub 0 6
 AdvancedDocumentPropertiesA i32(handle,handle,str,ptr,ptr) stub 0 6
-EnumFormsW bool(handle,u32,ptr,u32,ptr,ptr) stub 0 6
-EnumFormsA bool(handle,u32,ptr,u32,ptr,ptr) stub 0 6
-GetFormW bool(handle,wstr,u32,ptr,u32,ptr) stub 0 6
-GetFormA bool(handle,str,u32,ptr,u32,ptr) stub 0 6
 AddFormW bool(handle,u32,ptr) stub 0 6
 AddFormA bool(handle,u32,ptr) stub 0 6
 DeleteFormW bool(handle,wstr) stub 0 6
@@ -92,14 +99,7 @@ GetPrintProcessorDirectoryW bool(wstr,wstr,u32,ptr,u32,ptr) stub 0 5
 GetPrintProcessorDirectoryA bool(str,str,u32,ptr,u32,ptr) stub 0 5
 GetPrinterDriverDirectoryW bool(wstr,wstr,u32,ptr,u32,ptr) stub 0 5
 GetPrinterDriverDirectoryA bool(str,str,u32,ptr,u32,ptr) stub 0 5
-SetDefaultPrinterW bool(wstr) stub 0 5
-SetDefaultPrinterA bool(str) stub 0 5
-StartPagePrinter bool(handle) stub 0 6
-EndPagePrinter bool(handle) stub 0 6
-EndDocPrinter bool(handle) stub 0 6
-AbortPrinter bool(handle) stub 0 6
 FlushPrinter bool(handle,ptr,u32,ptr,u32) stub 0 6
-WritePrinter bool(handle,ptr,u32,ptr) stub 0 6
 ReadPrinter bool(handle,ptr,u32,ptr) stub 0 6
 ScheduleJob bool(handle,u32) stub 0 6
 DeletePrinter bool(handle) stub 0 6

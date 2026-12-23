@@ -14,7 +14,6 @@ use crate::state::*;
 
 const ERROR_INVALID_FUNCTION: u64 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u64 = 122;
-const ERROR_NOT_FOUND: u64 = 1168;
 /// 'RSMB', the provider of the table; a Mac has none of ACPI's.
 const SMBIOS: u64 = 0x52534D42;
 
@@ -33,7 +32,7 @@ pub fn describe<S: Sys>(s: &S) {
         b.number(i, true);
         let Ok((k, _)) = registry::create(s, 0, b.done(), true) else { return; };
         // As CPUID has them.
-        set_text(s, k, b"Identifier", b"Intel64 Family 6 Model 26 Stepping 5");
+        set_text(s, k, b"Identifier", b"Intel64 Family 6 Model 60 Stepping 3");
         set_text(s, k, b"VendorIdentifier", b"GenuineIntel");
         set_text(s, k, b"ProcessorNameString", NAME);
         let n = scratch(s, 8);
@@ -43,21 +42,32 @@ pub fn describe<S: Sys>(s: &S) {
         let _ = registry::set(s, k, ascii(s, b"FeatureSet"), 4, n, 4);
     }
     let _ = number(s);
+    let _ = profile(s);
 }
 /// MachineGuid, 36 characters: made if there is none.
-fn number<S: Sys>(s: &S) -> Wide {
-    let path = ascii(s, b"\\Registry\\Machine\\Software\\Microsoft\\Cryptography");
+fn number<S: Sys>(s: &S) -> Wide { made_once(s, b"\\Registry\\Machine\\Software\\Microsoft\\Cryptography", b"MachineGuid", false) }
+/// HwProfileGuid of the one hardware profile, 38 characters with its braces. It is there from the start, as on Windows: some
+/// programs read it from the registry and don't ask GetCurrentHwProfile.
+pub fn profile<S: Sys>(s: &S) -> Wide { made_once(s, b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001", b"HwProfileGuid", true) }
+/// A GUID in the registry that belongs to the container: one by chance if there is none yet.
+fn made_once<S: Sys>(s: &S, path: &[u8], name: &[u8], braces: bool) -> Wide {
+    let path = ascii(s, path);
     let Ok((k, _)) = registry::create(s, 0, path, false) else { return Wide { at: 0, count: 0 }; };
-    let name = ascii(s, b"MachineGuid");
-    if let Ok(v) = registry::get(k, name) { return Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim(); }
+    let name = ascii(s, name);
+    if let Ok(v) = registry::get(k, name) {
+        let w = Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim();
+        if w.count == if braces { 38 } else { 36 } { return w; }
+    }
     let r = scratch(s, 16);
     s.random(r, 16);
     let mut b = Buffer::new(s);
+    if braces { b.unit(123); }
     for i in 0..16u64 {
         if i == 4 || i == 6 || i == 8 || i == 10 { b.unit(45); }
         let v = peek8(r + i);
         b.hex(if i == 6 { v & 0x0F | 0x40 } else if i == 8 { v & 0x3F | 0x80 } else { v }, 2, true);
     }
+    if braces { b.unit(125); }
     // In small letters, as Windows has it.
     for i in 0..b.size / 2 { let c = peek16(b.at + 2 * i); if c >= 65 && c <= 70 { poke16(b.at + 2 * i, c + 32); } }
     let w = b.done();
@@ -134,7 +144,7 @@ fn table<S: Sys>(s: &S) -> Buffer<S> {
     let speed = megahertz(s);
     let mut f = Buffer::new(s);
     bytes(&mut f, b"\x01\x03\x02\x02");
-    f.u32(0x000106A5);
+    f.u32(0x000306C3);
     f.u32(0x07888131);
     bytes(&mut f, b"\x03\0");
     f.unit(100);
@@ -179,9 +189,8 @@ fn table<S: Sys>(s: &S) -> Buffer<S> {
 }
 
 /// GetSystemFirmwareTable: how large the table is, and the table if there is room for it.
-pub fn firmware_table<S: Sys>(s: &S, provider: u64, id: u64, to: u64, size: u64) -> Answer {
+pub fn firmware_table<S: Sys>(s: &S, provider: u64, _id: u64, to: u64, size: u64) -> Answer {
     if provider & 0xFFFFFFFF != SMBIOS { return fail(s, ERROR_INVALID_FUNCTION); }
-    if id & 0xFFFFFFFF != 0 { return fail(s, ERROR_NOT_FOUND); }
     let t = table(s);
     if to == 0 || size & 0xFFFFFFFF < t.size { fail(s, ERROR_INSUFFICIENT_BUFFER)?; return Ok(t.size); }
     s.give(to, t.at, t.size)?;
@@ -195,12 +204,15 @@ pub fn firmware_tables<S: Sys>(s: &S, provider: u64, to: u64, size: u64) -> Answ
     Ok(4)
 }
 /// NtQuerySystemInformation's SystemFirmwareTableInformation: the provider, 0 to list or 1 to get, the table and the room for
-/// what follows, which it gives.
+/// what follows, which it gives. SMBIOS has one table, and whatever number is asked for is it: Phantom Blade Zero leaves the
+/// field as it was.
 pub fn information<S: Sys>(s: &S, to: u64, size: u64, got: u64) -> Answer {
     if size < 16 { s.want32(got, 16)?; return Ok(0xC0000004); }
     if s.r32(to)? != SMBIOS { return Ok(0xC0000002); }
-    let t = match s.r32(to + 4)? { 0 => { let mut b = Buffer::new(s); b.u32(0); b }, 1 => if s.r32(to + 8)? == 0 { table(s) } else { return Ok(0xC0000225); }, _ => return Ok(0xC000000D) };
-    let room = least(s.r32(to + 12)?, size - 16);
+    let t = match s.r32(to + 4)? { 0 => { let mut b = Buffer::new(s); b.u32(0); b }, 1 => table(s), _ => return Ok(0xC000000D) };
+    // The room is what the call's own size says: a program may leave the structure's TableBufferLength as it was (Phantom Blade
+    // Zero does, and goes on with a table that it never got).
+    let room = size - 16;
     s.w32(to + 12, t.size)?;
     s.want32(got, 16 + t.size)?;
     // STATUS_BUFFER_TOO_SMALL.

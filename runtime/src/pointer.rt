@@ -1,0 +1,237 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! user32's pointer input, which touch, pens and, once EnableMouseInPointer asked for it, the mouse come as. A Mac has no
+//! touch screen, so the mouse is the only pointer there is. Unity 6 reads the mouse this way alone. `window::translate`
+//! makes the message, as it does the mouse's own, and DefWindowProc makes the mouse's of one that a program leaves to it.
+//! Layouts and numbers are those of the pages on winuser.h.
+//!
+//! Partial: what a window's frame gets stays the mouse's messages, WM_NCLBUTTONDOWN and the like.
+
+use crate::effects::*;
+use crate::own::{fill, keep};
+use crate::state::*;
+use crate::window::{self, handle};
+
+const WM_POINTERUPDATE: u64 = 0x245;
+const WM_POINTERDOWN: u64 = 0x246;
+const WM_POINTERUP: u64 = 0x247;
+const WM_POINTERENTER: u64 = 0x249;
+const WM_POINTERLEAVE: u64 = 0x24A;
+const WM_POINTERWHEEL: u64 = 0x24E;
+const WM_POINTERHWHEEL: u64 = 0x24F;
+/// The mouse's number, and its kind, PT_MOUSE.
+const ID: u64 = 1;
+const PT_MOUSE: u64 = 4;
+const BAD_PARAMETER: u64 = 87;
+const DATATYPE_MISMATCH: u64 = 1629;
+
+// POINTER_FLAG_. The low ones are also in a message's wParam.
+const NEW: u64 = 1;
+const IN_RANGE: u64 = 2;
+const IN_CONTACT: u64 = 4;
+const PRIMARY: u64 = 0x2000;
+const DOWN: u64 = 0x10000;
+const UPDATE: u64 = 0x20000;
+const UP: u64 = 0x40000;
+const WHEEL: u64 = 0x80000;
+const HWHEEL: u64 = 0x100000;
+
+// The process's record: whether the mouse is a pointer (1 no, 2 yes), the window that it was last in, and the last input.
+const MODE: u64 = 0;
+const INSIDE: u64 = 8;
+const FRAME: u64 = 16;
+const FLAGS: u64 = 24;
+const WINDOW: u64 = 32;
+const X: u64 = 40;
+const Y: u64 = 48;
+const TIME: u64 = 56;
+const DATA: u64 = 64;
+const MODIFIERS: u64 = 72;
+const COUNTER: u64 = 80;
+const CHANGE: u64 = 88;
+const SIZE: u64 = 96;
+
+fn record<S: Sys>(s: &S) -> u64 {
+    if s.p(POINTERS) == 0 { let r = keep(SIZE); fill(r, 0, SIZE); s.set_p(POINTERS, r); }
+    s.p(POINTERS)
+}
+/// Whether the mouse comes as a pointer.
+pub fn on<S: Sys>(s: &S) -> bool { s.p(POINTERS) != 0 && peek(s.p(POINTERS) + MODE) == 2 }
+
+/// EnableMouseInPointer: a process chooses once.
+pub fn EnableMouseInPointer<S: Sys>(s: &S, on: u64) -> Answer {
+    let r = record(s);
+    let wanted = if on & 0xFFFFFFFF != 0 { 2 } else { 1 };
+    if peek(r + MODE) != 0 && peek(r + MODE) != wanted { return crate::k_base::fail(s, 5); }
+    poke(r + MODE, wanted);
+    Ok(1)
+}
+pub fn IsMouseInPointerEnabled<S: Sys>(s: &S) -> Answer { Ok(if on(s) { 1 } else { 0 }) }
+
+/// POINTER_FLAG_FIRSTBUTTON to _FIFTHBUTTON of wParam's MK_: left, right, middle, and the two at the side.
+fn buttons(mk: u64) -> u64 {
+    (if mk & 1 != 0 { 0x10 } else { 0 }) | (if mk & 2 != 0 { 0x20 } else { 0 }) | (if mk & 0x10 != 0 { 0x40 } else { 0 })
+        | (if mk & 0x20 != 0 { 0x80 } else { 0 }) | (if mk & 0x40 != 0 { 0x100 } else { 0 })
+}
+/// The button of a mouse message, from 0, and 1 if it goes down, 2 if it goes up; 0 if it is none's.
+fn button_of(message: u64, wp: u64) -> (u64, u64) {
+    match message {
+        0x201 | 0x203 => (0, 1),
+        0x202 => (0, 2),
+        0x204 | 0x206 => (1, 1),
+        0x205 => (1, 2),
+        0x207 | 0x209 => (2, 1),
+        0x208 => (2, 2),
+        0x20B | 0x20D => (if (wp >> 16) & 0xFFFF == 2 { 4 } else { 3 }, 1),
+        0x20C => (if (wp >> 16) & 0xFFFF == 2 { 4 } else { 3 }, 2),
+        _ => (0, 0),
+    }
+}
+
+/// Makes the pointer's message of the mouse's `message` for a window's client area, or of its wheel's: `p` is the MSG, whose
+/// wParam is still the mouse's, and the point is the screen's.
+pub fn translate<S: Sys>(s: &S, p: u64, w: u64, message: u64, x: i64, y: i64) -> Result<(), Fault> {
+    let r = record(s);
+    let mk = peek(p + 16);
+    let (button, change) = button_of(message, mk);
+    let wheel = message == window::WM_MOUSEWHEEL || message == window::WM_MOUSEHWHEEL;
+    // The message's own button counts, whatever the keys that came with it say.
+    let own = 0x10u64 << button;
+    let held = if change == 1 { buttons(mk) | own } else if change == 2 { buttons(mk) & !own } else { buttons(mk) };
+    let h = handle(w);
+    let mut flags = held | IN_RANGE | PRIMARY | if held != 0 { IN_CONTACT } else { 0 };
+    let entered = peek(r + INSIDE) != h && !wheel;
+    if entered { flags |= NEW; }
+    // The first button that goes down and the last that goes up are the contact's; those in between change it.
+    let kind = if message == window::WM_MOUSEWHEEL { flags |= WHEEL; WM_POINTERWHEEL }
+        else if wheel { flags |= HWHEEL; WM_POINTERHWHEEL }
+        else if change == 1 && held == own { flags |= DOWN; WM_POINTERDOWN }
+        else if change == 2 && held == 0 { flags |= UP; WM_POINTERUP }
+        else { flags |= UPDATE; WM_POINTERUPDATE };
+    let old = peek(r + INSIDE);
+    poke(r + FRAME, peek(r + FRAME) + 1);
+    poke(r + FLAGS, flags);
+    poke(r + WINDOW, h);
+    poke(r + X, x as u64);
+    poke(r + Y, y as u64);
+    poke(r + TIME, peek32(p + 32));
+    poke(r + DATA, if wheel { (mk >> 16) & 0xFFFF } else { 0 });
+    poke(r + MODIFIERS, mk & 0xC);
+    poke(r + COUNTER, s.ticks());
+    poke(r + CHANGE, if change == 0 { 0 } else { 2 * button + change });
+    let point = (x as u64 & 0xFFFF) | (y as u64 & 0xFFFF) << 16;
+    if entered {
+        poke(r + INSIDE, h);
+        let was = window::record(s, old);
+        if was != 0 && peek(was + window::W_THREAD) == s.thread() { let _ = window::send(s, was, WM_POINTERLEAVE, ID | (IN_RANGE | PRIMARY) << 16, point)?; }
+        let _ = window::send(s, w, WM_POINTERENTER, ID | (flags & 0xFFFF) << 16, point)?;
+    }
+    poke32(p + 8, kind);
+    poke(p + 16, ID | if wheel { mk & 0xFFFF0000 } else { (flags & 0xFFFF) << 16 });
+    poke(p + 24, point);
+    Ok(())
+}
+
+/// DefWindowProc's work on a pointer's message: the mouse's message goes to the front of the queue, as the next that the
+/// program takes.
+pub fn default<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) {
+    if !on(s) || wp & 0xFFFF != ID { return; }
+    let r = record(s);
+    let flags = peek(r + FLAGS);
+    let mut mk = peek(r + MODIFIERS);
+    for (flag, key) in [(0x10u64, 1u64), (0x20, 2), (0x40, 0x10), (0x80, 0x20), (0x100, 0x40)] { if flags & flag != 0 { mk |= key; } }
+    let (x, y) = (sign16(lp & 0xFFFF), sign16((lp >> 16) & 0xFFFF));
+    let q = crate::user::queue_of(s.thread());
+    if message == WM_POINTERWHEEL || message == WM_POINTERHWHEEL {
+        let kind = if message == WM_POINTERWHEEL { window::WM_MOUSEWHEEL } else { window::WM_MOUSEHWHEEL };
+        crate::user::post_front(s, q, handle(w), kind, mk | wp & 0xFFFF0000, lp & 0xFFFFFFFF);
+        return;
+    }
+    let change = peek(r + CHANGE);
+    let kind = [window::WM_MOUSEMOVE, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20B, 0x20C, 0x20B, 0x20C][change as usize];
+    if change >= 7 { mk |= if change >= 9 { 2 << 16 } else { 1 << 16 }; }
+    let (cx, cy) = window::client_origin(s, w);
+    crate::user::post_front(s, q, handle(w), kind, mk, ((x - cx) as u64 & 0xFFFF) | ((y - cy) as u64 & 0xFFFF) << 16);
+}
+fn sign16(v: u64) -> i64 { if v & 0x8000 != 0 { v as i64 - 0x10000 } else { v as i64 } }
+
+// What a program asks of a pointer.
+
+fn known<S: Sys>(s: &S, id: u64, to: u64) -> bool { id & 0xFFFFFFFF == ID && to != 0 && on(s) && peek(record(s) + FRAME) != 0 }
+/// POINTER_INFO: 96 bytes, and 88 in a 32-bit program, whose handles are of 4.
+fn give<S: Sys>(s: &S, to: u64) -> Result<(), Fault> {
+    let r = record(s);
+    let near = s.narrow();
+    let b = crate::own::scratch(s, 96);
+    fill(b, 0, 96);
+    poke32(b, PT_MOUSE);
+    poke32(b + 4, ID);
+    poke32(b + 8, peek(r + FRAME));
+    poke32(b + 12, peek(r + FLAGS));
+    // The device: none, as for a mouse whose device a program can't ask for.
+    if near { poke32(b + 20, peek(r + WINDOW)); } else { poke(b + 24, peek(r + WINDOW)); }
+    let at = b + if near { 24 } else { 32 };
+    let (x, y) = (peek(r + X), peek(r + Y));
+    for k in 0..2u64 {
+        poke32(at + 16 * k, x & 0xFFFFFFFF);
+        poke32(at + 16 * k + 4, y & 0xFFFFFFFF);
+        // In hundredths of a millimetre, of 96 points to an inch.
+        poke32(at + 16 * k + 8, (x as i64 * 2540 / 96) as u64 & 0xFFFFFFFF);
+        poke32(at + 16 * k + 12, (y as i64 * 2540 / 96) as u64 & 0xFFFFFFFF);
+    }
+    poke32(at + 32, peek(r + TIME));
+    poke32(at + 36, 1);
+    poke32(at + 40, sign16(peek(r + DATA)) as u64 & 0xFFFFFFFF);
+    poke32(at + 44, peek(r + MODIFIERS));
+    poke(at + 48, peek(r + COUNTER));
+    poke32(at + 56, peek(r + CHANGE));
+    s.give(to, b, if near { 88 } else { 96 })
+}
+pub fn GetPointerType<S: Sys>(s: &S, id: u64, to: u64) -> Answer {
+    if !known(s, id, to) { return crate::k_base::fail(s, BAD_PARAMETER); }
+    s.w32(to, PT_MOUSE)?;
+    Ok(1)
+}
+/// The cursor of a pen's; a mouse has none, and its number is 0.
+pub fn GetPointerCursorId<S: Sys>(s: &S, id: u64, to: u64) -> Answer {
+    if !known(s, id, to) { return crate::k_base::fail(s, BAD_PARAMETER); }
+    s.w32(to, 0)?;
+    Ok(1)
+}
+pub fn GetPointerInfo<S: Sys>(s: &S, id: u64, to: u64) -> Answer {
+    if !known(s, id, to) { return crate::k_base::fail(s, BAD_PARAMETER); }
+    give(s, to)?;
+    Ok(1)
+}
+/// One input, `count` being the room and then how many there are.
+fn one<S: Sys>(s: &S, id: u64, count: u64, to: u64) -> Answer {
+    if !known(s, id, count) { return crate::k_base::fail(s, BAD_PARAMETER); }
+    let room = s.r32(count)?;
+    s.w32(count, 1)?;
+    if to != 0 && room != 0 { give(s, to)?; }
+    Ok(1)
+}
+/// Each input comes by itself, so that a pointer's history is the input that the message is of.
+pub fn GetPointerInfoHistory<S: Sys>(s: &S, id: u64, count: u64, to: u64) -> Answer { one(s, id, count, to) }
+/// The frame of one pointer.
+pub fn GetPointerFrameInfo<S: Sys>(s: &S, id: u64, count: u64, to: u64) -> Answer { one(s, id, count, to) }
+pub fn GetPointerFrameInfoHistory<S: Sys>(s: &S, id: u64, frames: u64, count: u64, to: u64) -> Answer {
+    if !known(s, id, frames) || count == 0 { return crate::k_base::fail(s, BAD_PARAMETER); }
+    let room = s.r32(frames)?;
+    s.w32(frames, 1)?;
+    if room == 0 { s.w32(count, 1)?; return Ok(1); }
+    one(s, id, count, to)
+}
+/// The rest of a frame is this input.
+pub fn SkipPointerFrameMessages<S: Sys>(s: &S, id: u64) -> Answer { if known(s, id, 1) { Ok(1) } else { crate::k_base::fail(s, BAD_PARAMETER) } }
+/// What only touch and pens have: a mouse is of another kind, and there is no other pointer.
+fn other<S: Sys>(s: &S, id: u64, to: u64) -> Answer { crate::k_base::fail(s, if known(s, id, to) { DATATYPE_MISMATCH } else { BAD_PARAMETER }) }
+pub fn GetPointerTouchInfo<S: Sys>(s: &S, id: u64, to: u64) -> Answer { other(s, id, to) }
+pub fn GetPointerPenInfo<S: Sys>(s: &S, id: u64, to: u64) -> Answer { other(s, id, to) }
+pub fn GetPointerTouchInfoHistory<S: Sys>(s: &S, id: u64, count: u64, _to: u64) -> Answer { other(s, id, count) }
+pub fn GetPointerPenInfoHistory<S: Sys>(s: &S, id: u64, count: u64, _to: u64) -> Answer { other(s, id, count) }
+pub fn GetPointerFrameTouchInfo<S: Sys>(s: &S, id: u64, count: u64, _to: u64) -> Answer { other(s, id, count) }
+pub fn GetPointerFramePenInfo<S: Sys>(s: &S, id: u64, count: u64, _to: u64) -> Answer { other(s, id, count) }
+pub fn GetPointerFrameTouchInfoHistory<S: Sys>(s: &S, id: u64, frames: u64, _count: u64, _to: u64) -> Answer { other(s, id, frames) }
+pub fn GetPointerFramePenInfoHistory<S: Sys>(s: &S, id: u64, frames: u64, _count: u64, _to: u64) -> Answer { other(s, id, frames) }

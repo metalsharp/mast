@@ -18,6 +18,8 @@
 //     with dxgi.dll nvapi64.dll      the DLLs after the first come from this bridge only if the first one does too, for
 //                                    DLLs that belong together where several bridges have them
 //     shipped yes                    a DLL of the name beside the program is used before the bridge's
+//     program nvngx.dll              for this DLL 64-bit programs get a file of Windows' own kind, Programs/nvngx.dll in the
+//                                    bridge's folder, which shows in System32 with its signature and runs translated
 //     narrow yes                     32-bit programs can use the bridge too, see "32-bit programs" below
 //     narrow d3d9.dll nvapi.dll      they can use these DLLs of it. One that no `dll` line has is only for them
 //

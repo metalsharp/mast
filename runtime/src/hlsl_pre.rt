@@ -83,6 +83,8 @@ pub struct Pre<'a> {
     pub layout: bool,
     /// Whether the program gave no handler for `#include`: bit 40 of a job's flags.
     unhandled: bool,
+    /// Whether a name with `::` was read.
+    scoped: bool,
 }
 
 /// One file as it is read.
@@ -102,7 +104,7 @@ impl File {
 impl<'a> Pre<'a> {
     pub fn new(a: &'a mut Arena, log: &'a mut Log) -> Pre<'a> {
         let macros = a.words(TABLE);
-        Pre { a, log, out: List::new(8 * T_WORDS), macros, depth: 0, once: List::new(16), warned: false, layout: false, unhandled: false }
+        Pre { a, log, out: List::new(8 * T_WORDS), macros, depth: 0, once: List::new(16), warned: false, layout: false, unhandled: false, scoped: false }
     }
     fn find(&self, name: Bytes) -> u64 {
         let mut m = g(self.macros, hashed(name));
@@ -172,9 +174,15 @@ impl<'a> Pre<'a> {
         put(t, T_AT, f.text.at + at);
         if f.i >= f.text.size || c == 10 { put(t, T_KIND, END); put(t, T_SIZE, 0); return Ok(()); }
         let mut kind = SIGN;
-        if letter(c) {
+        if letter(c) || c == 58 && f.text.get(f.i + 1) == 58 && letter(f.text.get(f.i + 2)) {
+            // `A::B` is one name to macros, as is `::B`, if there is no space in it; Unreal Engine's shaders define some. See `apart`.
             kind = NAME;
-            while letter(f.text.get(f.i)) || digit(f.text.get(f.i)) { f.i += 1; }
+            loop {
+                while letter(f.text.get(f.i)) || digit(f.text.get(f.i)) { f.i += 1; }
+                if f.text.get(f.i) != 58 || f.text.get(f.i + 1) != 58 || !letter(f.text.get(f.i + 2)) { break; }
+                f.i += 2;
+                self.scoped = true;
+            }
         } else if digit(c) || c == 46 && digit(f.text.get(f.i + 1)) {
             kind = self.number(f, t)?;
         } else if c == 34 {
@@ -368,9 +376,41 @@ impl<'a> Pre<'a> {
             f.start = f.i;
         }
         let mut out = self.out;
-        self.expand(&l, &mut out)?;
+        if self.scoped {
+            let mut whole = List::new(8 * T_WORDS);
+            self.expand(&l, &mut whole)?;
+            self.apart(&whole, &mut out);
+        } else { self.expand(&l, &mut out)?; }
         self.out = out;
         Ok(())
+    }
+    /// The tokens as the parser takes them, with those of `A::B` one by one. A `::` before the first part stays with it.
+    fn apart(&mut self, l: &List, out: &mut List) {
+        let mut i = 0u64;
+        while i < l.count {
+            let t = l.record(i);
+            i += 1;
+            let w = token_text(t);
+            let (mut from, mut k) = (0u64, if w.get(0) == 58 { 2u64 } else { 1 });
+            while g(t, T_KIND) == NAME && k + 2 < w.size {
+                if w.get(k) != 58 { k += 1; continue; }
+                self.piece(t, from, k - from, NAME, out);
+                self.piece(t, k, 2, SIGN, out);
+                from = k + 2;
+                k = from + 1;
+            }
+            if from == 0 { let r = out.push(self.a); copy(r, t, 8 * T_WORDS); } else { self.piece(t, from, w.size - from, NAME, out); }
+        }
+    }
+    fn piece(&mut self, t: u64, from: u64, size: u64, kind: u64, out: &mut List) {
+        let r = out.push(self.a);
+        copy(r, t, 8 * T_WORDS);
+        put(r, T_KIND, kind);
+        put(r, T_AT, g(t, T_AT) + from);
+        put(r, T_SIZE, size);
+        put(r, T_COLUMN, g(t, T_COLUMN) + from);
+        if kind == SIGN { put(r, T_VALUE, sign(b"::")); }
+        if from != 0 { put(r, T_FLAGS, g(t, T_FLAGS) & !(SPACED | FIRST)); }
     }
     /// Whether a macro's name, or its arguments, are at the end of the tokens so far, still open.
     fn open(&self, l: &List) -> bool {

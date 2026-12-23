@@ -151,6 +151,8 @@ static void prepare(uint64_t *state, const uint8_t *code, size_t size, const uin
     memcpy((void *)(up + CODE), code, size);
     memcpy((void *)(up + LOW), data, BYTES);
     memset(state, 0, 0x400);
+    // The upper halves of AVX's registers, which only instructions with a VEX prefix may change.
+    for (int i = 0; i < 0x100; i++) ((uint8_t *)state)[CPU_UPPERS + i] = i & 16 && i < 0x80 ? 0 : vectors[0xFF - i];
     if (up) state[CPU_NARROW / 8] = 1, state[CPU_FS / 8] = DATA;
     memcpy(state, regs, 16 * 8);
     state[CPU_RIP / 8] = CODE;
@@ -187,7 +189,7 @@ int main(void) {
         part[((CODE + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
         part[((DATA + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE;
     }
-    _Alignas(16) static uint64_t one[0x200], two[0x200];
+    _Alignas(16) static uint64_t one[0x280], two[0x280];
     static uint8_t data[BYTES], after[BYTES], vectors[0x100];
     long alike = 0, differ = 0, n = 0;
     srand(7);
@@ -280,6 +282,7 @@ int main(void) {
         for (int i = 0; i < (up ? 8 : 16); i++) bad |= one[i] != two[i];
         bad |= one[CPU_RIP / 8] != two[CPU_RIP / 8];
         bad |= memcmp((uint8_t *)one + VECTORS, (uint8_t *)two + VECTORS, 0x100) != 0;
+        bad |= memcmp((uint8_t *)one + CPU_UPPERS, (uint8_t *)two + CPU_UPPERS, 0x100) != 0;
         bad |= one[CPU_FLAGS / 8] != two[CPU_FLAGS / 8];
         bad |= one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8];
         // All of x87 but C1, and but what empty registers had.
@@ -300,6 +303,8 @@ int main(void) {
                 if (one[i] != two[i]) printf("  register %d: %016llx interpreted, %016llx translated\n", i, one[i], two[i]);
             for (int i = 0; i < 16; i++)
                 if (memcmp((uint8_t *)one + VECTORS + 16 * i, (uint8_t *)two + VECTORS + 16 * i, 16) != 0) printf("  xmm%d differs\n", i);
+            for (int i = 0; i < 16; i++)
+                if (memcmp((uint8_t *)one + CPU_UPPERS + 16 * i, (uint8_t *)two + CPU_UPPERS + 16 * i, 16) != 0) printf("  ymm%d's upper half differs\n", i);
             if (one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8]) printf("  mxcsr %llx and %llx\n", one[CPU_MXCSR / 8], two[CPU_MXCSR / 8]);
             if (one[CPU_FLAGS / 8] != two[CPU_FLAGS / 8]) printf("  flags %03llx and %03llx\n", one[CPU_FLAGS / 8], two[CPU_FLAGS / 8]);
             if (stop1 == STOP_ACCESS) printf("  faults at %llx, %llu and %llx, %llu\n", one[CPU_FAULT_AT / 8], one[CPU_FAULT_KIND / 8], two[CPU_FAULT_AT / 8], two[CPU_FAULT_KIND / 8]);
@@ -313,6 +318,6 @@ int main(void) {
     // With MAST_JIT_STATS: what the translator left to the interpreter, as "count op sub", for the test to name.
     const uint64_t *counts = (const uint64_t *)x86_counts();
     if (counts && getenv("MAST_JIT_STATS"))
-        for (int i = 0; i < 128 * 256; i++) if (counts[i]) fprintf(stderr, "%llu %d %d\n", counts[i], i >> 8, i & 255);
+        for (int i = 0; i < 256 * 256; i++) if (counts[i]) fprintf(stderr, "%llu %d %d\n", counts[i], i >> 8, i & 255);
     return differ != 0;
 }

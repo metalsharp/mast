@@ -188,6 +188,7 @@ static void dinput() {
     CHECK(b1);
     put(pads, "");
     r = j->GetDeviceState(sizeof s, &s);
+    for (int i = 0; i < 100 && r == DI_OK; i++) { Sleep(10); r = j->GetDeviceState(sizeof s, &s); }      // Mast reads the file now and then
     CHECK(r == DIERR_INPUTLOST); CHECK(FAILED(j->Acquire()));
 
     // The keyboard and the mouse: the script presses W and the left Shift, moves by (30, -12), clicks and scrolls.
@@ -683,9 +684,84 @@ static void actions() {
     put(pads, "");
 }
 
+// The mouse as a pointer, as Unity's games read it: its messages take the place of the mouse's own.
+static int point_in, point_down, point_up, point_moves, point_mouse; static bool point_default; static POINT point_at; static UINT32 point_flags, point_id;
+static LRESULT CALLBACK pointer_proc(HWND w, UINT m, WPARAM a, LPARAM l) {
+    if (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP) point_mouse++;
+    if (m >= 0x245 && m <= 0x24A) {
+        if (m == 0x249) point_in++;
+        if (m == 0x245) point_moves++;
+        if (m == 0x247) point_up++;
+        if (m == 0x246) { point_down++; point_id = LOWORD(a); point_flags = HIWORD(a); point_at = { (short)LOWORD(l), (short)HIWORD(l) }; }
+        if (!point_default) return 0;
+    }
+    return DefWindowProcW(w, m, a, l);
+}
+struct Pointer { DWORD type; UINT32 id, frame, flags; HANDLE device; HWND target; POINT pixel, himetric, raw_pixel, raw_himetric; DWORD time; UINT32 history; INT32 data; DWORD keys; UINT64 counter; DWORD change; };
+static void pointer() {
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    auto enable = (BOOL (WINAPI *)(BOOL))GetProcAddress(u, "EnableMouseInPointer"); auto enabled = (BOOL (WINAPI *)())GetProcAddress(u, "IsMouseInPointerEnabled");
+    auto type = (BOOL (WINAPI *)(UINT32, DWORD *))GetProcAddress(u, "GetPointerType"); auto info = (BOOL (WINAPI *)(UINT32, Pointer *))GetProcAddress(u, "GetPointerInfo");
+    CHECK(enable && enabled && type && info); if (!enable || !enabled || !type || !info) return;
+    IS(sizeof(Pointer), sizeof(void *) == 8 ? 96 : 88);
+    CHECK(!enabled()); CHECK(enable(TRUE)); CHECK(enabled()); CHECK(enable(TRUE));
+    CHECK(!enable(FALSE)); IS(GetLastError(), ERROR_ACCESS_DENIED);      // once in a process
+    HWND w = window(pointer_proc);
+    pump(200);
+    puts("pointer: ready"); fflush(stdout);
+    SetWindowTextW(w, L"Input ready");
+    DWORD end = GetTickCount() + 5000;
+    bool asked = false;
+    while ((int)(end - GetTickCount()) > 0 && !point_up) {
+        pump(5);
+        if (point_down && !asked) {
+            asked = true;
+            DWORD kind = 0; Pointer p = {};
+            CHECK(type(point_id, &kind)); IS(kind, 4);                    // PT_MOUSE
+            CHECK(info(point_id, &p)); IS(p.type, 4); IS(p.id, point_id); CHECK(p.target == w);
+            POINT c; GetCursorPos(&c); CHECK(p.pixel.x == c.x && p.pixel.y == c.y);
+        }
+    }
+    printf("pointer: %d in, %d moves, %d down, %d up, flags %x, %d of the mouse's own\n", point_in, point_moves, point_down, point_up, point_flags, point_mouse);
+    CHECK(point_in >= 1 && point_down == 1 && point_up == 1 && point_mouse == 0);
+    // In range, in contact, the first button, primary.
+    CHECK((point_flags & 0x16) == 0x16);
+    // A window that leaves them to DefWindowProc gets the mouse's.
+    point_default = true;
+    SetWindowTextW(w, L"Input again");
+    end = GetTickCount() + 5000;
+    while ((int)(end - GetTickCount()) > 0 && point_mouse < 2) pump(5);
+    IS(point_mouse, 2);
+    DestroyWindow(w);
+}
+
+// The Mac's Quit, for a program that hides its window when it is closed, as one with an icon in the tray does. With `stuck`
+// it doesn't end when it is told either.
+static bool quit_stuck; static int quit_asked, quit_told;
+static LRESULT CALLBACK quit_proc(HWND w, UINT m, WPARAM a, LPARAM l) {
+    if (m == WM_CLOSE) { puts("quit: closed"); fflush(stdout); ShowWindow(w, SW_HIDE); return 0; }
+    if (m == WM_QUERYENDSESSION) { quit_asked++; CHECK(l & 1); return TRUE; }
+    if (m == WM_ENDSESSION) { quit_told++; CHECK(a && l & 1); if (!quit_stuck) PostQuitMessage(0); return 0; }
+    return DefWindowProcW(w, m, a, l);
+}
+static void quit_it(bool stuck) {
+    quit_stuck = stuck;
+    HWND w = window(quit_proc);
+    pump(200);
+    SetWindowTextW(w, L"Input ready");
+    DWORD end = GetTickCount() + (stuck ? 40000 : 10000);
+    MSG m;
+    bool over = false;
+    while (!over && (int)(end - GetTickCount()) > 0) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { if (m.message == WM_QUIT) over = true; DispatchMessageW(&m); } Sleep(10); }
+    printf("quit: asked %d, told %d\n", quit_asked, quit_told);
+    CHECK(over && quit_asked == 1 && quit_told == 1);
+}
+static void quit() { quit_it(false); }
+static void stuck() { quit_it(true); }
+
 int main(int count, char **a) {
     static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "controllers", controllers }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device }, { "devices", devices }, { "olddinput", olddinput },
-        { "forces", forces }, { "actions", actions } };
+        { "forces", forces }, { "actions", actions }, { "pointer", pointer }, { "quit", quit }, { "stuck", stuck } };
     if (count < 3) return 2;
     if (!strcmp(a[1], "opens")) return !opens(std::wstring(a[2], a[2] + strlen(a[2])).c_str());
     pads = std::string(a[2]) + "\\pads";

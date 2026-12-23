@@ -598,16 +598,16 @@ GetLocalManagedApplications u32(bool,ptr,ptr) stub 1 -
 GetManagedApplicationCategories u32(u32,ptr) stub 1 -
 
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md5init
-MD5Init void(ptr) implemented
-MD4Init = advapi32.MD5Init
+MD5Init = ntdll.MD5Init
+MD4Init = ntdll.MD4Init
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md5update
-MD5Update void(ptr,ptr,u32) implemented
+MD5Update = ntdll.MD5Update
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md5final
-MD5Final void(ptr) implemented
+MD5Final = ntdll.MD5Final
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md4update
-MD4Update void(ptr,ptr,u32) implemented
+MD4Update = ntdll.MD4Update
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md4final
-MD4Final void(ptr) implemented
+MD4Final = ntdll.MD4Final
 
 module odds aclapi
 BuildTrusteeWithObjectsAndSidW void(ptr,ptr,ptr,ptr,ptr) implemented

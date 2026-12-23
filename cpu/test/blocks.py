@@ -97,7 +97,7 @@ def scalar_float(r):
     if k == 6:
         return sse(r, 0x66 if double else None, [r.choice([0x2E, 0x2F])], x)
     if k == 7:
-        return sse(r, p, [0xC2], x, imm=[r.randrange(8)])
+        return sse(r, p, [0xC2], x, imm=[r.randrange(8) | (r.randrange(32) << 3 if r.random() < 0.2 else 0)])
     if k == 8:
         return sse(r, p, [0x2A], x, gpr_rm=True, w=r.random() < 0.5)
     if k == 9:
@@ -143,7 +143,7 @@ def packed(r):
         return r.choice([sse(r, 0x66, [0xD7], g, memory_ok=False), sse(r, None, [0x50], g, memory_ok=False),
                          sse(r, 0x66, [0x50], g, memory_ok=False)])
     if k == 11:
-        return sse(r, r.choice([None, 0x66]), [0xC2], x, imm=[r.randrange(8)], aligned=True)
+        return sse(r, r.choice([None, 0x66]), [0xC2], x, imm=[r.randrange(8) | (r.randrange(32) << 3 if r.random() < 0.2 else 0)], aligned=True)
     return sse(r, r.choice([None, 0x66]), [r.choice([0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0x51])], x, aligned=True)
 
 
@@ -698,6 +698,73 @@ def mmx_run(r):
     return code + (mmx(r, "mm_emms") if r.random() < 0.6 else [])
 
 
+def vex_forms():
+    """The rows of `../tables.py` for instructions with a VEX prefix: map, prefix, flags, W, the other operand, opcode and
+    `reg`, and whether a constant follows. Without gathers, whose addresses are random here, and what sets MXCSR."""
+    text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tables.py")).read()
+    rows = lambda name: text.split(name + ' = """\n')[1].split('"""')[0].splitlines()
+    forms = []
+    for row in rows("SAME"):
+        m, p, flags, *opcodes = row.split()
+        for o in opcodes:
+            o = int(o, 16)
+            if (m, p, o) in (("1", "0", 0xAE), ("1", "1", 0xF7)):
+                continue
+            constant = m == "3" or m == "1" and o in (0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6)
+            forms.append((int(m), int(p), flags, "W" if "w" in flags and m != "2" else "0", "-", o, None, constant))
+    for row in rows("NEW"):
+        m, p, flags, w, kind, o, name, *fields = row.split()
+        if name != "GATHER":
+            o, _, digit = o.partition("/")
+            forms.append((int(m), int(p), flags, w, kind, int(o, 16), int(digit) if digit else None, "imm=1" in fields))
+    return forms
+
+
+VEX = vex_forms()
+
+
+def vex(r, it):
+    m, p, flags, w, kind, opcode, digit, constant = it
+    # Neither rbx nor rsp may change, so their numbers are left out everywhere.
+    reg, rm, v = r.choice(FREE), r.choice(FREE), r.choice(FREE)
+    if opcode in (0x71, 0x72, 0x73) and m == 1:
+        digit = r.choice([2, 4, 6] if opcode != 0x73 else [2, 3, 6, 7])
+    if digit is not None:
+        reg = digit
+    long = r.randrange(2) if flags[0] in "xi" else int(flags[0])
+    wide = {"W": r.randrange(2) if not NARROW else 0, "-": r.randrange(2)}.get(w, 1 if w == "1" else 0)
+    registers_only = "R" in flags or kind == "r" or "D" in flags and "w" not in flags or m == 1 and opcode in (0x50, 0xD7, 0xC5)
+    # The forms with only memory, which look like others with registers.
+    memory_only = kind == "m" or m == 1 and (opcode in (0x13, 0x17, 0x2B, 0xE7) or opcode in (0x12, 0x16) and p == 1 or opcode == 0xF0) or m == 2 and opcode == 0x2A
+    memory = opcode != 0x77 and not registers_only and (memory_only or r.random() < 0.35)
+    if opcode == 0x77:
+        tail = []
+    elif memory:
+        disp = r.randrange(0, 0x78)
+        tail = [0x40 | (reg & 7) << 3 | 3, disp & ~31 if r.random() < 0.7 else disp]
+        rm = 0
+    else:
+        tail = direct(reg, rm)
+    if "N" not in flags and "D" not in flags and not "R" in flags:
+        v = 0
+    low = (~v & 15) << 3 | long << 2 | p
+    top = (0 if reg & 8 else 0x80) | 0x40 | (0 if rm & 8 else 0x20)
+    head = [0xC5, top & 0x80 | low] if m == 1 and not wide and not rm & 8 and r.random() < 0.8 else [0xC4, top | m, wide << 7 | low]
+    return head + [opcode] + tail + ([r.choice([0, 1, 0x1B, 0x4E, 0xE4, 0xFF, r.randrange(256), r.randrange(256)])] if constant else [])
+
+
+# The instructions that came with AVX but have no VEX prefix: a prefix, an opcode, the kinds of operands and a constant.
+BESIDE = [(p, [o], "r", False) for p in (0xF3, 0x66F3) for o in (0xBC, 0xBD)] + [(p, [0x38, o], "m", False) for p in (None, 0x66) for o in (0xF0, 0xF1)] \
+    + [(0x66, [0x38, o], "x", False) for o in range(0xDB, 0xE0)] + [(0x66, [0x3A, o], "x", True) for o in (0x44, 0xDF)]
+
+
+def beside(r, it):
+    prefix, opcode, kind, constant = it
+    first = [0x66] if prefix == 0x66F3 else []
+    return first + sse(r, 0xF3 if first else prefix, opcode, r.choice(FREE), gpr_rm=kind == "r", w=kind != "x" and r.random() < 0.5, register_ok=kind != "m",
+                       memory_ok=True, aligned=kind == "x", imm=[r.choice([0, 1, 0x10, 0x11, r.randrange(256)])] if constant else None)
+
+
 def x87_run(r):
     """A few of them, with as many registers in use as each needs, but for one now and then."""
     code, used = [], 2
@@ -782,7 +849,7 @@ def frames(r, regs):
 
 
 def run(r):
-    parts = [x87_run(r) if NARROW and r.random() < 0.2 else mmx_run(r) if NARROW and r.random() < 0.1 else (narrow_only(r) if NARROW else addressing(r)) if r.random() < (0.3 if NARROW else 0.1) else instruction(r) for _ in range(r.randrange(4, 40))]
+    parts = [x87_run(r) if NARROW and r.random() < 0.2 else mmx_run(r) if NARROW and r.random() < 0.1 else (narrow_only(r) if NARROW else addressing(r)) if r.random() < (0.3 if NARROW else 0.1) else vex(r, r.choice(VEX)) if r.random() < 0.2 else beside(r, r.choice(BESIDE)) if r.random() < 0.03 else instruction(r) for _ in range(r.randrange(4, 40))]
     size = lambda part: len(part(0)) if callable(part) else len(part)
     code = []
     sites = []
@@ -798,6 +865,8 @@ def main():
     if NARROW:
         WHOLE.update({n: lambda r, regs, n=n: x87(r, n) for n in X87})
         WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
+    WHOLE.update({"vex%d.%d.%02x%s.%s" % (it[0], it[1], it[5], "" if it[6] is None else "/%d" % it[6], it[2]): lambda r, regs, it=it: vex(r, it) for it in VEX})
+    WHOLE.update({"beside%x.%s" % (it[0] or 0, bytes(it[1]).hex()): lambda r, regs, it=it: beside(r, it) for it in BESIDE})
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
     each = [None] * count if len(sys.argv) < 4 else [["frames"]] * count if sys.argv[3] == "frames" else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]

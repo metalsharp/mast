@@ -333,6 +333,25 @@ static void bitmaps() {
     CHECK(print && print(0, 0, "bits %d %s\n", 5, "set") == 0);
 }
 
+// What a signature of a program signs, as CryptDecodeObjectEx takes it apart by its OID or its number.
+static void signed_content() {
+    auto decode = (BOOL (WINAPI *)(DWORD, LPCSTR, const BYTE *, DWORD, DWORD, void *, void *, DWORD *))(void *)GetProcAddress(LoadLibraryA("crypt32.dll"), "CryptDecodeObjectEx");
+    BYTE der[78] = { 0x30, 0x4C, 0x30, 0x17, 6, 10, 0x2B, 6, 1, 4, 1, 0x82, 0x37, 2, 1, 15, 0x30, 9, 3, 1, 0, 0xA0, 4, 0xA2, 2, 0x80, 0,
+        0x30, 0x31, 0x30, 0x0D, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1, 5, 0, 4, 32 };
+    for (int i = 0; i < 32; i++) der[46 + i] = BYTE(i + 1);
+    struct Indirect { CRYPT_ATTRIBUTE_TYPE_VALUE data; CRYPT_ALGORITHM_IDENTIFIER algorithm; CRYPT_HASH_BLOB digest; } *a = NULL;
+    for (LPCSTR kind : { "1.3.6.1.4.1.311.2.1.4", (LPCSTR)2003 }) {
+        DWORD n = 0; a = NULL;
+        CHECK(decode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, kind, der, sizeof der, 0x8000, NULL, &a, &n) && a); if (!a) return;
+        CHECK(n > sizeof *a); CHECK(!strcmp(a->data.pszObjId, "1.3.6.1.4.1.311.2.1.15")); IS(a->data.Value.cbData, 11); CHECK(!memcmp(a->data.Value.pbData, der + 16, 11));
+        CHECK(!strcmp(a->algorithm.pszObjId, "2.16.840.1.101.3.4.2.1")); IS(a->algorithm.Parameters.cbData, 2); IS(a->digest.cbData, 32); CHECK(!memcmp(a->digest.pbData, der + 46, 32));
+    }
+    struct Link { DWORD kind; LPWSTR file; }; struct Image { CRYPT_BIT_BLOB flags; Link *file; } *m = NULL; DWORD n = 0;
+    CHECK(decode(X509_ASN_ENCODING, a->data.pszObjId, a->data.Value.pbData, a->data.Value.cbData, 0x8000, NULL, &m, &n) && m); if (!m) return;
+    IS(m->flags.cbData, 0); CHECK(m->file != NULL); IS(m->file->kind, 3); CHECK(m->file->file && !*m->file->file);
+    CHECK(!decode(X509_ASN_ENCODING, "1.3.6.1.4.1.311.2.1.4", der, 40, 0x8000, NULL, &m, &n));
+    LocalFree(a);
+}
 static void memory() {
     bitmaps();
     // Code runs from a heap made for it: mov eax, 77; ret.
@@ -344,6 +363,20 @@ static void memory() {
     memcpy(large, give, sizeof give);
     CHECK(((int (*)())small)() == 77 && ((int (*)())large)() == 77);
     CHECK(HeapDestroy(code));
+#ifdef _WIN64
+    // Memory near a system DLL, as what puts code of its own before a function looks for it: up from there, and down.
+    for (int up = 0; up < 2; up++) {
+        char *from = (char *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenFile"), *at = (char *)((ULONG_PTR)from & ~(ULONG_PTR)0xFFFF), *got = NULL;
+        MEMORY_BASIC_INFORMATION m;
+        for (int i = 0; i < 4096 && !got; i++) {
+            at += up ? 0x10000 : -0x10000;
+            if (VirtualQuery(at, &m, sizeof m) != sizeof m) break;
+            if (m.State == MEM_FREE) got = (char *)VirtualAlloc(at, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        }
+        CHECK(got && got - from < 0x7FFF0000ll && from - got < 0x7FFF0000ll);
+        if (got) { memcpy(got, give, sizeof give); CHECK(((int (*)())(void *)got)() == 77); VirtualFree(got, 0, MEM_RELEASE); }
+    }
+#endif
     placeholders();
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -381,6 +414,7 @@ static void memory() {
     CHECK(GetSystemFirmwareTable('ACPI', 0, NULL, 0) == 0 || GetLastError() == 0);
     // SMBIOS: every structure in its place, those that programs look for, and a number that the registry's isn't.
     DWORD ids[2] = { 9, 9 }; IS(EnumSystemFirmwareTables('RSMB', NULL, 0), 4); IS(EnumSystemFirmwareTables('RSMB', ids, sizeof ids), 4); IS(ids[0], 0); IS(ids[1], 9);
+    signed_content();
     UINT whole = GetSystemFirmwareTable('RSMB', 0, NULL, 0); CHECK(whole > 8);
     static BYTE raw[4096]; memset(raw, 0xEE, sizeof raw); IS(GetSystemFirmwareTable('RSMB', 0, raw, 8), whole); IS(raw[0], 0xEE); IS(GetSystemFirmwareTable('RSMB', 0, raw, sizeof raw), whole); IS(raw[whole], 0xEE);
     IS(*(DWORD *)(raw + 4), whole - 8); IS(raw[1], 2);
@@ -388,6 +422,8 @@ static void memory() {
     auto query = (LONG (NTAPI *)(ULONG, void *, ULONG, ULONG *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
     static DWORD asked[1028]; asked[0] = 'RSMB'; asked[1] = 1; ULONG got = 0;
     IS((DWORD)query(76, asked, 16, &got), 0xC0000023); IS(got, 16 + whole); IS(asked[3], whole);
+    // What the structure says of its room doesn't count, only the call's size; nor does the table's number, as there is one.
+    asked[2] = 0x12345; asked[3] = 0; IS((DWORD)query(76, asked, 16 + whole, &got), 0); IS(asked[3], whole); CHECK(!memcmp(asked + 4, raw, whole)); memset(asked + 4, 0, whole);
     asked[3] = sizeof asked - 16; IS((DWORD)query(76, asked, sizeof asked, &got), 0); IS(asked[3], whole); CHECK(!memcmp(asked + 4, raw, whole)); IS((DWORD)query(76, asked, 8, &got), 0xC0000004);
     unsigned found = 0; bool ended = false; const BYTE *at = raw + 8, *end = raw + whole; const char *maker = NULL; ULONGLONG memory = 0;
     while (at + 4 <= end && !ended) {
@@ -410,6 +446,53 @@ static void memory() {
 }
 
 static void process() {
+    {   // ntdll's variables with counted strings, a process by its number, and names from the system's root.
+        struct U { USHORT length, room; WCHAR *text; };
+        struct A { ULONG size; HANDLE root; U *name; ULONG flags; void *a, *b; };
+        SetEnvironmentVariableW(L"MAST_ONE", L"value");
+        WCHAR name[] = L"MAST_ONE", room[16]; U n = { 16, 18, name }, v = { 0, sizeof room, room };
+        FROM("ntdll.dll", LONG, RtlQueryEnvironmentVariable_U, (void *, U *, U *)) {
+            IS(pRtlQueryEnvironmentVariable_U(NULL, &n, &v), 0); IS(v.length, 10); CHECK(!wcscmp(room, L"value"));
+            v.room = 8; IS(pRtlQueryEnvironmentVariable_U(NULL, &n, &v), (LONG)0xC0000023); IS(v.length, 10);
+            v.room = sizeof room; n.length = 14; IS(pRtlQueryEnvironmentVariable_U(NULL, &n, &v), (LONG)0xC0000100);
+        }
+        // C functions, a digest and a search that it exports. The types here are of WINAPI, which is these functions' own way
+        // only in 64 bits.
+        if (sizeof(void *) == 8) { FROM("ntdll.dll", int, _wcsicmp, (const WCHAR *, const WCHAR *)) IS(p_wcsicmp(L"Mast", L"mAST"), 0); }
+        if (sizeof(void *) == 8) { FROM("ntdll.dll", ULONG, wcstoul, (const WCHAR *, WCHAR **, int)) IS(pwcstoul(L"0x1F", NULL, 16), 0x1Fu); }
+        if (sizeof(void *) == 8) { FROM("ntdll.dll", void *, memset, (void *, int, size_t)) { char b[4] = {}; pmemset(b, 7, 3); CHECK(b[2] == 7 && !b[3]); } }
+        FROM("ntdll.dll", LONG, RtlFindCharInUnicodeString, (ULONG, U *, U *, USHORT *)) {
+            WCHAR path[] = L"a\\b\\c", slash[] = L"\\"; U p = { 10, 12, path }, c = { 2, 4, slash }; USHORT at = 9;
+            IS(pRtlFindCharInUnicodeString(1, &p, &c, &at), 0); IS(at, 6);
+            c.length = 0; IS(pRtlFindCharInUnicodeString(1, &p, &c, &at), (LONG)0xC0000225); IS(at, 0);
+        }
+        FROM("bcrypt.dll", LONG, BCryptOpenAlgorithmProvider, (void **, const WCHAR *, const WCHAR *, ULONG)) {
+            void *a = NULL; IS(pBCryptOpenAlgorithmProvider(&a, L"SHA256", NULL, 0x20), 0);
+            IS(pBCryptOpenAlgorithmProvider(&a, L"AES", NULL, 0x20) < 0, 1); IS(pBCryptOpenAlgorithmProvider(&a, L"SHA256", NULL, 0x4000), (LONG)0xC000000D);
+        }
+        FROM("ntdll.dll", LONG, RtlExpandEnvironmentStrings, (void *, const WCHAR *, SIZE_T, WCHAR *, SIZE_T, SIZE_T *)) {
+            SIZE_T got = 0;
+            IS(pRtlExpandEnvironmentStrings(NULL, L"a%MAST_ONE%b", 12, room, 16, &got), 0); IS(got, 8u); CHECK(!wcscmp(room, L"avalueb"));
+            IS(pRtlExpandEnvironmentStrings(NULL, L"a%MAST_ONE%b", 12, room, 7, &got), (LONG)0xC0000023); IS(got, 8u);
+        }
+        FROM("ntdll.dll", LONG, RtlDosPathNameToNtPathName_U_WithStatus, (const WCHAR *, U *, WCHAR **, void *)) {
+            U full = {}; WCHAR *part = NULL;
+            IS(pRtlDosPathNameToNtPathName_U_WithStatus(L"C:\\Windows\\win.ini", &full, &part, NULL), 0);
+            CHECK(full.text && !wcscmp(full.text, L"\\??\\C:\\Windows\\win.ini") && part && !wcscmp(part, L"win.ini"));
+        }
+        FROM("ntdll.dll", LONG, NtOpenProcess, (HANDLE *, ACCESS_MASK, A *, HANDLE *)) {
+            HANDLE h = NULL, client[2] = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), NULL }; A a = { sizeof a };
+            IS(pNtOpenProcess(&h, PROCESS_QUERY_INFORMATION, &a, client), 0); IS(GetProcessId(h), GetCurrentProcessId()); CloseHandle(h);
+            client[0] = (HANDLE)(ULONG_PTR)0x7FFFFFF0; IS(pNtOpenProcess(&h, PROCESS_QUERY_INFORMATION, &a, client), (LONG)0xC000000B);
+        }
+        FROM("ntdll.dll", LONG, NtOpenFile, (HANDLE *, ACCESS_MASK, A *, void *, ULONG, ULONG)) {
+            WCHAR root[] = L"\\SystemRoot\\System32\\CatRoot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}", bad[] = L"\\SystemRootless";
+            U r = { sizeof root - 2, sizeof root, root }, w = { sizeof bad - 2, sizeof bad, bad }; A a = { sizeof a, NULL, &r, 0x40 }, x = { sizeof x, NULL, &w, 0x40 };
+            HANDLE h = NULL; ULONG_PTR io[2];
+            IS(pNtOpenFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &a, io, 7, 0x21), 0); CloseHandle(h);
+            CHECK(pNtOpenFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &x, io, 7, 0x21) < 0);
+        }
+    }
     PROCESS_POWER_THROTTLING_STATE t = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, 1, 0 };
     CHECK(SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &t, sizeof t));
     THREAD_POWER_THROTTLING_STATE u = { THREAD_POWER_THROTTLING_CURRENT_VERSION, 1, 0 };
@@ -1258,7 +1341,49 @@ static void barriers() {
 }
 
 /// The small DLLs, by GetProcAddress, as programs that can do without them ask for them.
+// The DLLs of bridges are files in System32 to a program that looks before it loads, as NVIDIA's NGX does.
+static void shown() {
+    for (const char *name : { "dxgi.dll", "D3D11.DLL", sizeof(void *) == 8 ? "nvapi64.dll" : "nvapi.dll" }) {
+        std::string path = std::string("C:\\Windows\\System32\\") + name;
+        DWORD a = GetFileAttributesA(path.c_str());
+        CHECK(a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY));
+        WIN32_FIND_DATAA found;
+        HANDLE h = FindFirstFileA(path.c_str(), &found);
+        CHECK(h != INVALID_HANDLE_VALUE && found.nFileSizeLow > 1024);
+        FindClose(h);
+        HMODULE data = LoadLibraryExA(path.c_str(), NULL, LOAD_LIBRARY_AS_DATAFILE);
+        CHECK(data && FindResourceA(data, MAKEINTRESOURCEA(1), (LPCSTR)RT_VERSION));
+        FreeLibrary(data);
+        CHECK(LoadLibraryA(path.c_str()));
+    }
+    // NVIDIA has no 32-bit one, and there is none of a name that nobody has.
+    CHECK((GetFileAttributesA("C:\\Windows\\System32\\_nvngx.dll") != INVALID_FILE_ATTRIBUTES) == (sizeof(void *) == 8));
+    CHECK(GetFileAttributesA("C:\\Windows\\System32\\nobodys.dll") == INVALID_FILE_ATTRIBUTES);
+}
 static void small() {
+    {   // The names of services: `class/instance:port/service`.
+        FROM("ntdsapi.dll", DWORD, DsMakeSpnW, (const WCHAR *, const WCHAR *, const WCHAR *, USHORT, const WCHAR *, DWORD *, WCHAR *)) {
+            WCHAR to[64]; DWORD n = 64;
+            IS(pDsMakeSpnW(L"HTTP", L"host.example", NULL, 0, NULL, &n, to), 0u); IS(n, 18u); CHECK(!wcscmp(to, L"HTTP/host.example"));
+            n = 64; IS(pDsMakeSpnW(L"ldap", L"example", L"host", 389, NULL, &n, to), 0u); CHECK(!wcscmp(to, L"ldap/host:389/example"));
+            n = 4; IS(pDsMakeSpnW(L"HTTP", L"host.example", NULL, 0, NULL, &n, to), (DWORD)ERROR_BUFFER_OVERFLOW); IS(n, 18u);
+        }
+        FROM("ntdsapi.dll", DWORD, DsGetSpnA, (int, const char *, const char *, USHORT, USHORT, const char **, const USHORT *, DWORD *, char ***)) {
+            const char *hosts[] = { "one", "two" }; USHORT ports[] = { 0, 80 }; DWORD n = 0; char **names = NULL;
+            IS(pDsGetSpnA(0, "HTTP", NULL, 0, 2, hosts, ports, &n, &names), 0u); IS(n, 2u);
+            CHECK(names && !strcmp(names[0], "HTTP/one") && !strcmp(names[1], "HTTP/two:80"));
+            FROM("ntdsapi.dll", void, DsFreeSpnArrayA, (DWORD, char **)) pDsFreeSpnArrayA(n, names);
+        }
+        // A list that is protected and inherited, as setups give the folder that they work in, and one that lets everybody in.
+        FROM("advapi32.dll", BOOL, ConvertStringSecurityDescriptorToSecurityDescriptorW, (const WCHAR *, DWORD, void **, ULONG *)) {
+            void *sd = NULL; SECURITY_DESCRIPTOR_CONTROL control = 0; DWORD revision; BOOL there = FALSE, defaulted; ACL *acl = NULL;
+            CHECK(pConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:PAI(A;;FA;;;BA)(A;OICIIO;GA;;;BA)(A;;FA;;;SY)(A;OICIIO;GA;;;SY)", 1, &sd, NULL));
+            CHECK(GetSecurityDescriptorControl(sd, &control, &revision)); IS(control & 0x1404, 0x1404);
+            CHECK(GetSecurityDescriptorDacl(sd, &there, &acl, &defaulted) && there && acl); IS(acl->AceCount, 4); LocalFree(sd);
+            CHECK(pConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:NO_ACCESS_CONTROL", 1, &sd, NULL));
+            CHECK(GetSecurityDescriptorDacl(sd, &there, &acl, &defaulted) && there && !acl); LocalFree(sd);
+        }
+    }
     HMONITOR m = MonitorFromPoint(POINT { 1, 1 }, MONITOR_DEFAULTTOPRIMARY);
     { FROM("shcore.dll", HRESULT, GetDpiForMonitor, (HMONITOR, int, UINT *, UINT *)) {
         UINT x = 0, y = 1;
@@ -1410,6 +1535,12 @@ static void small() {
         HMODULE w = GetModuleHandleA("wsock32.dll");
         IS(GetProcAddress(w, (LPCSTR)21) == (FARPROC)(void *)psetsockopt, 1);
         CHECK(GetProcAddress(w, (LPCSTR)115) && GetProcAddress(w, (LPCSTR)23));
+        // Three numbers aren't those of ws2_32.
+        IS(GetProcAddress(w, (LPCSTR)10) == GetProcAddress(w, "inet_addr"), 1);
+        IS(GetProcAddress(w, (LPCSTR)11) == GetProcAddress(w, "inet_ntoa"), 1);
+        IS(GetProcAddress(w, (LPCSTR)12) == GetProcAddress(w, "ioctlsocket"), 1);
+        auto addr = (unsigned long (WINAPI *)(const char *))(void *)GetProcAddress(w, (LPCSTR)10);
+        IS(addr("1.2.3.4"), 0x04030201);
         SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
         // IP_TTL was 7 in Windows Sockets 1.1, and is 4.
         DWORD v = 33, got = 0; int n = 4;
@@ -1453,7 +1584,7 @@ int main(int argc, char **argv) {
         { "memory", memory }, { "process", process }, { "texts", texts }, { "paths", paths }, { "pool", pool }, { "crypto", crypto },
         { "trustees", trustees }, { "services", services }, { "credentials", credentials }, { "registry", registry },
         { "images", images }, { "shell", shell }, { "network", network }, { "windows", windows }, { "drawing", drawing }, { "glyphs", glyphs },
-        { "old_metafiles", old_metafiles }, { "dde", dde }, { "barriers", barriers }, { "small", small },
+        { "old_metafiles", old_metafiles }, { "dde", dde }, { "barriers", barriers }, { "shown", shown }, { "small", small },
     };
     for (auto &p : parts) if (what == p.name) { p.run(); printf("%s: done, %d failed\n", p.name, failures); return failures != 0; }
     return 2;

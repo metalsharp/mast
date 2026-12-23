@@ -5,7 +5,8 @@
 
 use crate::effects::*;
 use crate::file;
-use crate::own::{ascii, Buffer, Wide, copy, fill, give_back, keep, keep_wide};
+use crate::options::Order;
+use crate::own::{ascii, Buffer, Wide, copy, fill, give_back, keep, keep_wide, scratch};
 use crate::path;
 use crate::pe::{self, Export, Image};
 use crate::state::*;
@@ -29,6 +30,10 @@ pub const TLS_NUMBER: u64 = 80;
 pub const NEEDS: u64 = 88;
 /// Its entry in the lists of a 32-bit program's PEB, see `narrow_process`.
 pub const LINKS32: u64 = 96;
+/// Where its file says that it goes; the header in memory says where it went.
+pub const PREFERRED: u64 = 104;
+/// The number of the person's own engine that it is of, or 0.
+pub const ENGINE: u64 = 112;
 const RECORD: u64 = 128;
 const MOST: u64 = 1024;
 
@@ -48,6 +53,18 @@ pub const THREAD_DETACH: u64 = 3;
 
 pub fn nth<S: Place>(s: &S, i: u64) -> u64 { peek(s.p(MODULES) + 8 * i) }
 pub fn image(module: u64) -> Image { Image { base: peek(module + BASE), size: peek(module + SIZE) } }
+/// The image that a handle for resources means: a module, the program itself for 0, or an image that the program mapped as a
+/// view of its own, which has headers and no module. The lowest two bits say that a file was loaded as data.
+pub fn image_at<S: Sys>(s: &S, base: u64) -> Option<Image> {
+    if base == 0 { return Some(image(nth(s, 0))); }
+    let at = base & !3;
+    if let Some(m) = at_base(s, at) { return Some(image(m)); }
+    let dos = s.span(at, 64, READ).ok()?;
+    if peek16(dos) != 0x5A4D { return None; }
+    let nt = s.span(at + peek32(dos + 60), 84, READ).ok()?;
+    if peek32(nt) != 0x4550 { return None; }
+    Some(Image { base: at, size: peek32(nt + 80) })
+}
 pub fn name(module: u64) -> Wide { Wide { at: peek(module + NAME), count: peek(module + NAME + 8) } }
 pub fn full_path(module: u64) -> Wide { Wide { at: peek(module + PATH), count: peek(module + PATH + 8) } }
 
@@ -107,6 +124,25 @@ fn join<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
 
 fn exists<S: Sys>(s: &S, at: Wide) -> bool {
     match path::resolve(s, at) { Ok(spot) => spot.drive > path::CONSOLE && file::find(s, spot.drive, spot.path).is_ok(), Err(_) => false }
+}
+/// Whether there is such a DLL that this process can load. One for the other kind of process is passed over, as Windows' loader
+/// does: games' folders have 64-bit DLLs beside a 32-bit program at times. `wrong` gets the first of those, for its error.
+fn fits<S: Sys>(s: &S, at: Wide, wrong: &mut Option<Wide>) -> bool {
+    let Ok(spot) = path::resolve(s, at) else { return false; };
+    if spot.drive <= path::CONSOLE { return false; }
+    let Ok(found) = file::find(s, spot.drive, spot.path) else { return false; };
+    let Ok(file) = s.open(found.root, found.path, O_READ) else { return true; };
+    let mark = s.t(crate::own::SCRATCH);
+    let b = scratch(s, 1024);
+    let n = s.read(file, b, 1024, Some(0)).unwrap_or(0);
+    let at_header = if n >= 64 && peek16(b) == 0x5A4D { peek32(b + 60) } else { 1024 };
+    let machine = if at_header + 6 <= n { peek16(b + at_header + 4) } else { 0 };
+    let other = machine == if s.narrow() { 0x8664 } else { 0x14C };
+    let out = other && match pe::read_headers(s, file) { Ok((h, b)) => !pe::only_il(s, file, &h, b), Err(_) => false };
+    s.close(file);
+    s.set_t(crate::own::SCRATCH, mark);
+    if out && wrong.is_none() { *wrong = Some(at); }
+    !out
 }
 
 /// Whether a name starts with these lower-case letters, in any case.
@@ -195,10 +231,11 @@ fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<Wide> {
         let whole = path::full(s, wanted);
         return if exists(s, whole) { Some(whole) } else { None };
     }
+    let mut wrong: Option<Wide> = None;
     if shipped_runtime(s, wanted) {
         let exe = full_path(nth(s, 0));
         let beside = join(s, exe.first(exe.after_last(92)), wanted);
-        if exists(s, beside) { return Some(beside); }
+        if fits(s, beside, &mut wrong) { return Some(beside); }
         // Those of 2005 and 2008 are installed side by side, and their C++ library and MFC count on the C runtime that was
         // installed with them.
         if of_assembly(s, wanted) { return side_by_side(s, wanted); }
@@ -208,7 +245,7 @@ fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<Wide> {
         let exe = full_path(nth(s, 0));
         for folder in [from, exe.first(exe.after_last(92))].iter() {
             let beside = join(s, *folder, wanted);
-            if folder.count != 0 && exists(s, beside) { return Some(beside); }
+            if folder.count != 0 && fits(s, beside, &mut wrong) { return Some(beside); }
         }
     }
     // Windows has no SDL. Mast brings one along for programs that count on finding it, and it is the last to be asked.
@@ -219,21 +256,21 @@ fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<Wide> {
         Err(_) => {}
     } }
     let own = join(s, from, wanted);
-    if from.count != 0 && exists(s, own) { return Some(own); }
+    if from.count != 0 && fits(s, own, &mut wrong) { return Some(own); }
     let exe = full_path(nth(s, 0));
     let beside = join(s, exe.first(exe.after_last(92)), wanted);
-    if exists(s, beside) { return Some(beside); }
+    if fits(s, beside, &mut wrong) { return Some(beside); }
     let mut k = 0u64;
     loop {
         let Some(folder) = crate::system::folders(s, k) else { break; };
         let place = join(s, folder, wanted);
-        if exists(s, place) { return Some(place); }
+        if fits(s, place, &mut wrong) { return Some(place); }
         k += 1;
     }
     let windows = crate::own::ascii(s, b"C:\\Windows");
     for folder in [path::system_folder(s), windows, Wide { at: s.p(CURRENT_FOLDER), count: s.p(CURRENT_FOLDER + 8) }].iter() {
         let place = join(s, *folder, wanted);
-        if exists(s, place) { return Some(place); }
+        if fits(s, place, &mut wrong) { return Some(place); }
     }
     match crate::process::variable(s, crate::own::ascii(s, b"PATH")) {
         Some(list) => {
@@ -241,13 +278,13 @@ fn search<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Option<Wide> {
             while rest.count != 0 {
                 let n = rest.find(59);
                 let place = join(s, rest.first(n), wanted);
-                if n != 0 && exists(s, place) { return Some(place); }
+                if n != 0 && fits(s, place, &mut wrong) { return Some(place); }
                 rest = rest.from(n + 1);
             }
         }
         None => {}
     }
-    side_by_side(s, wanted)
+    match side_by_side(s, wanted) { Some(at) => Some(at), None => wrong }
 }
 
 fn say<S: Sys>(s: &S, parts: &[(&[u8], Wide)]) {
@@ -262,7 +299,8 @@ fn say<S: Sys>(s: &S, parts: &[(&[u8], Wide)]) {
 const NONE: Wide = Wide { at: 0, count: 0 };
 
 /// Maps a file and enters it among the modules. Its imports come next, in `bind`.
-fn enter<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
+/// `native` says that a person wants the installed file.
+fn enter<S: Sys>(s: &S, at: Wide, native: bool) -> Result<u64, u64> {
     let spot = path::resolve(s, at)?;
     let found = file::find(s, spot.drive, spot.path)?;
     // Mono is in the system layer too, and is x86 code like any program's.
@@ -270,7 +308,7 @@ fn enter<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
     // An installer may have put Windows' own file in the place of one of Mast's. Mast's is the one that runs, but for a Visual C++
     // runtime: there it is the installed one, with its own code, as the C++ library installed with it expects.
     let layer = s.p(ROOT_SYSTEM);
-    let over = spot.drive == 67 && found.root != layer && !mono && !shipped_runtime(s, at.from(at.after_last(92))) && s.stat(layer, spot.path).is_ok();
+    let over = !native && spot.drive == 67 && found.root != layer && !mono && !shipped_runtime(s, at.from(at.after_last(92))) && s.stat(layer, spot.path).is_ok();
     let own = over || (found.root == layer && !mono);
     let file = if over { s.open(layer, spot.path, O_READ) } else { s.open(found.root, found.path, O_READ) }.map_err(from_host)?;
     let mut il = false;
@@ -312,6 +350,7 @@ fn enter_file<S: Sys>(s: &S, at: Wide, file: u64) -> Result<u64, u64> {
     let m = keep(RECORD);
     poke(m + BASE, base);
     poke(m + SIZE, round_up(h.size, 4096));
+    poke(m + PREFERRED, h.base);
     // A program that another one loads is there for its resources and exports: none of its code runs.
     let other = s.p(MODULE_COUNT) != 0 && !h.library;
     poke(m + ENTRY, if h.entry == 0 || other { 0 } else { base + h.entry });
@@ -331,7 +370,7 @@ fn enter_file<S: Sys>(s: &S, at: Wide, file: u64) -> Result<u64, u64> {
 /// Puts the module into the lists of the PEB, which programs walk. These are the guest's.
 fn link<S: Sys>(s: &S, m: u64) {
     let loader = peek(s.p(PEB) + 0x18);
-    let e = crate::process::guest_keep(s, 0x138 + 2 * full_path(m).count + 2);
+    let e = crate::process::guest_keep(s, 0x140 + 2 * full_path(m).count + 2);
     if e == 0 { return; }
     poke(m + LINKS, e);
     // The order of loading, and of memory, which is the same.
@@ -340,13 +379,33 @@ fn link<S: Sys>(s: &S, m: u64) {
     poke(e + 0x30, peek(m + BASE));
     poke(e + 0x38, peek(m + ENTRY));
     poke32(e + 0x40, peek(m + SIZE));
-    let text_at = e + 0x138;
+    let text_at = e + 0x140;
     copy(text_at, full_path(m).at, 2 * full_path(m).count);
     unicode(e + 0x48, text_at, full_path(m).count);
     unicode(e + 0x58, text_at + 2 * (full_path(m).count - name(m).count), name(m).count);
     poke32(e + 0x68, if s.p(MODULE_COUNT) == 1 { 0x4000 } else { 0x4004 });
     poke16(e + 0x6C, 1);
+    // HashLinks, which are no list of Mast's, TimeDateStamp, OriginalBase, LoadTime, BaseNameHashValue, LoadReason, ReferenceCount
+    // and the header's CheckSum.
+    poke(e + 0x70, e + 0x70);
+    poke(e + 0x78, e + 0x70);
+    let (stamp, sum) = stamps(m);
+    poke32(e + 0x80, stamp);
+    poke(e + 0xF8, peek(m + PREFERRED));
+    poke(e + 0x100, s.now());
+    poke32(e + 0x108, hash(name(m), true));
+    poke32(e + 0x10C, if s.p(MODULE_COUNT) == 1 { 0 } else { 4 });
+    poke32(e + 0x114, 1);
+    poke32(e + 0x120, sum);
     if s.narrow() { crate::narrow_process::link(s, m); }
+}
+/// TimeDateStamp and CheckSum of the module's header.
+pub fn stamps(m: u64) -> (u64, u64) { let nt = peek(m + BASE) + peek32(peek(m + BASE) + 60); (peek32(nt + 8), peek32(nt + 88)) }
+/// The hash of names that RtlHashUnicodeString calls X65599.
+pub fn hash(w: Wide, any_case: bool) -> u64 {
+    let (mut h, mut i) = (0u64, 0u64);
+    while i < w.count { let c = w.get(i); h = (h * 65599 + if any_case { crate::text::upper(c) } else { c }) & 0xFFFFFFFF; i += 1; }
+    h
 }
 fn append(list: u64, entry: u64) {
     let last = peek(list + 8);
@@ -378,14 +437,26 @@ fn bring<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, u64
     r
 }
 fn bring_in<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, u64> {
+    // The DLL of a person's own engine that asks, if it is one that does.
+    let asker = s.t(ASKING);
+    s.set_t(ASKING, 0);
+    if asker != 0 {
+        let system = path::system_folder(s);
+        let whole = with_extension(s, api_set(s, wanted));
+        let last = whole.after_last(92);
+        if (last == 0 || (last == system.count + 1 && text::same(whole.first(system.count), system))) && text::same(whole.from(last), name(asker)) { return bring_next(s, asker, depth); }
+    }
     match loaded(s, wanted) { Some(m) => { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
     if depth > 64 { return Err(DLL_NOT_FOUND); }
     let wanted = with_extension(s, api_set(s, wanted));
-    let m = match bridged(s, wanted, from)? {
+    let number = if asker != 0 { peek(asker + ENGINE) } else { 0 };
+    let order = crate::options::order(s, wanted.from(wanted.after_last(92)));
+    let found = if order == Order::Usual { bridged(s, wanted, from, number)? } else { Some(ordered(s, wanted, from, number, order)?) };
+    let m = match found {
         Some(m) => { if peek(m + REFERENCES) != 0 { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } m }
         None => {
             let Some(at) = search(s, wanted, from) else { return Err(DLL_NOT_FOUND); };
-            enter(s, at)?
+            enter(s, at, false)?
         }
     };
     poke(m + REFERENCES, 1);
@@ -395,23 +466,89 @@ fn bring_in<S: Sys>(s: &S, wanted: Wide, from: Wide, depth: u64) -> Result<u64, 
     }
 }
 
-/// The module of a DLL that a bridge implements, by its name alone or as the system's own. One that the program ships
-/// comes first unless the bridge says otherwise, as on Windows. None if it is no bridge's, or the bridge can't be used.
-fn bridged<S: Sys>(s: &S, wanted: Wide, from: Wide) -> Result<Option<u64>, u64> {
+/// The module of a DLL whose order a person chose, see `options`: the file that the program brings or that was installed, or Mast's.
+fn ordered<S: Sys>(s: &S, wanted: Wide, from: Wide, asker: u64, order: Order) -> Result<u64, u64> {
     let system = path::system_folder(s);
     let last = wanted.after_last(92);
-    let name = if last == 0 { wanted } else if last == system.count + 1 && text::same(wanted.first(system.count), system) { wanted.from(last) } else { return Ok(None); };
-    let (has, before) = crate::bridge::has(s, name);
+    let name = wanted.from(last);
+    let of_system = last == 0 || (last == system.count + 1 && text::same(wanted.first(system.count), system));
+    let turns: [bool; 2] = match order { Order::Native => [true, true], Order::Own => [false, false], Order::NativeFirst => [true, false], Order::OwnFirst => [false, true], _ => { return Err(DLL_NOT_FOUND); } };
+    for native in turns.iter() {
+        if *native {
+            let mut wrong = None;
+            let exe = full_path(nth(s, 0));
+            let mut at: Option<Wide> = None;
+            if !of_system { let whole = path::full(s, wanted); if fits(s, whole, &mut wrong) { at = Some(whole); } } else {
+                for folder in [from, exe.first(exe.after_last(92))].iter() {
+                    if at == None && folder.count != 0 && fits(s, join(s, *folder, name), &mut wrong) { at = Some(join(s, *folder, name)); }
+                }
+                // What a setup put into System32 is in the container, over Mast's own.
+                let place = join(s, system, name);
+                if at == None { if let Ok(spot) = path::resolve(s, place) { if let Ok(f) = file::find(s, spot.drive, spot.path) { if f.root != s.p(ROOT_SYSTEM) && fits(s, place, &mut wrong) { at = Some(place); } } } }
+            }
+            if let Some(at) = at { return match loaded(s, at) { Some(m) => Ok(m), None => enter(s, at, true) }; }
+        } else {
+            let place = join(s, system, name);
+            match loaded(s, place) { Some(m) => { return Ok(m); } None => {} }
+            if let Some(m) = from_bridge(s, name, asker)? { return Ok(m); }
+            if let Ok(spot) = path::resolve(s, place) { if s.stat(s.p(ROOT_SYSTEM), spot.path).is_ok() { return enter(s, place, false); } }
+        }
+    }
+    Err(DLL_NOT_FOUND)
+}
+
+/// What a DLL of a person's own engine gets that loads its own name, as one does that wraps another: the next engine's. That is a module
+/// of the same name in a folder of its own, so that the name alone leads to the wrapping one.
+fn bring_next<S: Sys>(s: &S, asker: u64, depth: u64) -> Result<u64, u64> {
+    let own = name(asker);
+    let mut b = Buffer::new(s);
+    b.wide(path::system_folder(s));
+    b.ascii(b"\\Mast\\");
+    b.number(peek(asker + ENGINE), true);
+    b.unit(92);
+    b.wide(own);
+    let at = b.done();
+    match loaded(s, at) { Some(m) => { poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
+    let Some((file, engine)) = crate::bridge::image(s, own, peek(asker + ENGINE) | crate::bridge::NEXT_ONE) else { return Err(DLL_NOT_FOUND); };
+    match loaded(s, at) { Some(m) => { s.close(file); poke(m + REFERENCES, peek(m + REFERENCES) + 1); return Ok(m); } None => {} }
+    let m = enter_file(s, at, file)?;
+    poke(m + STATE, SYSTEM);
+    poke(m + ENGINE, engine);
+    poke(m + REFERENCES, 1);
+    match bind(s, m, depth + 1) { Ok(()) => Ok(m), Err(e) => { drop(s, m); Err(e) } }
+}
+
+/// The module of a DLL that a bridge implements, by its name alone or as the system's own. One that the program ships
+/// comes first unless the bridge says otherwise, as on Windows. None if it is no bridge's, or the bridge can't be used.
+fn bridged<S: Sys>(s: &S, wanted: Wide, from: Wide, asker: u64) -> Result<Option<u64>, u64> {
+    let system = path::system_folder(s);
+    let last = wanted.after_last(92);
+    let of_system = last == 0 || (last == system.count + 1 && text::same(wanted.first(system.count), system));
+    let name = wanted.from(last);
+    let (has, before, over) = crate::bridge::has(s, name, asker);
     if !has { return Ok(None); }
+    // A person who has their own engine come before the program's DLLs means those that the program names with its folder too.
+    if !of_system {
+        let exe = full_path(nth(s, 0));
+        let folder = exe.first(exe.after_last(92));
+        let whole = path::full(s, wanted);
+        if !over || whole.count <= folder.count || !text::same(whole.first(folder.count), folder) { return Ok(None); }
+    }
     if last == 0 && !before {
         let exe = full_path(nth(s, 0));
-        if exists(s, join(s, exe.first(exe.after_last(92)), name)) || (from.count != 0 && exists(s, join(s, from, name))) { return Ok(None); }
+        let mut wrong = None;
+        if fits(s, join(s, exe.first(exe.after_last(92)), name), &mut wrong) || (from.count != 0 && fits(s, join(s, from, name), &mut wrong)) { return Ok(None); }
     }
-    let Some(file) = crate::bridge::image(s, name) else { return Ok(None); };
+    from_bridge(s, name, asker)
+}
+fn from_bridge<S: Sys>(s: &S, name: Wide, asker: u64) -> Result<Option<u64>, u64> {
+    let Some((file, engine)) = crate::bridge::image(s, name, asker) else { return Ok(None); };
     // Another thread may have loaded it while the bridge was.
-    match loaded(s, name) { Some(m) => { s.close(file); return Ok(Some(m)); } None => {} }
-    let m = enter_file(s, join(s, system, name), file)?;
+    let at = join(s, path::system_folder(s), name);
+    match loaded(s, at) { Some(m) => { s.close(file); return Ok(Some(m)); } None => {} }
+    let m = enter_file(s, at, file)?;
     poke(m + STATE, SYSTEM);
+    poke(m + ENGINE, engine);
     Ok(Some(m))
 }
 
@@ -451,6 +588,7 @@ fn bind<S: Sys>(s: &S, m: u64, depth: u64) -> Result<(), u64> {
         if library == 0 || table == 0 { break; }
         let (from, n) = i.text(s, library)?;
         let (wanted, _) = text::widen(s, text::ANSI, from, n);
+        if peek(m + ENGINE) != 0 { s.set_t(ASKING, m); }
         let other = match bring(s, wanted, folder, depth) {
             Ok(other) => other,
             Err(e) => {
@@ -564,6 +702,9 @@ fn tls_block<S: Sys>(s: &S, m: u64, t: u64, grow: bool) -> Result<(), u64> {
     if until < from || until - from > i.size || zeros > 0x7FFFFFFF { return Err(INVALID_IMAGE_FORMAT); }
     // The array grows by sixteen. Windows too leaves the old one to threads that still read it.
     let old = tls_array(s, t);
+    // A thread that hasn't begun, or has ended, has no array: one that begins gets every module's storage then, see
+    // `thread_storage`.
+    if old == 0 && number != 0 { return Ok(()); }
     if grow && number & 15 == 0 {
         let new = crate::process::guest_keep(s, word * (number + 16));
         if new == 0 { return Err(NO_MEMORY); }
@@ -621,7 +762,7 @@ pub fn thread_calls<S: Sys>(s: &S, reason: u64) -> Result<(), Fault> {
         i += 1;
         let state = peek(m + STATE);
         if state & STARTED == 0 && m != nth(s, 0) { continue; }
-        if state & SYSTEM != 0 { continue; }
+        if state & SYSTEM != 0 && peek(m + ENTRY) == 0 { continue; }
         tls_calls(s, m, reason)?;
         if m == nth(s, 0) || state & QUIET != 0 || peek(m + ENTRY) == 0 { continue; }
         s.call(peek(m + ENTRY), &[peek(m + BASE), reason, 0])?;
@@ -659,7 +800,11 @@ fn start<S: Sys>(s: &S, m: u64, fixed: bool) -> Result<bool, Fault> {
     if s.narrow() { crate::narrow_process::started(s, m); }
     poke(m + STATE, peek(m + STATE) & !STARTING | STARTED);
     // A C++ runtime of Mast's has its vftables and types filled.
-    if peek(m + STATE) & SYSTEM != 0 { crate::cxxlib::prepare(s, m); crate::com::prepare(s, m); crate::comobj::prepare(s, m); crate::crt::prepare(s, m); return Ok(true); }
+    if peek(m + STATE) & SYSTEM != 0 {
+        crate::cxxlib::prepare(s, m); crate::com::prepare(s, m); crate::comobj::prepare(s, m); crate::crt::prepare(s, m);
+        // Nothing of theirs is the guest's code, except in those that Mast brings along, as SDL.
+        if peek(m + ENTRY) == 0 { return Ok(true); }
+    }
     tls_calls(s, m, ATTACH)?;
     if peek(m + ENTRY) == 0 { return Ok(true); }
     let result = s.call(peek(m + ENTRY), &[peek(m + BASE), ATTACH, if fixed { 1 } else { 0 }])?;
@@ -668,7 +813,7 @@ fn start<S: Sys>(s: &S, m: u64, fixed: bool) -> Result<bool, Fault> {
 
 /// Loads the program: its image and everything it imports. `None` with a status is a program that can't start.
 pub fn program<S: Sys>(s: &S, at: Wide) -> Result<u64, u64> {
-    let m = enter(s, at)?;
+    let m = enter(s, at, false)?;
     poke(m + REFERENCES, 1);
     poke(m + STATE, peek(m + STATE) & ONLY_IL | PINNED);
     poke(s.p(PEB) + 0x10, peek(m + BASE));
@@ -717,9 +862,13 @@ pub fn load_data<S: Sys>(s: &S, wanted: Wide) -> Result<u64, u64> {
     Ok(m)
 }
 
+/// Where the guest called the function that runs now from. A 32-bit program's stack has it, and the thread's record hasn't.
+pub fn caller<S: Sys>(s: &S) -> u64 { if s.narrow() { s.r32(s.t(RSP)).unwrap_or(0) } else { s.t(RETURN) } }
+
 /// LoadLibrary: the module, or a status.
 pub fn load<S: Sys>(s: &S, wanted: Wide) -> Result<Result<u64, u64>, Fault> {
     let before = s.p(MODULE_COUNT);
+    match containing(s, caller(s)) { Some(m) => if peek(m + ENGINE) != 0 { s.set_t(ASKING, m); }, None => {} }
     let m = match bring(s, wanted, NONE, 0) { Ok(m) => m, Err(e) => return Ok(Err(e)) };
     if s.p(MODULE_COUNT) > before { s.loaded_images(before); }
     let mut i = before;

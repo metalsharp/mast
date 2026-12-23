@@ -42,6 +42,11 @@ static std::vector<IWbemClassObject *> ask(const wchar_t *query, HRESULT wanted 
         all.push_back(o);
     }
     is(r, wanted == S_OK ? HRESULT(WBEM_S_FALSE) : wanted, what);
+    // At the end, what the program has in its variable stays: many release their last object after the loop. It may be nothing, too.
+    IWbemClassObject *stays = all.empty() ? reinterpret_cast<IWbemClassObject *>(size_t(0x7FF8)) : all.back(), *was = stays;
+    ULONG none = 7;
+    HRESULT again = e->Next(WBEM_INFINITE, 1, &stays, &none);
+    if (wanted == S_OK && (again != HRESULT(WBEM_S_FALSE) || none || stays != was)) ok(E_FAIL, "Next at the end leaves the program's variable");
     e->Release();
     return all;
 }
@@ -419,14 +424,21 @@ static void scripts() {
 }
 int wmain(int count, wchar_t **given) {
     if (count > 1 && !wcscmp(given[1], L"wait")) { Sleep(60000); return 1; }
-    if (count > 1) return 0;
+    // `after`: another bridge's class was made first, by an IClassFactory which that bridge describes too, as a game's graphics are.
+    bool after = count > 1 && !wcscmp(given[1], L"after");
+    if (count > 1 && !after) return 0;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (after) {
+        static const GUID direct_input = { 0x25E609E4, 0xB259, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0 } };
+        IUnknown *u = nullptr;
+        if (ok(CoCreateInstance(direct_input, nullptr, CLSCTX_INPROC_SERVER, IID_IUnknown, reinterpret_cast<void **>(&u)), "DirectInput's class")) u->Release();
+    }
     ok(CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr), "CoInitializeSecurity");
     IWbemLocator *l = nullptr;
-    if (!ok(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_IWbemLocator, reinterpret_cast<void **>(&l)), "WbemLocator") || !ok(l->ConnectServer(Bstr(L"ROOT\\CIMV2"), nullptr, nullptr, nullptr, 0, nullptr, nullptr, &cim), "ConnectServer")) return done("wmi");
+    if (!ok(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_IWbemLocator, reinterpret_cast<void **>(&l)), "WbemLocator") || !ok(l->ConnectServer(Bstr(L"ROOT\\CIMV2"), nullptr, nullptr, nullptr, 0, nullptr, nullptr, &cim), "ConnectServer")) return done(count > 1 ? "wmi-after" : "wmi");
     ok(CoSetProxyBlanket(cim, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE), "CoSetProxyBlanket");
     machine(); devices(); programs(); queries(); without_waiting(); more(l); scripts();
     cim->Release(); l->Release();
     CoUninitialize();
-    return done("wmi");
+    return done(after ? "wmi-after" : "wmi");
 }

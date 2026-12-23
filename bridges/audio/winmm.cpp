@@ -178,6 +178,7 @@ public:
     // A stream whose position starts at 0.
     std::unique_ptr<audio::Stream> fresh() {
         auto s = audio::open(device, format, std::max(format.rate / 10, 256u), 0);
+        if (s) s->lenient();
         if (s) s->on_turn([this] { turn(); });
         return s;
     }

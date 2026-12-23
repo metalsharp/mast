@@ -1,0 +1,126 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// The slim lock: bit 0 of its word is set while it is held, bit 1 while threads wait, and from bit 4 on it counts who shares
+/// it. `srw_take` and `srw_give` of runtime/src/sync.rt against the quick calls of signatures/guest.s. Two threads take it
+/// alone and two share it.
+namespace models
+
+const HELD: u32 = 1
+const WAITING: u32 = 2
+const ONE_SHARED: u32 = 16
+
+@derive(Copy, Eq, Hash, Show)
+enum Slim { Outside, WantLock, Inside, Marked, Asleep, Has, WantGive, Give, Rouse, Done }
+
+@derive(Eq, Hash, Show)
+struct Lock { word: u32, runtime: u8, at: Vec<Slim>, rounds: Vec<u8> }
+
+@derive(Copy)
+struct SlimRules {
+    /// The quick release leaves a lock that threads wait for to the runtime.
+    looks: bool = true,
+    /// Who waits marks the word before it sleeps.
+    marks: bool = true,
+    /// The last who shares it wakes who waits.
+    last: bool = true,
+}
+
+fn alone(w: u64) -> bool { w < 2 }
+/// What the word becomes for one more, if it can take one more; a waiting thread keeps new readers out.
+fn one_more(v: u32, w: u64) -> Option<u32> {
+    if (v & HELD) == 0 { return .Some(v | HELD | if alone(w) { 0 } else { ONE_SHARED }) }
+    if !alone(w) && v >= ONE_SHARED && (v & WAITING) == 0 { return .Some(v + ONE_SHARED) }
+    .None
+}
+
+fn slim(r: SlimRules, mut n: Lock, a: Turn) -> bool {
+    let w = a.who.to_u64()
+    let to: Slim = match n.at[w] {
+        .Outside => {
+            if n.rounds[w] == 0 { if a.quick { return false }; Slim.Done }
+            else if !a.quick { Slim.WantLock }
+            else {
+                if alone(w) && n.word != 0 { return false }
+                if (n.word & WAITING) != 0 { return false }
+                let .Some(next) = one_more(n.word, w) else { return false }
+                n.word = next
+                Slim.Has
+            }
+        }
+        .WantLock => { if a.quick || n.runtime != 255 { return false }; n.runtime = a.who; Slim.Inside }
+        .Inside => {
+            if a.quick { return false }
+            match one_more(n.word, w) {
+                .Some(next) => { n.word = next; n.runtime = 255; Slim.Has }
+                .None => { if r.marks { n.word = n.word | WAITING }; Slim.Marked }
+            }
+        }
+        .Marked => { if a.quick { return false }; n.runtime = 255; Slim.Asleep }
+        .Asleep | .Done => return false,
+        .Has => {
+            if !a.quick { Slim.WantGive } else {
+                if r.looks && (n.word & WAITING) != 0 { return false }
+                n.word = if alone(w) || n.word < 2 * ONE_SHARED { 0 } else { n.word - ONE_SHARED }
+                n.rounds[w] -= 1
+                Slim.Outside
+            }
+        }
+        .WantGive => { if a.quick || n.runtime != 255 { return false }; n.runtime = a.who; Slim.Give }
+        .Give => {
+            if a.quick { return false }
+            let v = n.word
+            let left: u32 = if alone(w) || (v >> 4) <= 1 { 0 } else { v - ONE_SHARED }
+            n.word = left
+            if r.last && left == 0 && (v & WAITING) != 0 { for i in 0..n.at.len() { if n.at[i] is .Asleep { n.at[i] = .WantLock } } }
+            Slim.Rouse
+        }
+        .Rouse => { if a.quick { return false }; n.runtime = 255; n.rounds[w] -= 1; Slim.Outside }
+    }
+    n.at[w] = to
+    true
+}
+
+impl verify.Model<Lock, Turn> for SlimRules {
+    fn init(_m: Self, mut out: Vec<Lock>) {
+        out.push(Lock { word: 0, runtime: 255, at: Vec.filled<Slim>(4, Slim.Outside), rounds: [2u8, 1u8, 2u8, 1u8] })
+    }
+    fn actions(_m: Self, _s: Lock, mut out: Vec<Turn>) {
+        for who: u8 in 0..4 { out.push(Turn { who, quick: true }); out.push(Turn { who, quick: false }) }
+    }
+    fn step(m: Self, s: Lock, a: Turn) -> Option<Lock> {
+        let n = s.clone()
+        if slim(m, mut n, a) { .Some(n) } else { .None }
+    }
+    fn check(_m: Self, s: Lock, mut broken: Vec<verify.FailureId>) {
+        let writers: u64 = 0
+        let readers: u64 = 0
+        let sleeps = false
+        let moves = false
+        for i in 0..s.at.len() {
+            if s.at[i] is .Has | .WantGive | .Give { if alone(i) { writers += 1 } else { readers += 1 } }
+            if s.at[i] is .Asleep { sleeps = true } else if !(s.at[i] is .Done) { moves = true }
+        }
+        if writers > 1 || (writers == 1 && readers > 0) { broken.push(verify.FailureId.invariant("slim", .Custom("not alone"))) }
+        if sleeps && !moves { broken.push(verify.FailureId.invariant("slim", .Custom("sleeps for ever"))) }
+        if !moves && !sleeps && s.word != 0 { broken.push(verify.FailureId.invariant("slim", .Custom("not free in the end"))) }
+    }
+}
+impl verify.Named<Turn> for SlimRules {
+    fn action_name(_m: Self, a: Turn) -> str { if a.quick { "${a.who} quick" } else { "${a.who} runtime" } }
+}
+
+fn slims(r: SlimRules) -> verify.Proof<Turn> {
+    let sp = verify.spec<SlimRules, Lock, Turn>(r)
+    sp.try_explore(name: "slim").verdict
+}
+
+test "the slim lock is one writer's or its readers', and wakes who waits" { slims(SlimRules {}).assert_proved() }
+
+test "each rule of the slim lock is needed" {
+    verify.assert_all_break([
+        verify.breaks("the look for who waits", slims(SlimRules { looks: false }), .{}),
+        verify.breaks("the mark of who waits", slims(SlimRules { marks: false }), .{}),
+        verify.breaks("the wake by the last", slims(SlimRules { last: false }), .{}),
+    ])
+}

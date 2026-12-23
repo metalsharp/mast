@@ -209,8 +209,8 @@ public:
         for (uint32_t c = 0; c < format.channels; c++)
             stream->volume(c, levels[c] * (c < session->channels.size() ? session->channels[c] : 1) * (c < volume->channels.size() ? volume->channels[c] : 1));
     }
-    uint32_t turn() const { return device.rate / 100; }
-    bool same_as_mix(const audio::Format &f) const { return f.rate == device.rate && f.channels == device.channels; }
+    uint32_t turn() const { return device.shown() / 100; }
+    bool same_as_mix(const audio::Format &f) const { return f.rate == device.shown() && f.channels == device.channels; }
     static uint32_t to_frames(REFERENCE_TIME t, uint32_t rate) { return static_cast<uint32_t>((t * rate + 9999999) / 10000000); }
 
     HRESULT begin(int32_t how, DWORD with, uint32_t count, uint32_t period, const audio::Format &f, const GUID *id) {
@@ -229,6 +229,7 @@ public:
         if (!staging.resize(static_cast<size_t>(ring) * f.frame())) { stream.reset(); return E_OUTOFMEMORY; }
         set_levels();
         // The stream calls only while it is there, and it goes before what this uses does.
+        if (how != EXCLUSIVE) stream->lenient();
         if (with & EVENTCALLBACK) stream->on_turn([this] { event.set(); });
         if (!session->ever) {
             session->ever = true;
@@ -346,7 +347,7 @@ public:
     }
     HRESULT GetCurrentSharedModeEnginePeriod(mbi::out<WAVEFORMATEX *> w, UINT *period) override {
         if (!w || !period) return E_POINTER;
-        *period = stream ? stream->turn() : turn();
+        *period = stream ? static_cast<UINT>(static_cast<uint64_t>(stream->turn()) * device.shown() / device.rate) : turn();
         return give_format(w, device.mix());
     }
     HRESULT InitializeSharedAudioStream(DWORD with, UINT period, const WAVEFORMATEX *w, const GUID *id) override {
@@ -356,7 +357,7 @@ public:
         auto f = audio::read(w);
         if (f.sample == Sample::none || !same_as_mix(f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         if (period < shortest() || period > turn()) return AUDCLNT_E_INVALID_DEVICE_PERIOD;
-        return begin(SHARED, with, std::max(period * 2, period + 128), period, f, id);
+        return begin(SHARED, with, std::max(period * 2, period + 128), static_cast<uint32_t>(static_cast<uint64_t>(period) * device.rate / device.shown()), f, id);
     }
 };
 static void set_volumes() { std::lock_guard g(state); for (Client *c : clients) c->set_levels(); }
@@ -412,7 +413,7 @@ public:
         if (c->fresh) { *flags = 1; c->fresh = false; }         // the first follows nothing
         *data = c->staging.data();
         *count = n;
-        if (position) *position = c->taken * c->device.rate / c->format.rate;
+        if (position) *position = c->taken * c->device.shown() / c->format.rate;
         if (time) *time = audio::now() - static_cast<uint64_t>(c->stream->waiting() + n) * 10000000 / c->format.rate;
         return S_OK;
     }
@@ -447,7 +448,7 @@ public:
     HRESULT GetDevicePosition(uint64_t *position, uint64_t *time) override {
         if (!position) return E_POINTER;
         if (c->stream->lost()) return AUDCLNT_E_DEVICE_INVALIDATED;
-        *position = c->stream->position(time) * c->device.rate / c->format.rate;
+        *position = c->stream->position(time) * c->device.shown() / c->format.rate;
         return S_OK;
     }
     HRESULT SetSampleRate(float hz) override {
@@ -614,7 +615,7 @@ public:
         if (k->fmtid == ENDPOINT_KEYS && k->pid == 3) { out->vt = VT_UI4; out->ulVal = d.mask; return S_OK; }
         if (k->fmtid == ENDPOINT_KEYS && k->pid == 4) { auto id = endpoint_id(d); return words(id.substr(id.rfind(u'{'))); }
         if (k->fmtid == ENGINE_KEYS && k->pid == 0) {
-            auto w = audio::write({ Sample::s16, d.channels, d.rate, d.mask });
+            auto w = audio::write({ Sample::s16, d.channels, d.shown(), d.mask });
             auto *at = static_cast<BYTE *>(task_memory(sizeof w));
             if (!at) return E_OUTOFMEMORY;
             memcpy(at, &w, sizeof w);

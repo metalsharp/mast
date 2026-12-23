@@ -265,6 +265,7 @@ public:
     void open() {
         format = device.mix();
         stream = audio::open(device, format, format.rate / 100 * 4, 0);
+        if (stream) stream->lenient();
         written = 0;
         if (stream) { stream->on_turn([this] { dispatch_semaphore_signal(bell); }); stream->start(); }
     }

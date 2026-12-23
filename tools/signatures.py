@@ -10,7 +10,7 @@
 
 `signatures/README.md` has the format of the tables."""
 
-import copy, glob, json
+import array, copy, glob, json
 import os
 import re
 import struct
@@ -295,7 +295,9 @@ def image(library, code, place=None, tables32=None):
     for row in rows:
         if isinstance(row, Function) and row.key not in places:
             places[row.key] = 0x1000 + len(text)
-            body = (code[row.name] if row.guest else stub(row) if place is None else
+            # What the program does by itself of a function, which goes on into the stub when it has to ask the runtime.
+            quick = b'' if row.guest else code.get(row.name + '@quick', b'')
+            body = quick + (code[row.name] if row.guest else stub(row) if place is None else
                     narrow.stub(0x80000000 | row.id, 0 if row.narrow is None else tables32.slots(row.narrow[1][1 if row.narrow_flags & narrow.THIS else 0:]), row.narrow_flags & narrow.CDECL, row.narrow_flags & narrow.EAX))
             text += body + b'\xcc' * (aligned(len(body), 32) - len(body))
     for name, size in library.data.items():
@@ -390,7 +392,7 @@ def narrowed(library, code):
     if library.name == 'ntdll.dll':
         # The runtime's own, and what x86 code alone needs.
         for name in code:
-            if name not in to.exports:
+            if name not in to.exports and not name.endswith('@quick'):
                 to.exports[name] = Function(name, 'narrow', 'void', [])
                 to.exports[name].guest, to.exports[name].id = True, 0
     to.ordinals = {n: o for n, o in library.ordinals.items() if n in to.exports}
@@ -405,7 +407,12 @@ def finished(head, sections):
         head += struct.pack('<8sIIIIIIHHI', name, len(content), rva, len(padded), raw, 0, 0, 0, 0, flags)
         raw += len(padded)
         body += padded
-    return head + b'\0' * (1024 - len(head)) + body
+    whole = head + b'\0' * (1024 - len(head)) + body
+    # CheckSum, at 64 in the optional header, as CheckSumMappedFile works it out: programs know a DLL by it.
+    total = sum(array.array('H', whole))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return whole[:152] + struct.pack('<I', total + len(whole)) + whole[156:]
 
 
 # Code of the host.

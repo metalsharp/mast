@@ -50,9 +50,9 @@ pub fn RtlGetUnloadEventTraceEx<S: Sys>(s: &S, size: u64, count: u64, events: u6
     if events != 0 { s.wp(events, at + 8)?; }
     Ok(0)
 }
-pub fn NtCreateTransaction<S: Sys>(s: &S, out: u64, _access: u64, _attributes: u64, _unit: u64, _manager: u64, _options: u64, _isolation: u64, _isolated: u64, _limit: u64, _text: u64) -> Answer {
+pub fn NtCreateTransaction<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, _unit: u64, _manager: u64, _options: u64, _isolation: u64, _isolated: u64, _limit: u64, _text: u64) -> Answer {
     s.span(out, 8, WRITE)?;
-    match nt::open_handle(s, object::held(s, object::HELD_TRANSACTION)) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) }
+    match nt::open_handle(s, object::held(s, object::HELD_TRANSACTION)) { Ok(h) => { s.w64(out, nt::passed_on(s, attributes, h)?)?; Ok(SUCCESS) } Err(e) => Ok(e) }
 }
 pub fn NtCommitTransaction<S: Sys>(s: &S, h: u64, _wait: u64) -> Answer { Ok(match object::get_held(s, h, object::HELD_TRANSACTION) { Ok(_) => SUCCESS, Err(e) => e }) }
 /// Nothing can be undone: STATUS_TRANSACTION_NOT_ACTIVE.
@@ -159,7 +159,7 @@ pub fn NtCreateDebugObject<S: Sys>(s: &S, out: u64, _access: u64, attributes: u6
     // DEBUG_KILL_ON_CLOSE 1 is the only flag.
     if flags & 0xFFFFFFFE != 0 { return Ok(INVALID_PARAMETER); }
     let (name, _) = nt::object_name(s, attributes)?;
-    nt::created(s, out, nt::create_object(s, object::DEBUG, name, 0, 1, 0))
+    nt::created(s, out, attributes, nt::create_object(s, object::DEBUG, name, 0, 1, 0))
 }
 /// NtOpenKeyEx: REG_OPTION_OPEN_LINK 8 and REG_OPTION_BACKUP_RESTORE 4 change nothing, as there are no links.
 pub fn NtOpenKeyEx<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, _options: u64) -> Answer { nt::NtOpenKey(s, out, access, attributes) }
@@ -176,6 +176,31 @@ pub fn RtlFormatCurrentUserKeyPath<S: Sys>(s: &S, to: u64) -> Answer {
 }
 /// RtlRunOnceExecuteOnce: as InitOnceExecuteOnce, whose function has the same arguments.
 pub fn RtlRunOnceExecuteOnce<S: Sys>(s: &S, at: u64, function: u64, parameter: u64, context: u64) -> Answer { Ok(if k_base::InitOnceExecuteOnce(s, at, function, parameter, context)? != 0 { SUCCESS } else { UNSUCCESSFUL }) }
+/// RtlHashUnicodeString: HASH_STRING_ALGORITHM_X65599 is 1, and the default 0 is the same one.
+pub fn RtlHashUnicodeString<S: Sys>(s: &S, at: u64, any_case: u64, how: u64, to: u64) -> Answer {
+    if at == 0 || to == 0 || how & 0xFFFFFFFF > 1 { return Ok(INVALID_PARAMETER); }
+    let w = s.unicode(at)?;
+    s.w32(to, crate::module::hash(w, any_case & 0xFF != 0))?;
+    Ok(SUCCESS)
+}
+/// RtlSetUnhandledExceptionFilter: what ntdll calls for an exception that no handler took. On Windows that is kernelbase's
+/// UnhandledExceptionFilter, which calls the filter of SetUnhandledExceptionFilter; here none, which means the same.
+pub fn RtlSetUnhandledExceptionFilter<S: Sys>(s: &S, filter: u64) -> Answer { let old = s.p(NT_FILTER); s.set_p(NT_FILTER, filter); Ok(old) }
+/// LdrEnumerateLoadedModules: calls back with each module's entry in the loader's list, until the callback says to stop.
+pub fn LdrEnumerateLoadedModules<S: Sys>(s: &S, reserved: u64, callback: u64, context: u64) -> Answer {
+    if reserved & 0xFFFFFFFF != 0 || callback == 0 { return Ok(INVALID_PARAMETER); }
+    let stop = guest_keep(s, 8);
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = crate::module::nth(s, i);
+        let e = peek(m + if s.narrow() { crate::module::LINKS32 } else { crate::module::LINKS });
+        if e != 0 { s.call(callback, &[e, context, stop])?; }
+        if peek8(stop) != 0 { break; }
+        i += 1;
+    }
+    crate::heap::free(s, s.p(HEAP), stop);
+    Ok(SUCCESS)
+}
 pub fn RtlGetProcessHeaps<S: Sys>(s: &S, room: u64, to: u64) -> Answer { k_base::GetProcessHeaps(s, room, to) }
 
 const SOME_NOT_MAPPED: u64 = 0x107;
@@ -204,34 +229,72 @@ pub fn RtlUnicodeToUTF8N<S: Sys>(s: &S, to: u64, room: u64, got: u64, from: u64,
     s.want32(got, fits)?;
     Ok(if fits < n { BUFFER_TOO_SMALL } else if bad { SOME_NOT_MAPPED } else { SUCCESS })
 }
+/// A variable's value, in an environment block or, without one, in the process's own.
+fn variable_of<S: Sys>(s: &S, block: u64, name: Wide) -> Result<Option<Wide>, Fault> {
+    if block == 0 { return Ok(crate::process::variable(s, name)); }
+    let mut at = block;
+    loop {
+        let w = s.wide(at)?;
+        if w.count == 0 { return Ok(None); }
+        let equals = w.from(1).find(61) + 1;
+        if equals < w.count && text::same(w.first(equals), name) { return Ok(Some(w.from(equals + 1))); }
+        at += 2 * w.count + 2;
+    }
+}
 const INVALID_PARAMETER_5: u64 = 0xC00000F3;
 
 /// RtlQueryEnvironmentVariable: from a block, or the process's environment; the counts are characters, and the one that
 /// is told leaves the zero out if the value fits.
 pub fn RtlQueryEnvironmentVariable<S: Sys>(s: &S, block: u64, name: u64, name_count: u64, to: u64, room: u64, got: u64) -> Answer {
     let name = Wide { at: s.span(name, 2 * name_count, READ)?, count: name_count };
-    let mut value: Option<Wide> = None;
-    if block == 0 { value = crate::process::variable(s, name); } else {
-        let mut at = block;
-        loop {
-            let w = s.wide(at)?;
-            if w.count == 0 { break; }
-            let equals = w.from(1).find(61) + 1;
-            if equals < w.count && text::same(w.first(equals), name) { value = Some(w.from(equals + 1)); break; }
-            at += 2 * w.count + 2;
-        }
-    }
-    let Some(w) = value else { return Ok(0xC0000100); };
+    let Some(w) = variable_of(s, block, name)? else { return Ok(0xC0000100); };
     if to == 0 || room <= w.count { s.w64(got, w.count + 1)?; return Ok(BUFFER_TOO_SMALL); }
     s.give_wide(to, w)?;
     s.w64(got, w.count)?;
     Ok(SUCCESS)
+}
+/// RtlQueryEnvironmentVariable_U: with counted strings. The value's Length is what there is, or what there would be.
+pub fn RtlQueryEnvironmentVariable_U<S: Sys>(s: &S, block: u64, name: u64, value: u64) -> Answer {
+    let size = s.r16(name)?;
+    let asked = Wide { at: s.span(s.r64(name + 8)?, size, READ)?, count: size / 2 };
+    let Some(w) = variable_of(s, block, asked)? else { return Ok(0xC0000100); };
+    let (room, to) = (s.r16(value + 2)?, s.r64(value + 8)?);
+    s.w16(value, 2 * w.count)?;
+    if 2 * w.count > room { return Ok(BUFFER_TOO_SMALL); }
+    copy(s.span(to, 2 * w.count, WRITE)?, w.at, 2 * w.count);
+    // Its end is marked if there is room for that.
+    if 2 * w.count + 2 <= room { s.w16(to + 2 * w.count, 0)?; }
+    Ok(SUCCESS)
+}
+/// RtlExpandEnvironmentStrings: counts of characters; the one that is told is with the terminator. The _U form has counted
+/// strings and tells bytes.
+pub fn RtlExpandEnvironmentStrings<S: Sys>(s: &S, block: u64, from: u64, count: u64, to: u64, room: u64, got: u64) -> Answer {
+    let w = expanded(s, block, Wide { at: s.span(from, 2 * count, READ)?, count })?;
+    if got != 0 { s.wp(got, w.count + 1)?; }
+    if to == 0 || room <= w.count { return Ok(BUFFER_TOO_SMALL); }
+    s.give_wide(to, w)?;
+    Ok(SUCCESS)
+}
+pub fn RtlExpandEnvironmentStrings_U<S: Sys>(s: &S, block: u64, from: u64, to: u64, got: u64) -> Answer {
+    let w = expanded(s, block, s.unicode(from)?)?;
+    s.want32(got, 2 * w.count + 2)?;
+    if 2 * w.count + 2 > s.r16(to + 2)? { return Ok(BUFFER_TOO_SMALL); }
+    s.give_wide(s.r64(to + 8)?, w)?;
+    s.w16(to, 2 * w.count)?;
+    Ok(SUCCESS)
+}
+fn expanded<S: Sys>(s: &S, block: u64, w: Wide) -> Result<Wide, Fault> {
+    // The block is known to be the program's to read before anything is looked up in it.
+    let _ = variable_of(s, block, Wide { at: w.at, count: 0 })?;
+    Ok(k_base::expand_by(s, w, |s, name| variable_of(s, block, name).unwrap_or(None)))
 }
 
 // Sections.
 
 /// NtCreateSection: as CreateFileMapping. Partial: SEC_RESERVE's pages are there from the start.
 pub fn NtCreateSection<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, limit: u64, protect: u64, kind: u64, file: u64) -> Answer {
+    // PAGE_EXECUTE, which only this service takes and CreateFileMapping doesn't: a view of it may be read as well here.
+    let protect = if protect & 0xFF == 0x10 { protect & !0xFF | 0x20 } else { protect };
     s.span(out, 8, WRITE)?;
     let size = if limit == 0 { 0 } else { s.r64(limit)? };
     let (name, _) = nt::object_name(s, attributes)?;
@@ -242,16 +305,48 @@ pub fn NtCreateSection<S: Sys>(s: &S, out: u64, access: u64, attributes: u64, li
         Ok((h, _)) => {
             object::set_grant(s, h, k_base::section_grant(access));
             if attributes != 0 { k_base::seal_by(s, h, s.r64(attributes + 32)?)?; }
-            s.w64(out, h)?;
+            s.w64(out, nt::passed_on(s, attributes, h)?)?;
             Ok(SUCCESS)
         }
         Err(e) => Ok(e),
     }
 }
 /// NtOpenSection: as OpenFileMapping.
+/// `\KnownDlls\name`, and `\KnownDlls32\name` for 32-bit programs: the image sections of the DLLs that every process shares, which
+/// are those that the registry's KnownDLLs lists with what they need. Here one is a new section of the file.
+fn known_dll<S: Sys>(s: &S, name: Wide) -> Result<u64, u64> {
+    let (folder, file): (&[u8], Wide) = if name.starts(b"\\KnownDlls\\") { (if s.narrow() { b"SysWOW64" } else { b"System32" }, name.from(11)) }
+        else if name.starts(b"\\KnownDlls32\\") { (b"SysWOW64", name.from(13)) } else { return Err(OBJECT_NAME_NOT_FOUND) };
+    const KNOWN: [&[u8]; 38] = [
+        b"ntdll.dll", b"kernel32.dll", b"kernelbase.dll", b"advapi32.dll", b"bcryptprimitives.dll", b"cfgmgr32.dll", b"clbcatq.dll",
+        b"combase.dll", b"comdlg32.dll", b"coml2.dll", b"crypt32.dll", b"difxapi.dll", b"gdi32.dll", b"gdi32full.dll", b"gdiplus.dll",
+        b"imagehlp.dll", b"imm32.dll", b"msctf.dll", b"msvcp_win.dll", b"msvcrt.dll", b"normaliz.dll", b"nsi.dll", b"ole32.dll",
+        b"oleaut32.dll", b"psapi.dll", b"rpcrt4.dll", b"sechost.dll", b"setupapi.dll", b"shcore.dll", b"shell32.dll", b"shlwapi.dll",
+        b"ucrtbase.dll", b"user32.dll", b"win32u.dll", b"wintrust.dll", b"wldap32.dll", b"ws2_32.dll", b"bcrypt.dll",
+    ];
+    let mut there = false;
+    for k in KNOWN.iter() { if crate::tools::is(file, *k) { there = true; } }
+    if !there { return Err(OBJECT_NAME_NOT_FOUND); }
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\??\\C:\\Windows\\");
+    b.ascii(folder);
+    b.unit(92);
+    b.wide(file);
+    let spot = crate::path::locate(s, b.done())?;
+    let (h, _) = match crate::file::create(s, spot, 0x120089, 0, 1, crate::file::OPEN, 0) { Ok(x) => x, Err(_) => return Err(OBJECT_NAME_NOT_FOUND) };
+    let made = k_base::new_section(s, h, 0x20 | k_base::SEC_IMAGE, 0, Wide { at: 0, count: 0 });
+    object::close(s, h);
+    match made { Ok((h, _)) => Ok(h), Err(e) => Err(e) }
+}
 pub fn NtOpenSection<S: Sys>(s: &S, out: u64, access: u64, attributes: u64) -> Answer {
     s.span(out, 8, WRITE)?;
     let (name, _) = nt::object_name(s, attributes)?;
+    if name.starts(b"\\KnownDlls") {
+        return match known_dll(s, name) {
+            Ok(h) => { object::set_grant(s, h, k_base::section_grant(access)); s.w64(out, nt::passed_on(s, attributes, h)?)?; Ok(SUCCESS) }
+            Err(e) => Ok(e),
+        };
+    }
     let name = name.from(name.after_last(92));
     if name.count == 0 { return Ok(OBJECT_NAME_INVALID); }
     let before = crate::rtl::last_error(s);
@@ -259,7 +354,7 @@ pub fn NtOpenSection<S: Sys>(s: &S, out: u64, access: u64, attributes: u64) -> A
     crate::rtl::set_last_error(s, before);
     if h == 0 { return Ok(OBJECT_NAME_NOT_FOUND); }
     object::set_grant(s, h, k_base::section_grant(access));
-    s.w64(out, h)?;
+    s.w64(out, nt::passed_on(s, attributes, h)?)?;
     Ok(SUCCESS)
 }
 /// NtMapViewOfSection: into this process or another.
@@ -319,10 +414,14 @@ pub fn NtSetInformationProcess<S: Sys>(s: &S, h: u64, class: u64, from: u64, siz
     match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return Ok(e) }
     match class & 0xFFFFFFFF {
         12 => { if size & 0xFFFFFFFF != 4 { return Ok(0xC0000004); } let mode = s.r32(from)?; s.set_p(crate::state::ERROR_MODE, mode ^ 1); Ok(0) }
-        // ProcessInstrumentationCallback: taking away the one that isn't there works, and nothing calls another.
+        // ProcessInstrumentationCallback: an address, or since Windows 10 a structure of a version, a reserved word and the address.
+        // Only for another process is a privilege needed, which no program has here. See `dispatch::instrumented`.
         40 => {
-            let none = match size & 0xFFFFFFFF { 8 => s.r64(from)? == 0, 16 => s.r64(from + 8)? == 0, _ => return Ok(0xC0000004) };
-            Ok(if none { 0 } else { 0xC0000061 })
+            let at = match size & 0xFFFFFFFF { 8 => s.r64(from)?, 16 => s.r64(from + 8)?, _ => return Ok(0xC0000004) };
+            if size & 0xFFFFFFFF == 16 && s.r64(from)? != 0 { return Ok(INVALID_PARAMETER); }
+            if crate::door::process(s, h) != Ok(0) { return Ok(0xC0000061); }
+            s.set_p(crate::state::INSTRUMENT, at);
+            Ok(0)
         }
         // ProcessExecuteFlags: how memory runs is settled as the process starts.
         34 => Ok(0xC0000022),

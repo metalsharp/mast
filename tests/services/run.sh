@@ -53,6 +53,7 @@ for part in "$@"; do
       one bits find "$port" find
       grep -q 'slow.bin bytes=[1-9]' "$out/server.txt" || { echo "  FAILED: no range was asked for"; failed=$((failed + 1)); }
       kill $server; wait $server 2>/dev/null || true; server= ;;
+    wmi) one wmi wmi; one wmi wmi-after after ;;
     *) one "$part" "$part" ;;
   esac
 done

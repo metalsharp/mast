@@ -28,7 +28,7 @@ uint64_t x86_collect(uint64_t *state);
 
 static uint64_t pages[0x8000], out[1 << 16];
 static uint8_t part[0x100000];
-static _Alignas(16) uint64_t state[0x200];
+static _Alignas(16) uint64_t state[0x280];
 static int wrong;
 
 static void check(int good, const char *what) { if (!good) { wrong++; printf("ahead: wrong: %s\n", what); } }

@@ -24,7 +24,10 @@ const I_HOT_Y: u64 = 32;
 const I_PIXELS: u64 = 40;
 const I_SYSTEM: u64 = 48;
 const I_SHARED: u64 = 56;
-const I_SIZE: u64 = 64;
+/// An animated cursor's steps, or 0: how many, then for each its pixels, width | height << 32, hot spot x | y << 32 and how
+/// long it shows, in 60ths of a second. The pixels of each step are its own.
+const I_STEPS: u64 = 64;
+const I_SIZE: u64 = 72;
 const KIND_ICON: u64 = 1;
 const KIND_CURSOR: u64 = 2;
 const HANDLE_BASE: u64 = 0x00800000;
@@ -36,6 +39,8 @@ const RT_ICON: u64 = 3;
 const RT_STRING: u64 = 6;
 const RT_GROUP_CURSOR: u64 = 12;
 const RT_GROUP_ICON: u64 = 14;
+const RT_ANICURSOR: u64 = 21;
+const RT_ANIICON: u64 = 22;
 
 fn record<S: Sys>(s: &S, h: u64) -> u64 {
     let h = h & 0xFFFFFFFF;
@@ -133,6 +138,7 @@ fn new_icon(kind: u64, w: u64, h: u64, hot_x: u64, hot_y: u64, pixels: u64) -> u
     let o = keep(I_SIZE);
     poke(o + I_KIND, kind); poke(o + I_WIDTH, w); poke(o + I_HEIGHT, h);
     poke(o + I_HOT_X, hot_x); poke(o + I_HOT_Y, hot_y); poke(o + I_PIXELS, pixels);
+    poke(o + I_STEPS, 0);
     o
 }
 
@@ -289,14 +295,16 @@ fn from_image<S: Sys>(s: &S, data: u64, size: u64, kind: u64, hot_x: u64, hot_y:
     let full = signed32(peek32(data + 8)) as i64;
     let h = (if full < 0 { -full } else { full }) as u64 / 2;
     let depth = peek16(data + 14);
-    if w == 0 || h == 0 || w > 1024 || h > 1024 { return 0; }
+    if w == 0 || h == 0 || w > 1024 || h > 1024 || !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) { return 0; }
     let used = peek32(data + 32);
-    let colors = if depth <= 8 { if used != 0 { used } else { 1 << depth } } else { 0 };
+    let colors = if depth <= 8 { if used != 0 && used <= 256 { used } else { 1 << depth } } else { 0 };
     let table = data + header;
     let bits = table + 4 * colors;
     let stride = ((w * depth + 31) / 32) * 4;
     let mask = bits + stride * h;
     let mask_stride = ((w + 31) / 32) * 4;
+    if header + 4 * colors + stride * h > size { return 0; }
+    let has_mask = header + 4 * colors + (stride + mask_stride) * h <= size;
     let pixels = keep(4 * w * h);
     // The colours, rows bottom up, into 32-bit pixels.
     let from = scratch(s, 80);
@@ -322,7 +330,7 @@ fn from_image<S: Sys>(s: &S, data: u64, size: u64, kind: u64, hot_x: u64, hot_y:
         while x < w {
             let at = pixels + 4 * (w * y + x);
             let c = peek32(at) & 0xFFFFFF;
-            let a = if has_alpha { peek8(bits + stride * (h - 1 - y) + 4 * x + 3) } else {
+            let a = if has_alpha { peek8(bits + stride * (h - 1 - y) + 4 * x + 3) } else if !has_mask { 255 } else {
                 let m = peek8(mask + mask_stride * (h - 1 - y) + x / 8);
                 if m & (0x80 >> (x % 8)) != 0 { 0 } else { 255 }
             };
@@ -332,6 +340,80 @@ fn from_image<S: Sys>(s: &S, data: u64, size: u64, kind: u64, hot_x: u64, hot_y:
         y += 1;
     }
     new_icon(kind, w, h, hot_x, hot_y, pixels)
+}
+// Animated cursors, .ani files: RIFF with ACON, whose `anih` is the ANIHEADER, `rate` how long each step shows, `seq ` which
+// frame it is, and the list `fram` the frames, each a .cur or .ico file as an `icon`.
+const RIFF: u64 = 0x46464952;
+const LIST: u64 = 0x5453494C;
+fn is_animated(data: u64, size: u64) -> bool { size >= 12 && peek32(data) == RIFF && peek32(data + 8) == 0x4E4F4341 }
+/// The next chunk before `end`: its name, its data and its size, and `at` moved behind it.
+fn chunk(at: &mut u64, end: u64) -> Option<(u64, u64, u64)> {
+    if *at + 8 > end { return None; }
+    let (name, size) = (peek32(*at), peek32(*at + 4));
+    let data = *at + 8;
+    if data + size > end { return None; }
+    *at = data + size + (size & 1);
+    Some((name, data, size))
+}
+fn animated<S: Sys>(s: &S, data: u64, size: u64, want: u64) -> u64 {
+    let end = data + least(size, 8 + peek32(data + 4));
+    let (mut rates, mut order, mut frames, mut frames_end) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut steps, mut rate) = (0u64, 0u64, 0u64);
+    let (mut rates_n, mut order_n) = (0u64, 0u64);
+    let mut at = data + 12;
+    while let Some((name, p, n)) = chunk(&mut at, end) {
+        // anih: cbSize, cFrames, cSteps, cx, cy, cBitCount, cPlanes, jifRate and flags.
+        if name == 0x68696E61 && n >= 36 { count = peek32(p + 4); steps = peek32(p + 8); rate = peek32(p + 28); }
+        if name == 0x65746172 { rates = p; rates_n = n / 4; }
+        if name == 0x20716573 { order = p; order_n = n / 4; }
+        if name == LIST && n >= 4 && peek32(p) == 0x6D617266 { frames = p + 4; frames_end = p + n; }
+    }
+    if frames == 0 || count == 0 || count > 1024 || steps > 4096 { return 0; }
+    if steps == 0 { steps = count; }
+    // Each frame's place in the file.
+    let list = scratch(s, 16 * count);
+    let mut have = 0u64;
+    let mut at = frames;
+    while have < count {
+        let Some((name, p, n)) = chunk(&mut at, frames_end) else { break; };
+        if name == 0x6E6F6369 { poke(list + 16 * have, p); poke(list + 16 * have + 8, n); have += 1; }
+    }
+    if have == 0 { return 0; }
+    let out = keep(8 + 32 * steps);
+    let (mut made, mut i) = (0u64, 0u64);
+    let mut first = 0u64;
+    while i < steps {
+        let which = if i < order_n { peek32(order + 4 * i) } else { i % have };
+        let time = if i < rates_n { peek32(rates + 4 * i) } else { rate };
+        i += 1;
+        if which >= have { continue; }
+        let mark = s.t(crate::own::SCRATCH);
+        let o = from_directory(s, peek(list + 16 * which), peek(list + 16 * which + 8), want);
+        s.set_t(crate::own::SCRATCH, mark);
+        if o == 0 { continue; }
+        let e = out + 8 + 32 * made;
+        poke(e, peek(o + I_PIXELS));
+        poke(e + 8, peek(o + I_WIDTH) | peek(o + I_HEIGHT) << 32);
+        poke(e + 16, peek(o + I_HOT_X) | peek(o + I_HOT_Y) << 32);
+        poke(e + 24, if time == 0 { 1 } else { time });
+        made += 1;
+        if first == 0 { first = o; } else { give_back(o); }
+    }
+    if made == 0 { give_back(out); return 0; }
+    // The record has pixels of its own, the first step's.
+    let bytes = 4 * peek(first + I_WIDTH) * peek(first + I_HEIGHT);
+    let p = keep(bytes + 4);
+    copy(p, peek(first + I_PIXELS), bytes);
+    poke(first + I_PIXELS, p);
+    poke(out, made);
+    if made > 1 { poke(first + I_STEPS, out); } else { free_steps(out); }
+    first
+}
+fn free_steps(at: u64) {
+    if at == 0 { return; }
+    let mut i = 0u64;
+    while i < peek(at) { give_back(peek(at + 8 + 32 * i)); i += 1; }
+    give_back(at);
 }
 /// The entry of a group of icons (GRPICONDIR's) or of an .ico file (ICONDIR's) that best fits the size asked, or
 /// the system's size for 0: the nearest, then the deepest.
@@ -369,7 +451,12 @@ fn name_w<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<u64, Fault> {
 }
 /// An icon or a cursor of a program's resources, the best for the size.
 fn load_resource_icon<S: Sys>(s: &S, instance: u64, name: u64, cursor: bool, want: u64) -> u64 {
-    let Some((dir, _)) = resource(s, instance, if cursor { RT_GROUP_CURSOR } else { RT_GROUP_ICON }, name) else { return 0; };
+    let Some((dir, _)) = resource(s, instance, if cursor { RT_GROUP_CURSOR } else { RT_GROUP_ICON }, name) else {
+        // An animated one is a file of its own.
+        let Some((data, size)) = resource(s, instance, if cursor { RT_ANICURSOR } else { RT_ANIICON }, name) else { return 0; };
+        let o = if is_animated(data, size) { animated(s, data, size, want) } else { 0 };
+        return if o == 0 { 0 } else { insert(s, o) };
+    };
     let e = best(s, dir, 14, want);
     let id = peek16(e + 12);
     let Some((data, size)) = resource(s, instance, if cursor { RT_CURSOR } else { RT_ICON }, id) else { return 0; };
@@ -427,13 +514,13 @@ fn load_image<S: Sys>(s: &S, instance: u64, name: u64, kind: u64, cx: u64, cy: u
         let got = read_file(s, name, narrow);
         crate::window::room_back(s, mark);
         let (data, size) = match got? { Some(v) => v, None => return crate::k_base::fail(s, 2) };
-        let h = from_file(s, data, size, kind, want);
+        let h = from_file(s, data, size, kind, want, flags & CREATE_DIB_SECTION != 0);
         give_back(data);
         if h == 0 { return crate::k_base::fail(s, 1813); }
         return sized(s, h, kind, cx, cy, flags);
     }
     match kind {
-        0 => { let h = load_bitmap(s, instance, name, narrow)?; if h == 0 { Ok(0) } else { sized(s, h, kind, cx, cy, flags) } }
+        0 => { let h = load_bitmap(s, instance, name, narrow, flags & CREATE_DIB_SECTION != 0)?; if h == 0 { Ok(0) } else { sized(s, h, kind, cx, cy, flags) } }
         1 | 2 => load_icon(s, instance, name, narrow, kind == 2, want),
         _ => crate::k_base::fail(s, 87),
     }
@@ -467,19 +554,25 @@ fn read_file<S: Sys>(s: &S, path: u64, narrow: bool) -> Result<Option<(u64, u64)
     let _ = crate::k_base::VirtualFree(s, buffer, 0, 0x8000);
     Ok(Some((data, n)))
 }
-/// An image from a file's bytes: .ico and .cur by their directories, .bmp and others by ImageIO.
-fn from_file<S: Sys>(s: &S, data: u64, size: u64, kind: u64, want: u64) -> u64 {
-    if size >= 6 && peek16(data) == 0 && (peek16(data + 2) == 1 || peek16(data + 2) == 2) && kind != 0 {
-        let e = best(s, data, 16, want);
-        let (at, n) = (peek32(e + 12), peek32(e + 8));
-        if at + n > size { return 0; }
-        let cursor = peek16(data + 2) == 2;
-        let o = from_image(s, data + at, n, if cursor { KIND_CURSOR } else { KIND_ICON }, if cursor { peek16(e + 4) } else { 0 }, if cursor { peek16(e + 6) } else { 0 });
-        if o == 0 { return 0; }
-        if !cursor { poke(o + I_HOT_X, peek(o + I_WIDTH) / 2); poke(o + I_HOT_Y, peek(o + I_HEIGHT) / 2); }
-        return insert(s, o);
+/// The image of an .ico or .cur file that best fits the size.
+fn from_directory<S: Sys>(s: &S, data: u64, size: u64, want: u64) -> u64 {
+    if size < 6 || peek16(data) != 0 || (peek16(data + 2) != 1 && peek16(data + 2) != 2) { return 0; }
+    let count = peek16(data + 4);
+    if count == 0 || 6 + 16 * count > size { return 0; }
+    let e = best(s, data, 16, want);
+    let (at, n) = (peek32(e + 12), peek32(e + 8));
+    if at + n > size { return 0; }
+    let cursor = peek16(data + 2) == 2;
+    let o = from_image(s, data + at, n, if cursor { KIND_CURSOR } else { KIND_ICON }, if cursor { peek16(e + 4) } else { 0 }, if cursor { peek16(e + 6) } else { 0 });
+    if o != 0 && !cursor { poke(o + I_HOT_X, peek(o + I_WIDTH) / 2); poke(o + I_HOT_Y, peek(o + I_HEIGHT) / 2); }
+    o
+}
+/// An image from a file's bytes: .ico, .cur and .ani by their directories, .bmp and others by ImageIO.
+fn from_file<S: Sys>(s: &S, data: u64, size: u64, kind: u64, want: u64, section: bool) -> u64 {
+    if kind != 0 {
+        let o = if is_animated(data, size) { animated(s, data, size, want) } else { from_directory(s, data, size, want) };
+        return if o == 0 { 0 } else { insert(s, o) };
     }
-    if kind != 0 { return 0; }
     // A .bmp file: its BITMAPFILEHEADER, then a packed DIB.
     if size > 14 && peek16(data) == 0x4D42 {
         // The drawing reads a DIB from the guest's memory.
@@ -489,7 +582,7 @@ fn from_file<S: Sys>(s: &S, data: u64, size: u64, kind: u64, want: u64) -> u64 {
         if at == 0 { return 0; }
         // The headers on a boundary of 4 bytes.
         copy(at + 2, data, size);
-        let b = dib_bitmap(s, at + 16, at + 2 + offset);
+        let b = dib_bitmap(s, at + 16, at + 2 + offset, section);
         let _ = crate::k_base::VirtualFree(s, at, 0, 0x8000);
         return b;
     }
@@ -509,23 +602,27 @@ fn pixels_bitmap<S: Sys>(s: &S, pixels: u64, w: u64, h: u64) -> u64 {
     }
     b
 }
-/// A bitmap from a packed DIB's header and its bits.
-fn dib_bitmap<S: Sys>(s: &S, info: u64, bits: u64) -> u64 {
+/// LR_CREATEDIBSECTION: a bitmap whose pixels the program gets at, in the file's own format.
+const CREATE_DIB_SECTION: u64 = 0x2000;
+/// A bitmap from a packed DIB's header and its bits: of the screen's format, or a DIB section of the DIB's.
+fn dib_bitmap<S: Sys>(s: &S, info: u64, bits: u64, section: bool) -> u64 {
     let w = peek32(info + 4);
     let h = signed32(peek32(info + 8)) as i64;
     let rows = (if h < 0 { -h } else { h }) as u64;
-    let b = match gdi::CreateBitmap(s, w, rows, 1, 32, 0) { Ok(b) => b, Err(_) => return 0 };
+    // One that is compressed has no section in its format.
+    let mut b = if section { gdi::CreateDIBSection(s, 0, info, 0, 0, 0, 0).unwrap_or(0) } else { 0 };
+    if b == 0 { b = match gdi::CreateBitmap(s, w, rows, 1, 32, 0) { Ok(b) => b, Err(_) => return 0 }; }
     let _ = gdi::SetDIBits(s, 0, b, 0, rows, bits, info, 0);
     b
 }
 /// LoadBitmap: a RT_BITMAP resource, a DIB without its file header. Bitmaps of the system's (OBM_) aren't given.
-fn load_bitmap<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool) -> Answer {
+fn load_bitmap<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool, section: bool) -> Answer {
     let mark = crate::window::room_mark(s);
-    let r = load_bitmap_in(s, instance, name, narrow);
+    let r = load_bitmap_in(s, instance, name, narrow, section);
     crate::window::room_back(s, mark);
     r
 }
-fn load_bitmap_in<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool) -> Answer {
+fn load_bitmap_in<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool, section: bool) -> Answer {
     if instance == 0 { return crate::k_base::fail(s, 1814); }
     let n = name_w(s, name, narrow)?;
     let Some((data, _)) = resource(s, instance, RT_BITMAP, n) else { return crate::k_base::fail(s, 1814); };
@@ -535,12 +632,12 @@ fn load_bitmap_in<S: Sys>(s: &S, instance: u64, name: u64, narrow: bool) -> Answ
     let entry = if header == 12 { 3 } else { 4 };
     let masks = if compression == 3 && header == 40 { 12 } else { 0 };
     let bits = data + header + masks + entry * colors;
-    let b = dib_bitmap(s, data, bits);
+    let b = dib_bitmap(s, data, bits, section);
     if b == 0 { return crate::k_base::fail(s, 1814); }
     Ok(b)
 }
-pub fn LoadBitmapW<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_bitmap(s, instance, name, false) }
-pub fn LoadBitmapA<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_bitmap(s, instance, name, true) }
+pub fn LoadBitmapW<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_bitmap(s, instance, name, false, false) }
+pub fn LoadBitmapA<S: Sys>(s: &S, instance: u64, name: u64) -> Answer { load_bitmap(s, instance, name, true, false) }
 
 // Making, copying and ending icons.
 
@@ -609,10 +706,17 @@ pub fn CreateCursor<S: Sys>(s: &S, _instance: u64, hx: u64, hy: u64, w: u64, h: 
     let _ = gdi::DeleteObject(s, color);
     r
 }
-/// CreateIconFromResourceEx: an RT_ICON's or RT_CURSOR's bytes (a cursor's start with its hot spot).
-pub fn CreateIconFromResourceEx<S: Sys>(s: &S, data: u64, size: u64, icon: u64, _version: u64, _cx: u64, _cy: u64, _flags: u64) -> Answer {
+/// CreateIconFromResourceEx: an RT_ICON's or RT_CURSOR's bytes (a cursor's start with its hot spot), or an animated one's,
+/// which SDL 3 makes for each cursor of a program.
+pub fn CreateIconFromResourceEx<S: Sys>(s: &S, data: u64, size: u64, icon: u64, _version: u64, cx: u64, _cy: u64, _flags: u64) -> Answer {
     let size = size & 0xFFFFFFFF;
     let p = s.span(data, size, READ)?;
+    if is_animated(p, size) {
+        let o = animated(s, p, size, cx & 0xFFFFFFFF);
+        if o == 0 { return crate::k_base::fail(s, 87); }
+        poke(o + I_KIND, if icon & 0xFFFFFFFF != 0 { KIND_ICON } else { KIND_CURSOR });
+        return Ok(insert(s, o));
+    }
     let o = if icon & 0xFFFFFFFF != 0 { from_image(s, p, size, KIND_ICON, 0, 0) } else if size > 4 { from_image(s, p + 4, size - 4, KIND_CURSOR, peek16(p), peek16(p + 2)) } else { 0 };
     if o == 0 { return crate::k_base::fail(s, 87); }
     if icon & 0xFFFFFFFF != 0 { poke(o + I_HOT_X, peek(o + I_WIDTH) / 2); poke(o + I_HOT_Y, peek(o + I_HEIGHT) / 2); }
@@ -670,6 +774,22 @@ pub fn CopyIcon<S: Sys>(s: &S, h: u64) -> Answer {
     let p = keep(4 * w * hh + 4);
     copy(p, peek(o + I_PIXELS), 4 * w * hh);
     let c = new_icon(peek(o + I_KIND), w, hh, peek(o + I_HOT_X), peek(o + I_HOT_Y), p);
+    let steps = peek(o + I_STEPS);
+    if steps != 0 {
+        let bytes = 8 + 32 * peek(steps);
+        let to = keep(bytes);
+        copy(to, steps, bytes);
+        let mut i = 0u64;
+        while i < peek(steps) {
+            let e = to + 8 + 32 * i;
+            let n = 4 * (peek(e + 8) & 0xFFFFFFFF) * (peek(e + 8) >> 32);
+            let p = keep(n + 4);
+            copy(p, peek(e), n);
+            poke(e, p);
+            i += 1;
+        }
+        poke(c + I_STEPS, to);
+    }
     Ok(insert(s, c))
 }
 /// CopyImage: an icon or cursor copied; a bitmap copied, stretched when a size is asked.
@@ -679,7 +799,17 @@ pub fn CopyImage<S: Sys>(s: &S, h: u64, kind: u64, cx: u64, cy: u64, flags: u64)
         0 => {
             let Some((_, _, w, hh)) = gdi::bitmap_info(s, h) else { return crate::k_base::fail(s, 87); };
             let (nw, nh) = (if cx & 0xFFFFFFFF == 0 { w } else { cx & 0xFFFFFFFF }, if cy & 0xFFFFFFFF == 0 { hh } else { cy & 0xFFFFFFFF });
-            let b = gdi::CreateBitmap(s, nw, nh, 1, if gdi::bitmap_depth(s, h) == 1 { 1 } else { 32 }, 0)?;
+            let depth = gdi::bitmap_depth(s, h);
+            let b = if flags & CREATE_DIB_SECTION != 0 {
+                // One with a table of colours gets the colours themselves.
+                let mark = crate::window::room_mark(s);
+                let info = crate::window::room(s, 40);
+                fill(info, 0, 40);
+                poke32(info, 40); poke32(info + 4, nw); poke32(info + 8, nh); poke32(info + 12, 1 | if depth <= 8 { 32 } else { depth } << 16);
+                let b = gdi::CreateDIBSection(s, 0, info, 0, 0, 0, 0);
+                crate::window::room_back(s, mark);
+                b?
+            } else { gdi::CreateBitmap(s, nw, nh, 1, if depth == 1 { 1 } else { 32 }, 0)? };
             let (a, d) = (gdi::CreateCompatibleDC(s, 0)?, gdi::CreateCompatibleDC(s, 0)?);
             let oa = gdi::SelectObject(s, a, h)?;
             let od = gdi::SelectObject(s, d, b)?;
@@ -701,6 +831,7 @@ pub fn DestroyIcon<S: Sys>(s: &S, h: u64) -> Answer {
     if o == 0 { return crate::k_base::fail(s, 1402); }
     if peek(o + I_SHARED) != 0 { return Ok(1); }
     give_back(peek(o + I_PIXELS));
+    free_steps(peek(o + I_STEPS));
     poke(s.p(ICONS) + 8 * ((h - HANDLE_BASE) / 4), 0);
     give_back(o);
     Ok(1)
@@ -708,10 +839,15 @@ pub fn DestroyIcon<S: Sys>(s: &S, h: u64) -> Answer {
 pub fn DestroyCursor<S: Sys>(s: &S, h: u64) -> Answer { DestroyIcon(s, h) }
 
 /// DrawIconEx: DI_MASK 1, DI_IMAGE 2, DI_NORMAL 3, DI_DEFAULTSIZE 8; a size of 0 is the icon's own.
-pub fn DrawIconEx<S: Sys>(s: &S, dc: u64, x: u64, y: u64, h: u64, cx: u64, cy: u64, _step: u64, back: u64, flags: u64) -> Answer {
+pub fn DrawIconEx<S: Sys>(s: &S, dc: u64, x: u64, y: u64, h: u64, cx: u64, cy: u64, step: u64, back: u64, flags: u64) -> Answer {
     let o = record(s, h);
     if o == 0 { return crate::k_base::fail(s, 1402); }
-    let (w, hh) = (peek(o + I_WIDTH) as i64, peek(o + I_HEIGHT) as i64);
+    // An animated cursor's step; one that it doesn't have is a failure.
+    let (steps, step) = (peek(o + I_STEPS), step & 0xFFFFFFFF);
+    let (image, size) = if steps == 0 || step == 0 { (peek(o + I_PIXELS), peek(o + I_WIDTH) | peek(o + I_HEIGHT) << 32) }
+        else if step < peek(steps) { (peek(steps + 8 + 32 * step), peek(steps + 16 + 32 * step)) }
+        else { return crate::k_base::fail(s, 87); };
+    let (w, hh) = ((size & 0xFFFFFFFF) as i64, (size >> 32) as i64);
     let (cx, cy) = (signed32(cx) as i64, signed32(cy) as i64);
     let (dw, dh) = if flags & 8 != 0 { (32, 32) } else { (if cx == 0 { w } else { cx }, if cy == 0 { hh } else { cy }) };
     let (x, y) = (signed32(x) as i64, signed32(y) as i64);
@@ -720,12 +856,12 @@ pub fn DrawIconEx<S: Sys>(s: &S, dc: u64, x: u64, y: u64, h: u64, cx: u64, cy: u
         // The mask alone: black where the icon is, white elsewhere.
         let m = keep(4 * (w * hh) as u64 + 4);
         let mut i = 0u64;
-        while i < (w * hh) as u64 { poke32(m + 4 * i, if peek32(peek(o + I_PIXELS) + 4 * i) >> 24 == 0 { 0xFFFFFF } else { 0 }); i += 1; }
+        while i < (w * hh) as u64 { poke32(m + 4 * i, if peek32(image + 4 * i) >> 24 == 0 { 0xFFFFFF } else { 0 }); i += 1; }
         gdi::draw_pixels(s, dc, x, y, dw, dh, m, w as u64, hh as u64, false);
         give_back(m);
         return Ok(1);
     }
-    gdi::draw_pixels(s, dc, x, y, dw, dh, peek(o + I_PIXELS), w as u64, hh as u64, true);
+    gdi::draw_pixels(s, dc, x, y, dw, dh, image, w as u64, hh as u64, true);
     Ok(1)
 }
 pub fn DrawIcon<S: Sys>(s: &S, dc: u64, x: u64, y: u64, h: u64) -> Answer { DrawIconEx(s, dc, x, y, h, 0, 0, 0, 0, 3) }
@@ -752,7 +888,7 @@ fn show<S: Sys>(s: &S) {
     let o = record(s, h);
     if o == 0 { s.ui(window::UI_CURSOR, 32512, 0, 0, 0, 0, 0); return; }
     // Pictures: UI_CURSOR_IMAGE, or the arrow if the host has none.
-    let r = s.ui(window::UI_CURSOR_IMAGE, peek(o + I_PIXELS), peek(o + I_WIDTH) | peek(o + I_HEIGHT) << 32, peek(o + I_HOT_X) | peek(o + I_HOT_Y) << 32, h, 0, 0);
+    let r = s.ui(window::UI_CURSOR_IMAGE, peek(o + I_PIXELS), peek(o + I_WIDTH) | peek(o + I_HEIGHT) << 32, peek(o + I_HOT_X) | peek(o + I_HOT_Y) << 32, h, peek(o + I_STEPS), 0);
     if r == 0 { s.ui(window::UI_CURSOR, 32512, 0, 0, 0, 0, 0); }
 }
 pub fn GetCursor<S: Sys>(s: &S) -> Answer { Ok(peek(window::screen(s) + window::S_CURSOR)) }
@@ -773,8 +909,9 @@ pub fn ClipCursor<S: Sys>(s: &S, at: u64) -> Answer {
     poke(sc + window::S_CLIP, r.l as u64); poke(sc + window::S_CLIP + 8, r.t as u64); poke(sc + window::S_CLIP + 16, r.r as u64); poke(sc + window::S_CLIP + 24, r.b as u64);
     let a = s.p(ACTIVE);
     let (sw, sh) = window::screen_size(s);
-    // The whole screen holds nothing.
-    let slot = if a == 0 || (r.l <= 0 && r.t <= 0 && r.r >= sw && r.b >= sh) { 0 } else { peek(window::top_of(s, a) + window::W_SLOT) };
+    // The whole screen holds nothing, unless there is another display to go to.
+    let everything = r.l <= 0 && r.t <= 0 && r.r >= sw && r.b >= sh && crate::monitors::places(s, 0).2 <= 1;
+    let slot = if a == 0 || everything { 0 } else { peek(window::top_of(s, a) + window::W_SLOT) };
     let size = window::pack32(if r.r > r.l { r.r - r.l } else { 1 }, if r.b > r.t { r.b - r.t } else { 1 });
     s.ui(window::UI_CURSOR_CLIP, slot, window::pack32(r.l, r.t), size, 0, 0, 0);
     Ok(1)

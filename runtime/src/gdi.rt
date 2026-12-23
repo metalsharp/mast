@@ -14,10 +14,11 @@
 
 use crate::effects::*;
 use crate::gdi_shapes::{self, Map, length, near};
+use crate::printing;
 use crate::own::{Wide, copy, fill, give_back, keep, keep_wide, scratch};
 use crate::region::{self, Rect};
 use crate::state::*;
-use crate::window::{self, W_FLAGS, W_PIXELS, W_SW, W_SH, W_CL, W_CT, W_CR, W_CB, W_W, W_H, F_DIRTY};
+use crate::window::{self, W_FLAGS, W_PIXELS, W_SW, W_SH, W_CL, W_CT, W_CR, W_CB, W_W, W_H};
 
 // What host/draw.c's mast_gdi does.
 const G_FILL: u64 = 1;
@@ -175,7 +176,9 @@ pub const D_PATH_STATE: u64 = 440;
 pub const D_PATH_FRESH: u64 = 448;
 /// SetMetaRgn's region, as D_CLIP, or 0.
 const D_META_CLIP: u64 = 456;
-const D_SIZE: u64 = 464;
+/// A printer's: its record of `printing`. D_BITMAP is its page, between StartPage and EndPage.
+const D_PRINTER: u64 = 464;
+const D_SIZE: u64 = 472;
 /// How many bytes of a DC SaveDC keeps: all from D_KIND on, but the saved list and the cache.
 const D_STATE: u64 = D_SIZE;
 
@@ -184,6 +187,7 @@ pub const DC_CLIENT: u64 = 1;
 pub const DC_WINDOW: u64 = 2;
 pub const DC_MEMORY: u64 = 3;
 pub const DC_SCREEN: u64 = 4;
+pub const DC_PRINTER: u64 = 5;
 // D_FLAGS.
 const DF_OWN: u64 = 1;
 const DF_PAINT: u64 = 2;
@@ -444,6 +448,7 @@ pub fn release<S: Sys>(s: &S, h: u64) -> bool {
     true
 }
 fn free_dc<S: Sys>(s: &S, h: u64, d: u64) {
+    if peek(d + D_PRINTER) != 0 { drop_page(s, h); printing::gone(s, peek(d + D_PRINTER)); }
     for f in [D_PEN, D_BRUSH, D_FONT, D_BITMAP, D_PALETTE].iter() { unselect(s, peek(d + *f)); }
     if peek(d + D_CLIP) != 0 { region::free(peek(d + D_CLIP)); }
     if peek(d + D_META) != 0 { region::free(peek(d + D_META)); }
@@ -488,7 +493,7 @@ pub fn target<S: Sys>(s: &S, d: u64) -> Option<u64> {
     let kind = peek(d + D_KIND);
     refresh(s, d);
     let t = scratch(s, 48);
-    if kind == DC_MEMORY {
+    if kind == DC_MEMORY || kind == DC_PRINTER {
         let b = object(s, peek(d + D_BITMAP));
         if b == 0 { return None; }
         let (w, h) = (peek(b + M_WIDTH), peek(b + M_HEIGHT));
@@ -546,6 +551,7 @@ fn effective<S: Sys>(s: &S, d: u64, bounds: Rect, generation: u64) -> u64 {
 }
 /// After drawing: a window's surface is to be shown again; a DIB section's guest bits get what was drawn.
 pub fn done<S: Sys>(s: &S, d: u64) {
+    if peek(d + D_PRINTER) != 0 { return; }
     if peek(d + D_KIND) == DC_MEMORY {
         let b = object(s, peek(d + D_BITMAP));
         if b != 0 { sync_out(s, b); }
@@ -553,8 +559,7 @@ pub fn done<S: Sys>(s: &S, d: u64) {
     }
     let w = peek(d + D_WINDOW);
     if w != 0 {
-        let top = window::top_of(s, w);
-        poke(top + W_FLAGS, peek(top + W_FLAGS) | F_DIRTY);
+        window::changed(s, window::top_of(s, w));
     }
 }
 /// A bitmap's 32-bit pixels and their stride: a 32-bit DIB section's own, top down or bottom up.
@@ -903,6 +908,8 @@ pub fn dc_font<S: Sys>(s: &S, d: u64) -> (u64, f64, f64, Map) {
 /// The host's font as a DC draws with it, and a text's width in it, in the device's pixels.
 pub fn drawn_font<S: Sys>(s: &S, d: u64) -> u64 { dc_font(s, d).0 }
 pub fn drawn_width<S: Sys>(s: &S, d: u64, t: Wide) -> i64 { let f = drawn_font(s, d); s.gdi(G_TEXT_EXTENT, f, t.at, t.count, 0, 0, 0) as i64 }
+/// How many of the device's pixels one of a DC's logical units is, along its text.
+pub fn across<S: Sys>(s: &S, d: u64) -> f64 { dc_font(s, d).1 }
 /// A device's length in a DC's logical units.
 pub fn shorter(v: i64, by: f64) -> i64 { if by == 1.0 { v } else { near(v as f64 / by) } }
 fn charset_of<S: Sys>(s: &S, d: u64) -> u64 { let o = of_type(s, peek(d + D_FONT), OBJ_FONT); let c = if o == 0 { 1 } else { peek8(o + F_LOG + 23) }; if c == 1 { 0 } else { c } }
@@ -1041,11 +1048,41 @@ pub fn GetObjectA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer { get_obj
 // DCs of the program's.
 
 pub fn CreateCompatibleDC<S: Sys>(s: &S, _dc: u64) -> Answer { let (h, _) = new_dc(s, DC_MEMORY, 0); Ok(h) }
-/// CreateDC: only the display's, which draws nowhere.
-pub fn CreateDCW<S: Sys>(s: &S, _driver: u64, _device: u64, _port: u64, _mode: u64) -> Answer { let (h, _) = new_dc(s, DC_SCREEN, 0); Ok(h) }
-pub fn CreateDCA<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCW(s, driver, device, port, mode) }
+/// CreateDC: a printer's, or the display's, which draws nowhere.
+fn create_dc<S: Sys>(s: &S, driver: u64, device: u64, mode: u64, narrow: bool) -> Answer {
+    if let Some(h) = printing::create(s, driver, device, mode, narrow)? { return Ok(h); }
+    let (h, _) = new_dc(s, DC_SCREEN, 0);
+    Ok(h)
+}
+pub fn CreateDCW<S: Sys>(s: &S, driver: u64, device: u64, _port: u64, mode: u64) -> Answer { create_dc(s, driver, device, mode, false) }
+pub fn CreateDCA<S: Sys>(s: &S, driver: u64, device: u64, _port: u64, mode: u64) -> Answer { create_dc(s, driver, device, mode, true) }
+/// A context for a record of `printing`'s, which draws nowhere until its first page.
+pub fn printer_dc<S: Sys>(s: &S, record: u64) -> u64 { let (h, d) = new_dc(s, DC_PRINTER, 0); poke(d + D_PRINTER, record); h }
+pub fn printer_of(d: u64) -> u64 { peek(d + D_PRINTER) }
+/// A white page for a printer's context.
+pub fn new_page<S: Sys>(s: &S, h: u64, width: u64, height: u64) -> bool {
+    let d = dc_of(s, h);
+    let page = match CreateBitmap(s, width, height, 1, 32, 0) { Ok(p) => p, Err(_) => 0 };
+    let b = object(s, page);
+    if b == 0 { return false; }
+    let (pixels, _) = bitmap_pixels(b);
+    crate::own::fill(pixels, 0xFF, 4 * width * height);
+    poke(b + M_DC, d);
+    poke(d + D_BITMAP, page);
+    true
+}
+pub fn page_pixels<S: Sys>(s: &S, h: u64) -> u64 { let b = object(s, peek(dc_of(s, h) + D_BITMAP)); if b == 0 { 0 } else { bitmap_pixels(b).0 } }
+pub fn drop_page<S: Sys>(s: &S, h: u64) {
+    let d = dc_of(s, h);
+    let page = peek(d + D_BITMAP);
+    if page == 0 { return; }
+    poke(d + D_BITMAP, 0);
+    let b = object(s, page);
+    if b != 0 { poke(b + M_DC, 0); }
+    let _ = DeleteObject(s, page);
+}
 pub fn CreateICW<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCW(s, driver, device, port, mode) }
-pub fn CreateICA<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCW(s, driver, device, port, mode) }
+pub fn CreateICA<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCA(s, driver, device, port, mode) }
 pub fn DeleteDC<S: Sys>(s: &S, h: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
@@ -1084,6 +1121,8 @@ pub fn RestoreDC<S: Sys>(s: &S, h: u64, level: u64) -> Answer {
         poke(d + D_SAVED, peek(saved));
         if n == wanted {
             let (meta, eff, kind, window) = (peek(d + D_META), peek(d + D_EFFECTIVE), peek(d + D_KIND), peek(d + D_WINDOW));
+            // A page that began or ended since stays as it is.
+            let page = if peek(d + D_PRINTER) != 0 { peek(d + D_BITMAP) } else { peek(saved + 8 + D_BITMAP) };
             region::free(peek(d + D_CLIP));
             region::free(peek(d + D_META_CLIP));
             gdi_shapes::free_path(peek(d + D_PATH));
@@ -1091,6 +1130,7 @@ pub fn RestoreDC<S: Sys>(s: &S, h: u64, level: u64) -> Answer {
             copy(d, saved + 8, D_STATE);
             poke(d + D_SAVED, rest);
             poke(d + D_META, meta); poke(d + D_EFFECTIVE, eff); poke(d + D_KIND, kind); poke(d + D_WINDOW, window);
+            poke(d + D_BITMAP, page);
             poke(d + D_CLIP_VERSION, peek(d + D_CLIP_VERSION) + 1000);
             give_back(saved);
         } else { end_saved(saved); }
@@ -1100,8 +1140,10 @@ pub fn RestoreDC<S: Sys>(s: &S, h: u64, level: u64) -> Answer {
     Ok(1)
 }
 
-/// GetDeviceCaps: of a display of 32-bit colour at 96 dots an inch.
-pub fn GetDeviceCaps<S: Sys>(s: &S, _dc: u64, index: u64) -> Answer {
+/// GetDeviceCaps: of a display of 32-bit colour at 96 dots an inch, or a printer's.
+pub fn GetDeviceCaps<S: Sys>(s: &S, dc: u64, index: u64) -> Answer {
+    let d = if dc == 0 { 0 } else { dc_of(s, dc) };
+    if d != 0 && peek(d + D_PRINTER) != 0 { return Ok(printing::caps(peek(d + D_PRINTER), index)); }
     let (w, h) = window::screen_size(s);
     Ok(match index & 0xFFFFFFFF {
         0 => 0x4000, 2 => 1,
@@ -1209,7 +1251,7 @@ pub fn GetDCOrgEx<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     Ok(1)
 }
 /// SetMapMode: MM_TEXT 1, MM_LOMETRIC 2, MM_HIMETRIC 3, MM_LOENGLISH 4, MM_HIENGLISH 5, MM_TWIPS 6, MM_ISOTROPIC 7,
-/// MM_ANISOTROPIC 8. The fixed ones get their extents at 96 dots an inch, with y going up.
+/// MM_ANISOTROPIC 8. The fixed ones get their extents at the device's dots an inch, with y going up.
 pub fn SetMapMode<S: Sys>(s: &S, h: u64, mode: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
@@ -1217,7 +1259,8 @@ pub fn SetMapMode<S: Sys>(s: &S, h: u64, mode: u64) -> Answer {
     if mode < 1 || mode > 8 { return Ok(0); }
     let old = peek(d + D_MAPMODE);
     poke(d + D_MAPMODE, mode);
-    let (wx, vx) = match mode { 2 => (254u64, 96u64), 3 => (2540, 96), 4 => (100, 96), 5 => (1000, 96), 6 => (1440, 96), _ => (1, 1) };
+    let dots = if peek(d + D_PRINTER) != 0 { printing::dots() } else { 96 };
+    let (wx, vx) = match mode { 2 => (254u64, dots), 3 => (2540, dots), 4 => (100, dots), 5 => (1000, dots), 6 => (1440, dots), _ => (1, 1) };
     if mode >= 2 && mode <= 6 {
         poke(d + D_WEXT_X, wx); poke(d + D_WEXT_Y, wx);
         poke(d + D_VEXT_X, vx); poke(d + D_VEXT_Y, (0u64).wrapping_sub(vx));
@@ -1359,6 +1402,7 @@ pub fn clip_to<S: Sys>(s: &S, d: u64, given: u64, mode: u64) {
 fn clip_kind(r: u64) -> u64 { if r == 0 { 2 } else if region::is_empty(r) { 1 } else if region::count(r) == 1 { 2 } else { 3 } }
 /// The DC's whole drawing area in device coordinates without its origin.
 fn device_bounds<S: Sys>(s: &S, d: u64) -> Rect {
+    if peek(d + D_PRINTER) != 0 { let (w, h) = printing::size_of(peek(d + D_PRINTER)); return Rect::new(0, 0, w as i64, h as i64); }
     if peek(d + D_KIND) == DC_MEMORY {
         let b = object(s, peek(d + D_BITMAP));
         return if b == 0 { Rect::new(0, 0, 0, 0) } else { Rect::new(0, 0, peek(b + M_WIDTH) as i64, peek(b + M_HEIGHT) as i64) };
@@ -2392,22 +2436,25 @@ pub fn GetCharWidth32A<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) ->
 }
 pub fn GetCharWidthW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { GetCharWidth32W(s, h, first, last, to) }
 pub fn GetCharWidthA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { GetCharWidth32A(s, h, first, last, to) }
-/// ABC widths: the advance as B, with A and C 0.
-pub fn GetCharABCWidthsW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer {
+/// GetCharABCWidths: a character's space before, its black box, and its space after, see `glyphs::abc`.
+fn abc_widths<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: bool) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
-    let (first, last) = (first & 0xFFFF, last & 0xFFFF);
+    let mask = if narrow { 0xFF } else { 0xFFFF };
+    let (first, last) = (first & mask, last & mask);
     let mut c = first;
     while c <= last {
         let at = to + 12 * (c - first);
-        s.w32(at, 0)?;
-        s.w32(at + 4, char_width(s, d, c) as u64)?;
-        s.w32(at + 8, 0)?;
+        let (x, y, z) = crate::glyphs::abc(s, d, if narrow { crate::window::wide_char(s, c) } else { c })?;
+        s.w32(at, x as u64)?;
+        s.w32(at + 4, y as u64)?;
+        s.w32(at + 8, z as u64)?;
         c += 1;
     }
     Ok(1)
 }
-pub fn GetCharABCWidthsA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { GetCharABCWidthsW(s, h, first, last, to) }
+pub fn GetCharABCWidthsW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { abc_widths(s, h, first, last, to, false) }
+pub fn GetCharABCWidthsA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { abc_widths(s, h, first, last, to, true) }
 pub fn GetTextFaceW<S: Sys>(s: &S, h: u64, room: u64, to: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
@@ -2437,8 +2484,6 @@ pub fn GetGlyphIndicesW<S: Sys>(s: &S, _h: u64, at: u64, count: u64, to: u64, _f
     while i < count { s.w16(to + 2 * i, s.r16(at + 2 * i)?)?; i += 1; }
     Ok(count)
 }
-/// GetKerningPairs. Partial: there are none, as the runtime's text isn't kerned.
-pub fn GetKerningPairsW<S: Sys>(_s: &S, _h: u64, _n: u64, _to: u64) -> Answer { Ok(0) }
 /// GetFontLanguageInfo. Partial: 0 for each font, a plain one without ligatures or characters that are put in another order.
 pub fn GetFontLanguageInfo<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(0) }
 /// TextOut and ExtTextOut: by the text's alignment, its background, ETO_OPAQUE 2 and ETO_CLIPPED 4, and lpDx's
@@ -3104,7 +3149,7 @@ pub fn keep_text(w: Wide) -> Wide { keep_wide(w) }
 // Widths as floats, the placement of characters, the charsets, and printing.
 
 fn float_bits(v: i64) -> u64 { (v as f32).to_bits() as u64 }
-/// ABCFLOAT: the advance as B, with A and C 0.
+/// ABCFLOAT: the whole numbers of GetCharABCWidths.
 fn abc_floats<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: bool) -> Answer {
     let d = dc_of(s, h);
     if d == 0 || to == 0 { return Ok(0); }
@@ -3113,11 +3158,11 @@ fn abc_floats<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: boo
     if last < first { return Ok(0); }
     let mut c = first;
     while c <= last {
-        let w = char_width(s, d, if narrow { crate::window::wide_char(s, c) } else { c });
+        let (x, y, z) = crate::glyphs::abc(s, d, if narrow { crate::window::wide_char(s, c) } else { c })?;
         let at = to + 12 * (c - first);
-        s.w32(at, 0)?;
-        s.w32(at + 4, float_bits(w))?;
-        s.w32(at + 8, 0)?;
+        s.w32(at, float_bits(x))?;
+        s.w32(at + 4, float_bits(y))?;
+        s.w32(at + 8, float_bits(z))?;
         c += 1;
     }
     Ok(1)
@@ -3227,12 +3272,3 @@ pub fn TranslateCharsetInfo<S: Sys>(s: &S, src: u64, to: u64, flags: u64) -> Ans
 }
 /// A palette's colours already are the screen's.
 pub fn UpdateColors<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-
-// Printing: no printer is offered (PrintDlg says there is no default one), so a document is never started.
-pub fn StartDocW<S: Sys>(s: &S, _h: u64, _doc: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn StartDocA<S: Sys>(s: &S, h: u64, doc: u64) -> Answer { StartDocW(s, h, doc) }
-pub fn EndDoc<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn StartPage<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn EndPage<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn AbortDoc<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn SetAbortProc<S: Sys>(_s: &S, _h: u64, _proc: u64) -> Answer { Ok(1) }

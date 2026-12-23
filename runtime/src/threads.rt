@@ -185,6 +185,7 @@ pub fn let_go<S: Sys>(s: &S) {
 fn let_memory_go<S: Sys>(s: &S) {
     if s.p(EXITING) != 0 || s.t(OWN_STACK) == 0 { return; }
     module::drop_storage(s);
+    crate::heap::end_stocks(s);
     // A thread that ends in a fiber leaves its own stack to the fiber that has it.
     if s.t(STACK_LOW) == s.t(OWN_STACK) { let _ = crate::vm::release(s, s.t(OWN_STACK), 0, crate::vm::MEM_RELEASE); }
     let _ = crate::vm::release(s, s.t(TEB), 0, crate::vm::MEM_RELEASE);
@@ -283,6 +284,8 @@ pub fn safepoint<S: Sys>(s: &S) {
     hold(s);
 }
 
+/// What the count of a thread that was stopped for a collection has more, above all that the program counts itself.
+const COLLECTING: u64 = 1 << 32;
 /// Drops the oldest generation of the code cache, see `cpu::jit::collect`. Every other thread is suspended and
 /// asked to stop, and this waits, holding the runtime's lock between looks, until none runs guest code. A thread
 /// that returns from a call of the API needs the lock to go on and then stops at its safepoint, so none can be in
@@ -290,11 +293,11 @@ pub fn safepoint<S: Sys>(s: &S) {
 fn collect_code<S: Sys>(s: &S) {
     let me = s.thread();
     let mut t = s.p(THREADS);
-    while t != 0 { if t != me { poke(t + SUSPENDED, peek(t + SUSPENDED) + 1); ask(s, t); } t = peek(t + NEXT_THREAD); }
+    while t != 0 { if t != me { poke(t + SUSPENDED, peek(t + SUSPENDED) + COLLECTING); ask(s, t); } t = peek(t + NEXT_THREAD); }
     loop {
         let mut busy = false;
         let mut t = s.p(THREADS);
-        while t != 0 { if t != me && peek(t + IN_GUEST) != 0 { busy = true; } t = peek(t + NEXT_THREAD); }
+        while t != 0 { if t != me && !out_of_guest(s, t) { busy = true; } t = peek(t + NEXT_THREAD); }
         if !busy { break; }
         s.give_way();
     }
@@ -303,7 +306,7 @@ fn collect_code<S: Sys>(s: &S) {
     while t != 0 {
         if t != me {
             let before = peek(t + SUSPENDED);
-            if before != 0 { poke(t + SUSPENDED, before - 1); if before == 1 { sync::rouse(s, t); } }
+            if before >= COLLECTING { poke(t + SUSPENDED, before - COLLECTING); if before == COLLECTING { sync::rouse(s, t); } }
         }
         t = peek(t + NEXT_THREAD);
     }
@@ -312,8 +315,14 @@ fn collect_code<S: Sys>(s: &S) {
 /// Asks another thread to stop at its next safepoint, and wakes it if it waits.
 pub fn ask<S: Sys>(s: &S, t: u64) {
     poke(t + SAFEPOINT, 1);
+    // Before anyone looks whether the thread is in guest code: it says so without the lock, see `Lfree` in host/dispatch.s.
+    all_seen(s);
     sync::rouse(s, t);
 }
+/// What this thread wrote is there for all others before it reads on, and what they wrote before what it read is there for it.
+fn all_seen<S: Sys>(s: &S) { let at = s.thread() + SAFEPOINT; let v = peek(at); let _ = s.exchange(at, 8, v, v); }
+/// Whether a thread that was asked to stop runs no guest code now, and won't before it was let go on. Its registers are there.
+pub fn out_of_guest<S: Sys>(s: &S, t: u64) -> bool { if peek(t + IN_GUEST) != 0 { return false; } all_seen(s); true }
 
 /// SuspendThread: the count before.
 pub fn suspend<S: Sys>(s: &S, o: u64) -> u64 {
@@ -322,18 +331,18 @@ pub fn suspend<S: Sys>(s: &S, o: u64) -> u64 {
     let before = peek(t + SUSPENDED);
     poke(t + SUSPENDED, before + 1);
     if t == s.thread() { hold(s); } else { ask(s, t); }
-    before
+    before % COLLECTING
 }
 /// ResumeThread: the count before.
 pub fn resume<S: Sys>(s: &S, o: u64) -> u64 {
     let t = records_of(o);
     if t == 0 { return crate::child::resume(s, o); }
     let before = peek(t + SUSPENDED);
-    if before != 0 {
+    if before % COLLECTING != 0 {
         poke(t + SUSPENDED, before - 1);
         if before == 1 { sync::rouse(s, t); }
     }
-    before
+    before % COLLECTING
 }
 /// TerminateThread.
 pub fn terminate<S: Sys>(s: &S, o: u64, code: u64) {
@@ -352,14 +361,9 @@ pub fn end_others<S: Sys>(s: &S) {
     }
 }
 
-/// Whether a thread stands still where its registers can be read: it is suspended and runs no guest code.
-pub fn stands(o: u64) -> bool {
-    let t = records_of(o);
-    t != 0 && peek(t + SUSPENDED) != 0 && peek(t + IN_GUEST) == 0
-}
 /// Waits until a suspended thread stands still.
 pub fn wait_still<S: Sys>(s: &S, o: u64) {
     let t = records_of(o);
     if t == 0 || t == s.thread() { return; }
-    while peek(t + SUSPENDED) != 0 && peek(t + IN_GUEST) != 0 && records_of(o) != 0 { s.give_way(); }
+    while peek(t + SUSPENDED) != 0 && !out_of_guest(s, t) && records_of(o) != 0 { s.give_way(); }
 }

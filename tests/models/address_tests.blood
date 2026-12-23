@@ -1,0 +1,78 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// WaitOnAddress against WakeByAddress. Who wakes goes to the runtime only if the process's count of address waiters isn't 0,
+/// see signatures/guest.s; who waits counts itself first and looks at the value after that, see `wait_address` in
+/// runtime/src/sync.rt. The memory is as weak as the processor's.
+namespace models
+
+const VALUE: u16 = 0
+const COUNT: u16 = 1
+const WAITS: u16 = 0
+const WAKES: u16 = 1
+
+@derive(Copy, Eq, Hash, Show)
+enum Wait { Lock, Count, Fence, Look, Asleep, Done }
+@derive(Copy, Eq, Hash, Show)
+enum Waker { Change, Fence, Look, Lock, Done }
+
+@derive(Eq, Hash, Show)
+struct Address { mem: verify.WeakMem, wait: Wait, waker: Waker, locked: bool }
+
+@derive(Copy)
+struct Fences { waits: bool = true, wakes: bool = true }
+
+impl verify.Model<Address, u8> for Fences {
+    fn init(_m: Self, mut out: Vec<Address>) {
+        out.push(Address { mem: verify.WeakMem.new(2, 2), wait: .Lock, waker: .Change, locked: false })
+    }
+    fn actions(_m: Self, _s: Address, mut out: Vec<u8>) { for a: u8 in 0..8 { out.push(a) } }
+    fn step(m: Self, s: Address, a: u8) -> Option<Address> {
+        let n = s.clone()
+        let pick = a >> 1
+        let did = if (a & 1) == 0 {
+            match n.wait {
+                .Lock => if n.locked { false } else { n.locked = true; n.wait = .Count; pick == 0 },
+                .Count => { n.mem.write(WAITS, COUNT, 1, .Relaxed); n.wait = .Fence; pick == 0 }
+                .Fence => { if m.waits { n.mem.fence_sc(WAITS) }; n.wait = .Look; pick == 0 }
+                .Look => match load(mut n.mem, WAITS, VALUE, pick, false) {
+                    .Some(v) => { n.locked = false; n.wait = if v == 0 { Wait.Asleep } else { Wait.Done }; true }
+                    .None => false,
+                },
+                .Asleep | .Done => false,
+            }
+        } else {
+            match n.waker {
+                .Change => { n.mem.write(WAKES, VALUE, 1, .Relaxed); n.waker = .Fence; pick == 0 }
+                .Fence => { if m.wakes { n.mem.fence_sc(WAKES) }; n.waker = .Look; pick == 0 }
+                .Look => match load(mut n.mem, WAKES, COUNT, pick, false) {
+                    .Some(v) => { n.waker = if v == 0 { Waker.Done } else { Waker.Lock }; true }
+                    .None => false,
+                },
+                .Lock => if n.locked { false } else { if n.wait is .Asleep { n.wait = .Done }; n.waker = .Done; pick == 0 },
+                .Done => false,
+            }
+        }
+        if did { .Some(n) } else { .None }
+    }
+    fn check(_m: Self, s: Address, mut broken: Vec<verify.FailureId>) {
+        if s.wait is .Asleep && s.waker is .Done { broken.push(verify.FailureId.invariant("address", .Custom("the wake is lost"))) }
+    }
+}
+impl verify.Named<u8> for Fences {
+    fn action_name(_m: Self, a: u8) -> str { if (a & 1) == 0 { "waiter ${a >> 1}" } else { "waker ${a >> 1}" } }
+}
+
+fn addresses(f: Fences) -> verify.Proof<u8> {
+    let sp = verify.spec<Fences, Address, u8>(f)
+    sp.try_explore(name: "address").verdict
+}
+
+test "no wake of an address is lost" { addresses(Fences {}).assert_proved() }
+
+test "both barriers of an address are needed" {
+    verify.assert_all_break([
+        verify.breaks("the waiter's", addresses(Fences { waits: false }), .{}),
+        verify.breaks("the waker's", addresses(Fences { wakes: false }), .{}),
+    ])
+}

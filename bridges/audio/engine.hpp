@@ -53,10 +53,13 @@ struct Device {
     std::string maker;
     bool input = false;
     uint32_t rate = 48000, channels = 2, mask = 3;
+    // What programs are told of its rate. A device of a higher one is shown as Windows sets devices up by itself, with 48000
+    // or 44100, which is what programs are made for, and what they play is brought to the device's own rate.
+    uint32_t shown() const { return rate <= 48000 ? rate : rate % 11025 ? 48000 : 44100; }
     uint32_t smallest = 128, largest = 4096;    // of what the device takes at a time, in frames
     uint32_t transport = 0;
     AudioObjectID object = 0;
-    Format mix() const { return { Sample::f32, channels, rate, mask }; }
+    Format mix() const { return { Sample::f32, channels, shown(), mask }; }
 };
 std::vector<Device> devices(bool input);
 bool default_device(bool input, Device &out);
@@ -78,6 +81,10 @@ public:
     // Out: how many frames wait to be played. In: how many wait to be read.
     virtual uint32_t waiting() const = 0;
     virtual uint32_t room() const = 0;          // the ring's size in frames
+    // Out: a stream that ran dry and went on is given up to 80 ms more to have waiting than the client is told of, so that a client
+    // that is late once in a while isn't heard to be. It costs those that never are late nothing.
+    virtual void lenient() = 0;
+    virtual bool dry() const = 0;               // there is nothing at all to be played
     // Copies between the ring and the client; gives how many frames it took. NULL writes silence.
     virtual uint32_t write(const void *frames, uint32_t count) = 0;
     virtual uint32_t read(void *frames, uint32_t count) = 0;

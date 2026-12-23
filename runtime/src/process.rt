@@ -7,6 +7,7 @@ use crate::effects::*;
 use crate::file;
 use crate::heap;
 use crate::module;
+use crate::options;
 use crate::object;
 use crate::own::{Buffer, Wide, ascii, copy, keep, keep_wide};
 use crate::registry;
@@ -15,7 +16,6 @@ use crate::status::*;
 use crate::text;
 use crate::vm;
 
-pub const BUILD: u64 = 26200;
 const VARIABLES: [(&[u8], &[u8]); 31] = [
     (b"ALLUSERSPROFILE", b"C:\\ProgramData"), (b"APPDATA", b"C:\\Users\\User\\AppData\\Roaming"),
     (b"CommonProgramFiles", b"C:\\Program Files\\Common Files"), (b"CommonProgramFiles(x86)", b"C:\\Program Files (x86)\\Common Files"),
@@ -23,8 +23,8 @@ const VARIABLES: [(&[u8], &[u8]); 31] = [
     (b"ComSpec", b"C:\\Windows\\system32\\cmd.exe"), (b"HOMEDRIVE", b"C:"), (b"HOMEPATH", b"\\Users\\User"),
     (b"LOCALAPPDATA", b"C:\\Users\\User\\AppData\\Local"), (b"LOGONSERVER", b"\\\\DESKTOP"), (b"OS", b"Windows_NT"),
     (b"Path", b"C:\\Windows\\system32;C:\\Windows"), (b"PATHEXT", b".COM;.EXE;.BAT;.CMD"), (b"PROCESSOR_ARCHITECTURE", b"AMD64"),
-    (b"PROCESSOR_IDENTIFIER", b"Intel64 Family 6 Model 26 Stepping 5, GenuineIntel"), (b"PROCESSOR_LEVEL", b"6"),
-    (b"PROCESSOR_REVISION", b"1a05"), (b"ProgramData", b"C:\\ProgramData"), (b"ProgramFiles", b"C:\\Program Files"),
+    (b"PROCESSOR_IDENTIFIER", b"Intel64 Family 6 Model 60 Stepping 3, GenuineIntel"), (b"PROCESSOR_LEVEL", b"6"),
+    (b"PROCESSOR_REVISION", b"3c03"), (b"ProgramData", b"C:\\ProgramData"), (b"ProgramFiles", b"C:\\Program Files"),
     (b"ProgramFiles(x86)", b"C:\\Program Files (x86)"), (b"ProgramW6432", b"C:\\Program Files"), (b"PUBLIC", b"C:\\Users\\Public"),
     (b"SystemDrive", b"C:"), (b"SystemRoot", b"C:\\Windows"), (b"TEMP", b"C:\\Users\\User\\AppData\\Local\\Temp"),
     (b"TMP", b"C:\\Users\\User\\AppData\\Local\\Temp"), (b"USERDOMAIN", b"DESKTOP"), (b"USERNAME", b"User"),
@@ -33,6 +33,10 @@ const VARIABLES: [(&[u8], &[u8]); 31] = [
 
 /// Zeroed memory on the process's heap, which the guest can see, or 0.
 pub fn guest_keep<S: Sys>(s: &S, size: u64) -> u64 { heap::allocate(s, s.p(HEAP), size, true) }
+
+/// Where Mast's own words are in the page of the PEB, past what Windows has there: `Clock::counter_scale`, and how many threads
+/// wait in WaitOnAddress, in 32 bits. A 32-bit program's PEB has them at the same place.
+pub const OWN_IN_PEB: u64 = 0xF00;
 
 /// The PEB, its loader data and the parameters, before any image is there.
 pub fn set_up<S: Sys>(s: &S) -> Result<(), u64> {
@@ -53,12 +57,15 @@ pub fn set_up<S: Sys>(s: &S) -> Result<(), u64> {
     poke32(b + 0xB8, s.processors());
     poke32(b + 0xE8, 1);
     poke32(b + 0xEC, 16);
-    poke32(b + 0x118, 10);
-    poke32(b + 0x11C, 0);
-    poke16(b + 0x120, BUILD);
+    poke32(b + 0x118, options::major(s));
+    poke32(b + 0x11C, options::minor(s));
+    poke16(b + 0x120, options::build(s));
+    poke16(b + 0x122, options::pack(s) << 8);
     poke32(b + 0x124, 2);
     poke32(b + 0x2C0, 1);
-    if s.narrow() { crate::narrow_process::set_up(s); }
+    // For the program's side of the clock and of WakeByAddress*, see `signatures/guest.s`.
+    poke(b + OWN_IN_PEB, s.counter_scale());
+    if s.narrow() { poke(b + 0x3000 + OWN_IN_PEB, s.counter_scale()); crate::narrow_process::set_up(s); }
     s.set_p(PARAMETERS, guest_keep(s, 0x440));
     poke(b + 0x20, s.p(PARAMETERS));
     s.set_p(INPUT_PAGE, text::OEM);
@@ -151,8 +158,9 @@ pub fn describe<S: Sys>(s: &S, program: Wide, folder: Wide, arguments: u64, coun
         s.set_p(STANDARD + 8 * i as u64, h);
     }
     let place = |at: u64, text: Wide, room: u64| place_text(s, at, text, room);
-    set_folder(s, folder);
+    // In this order: `folder` may be the text that set_folder gives back.
     place(p + 0x38, folder, 0x208);
+    set_folder(s, folder);
     place(p + 0x60, program, 0);
     let mut line = Buffer::new(s);
     // The program's own name is always in quotes, as Explorer and cmd do with a path.
@@ -169,7 +177,7 @@ pub fn describe<S: Sys>(s: &S, program: Wide, folder: Wide, arguments: u64, coun
         quoted(&mut line, word);
         i += 1;
     }
-    place(p + 0x70, line.done(), 0);
+    place(p + 0x70, options::line(s, line.done()), 0);
     place(p + 0xB0, program, 0);
     place(p + 0xC0, ascii(s, b"WinSta0\\Default"), 0);
     let mut block = Buffer::new(s);
@@ -191,6 +199,7 @@ pub fn describe<S: Sys>(s: &S, program: Wide, folder: Wide, arguments: u64, coun
     poke(p + 0x80, at);
     poke(p + 0x3F0, block.size);
     crate::narrow_process::environment(s);
+    options::variables(s);
     // What the caller adds: `NAME=value` strings of the host's, up to a null pointer.
     let mut e = extra;
     while e != 0 && peek(e) != 0 {
@@ -218,7 +227,7 @@ fn described_by_parent<S: Sys>(s: &S, p: u64) {
     set_folder(s, t[2]);
     place_text(s, p + 0x38, t[2], 0x208);
     place_text(s, p + 0x60, t[0], 0);
-    place_text(s, p + 0x70, t[1], 0);
+    place_text(s, p + 0x70, options::line(s, t[1]), 0);
     place_text(s, p + 0xB0, if t[4].count != 0 { t[4] } else { t[0] }, 0);
     place_text(s, p + 0xC0, if t[5].count != 0 { t[5] } else { ascii(s, b"WinSta0\\Default") }, 0);
     // dwFlags and wShowWindow of its STARTUPINFO.
@@ -230,6 +239,7 @@ fn described_by_parent<S: Sys>(s: &S, p: u64) {
     poke(p + 0x80, at);
     poke(p + 0x3F0, 2 * env.count);
     crate::narrow_process::environment(s);
+    options::variables(s);
 }
 
 /// Makes a full path the current folder. It gets a separator at its end.
@@ -268,8 +278,21 @@ pub fn variable<S: Sys>(s: &S, name: Wide) -> Option<Wide> {
 
 /// Sets, changes or takes away a variable, in the order of names.
 pub fn set_variable<S: Sys>(s: &S, name: Wide, value: Option<Wide>) -> bool {
+    let (b, found) = changed(s, environment(s), name, value);
+    let p = s.p(PARAMETERS);
+    let new = guest_keep(s, b.size);
+    if new == 0 { return false; }
+    copy(new, b.at, b.size);
+    let old = peek(p + 0x80);
+    poke(p + 0x80, new);
+    poke(p + 0x3F0, b.size);
+    heap::free(s, s.p(HEAP), old);
+    found || value != None
+}
+/// A block of the environment with that change, and whether the variable was there.
+pub fn changed<'a, S: Sys>(s: &'a S, block: u64, name: Wide, value: Option<Wide>) -> (Buffer<'a, S>, bool) {
     let mut b = Buffer::new(s);
-    let mut at = environment(s);
+    let mut at = block;
     let mut waiting = match value { Some(_) => true, None => false };
     let mut found = false;
     let put = |b: &mut Buffer<S>| {
@@ -292,15 +315,7 @@ pub fn set_variable<S: Sys>(s: &S, name: Wide, value: Option<Wide>) -> bool {
     if waiting { put(&mut b); }
     b.unit(0);
     if b.size == 2 { b.unit(0); }
-    let p = s.p(PARAMETERS);
-    let new = guest_keep(s, b.size);
-    if new == 0 { return false; }
-    copy(new, b.at, b.size);
-    let old = peek(p + 0x80);
-    poke(p + 0x80, new);
-    poke(p + 0x3F0, b.size);
-    heap::free(s, s.p(HEAP), old);
-    found || value != None
+    (b, found)
 }
 
 /// Puts back a whole environment block that was kept, of so many units with its last zero.
@@ -352,18 +367,24 @@ pub fn clocks<S: Sys>(s: &S) {
         poke32(k + 0x2C, if s.narrow() { 0x014C014C } else { 0x86648664 });
         let root = ascii(s, b"C:\\Windows");
         copy(k + 0x30, root.at, 2 * root.count + 2);
-        poke32(k + 0x260, BUILD);
+        poke32(k + 0x260, options::build(s));
         poke32(k + 0x264, 1);
         poke8(k + 0x268, 1);
         poke16(k + 0x26A, 9);
-        poke32(k + 0x26C, 10);
-        // Which of PF_ are there: the pairs of CMPXCHG, RDTSC, SSE to SSE4.2, NX, CMPXCHG16B and others.
-        for feature in [2u64, 3, 6, 8, 10, 12, 13, 14, 23, 36, 37, 38].iter() { poke8(k + 0x274 + *feature, 1); }
+        poke32(k + 0x26C, options::major(s));
+        poke32(k + 0x270, options::minor(s));
+        // Which of PF_ are there: the pairs of CMPXCHG, RDTSC, SSE to SSE4.2, NX, CMPXCHG16B, XSAVE, AVX, AVX2, BMI2 and others.
+        for feature in [2u64, 3, 6, 8, 10, 12, 13, 14, 17, 23, 36, 37, 38, 39, 40, 60].iter() { poke8(k + 0x274 + *feature, 1); }
         poke32(k + 0x2D8, 1);
         poke32(k + 0x2E8, s.memory() / 4096);
         poke(k + 0x300, 10000000);
         s.random(k + 0x330, 4);
         poke32(k + 0x3C0, s.processors());
+        // XState, an XSTATE_CONFIGURATION: the features, those that a call may change, the size of XSAVE's area, and where each is in it.
+        poke(k + 0x3D8, 7);
+        poke(k + 0x3E0, 7);
+        poke32(k + 0x3E8, 832);
+        for part in [(0u64, 0u64, 160u64), (1, 160, 256), (2, 576, 256)].iter() { poke32(k + 0x3F0 + 8 * part.0, part.1); poke32(k + 0x3F4 + 8 * part.0, part.2); }
     }
     let ticks = s.ticks();
     triple(k + 0x08, ticks);

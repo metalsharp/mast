@@ -171,6 +171,7 @@ public:
         device = d;
         audio::Format f = { Sample::f32, mastering->channels, mastering->rate, mastering->channels == d.channels ? d.mask : audio::default_mask(mastering->channels) };
         stream = audio::open(d, f, mastering->frames() * 3, 0);
+        if (stream) stream->lenient();
         if (!stream) return XAUDIO2_E_DEVICE_INVALIDATED;
         stream->on_turn([this] { dispatch_semaphore_signal(bell); });
         return S_OK;
@@ -196,7 +197,7 @@ public:
                 if (open() == S_OK && running) stream->start();
             }
             if (!stream || !running) continue;
-            if (stream->running() && !stream->waiting() && stream->position(nullptr)) glitches++;
+            if (stream->running() && stream->dry() && stream->position(nullptr)) glitches++;
             while (running && mastering && stream && !ending && stream->waiting() < mastering->frames() * 2) turn(l);
             if (stream && running && !stream->running()) stream->start();
         }
@@ -645,7 +646,8 @@ public:
         if (callback) for (void *c : gone) engine.call(l, [&] { callback->OnBufferEnd(c); });
         if (!playing && !tails) return;
         uint32_t hz = out_rate(), n = std::max(hz / 100, 1u);
-        double step = (flags & NOSRC ? 1.0 : static_cast<double>(rate) / hz) * (flags & (NOPITCH | NOSRC) ? 1.0 : static_cast<double>(ratio));
+        // NOSRC is for a voice whose rate is that of where it goes; one with another rate must be converted all the same.
+        double step = static_cast<double>(rate) / hz * (flags & (NOPITCH | NOSRC) ? 1.0 : static_cast<double>(ratio));
         if (callback) {
             // How much must come so that this turn is whole.
             uint64_t have = 0, need = static_cast<uint64_t>(step * n) + 1;
@@ -776,7 +778,7 @@ struct Core {
         audio::Device d;
         if (device.empty() ? !audio::default_device(false, d) : !audio::find_device(device, false, d)) return E_NOTFOUND;
         if (!channels) channels = d.channels;
-        if (!rate) rate = d.rate;
+        if (!rate) rate = d.shown();
         if (flags || channels > MOST_CHANNELS || rate < 1000 || rate > 200000) return E_INVALIDARG;
         { Lock l(e.lock); if (e.mastering) return XAUDIO2_E_INVALID_CALL; e.wanted = device; }
         auto *v = new MasteringVoice(e, VoiceBase::master, 0, channels, rate, 0);
@@ -1071,12 +1073,16 @@ static const mbi_export exports8[] = { MBI_EXPORT(XAudio2Create, XAudio2Create<8
     x3daudio_initialize(true), x3daudio_calculate(), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
 static const mbi_export exports9[] = { MBI_EXPORT(XAudio2Create, XAudio2Create<9>), MBI_EXPORT(XAudio2CreateWithVersionInfo, XAudio2CreateWithVersionInfo), MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<9>),
     MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter), MBI_EXPORT_C(CreateFX, CreateFX), x3daudio_initialize(true), x3daudio_calculate(), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
+// The one that programs bring along has these six, and is linked by their numbers alone.
+static mbi_export at(uint32_t ordinal, mbi_export e) { e.ordinal = ordinal; return e; }
+static const mbi_export exports_own[] = { at(1, MBI_EXPORT(XAudio2Create, XAudio2Create<9>)), at(2, MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<9>)), at(3, MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter)),
+    at(4, MBI_EXPORT_C(CreateFX, CreateFX)), at(5, x3daudio_calculate()), at(6, x3daudio_initialize(true)), at(7, MBI_EXPORT(XAudio2CreateWithVersionInfo, XAudio2CreateWithVersionInfo)) };
 static const mbi_export exports_fx[] = { MBI_EXPORT_C(CreateFX, CreateFX15) };
 static const mbi_export exports_3d[] = { x3daudio_initialize(false), x3daudio_calculate() };
 std::vector<mbi_module> xaudio2_modules() {
     std::vector<mbi_module> all = { { "xaudio2_0.dll", exports_old<0>, std::size(exports_old<0>), "9.22.1284.0" }, { "xaudio2_2.dll", exports_old<2>, std::size(exports_old<2>), "9.24.1400.0" }, { "xaudio2_3.dll", exports_old<3>, std::size(exports_old<3>), "9.25.1476.0" }, { "xaudio2_4.dll", exports_old<4>, std::size(exports_old<4>), "9.26.1590.0" },
         { "xaudio2_5.dll", exports_old<5>, std::size(exports_old<5>), "9.27.1734.0" }, { "xaudio2_6.dll", exports_old<6>, std::size(exports_old<6>), "9.28.1886.0" }, { "xaudio2_7.dll", exports_old<7>, std::size(exports_old<7>), "9.29.1962.0" }, { "xaudio2_8.dll", exports8, std::size(exports8), "10.0.19041.1" }, { "xaudio2_9.dll", exports9, std::size(exports9), "10.0.19041.1" },
-        { "xaudio2_9redist.dll", exports9, std::size(exports9), "1.2.11.0" } };
+        { "xaudio2_9redist.dll", exports_own, std::size(exports_own), "1.2.11.0" } };
     // These kept their functions from version to version.
     for (const char *name : { "xapofx1_0.dll", "xapofx1_1.dll", "xapofx1_2.dll", "xapofx1_3.dll", "xapofx1_4.dll", "xapofx1_5.dll" }) all.push_back({ name, exports_fx, std::size(exports_fx), "9.29.1962.0" });
     for (const char *name : { "x3daudio1_3.dll", "x3daudio1_4.dll", "x3daudio1_5.dll", "x3daudio1_6.dll", "x3daudio1_7.dll" }) all.push_back({ name, exports_3d, std::size(exports_3d), "9.28.1886.0" });

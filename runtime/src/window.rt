@@ -24,6 +24,8 @@ use crate::user::{post_to, queue_of};
 pub const UI_START: u64 = 1;
 pub const UI_SHAPE: u64 = 42;
 pub const UI_DOCK: u64 = 61;
+/// EV_SOON for a window, in a frame's time.
+const UI_SOON: u64 = 62;
 pub const UI_WINDOW_NEW: u64 = 2;
 pub const UI_WINDOW_SHOW: u64 = 3;
 pub const UI_WINDOW_FRAME: u64 = 4;
@@ -74,6 +76,7 @@ const EV_DRAG: u64 = 12;
 const EV_RAW: u64 = 13;
 const EV_TRAY: u64 = 14;
 const EV_LAYOUT: u64 = 15;
+const EV_SOON: u64 = 16;
 /// A drag over a window, from the host to the window's thread: wParam has its event, see `dispatch`.
 pub const DRAG_MESSAGE: u64 = 0x7FFF0002;
 
@@ -205,6 +208,10 @@ pub const F_DRAGGED: u64 = 1 << 28;
 pub const F_MUTE: u64 = 1 << 29;
 /// The Mac's window was given a region.
 const F_SHAPED: u64 = 1 << 30;
+/// EV_SOON is on its way, see `changed`.
+const F_SOON: u64 = 1 << 31;
+/// Between BeginPaint and EndPaint, there or in a child.
+pub const F_PAINTS: u64 = 1 << 32;
 pub const F_PENDING: u64 = F_SIZE | F_MOVE | F_ACTIVATE | F_DEACTIVATE | F_MINIMIZE | F_RESTORE;
 
 // A class's record.
@@ -1346,6 +1353,8 @@ pub fn insets<S: Sys>(s: &S, style: u64, exstyle: u64, menu: bool, child: bool) 
 }
 pub fn window_insets<S: Sys>(s: &S, w: u64) -> (i64, i64, i64, i64) {
     let child = !top_level(s, w);
+    // Direct3D 9 gives a window that it has made fill the screen its styles back: there is no frame all the same.
+    if peek(w + W_FLAGS) & F_FILLS != 0 { return (0, 0, 0, 0); }
     if peek(w + W_FLAGS) & F_OWN_FRAME != 0 {
         return (peek(w + W_CL) as i64, peek(w + W_CT) as i64, peek(w + W_W) as i64 - peek(w + W_CR) as i64, peek(w + W_H) as i64 - peek(w + W_CB) as i64);
     }
@@ -1353,7 +1362,7 @@ pub fn window_insets<S: Sys>(s: &S, w: u64) -> (i64, i64, i64, i64) {
 }
 /// The height of the Mac's title bar above a top-level window's surface, or 0.
 pub fn title_of<S: Sys>(s: &S, w: u64) -> i64 {
-    if top_level(s, w) && peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION && peek(w + W_FLAGS) & F_OWN_FRAME == 0 && (peek(w + W_SLOT) != 0 || peek(w + W_FLAGS) & (F_FOREIGN | F_MESSAGE_ONLY) == F_FOREIGN) { title_height(s) } else { 0 }
+    if top_level(s, w) && peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION && peek(w + W_FLAGS) & (F_OWN_FRAME | F_FILLS) == 0 && (peek(w + W_SLOT) != 0 || peek(w + W_FLAGS) & (F_FOREIGN | F_MESSAGE_ONLY) == F_FOREIGN) { title_height(s) } else { 0 }
 }
 
 /// Whether a window of these styles has WS_EX_WINDOWEDGE whatever it asked for.
@@ -1536,7 +1545,7 @@ fn frame_flags(w: u64) -> u64 {
     let style = peek(w + W_STYLE);
     let ex = peek(w + W_EXSTYLE);
     let mut flags = 0u64;
-    let caption = style & WS_CAPTION == WS_CAPTION && peek(w + W_FLAGS) & F_OWN_FRAME == 0;
+    let caption = style & WS_CAPTION == WS_CAPTION && peek(w + W_FLAGS) & (F_OWN_FRAME | F_FILLS) == 0;
     if caption { flags |= 1 | 4; }
     if style & WS_THICKFRAME != 0 && caption { flags |= 2; }
     if style & WS_MINIMIZEBOX != 0 { flags |= 8; }
@@ -1547,6 +1556,15 @@ fn frame_flags(w: u64) -> u64 {
     // Clicks go through one that is layered and transparent.
     if ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT) == WS_EX_LAYERED | WS_EX_TRANSPARENT { flags |= 256; }
     flags
+}
+/// A minimized window that isn't any more because its style says so: a program may give it one without WS_MINIMIZE, and a
+/// bridge's full screen takes it from the Dock.
+pub fn raise<S: Sys>(s: &S, w: u64) {
+    if peek(w + W_FLAGS) & F_MINIMIZED == 0 { return; }
+    poke(w + W_STYLE, peek(w + W_STYLE) & !WS_MINIMIZE);
+    poke(w + W_FLAGS, peek(w + W_FLAGS) & !F_MINIMIZED);
+    let slot = peek(w + W_SLOT);
+    if slot != 0 { s.ui(UI_WINDOW_SHOW, slot, 5, 0, 0, 0, 0); }
 }
 /// The styles of a top-level window changed: the Mac's window gets the frame that they ask for, at the same place.
 pub fn style_changed<S: Sys>(s: &S, w: u64) {
@@ -1673,7 +1691,7 @@ pub fn calc_client<S: Sys>(s: &S, w: u64, was: Option<(Rect, u64)>) -> Result<()
     room_back(s, mark);
     poke(w + W_CL, l as u64); poke(w + W_CT, t as u64);
     poke(w + W_CR, most_i(rr, l) as u64); poke(w + W_CB, most_i(b, t) as u64);
-    let own = top_level(s, w) && peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION && (t < title_height(s) || peek(w + W_REGION) != 0);
+    let own = top_level(s, w) && peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION && peek(w + W_FLAGS) & F_FILLS == 0 && (t < title_height(s) || peek(w + W_REGION) != 0);
     if own != (peek(w + W_FLAGS) & F_OWN_FRAME != 0) {
         poke(w + W_FLAGS, peek(w + W_FLAGS) ^ F_OWN_FRAME);
         style_changed(s, w);
@@ -2480,6 +2498,7 @@ pub fn window_long<S: Sys>(s: &S, h: u64, index: u64, value: u64, set: bool, siz
                 let (style, ex) = if index == -16 { (new, peek(w + W_EXSTYLE)) } else { (peek(w + W_STYLE), new) };
                 poke(w + W_STYLE, style);
                 poke(w + W_EXSTYLE, if edged(style, ex, style & WS_CHILD != 0) { ex | WS_EX_WINDOWEDGE } else { ex & !WS_EX_WINDOWEDGE });
+                if style & WS_MINIMIZE == 0 { raise(s, w); }
                 let _ = send(s, w, WM_STYLECHANGED, which, ss)?;
                 room_back(s, mark);
                 gen_bump(s);
@@ -2647,6 +2666,16 @@ fn blur<S: Sys>(s: &S, f: u64) -> Result<(), Fault> {
     if !crate::foreign::is(f) { let _ = send(s, f, WM_KILLFOCUS, 0, 0)?; }
     Ok(())
 }
+/// An active window has the focus, or one inside it, also when its procedure keeps WM_ACTIVATE from DefWindowProc: the one
+/// that had it last, or itself.
+fn focus_inside<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
+    let f = s.p(FOCUS);
+    if f != 0 && top_of(s, f) == w { return Ok(()); }
+    let inside = peek(w + W_FOCUS_CHILD);
+    let to = if inside != 0 && any(s, handle(inside)) == inside && top_of(s, inside) == w { inside } else { w };
+    set_focus(s, to)?;
+    Ok(())
+}
 /// Activation's work: WM_NCACTIVATE and WM_ACTIVATE to the old and the new, WM_ACTIVATEAPP the first time.
 pub fn set_active<S: Sys>(s: &S, w: u64) -> Answer {
     let old = s.p(ACTIVE);
@@ -2675,6 +2704,7 @@ pub fn set_active<S: Sys>(s: &S, w: u64) -> Answer {
     let _ = send(s, w, WM_NCACTIVATE, 1, handle(old))?;
     let minimized = if peek(w + W_STYLE) & WS_MINIMIZE != 0 { 1u64 << 16 } else { 0 };
     let _ = send(s, w, WM_ACTIVATE, 1 | minimized, handle(old))?;
+    if minimized == 0 && s.p(ACTIVE) == w && record(s, handle(w)) == w { focus_inside(s, w)?; }
     let slot = peek(w + W_SLOT);
     if slot != 0 { s.ui(UI_ACTIVATE, slot, 0, 0, 0, 0, 0); }
     shell_hook(s, w, 4)?;
@@ -2799,6 +2829,14 @@ pub fn present<S: Sys>(s: &S) {
     crate::foreign::shown(s);
     poke(screen(s) + S_LAST_PRESENT, s.ticks());
 }
+/// The surface of the top-level window `t` was drawn in. It shows when its thread next looks for messages, and if that is
+/// busy, as with a splash screen while a game loads, a frame later.
+pub fn changed<S: Sys>(s: &S, t: u64) {
+    let f = peek(t + W_FLAGS) | F_DIRTY;
+    let asks = f & (F_SOON | F_FOREIGN) == 0 && peek(t + W_SLOT) != 0;
+    poke(t + W_FLAGS, if asks { f | F_SOON } else { f });
+    if asks { s.ui(UI_SOON, peek(t + W_SLOT), 0, 0, 0, 0, 0); }
+}
 pub fn present_window<S: Sys>(s: &S, t: u64) {
     poke(t + W_FLAGS, peek(t + W_FLAGS) & !F_DIRTY);
     let slot = peek(t + W_SLOT);
@@ -2819,7 +2857,8 @@ fn pending<S: Sys>(s: &S) -> Result<(), Fault> {
         let f = peek(t + W_FLAGS);
         if f & F_PENDING != 0 && peek(t + W_THREAD) == s.thread() {
             poke(t + W_FLAGS, f & !F_PENDING);
-            if f & (F_SIZE | F_MOVE) != 0 && f & F_MINIMIZED == 0 {
+            // One that covers the screen isn't moved by the Mac: what is still on its way is about the frame before.
+            if f & (F_SIZE | F_MOVE) != 0 && f & F_MINIMIZED == 0 && peek(t + W_COVERS) == 0 {
                 let ti = title_of(s, t);
                 let (x, y, ww, wh) = (peek(t + W_HOST_X) as i64, peek(t + W_HOST_Y) as i64 - ti, peek(t + W_HOST_W) as i64, peek(t + W_HOST_H) as i64 + ti);
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE | if f & F_SIZE == 0 { SWP_NOSIZE } else { 0 } | if f & F_MOVE == 0 { SWP_NOMOVE } else { 0 };
@@ -2841,9 +2880,6 @@ fn pending<S: Sys>(s: &S) -> Result<(), Fault> {
             }
             if f & F_ACTIVATE != 0 && record(s, handle(t)) != 0 {
                 set_active(s, t)?;
-                // The focus comes back to where it was.
-                let fc = peek(t + W_FOCUS_CHILD);
-                if s.p(FOCUS) == 0 && fc != 0 && any(s, handle(fc)) == fc && top_of(s, fc) == t { set_focus(s, fc)?; }
             }
             if f & F_DEACTIVATE != 0 && s.p(ACTIVE) == t {
                 crate::icons::unclip(s);
@@ -2903,6 +2939,7 @@ fn translate<S: Sys>(s: &S, to: u64) -> Result<bool, Fault> {
         let f = s.p(FOCUS);
         let wt = if peek(target + W_STYLE) & WS_DISABLED == 0 { target } else if f != 0 { f } else { top };
         poke(p, handle(wt));
+        if crate::pointer::on(s) { crate::pointer::translate(s, p, wt, message, x, y)?; return Ok(true); }
         poke(p + 24, pack(x, y));
         return Ok(true);
     }
@@ -2936,6 +2973,7 @@ fn translate<S: Sys>(s: &S, to: u64) -> Result<bool, Fault> {
     }
     poke(p, h);
     if hit == 1 {
+        if crate::pointer::on(s) { crate::pointer::translate(s, p, target, kind, x, y)?; return Ok(record(s, h) != 0); }
         let (cx, cy) = client_origin(s, target);
         poke32(p + 8, kind);
         poke(p + 24, pack(x - cx, y - cy));
@@ -2996,19 +3034,7 @@ fn on_event<S: Sys>(s: &S, kind: u64, id: u64, a: u64, b: u64, c: u64, d: u64) {
     if kind == EV_RAW { crate::rawinput::event(s, a, b, c, d); return; }
     if kind == EV_TRAY { crate::tray::event(s, a, b, c, d); return; }
     if kind == EV_LAYOUT { layout_changed(s); return; }
-    if kind == EV_QUIT {
-        // Command-Q: each top-level window that has a caption is asked to close, as the Windows' shell does at
-        // shutting down.
-        let list = top_levels(s);
-        let mut i = 0u64;
-        while peek(list + 8 * i) != 0 {
-            let w = peek(list + 8 * i);
-            if peek(w + W_STYLE) & WS_VISIBLE != 0 && peek(w + W_OWNER) == 0 && peek(w + W_FLAGS) & F_MESSAGE_ONLY == 0 { post(s, w, WM_SYSCOMMAND, 0xF060, 0); }
-            i += 1;
-        }
-        give_back(list);
-        return;
-    }
+    if kind == EV_QUIT { crate::quit::event(s, a); return; }
     let w = record(s, id);
     if w == 0 || !top_level(s, w) { return; }
     let i = input(s);
@@ -3155,7 +3181,13 @@ fn on_window_event<S: Sys>(s: &S, w: u64, kind: u64, a: u64, b: u64) {
             poke(w + W_FLAGS, f | if a != 0 { F_MINIMIZE } else { F_RESTORE });
             wake_owner(s, w);
         }
-        EV_EXPOSE => { poke(w + W_FLAGS, peek(w + W_FLAGS) | F_DIRTY); wake_owner(s, w); }
+        EV_EXPOSE => { changed(s, w); wake_owner(s, w); }
+        EV_SOON => {
+            let f = peek(w + W_FLAGS);
+            poke(w + W_FLAGS, f & !(F_SOON | F_PAINTS));
+            // Half a picture isn't shown, unless the painting takes longer than a frame more.
+            if f & F_DIRTY != 0 { if f & F_PAINTS != 0 { changed(s, w); } else { present_window(s, w); } }
+        }
         _ => {}
     }
 }

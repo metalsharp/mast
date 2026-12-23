@@ -27,6 +27,7 @@ play() { # NAME HZ LEVEL SECONDS [PURITY], or NAME effect
   if MAST_AUDIO_FILE="$out/$name.wav" timeout 60 "$mast" run "$program" "$name" | tee "$out/$name.txt" && grep -q "^$name: done" "$out/$name.txt" && { [ $# = 0 ] || python3 "$OLDPWD/$here/$test" "$out/$name.wav" "$@"; }; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
 }
 play wasapi 1000 0.25 1
+play late effect
 play capture
 play xaudio2 1000 0.25 1
 play xaudio27 1000 0.25 1
@@ -34,6 +35,17 @@ play dsound 1000 0.25 1.045 35
 play waveout 1000 0.25 1
 play resets
 play timers
+play unconverted 1000 0.25 1
+# A device of 96000 Hz, as a Mac's own can be set to, and one with six channels.
+for device in null:96000 null:44100:6; do
+  export MAST_AUDIO=$device
+  play wasapi 1000 0.25 1
+  play xaudio2 1000 0.25 1
+  play xaudio27 1000 0.25 1
+  play dsound 1000 0.25 1.045 35
+  play unconverted 1000 0.25 1
+done
+export MAST_AUDIO=null
 play midi 440 0 0.82 -20 0.1      # what comes after is the instrument's own reverberation
 play files
 play effects 1000 0.25 0.5

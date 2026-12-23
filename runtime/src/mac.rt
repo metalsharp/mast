@@ -190,6 +190,7 @@ impl Clock for Mac {
     // CLOCK_REALTIME and CLOCK_MONOTONIC_RAW.
     fn now(&self) -> u64 { host::clock_gettime_nsec_np(0) / 100 + EPOCH }
     fn ticks(&self) -> u64 { host::clock_gettime_nsec_np(4) / 100 }
+    fn counter_scale(&self) -> u64 { host::mast_counter_scale() }
     fn sleep(&self, units: u64) {
         let b = scratch(self, 32);
         poke(b, units / 10000000);
@@ -290,7 +291,10 @@ impl Machine for Mac {
         host::write(to - 1, b.at, b.size);
     }
     fn id(&self) -> u64 { crate::child::number_of(host::getpid() & 0xFFFFFFFF) }
-    fn processors(&self) -> u64 { system(self, b"hw.logicalcpu") & 0xFFFFFFFF }
+    fn processors(&self) -> u64 {
+        let (all, wanted) = (system(self, b"hw.logicalcpu") & 0xFFFFFFFF, crate::options::cores(self));
+        if wanted != 0 && wanted < all { wanted } else { all }
+    }
     fn memory(&self) -> u64 { system(self, b"hw.memsize") }
     fn fact(&self, name: &[u8]) -> u64 { system(self, name) }
     fn root_certificates(&self) -> (u64, u64) {
@@ -479,7 +483,6 @@ fn system(s: &Mac, name: &[u8]) -> u64 {
 
 /// OS_CLOCK_MACH_ABSOLUTE_TIME, for timeouts of os_sync_wait_on_address.
 const MACH_CLOCK: u64 = 32;
-const ETIMEDOUT: u64 = 60;
 
 impl Threads for Mac {
     fn take_lock(&self) { host::mast_runtime_lock(); }
@@ -493,14 +496,22 @@ impl Threads for Mac {
             if end == crate::sync::FOREVER { host::os_sync_wait_on_address(at, 0, 4, 0); continue; }
             let now = self.ticks();
             if now >= end { break; }
-            // An error is a timeout, or a signal that only shortens the sleep.
-            if host::os_sync_wait_on_address_with_timeout(at, 0, 4, 0, MACH_CLOCK, (end - now) * 100) & 0xFFFFFFFF == 0xFFFFFFFF
-                && crate::mac::number() == ETIMEDOUT { break; }
+            let left = end - now;
+            // What is left when the thread woke just before its time is shorter than another sleep.
+            if left < 200 { continue; }
+            // macOS lets a sleep last an eighth longer, up to a millisecond, to do several threads' at once. Games pace their
+            // frames by these: the sleep is asked for so much shorter, and once more if it did end early.
+            let slack = if left < 90000 { left / 9 } else { 10000 };
+            host::os_sync_wait_on_address_with_timeout(at, 0, 4, 0, MACH_CLOCK, (left - slack) * 100);
         }
         host::mast_runtime_lock();
         peek32(at) != 0
     }
     fn wake(&self, at: u64) { self.set_p(WAKES, self.p(WAKES) + 1); host::os_sync_wake_by_address_any(at, 4, 0); }
+    fn exchange(&self, at: u64, size: u64, old: u64, new: u64) -> bool { host::mast_exchange(at, size, old, new) != 0 }
+    fn folder_begin(&self, kind: u64) -> u64 { host::mast_folder_begin(kind) }
+    fn folder_block(&self, folder: u64, data: u64, packed: u64, plain: u64) -> u64 { host::mast_folder_block(folder, data, packed, plain) }
+    fn folder_end(&self, folder: u64) { host::mast_folder_end(folder); }
     fn give_way(&self) {
         host::mast_runtime_unlock();
         host::sched_yield();
@@ -709,6 +720,12 @@ impl Children for Mac {
         }
         host::close(socket);
         host::close(lock);
+    }
+    fn lock_served(&self, name: u64) -> Done {
+        let folder = self.session()?;
+        let lock = done32(host::openat(folder, with_suffix(self, name, b".lock"), 0x1000202, 0x180))?;
+        if host::flock(lock, 6) & 0xFFFFFFFF != 0 { host::close(lock); return Err(48); }
+        Ok(lock)
     }
     fn reach(&self, name: u64) -> Result<(u64, bool), u64> {
         let folder = self.session()?;

@@ -19,13 +19,23 @@
 
 // mast_run_guest(thread): runs the guest from its registers on until the function that they enter returns, which
 // is a call of number 0. The stub with that call is the return address.
+//
+// It keeps every register that the host's functions keep for their callers, also those that it doesn't use: if the guest leaves the
+// functions that it was called back in, with an exception or a longjmp, the host's frames in between are dropped, and with them
+// what they kept.
 .globl _mast_run_guest
 _mast_run_guest:
-    stp x29, x30, [sp, #-96]!
+    stp x29, x30, [sp, #-192]!
     mov x29, sp
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
     stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #96]
+    stp x27, x28, [sp, #112]
+    stp d8, d9, [sp, #128]
+    stp d10, d11, [sp, #144]
+    stp d12, d13, [sp, #160]
+    stp d14, d15, [sp, #176]
     mov x19, x0
     ldr x9, [x19, #THREAD_FRAME]
     ldr x10, [x19, #RSP]
@@ -139,9 +149,19 @@ Lunknown:
     b _mast_returned
 
 Ltrace:
+    // MAST_TRACE_LATER: not before someone asks for it, see `mast_ui_main`.
+    adrp x10, _mast_trace_waits@PAGE
+    ldr w10, [x10, _mast_trace_waits@PAGEOFF]
+    cbnz w10, Lcall
     and w9, w22, #0x7FFFFFFF
     cbz w9, Lcall
-    mov x0, x19
+    // A number past all functions has no name to tell.
+    tbz w22, #31, 1f
+    adrp x10, _mast_export_limit@PAGE
+    ldr x10, [x10, _mast_export_limit@PAGEOFF]
+    cmp x9, x10
+    b.hs Lcall
+1:  mov x0, x19
     bl _mast_trace
     b Lcall
 
@@ -233,7 +253,13 @@ Ldone:
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]
     ldp x23, x24, [sp, #48]
-    ldp x29, x30, [sp], #96
+    ldp x25, x26, [sp, #96]
+    ldp x27, x28, [sp, #112]
+    ldp d8, d9, [sp, #128]
+    ldp d10, d11, [sp, #144]
+    ldp d12, d13, [sp, #160]
+    ldp d14, d15, [sp, #176]
+    ldp x29, x30, [sp], #192
     ret
 
 // The address in x9, which a call needs on the guest's stack, isn't there.
@@ -337,7 +363,10 @@ _mast_direct:
     b.ne 1f
     mov x16, #1
     ret
-1:  stp x29, x30, [sp, #-48]!
+1:  lsr w16, w8, #30
+    cmp w16, #1
+    b.eq Lfree
+    stp x29, x30, [sp, #-48]!
     mov x29, sp
     stp x28, x9, [sp, #DIRECT_THREAD]
     // The guest's registers to the thread, as when the code leaves.
@@ -357,6 +386,7 @@ _mast_direct:
     ldr x10, [x19, #CPU_FLAGS]
     str x10, [x19, #0x58]
 2:
+Llocked:
     bl _mast_runtime_lock
     str xzr, [x19, #THREAD_IN_GUEST]
     ldr w22, [x19, #RAX]
@@ -365,6 +395,64 @@ _mast_direct:
     ldr x9, [x9, #PROCESS_TRACE]
     cbnz x9, Ltrace
     b Lcall
+
+// A function of a bridge's, of a 64-bit program: a game makes a million such calls a second from a dozen threads, so they go
+// without the runtime's lock. Whoever stops a thread asks first, with SAFEPOINT, and looks at IN_GUEST after that; this
+// says first that it is in guest code again, and looks at SAFEPOINT after that. So one of the two sees the other, and if it
+// is this one, it goes the long way, with the lock.
+Lfree:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x28, x9, [sp, #DIRECT_THREAD]
+    bl _x86_host_spill
+    mov x19, x28
+    bl _x86_code_epoch
+    ldr x10, [x19, #CPU_DIRECT_FRAME]
+    stp x10, x0, [sp, #DIRECT_OUTER]
+    mov x9, sp
+    str x9, [x19, #CPU_DIRECT_FRAME]
+    ldr x9, [x19, #CPU_NARROW]
+    cbnz x9, Llocked
+    ldr x9, [sp, #DIRECT_NEXT]
+    str x9, [x19, #RCX]
+    ldr x10, [x19, #CPU_FLAGS]
+    str x10, [x19, #0x58]
+    ldr x9, [x19, #THREAD_PROCESS]
+    ldr x9, [x9, #PROCESS_TRACE]
+    cbnz x9, Llocked
+    ldr w22, [x19, #RAX]
+    str x22, [x19, #THREAD_EXPORT]
+    // All of the thread's registers are there for who sees that it isn't in guest code.
+    add x10, x19, #THREAD_IN_GUEST
+    stlr xzr, [x10]
+    mov x0, x19
+    and w1, w22, #0x3FFFFFFF
+    bl _mast_native_free
+    cbnz x0, Llocked
+    mov x9, #1
+    str x9, [x19, #THREAD_IN_GUEST]
+    dmb ish
+    ldr x9, [x19, #THREAD_SAFEPOINT]
+    cbnz x9, 1f
+    bl _x86_code_epoch
+    ldr x10, [sp, #DIRECT_EPOCH]
+    cmp x0, x10
+    b.ne 1f
+    ldr x9, [x19, #RIP]
+    ldr x10, [sp, #DIRECT_NEXT]
+    cmp x9, x10
+    b.ne 1f
+    ldr x10, [sp, #DIRECT_OUTER]
+    str x10, [x19, #CPU_DIRECT_FRAME]
+    ldr x28, [sp, #DIRECT_THREAD]
+    bl _x86_host_fill
+    mov x16, #0
+    ldp x29, x30, [sp], #48
+    ret
+1:  add x10, x19, #THREAD_IN_GUEST
+    stlr xzr, [x10]
+    bl _mast_runtime_lock
+    b _mast_returned
 
 // From _mast_returned, with the runtime's lock held, and any safepoint passed.
 Ldirect_back:

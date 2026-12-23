@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # tests/bridge/run.sh: the bridge interface, include/mbi.h, with a bridge of the tests' own: arguments of every type,
-# objects both ways, callbacks on the program's threads and the Mac's, memory, events, and which bridge or DLL is
-# chosen. `host/build.sh` comes first.
+# objects both ways, callbacks on the program's threads and the Mac's, memory, events, which bridge or DLL is chosen, and
+# DLLs that a bridge has as files. `host/build.sh` comes first.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=tests/bridge out=$PWD/build/tests/bridge
@@ -30,6 +30,7 @@ for name in mbiecho mbiother; do x86_64-w64-mingw32-dlltool -d "$out/$name.def" 
 x86_64-w64-mingw32-gcc -O2 -Wall -static "$here/program.c" -L"$out" -lmbiecho -o "$out/program/program.exe"
 x86_64-w64-mingw32-gcc -O2 -Wall "$here/shipped.c" -L"$out" -lmbiother -o "$out/program/shipped.exe"
 cp "$out/program/shipped.exe" "$out/own/"
+x86_64-w64-mingw32-gcc -municode -O2 -Wall "$here/file.c" -o "$out/program/file.exe" -lwintrust
 # What differs between the two kinds of programs, for both.
 x86_64-w64-mingw32-gcc -O2 -Wall -Wno-format -static "$here/narrow.c" -o "$out/program/narrow64.exe"
 i686-w64-mingw32-gcc -O2 -Wall -Wno-format -static "$here/narrow.c" -o "$out/program/narrow32.exe"
@@ -62,7 +63,35 @@ echo 'with mbiecho.dll mbiother.dll' >> "$out/bridges/second/bridge.conf"
 check "not without the DLL that it goes with" in_folder "$out/program" "$mast" run shipped.exe 7
 echo 'dll mbiecho.dll' >> "$out/bridges/second/bridge.conf"
 check "together with it" in_folder "$out/program" "$mast" run shipped.exe 107
+# MAST_BRIDGES: what it names comes first, and the others are there for the DLLs that this doesn't have.
+sed -i '' '/^with/d; s/^order 5$/order 90/' "$out/bridges/second/bridge.conf"
+chosen() { MAST_BRIDGES=$1 in_folder "$out/program" "$mast" run shipped.exe "$2"; }
+check "the usual one without a choice" in_folder "$out/program" "$mast" run shipped.exe 7
+check "the chosen one" chosen second 107
+sed -i '' '/^dll/d' "$out/bridges/second/bridge.conf"
+echo 'dll another.dll' >> "$out/bridges/second/bridge.conf"
+check "those that aren't chosen for the rest" chosen second 7
 rm -r "$out/bridges/second"
+# A DLL that the bridge has as a file of Windows' kind: 64-bit programs run that one, and see it in System32.
+mkdir "$out/bridges/echo/Programs" && cp "$out/own/mbiother.dll" "$out/bridges/echo/Programs/"
+echo 'program mbiother.dll' >> "$out/bridges/echo/bridge.conf"
+check "a file of Windows' kind" in_folder "$out/program" "$mast" run shipped.exe 3
+check "the file in System32" in_folder "$out/program" "$mast" run file.exe "$(stat -f %z "$out/own/mbiother.dll")"
+rm "$out/bridges/echo/Programs/mbiother.dll"
+check "the bridge's own without the file" in_folder "$out/program" "$mast" run shipped.exe 7
+# The core of NGX that MetalVulkan signed, one that somebody changed, and one that somebody else signed.
+core=$(dirname "$mast")/../Bridges/DXVK/Programs/nvngx.dll
+if [ -f "$core" ]; then
+  cp "$core" "$out/program/core.dll"
+  python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[0x3000] ^= 1; open(sys.argv[2], "wb").write(b)' "$core" "$out/program/changed.dll"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$out/key.pem" -out "$out/other.pem" -subj "/CN=Mullion NGX" -days 30 \
+    -addext extendedKeyUsage=codeSigning 2> /dev/null
+  osslsigncode sign -certs "$out/other.pem" -key "$out/key.pem" -h sha256 -in "$out/own/mbiother.dll" -out "$out/program/other.dll" > /dev/null
+  trust() { in_folder "$out/program" "$mast" run file.exe trust "$1" "$2"; }
+  check "the signed core of NGX is trusted" trust core.dll 0
+  check "a changed one isn't" trust changed.dll 80096010
+  check "nor one of the same name that another key signed" trust other.dll 800b0109
+fi
 no_bridge() { ! MAST_BRIDGES=none in_folder "$out/program" "$mast" run shipped.exe 7 2> /dev/null; }
 check "no bridge, no DLL" no_bridge
 [ "$failed" = 0 ] && echo "bridge: passed" || { echo "bridge: $failed failed"; exit 1; }

@@ -491,11 +491,24 @@ static LONG trusted(const WCHAR *file, std::string *who) {
     WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &g, &d);
     return r;
 }
+// What a WINTRUST_SIGNATURE_SETTINGS gets: how many signatures a file has besides its first, and the verdict on one of them.
+struct Settings { DWORD size, index, flags, others, verified; void *policy; };
+static LONG trusted_one(const WCHAR *file, Settings *s) {
+    WINTRUST_FILE_INFO f = { sizeof f, file };
+    struct { WINTRUST_DATA d; void *more[4]; } u = {};
+    u.d.cbStruct = sizeof(void *) == 8 ? 88 : 52; u.d.dwUIChoice = WTD_UI_NONE; u.d.dwUnionChoice = WTD_CHOICE_FILE; u.d.pFile = &f;
+    *(Settings **)((char *)&u + (sizeof(void *) == 8 ? 80 : 48)) = s;
+    GUID g = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    return WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &g, &u.d);
+}
 static void signatures(const char *file) {
     WCHAR self[MAX_PATH];
     GetModuleFileNameW(NULL, self, MAX_PATH);
     IS((ULONG)trusted(self, NULL), (ULONG)TRUST_E_NOSIGNATURE);
     IS(trusted(L"C:\\Windows\\System32\\kernel32.dll", NULL), 0);
+    Settings one = { sizeof one, 0, 3, 99, 99 };
+    IS(trusted_one(L"C:\\Windows\\System32\\kernel32.dll", &one), 0);
+    CHECK(one.others == 0 && one.verified == 0);
     if (!file) return;
     WCHAR w[MAX_PATH];
     MultiByteToWideChar(CP_UTF8, 0, file, -1, w, MAX_PATH);
@@ -504,6 +517,11 @@ static void signatures(const char *file) {
     printf("  %s: %lx, by %s\n", file, r, who.c_str());
     IS(r, 0);
     CHECK(!who.empty());
+    one = { sizeof one, 0, 3, 99, 99 };
+    IS(trusted_one(w, &one), 0);
+    printf("  %lu more\n", one.others);
+    Settings past = { sizeof past, one.others + 1, 3, 99, 99 };
+    IS((ULONG)trusted_one(w, &past), (ULONG)TRUST_E_NOSIGNATURE);
     // The same by the message itself.
     HCERTSTORE store = NULL;
     HCRYPTMSG msg = NULL;

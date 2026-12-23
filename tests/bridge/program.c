@@ -48,6 +48,7 @@ IMPORT int64_t CallOnThread(Plain, void *);
 IMPORT uint64_t CallLater(Plain, void *, HANDLE);
 IMPORT HANDLE MakeEvent(void);
 IMPORT int32_t WaitFor(HANDLE, uint32_t);
+IMPORT int32_t SignalAny(HANDLE);
 IMPORT uint32_t *MetalMemory(uint32_t);
 IMPORT uint32_t *OwnMemory(int);
 IMPORT const char *Text(void);
@@ -181,6 +182,19 @@ int main(void) {
     SetEvent(done);
     int32_t first = WaitFor(done, 1000), second = WaitFor(done, 20);
     CHECK(first == 0 && second != 0, "%d %d", first, second);
+    // An engine that signals a handle which is another object's by now does nothing to it.
+    {
+    char path[MAX_PATH], got[8] = "";
+    DWORD n = 0;
+    GetTempPathA(sizeof path - 16, path); lstrcatA(path, "mbi-signal.txt");
+    HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE && WriteFile(file, "signal", 6, &n, NULL) && n == 6);
+    CHECK(SignalAny(file) == 0 && SetFilePointer(file, 0, NULL, FILE_BEGIN) == 0 && ReadFile(file, got, 6, &n, NULL) && n == 6 && !memcmp(got, "signal", 6));
+    HANDLE semaphore = CreateSemaphoreA(NULL, 0, 2, NULL), event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(SignalAny(semaphore) == 1 && WaitForSingleObject(semaphore, 0) == 0 && WaitForSingleObject(semaphore, 0) == WAIT_TIMEOUT);
+    CHECK(SignalAny(event) == 0 && WaitForSingleObject(event, 0) == WAIT_TIMEOUT && SignalAny(GetCurrentThread()) <= 0);
+    CloseHandle(file); CloseHandle(semaphore); CloseHandle(event);
+    }
 
     // Memory: Metal's, the bridge's own, and constants.
     uint32_t *metal = MetalMemory(100000);

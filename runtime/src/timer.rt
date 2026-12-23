@@ -3,10 +3,11 @@
 
 //! Waitable timers.
 //!
-//! A timer is due at a time in units of `Clock::ticks`, and nothing runs at that time. Each wait sleeps no longer
-//! than until the soonest timer of the process is due, and what looks at timers fires first those that are due, see
-//! `fire`. That is enough: a timer's state can only be seen by a wait or a call of the API, and its APC only runs in
-//! an alertable wait of the thread that set it.
+//! A timer is due at a time in units of `Clock::ticks`, and nothing runs at that time. A wait sleeps no longer than
+//! until the soonest timer that can end it is due, and what looks at timers fires first those that are due, see `fire`.
+//! That is enough: a timer's state can only be seen by a wait or a call of the API, and its APC only runs in an
+//! alertable wait of the thread that set it. The other threads sleep on: a game has a hundred of them, and a timer of a
+//! millisecond.
 
 use crate::effects::*;
 use crate::k_base::{made, object_text, opened, refuse};
@@ -99,15 +100,24 @@ pub fn fire<S: Sys>(s: &S) {
     }
 }
 
-/// How long until the soonest timer is due, or FOREVER.
-pub fn soonest<S: Sys>(s: &S) -> u64 {
-    let mut o = s.p(TIMERS);
-    if o == 0 { return sync::FOREVER; }
+/// How long until the soonest timer is due that can end a wait of the calling thread for these objects, or FOREVER: one
+/// of them, or in an `alertable` wait one whose APC is the thread's.
+pub fn soonest<S: Sys>(s: &S, list: u64, count: u64, alertable: bool) -> u64 {
+    if s.p(TIMERS) == 0 { return sync::FOREVER; }
     let mut first = sync::FOREVER;
-    while o != 0 {
-        let due = peek(o + DUE);
-        if due != 0 && due < first { first = due; }
-        o = peek(o + NEXT);
+    let mut i = 0u64;
+    while i < count {
+        let o = peek(list + 8 * i);
+        if peek(o + TYPE) == TIMER && peek(o + DUE) != 0 && peek(o + DUE) < first { first = peek(o + DUE); }
+        i += 1;
+    }
+    if alertable {
+        let me = s.t(OWN_OBJECT);
+        let mut o = s.p(TIMERS);
+        while o != 0 {
+            if peek(o + APC_THREAD) == me && peek(o + DUE) != 0 && peek(o + DUE) < first { first = peek(o + DUE); }
+            o = peek(o + NEXT);
+        }
     }
     sync::left(s, first)
 }
@@ -158,13 +168,13 @@ pub fn NtCreateTimer<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, kin
     s.span(out, 8, WRITE)?;
     let (name, _) = nt::object_name(s, attributes)?;
     if kind & 0xFFFFFFFF > 1 { return Ok(INVALID_PARAMETER_4); }
-    nt::created(s, out, create(s, name, kind & 0xFFFFFFFF == 0))
+    nt::created(s, out, attributes, create(s, name, kind & 0xFFFFFFFF == 0))
 }
 pub fn NtOpenTimer<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64) -> Answer {
     s.span(out, 8, WRITE)?;
     let (name, _) = nt::object_name(s, attributes)?;
     match object::named(s, name) {
-        Some(o) => if peek(o + TYPE) == TIMER { match nt::open_handle(s, o) { Ok(h) => { s.w64(out, h)?; Ok(SUCCESS) } Err(e) => Ok(e) } } else { Ok(OBJECT_TYPE_MISMATCH) },
+        Some(o) => if peek(o + TYPE) == TIMER { match nt::open_handle(s, o) { Ok(h) => { s.w64(out, nt::passed_on(s, attributes, h)?)?; Ok(SUCCESS) } Err(e) => Ok(e) } } else { Ok(OBJECT_TYPE_MISMATCH) },
         None => Ok(OBJECT_NAME_NOT_FOUND),
     }
 }

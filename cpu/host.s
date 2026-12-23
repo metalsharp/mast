@@ -150,6 +150,86 @@ _x86_host_float:
     str x12, [x4, #0xA8]
     ret
 
+// x86_host_fused(double, a, b, c, mode, state) -> a * b + c, as x86_host_float.
+.globl _x86_host_fused
+_x86_host_fused:
+    mrs x9, fpcr
+    mrs x10, fpsr
+    rbit w11, w4
+    lsr w11, w11, #30
+    lsl x11, x11, #22
+    orr x11, x11, #2
+    msr fpcr, x11
+    msr fpsr, xzr
+    cbnz x0, 1f
+    fmov s0, w1
+    fmov s1, w2
+    fmov s2, w3
+    fmadd s0, s0, s1, s2
+    fmov w0, s0
+    b 3f
+1:  fmov d0, x1
+    fmov d1, x2
+    fmov d2, x3
+    fmadd d0, d0, d1, d2
+    fmov x0, d0
+3:  mov x4, x5
+    b 2b
+
+// x86_host_block(what, at, how): the operations of AES and pclmulqdq on the 32 bytes at `at`, the result in the first
+// 16. Arm's aese adds the key before what x86's aesenc does and not after it, so its key is 0 here.
+.globl _x86_host_block
+_x86_host_block:
+    ldp q0, q1, [x1]
+    movi v2.2d, #0
+    adr x9, 1f
+    add x9, x9, x0, lsl #4
+    br x9
+1:  aese v0.16b, v2.16b
+    aesmc v0.16b, v0.16b
+    b 2f
+    nop
+    aese v0.16b, v2.16b
+    b 2f
+    nop
+    nop
+    aesd v0.16b, v2.16b
+    aesimc v0.16b, v0.16b
+    b 2f
+    nop
+    aesd v0.16b, v2.16b
+    b 2f
+    nop
+    nop
+    aesimc v0.16b, v1.16b
+    b 3f
+    nop
+    nop
+    // With all four columns alike the rows' shift changes nothing, and what is left is the table's bytes.
+    dup v3.4s, v1.s[1]
+    dup v4.4s, v1.s[3]
+    b 4f
+    nop
+    pmull v0.1q, v0.1d, v1.1d
+    b 3f
+4:  aese v3.16b, v2.16b
+    aese v4.16b, v2.16b
+    mov v0.s[0], v3.s[0]
+    mov v0.s[2], v4.s[0]
+    fmov w9, s3
+    ror w9, w9, #8
+    eor w9, w9, w2
+    mov v0.s[1], w9
+    fmov w9, s4
+    ror w9, w9, #8
+    eor w9, w9, w2
+    mov v0.s[3], w9
+    b 3f
+2:  eor v0.16b, v0.16b, v1.16b
+3:  str q0, [x1]
+    mov x0, #0
+    ret
+
 // x86_host_exchange_wide(at, old, old_high, new, new_high) -> whether they were the old ones
 .globl _x86_host_exchange_wide
 _x86_host_exchange_wide:

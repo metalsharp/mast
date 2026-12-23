@@ -88,6 +88,37 @@ impl Unit {
         self.finish(result, if is_denormal(x, double) || is_denormal(y, double) { DENORMAL } else { 0 }, double)
     }
 
+    /// `a` × `b` + `c` with one rounding. `kind` has 1 for `c` taken away and 2 for the product's opposite, neither of
+    /// which changes a NaN. The first NaN of the three, in the order of the sum, is the result, also where the
+    /// product is that of 0 and infinity. SDM 1 14.5.2.
+    pub fn fused(&mut self, a: u64, b: u64, c: u64, kind: u64, double: bool) -> u64 {
+        if is_nan(a, double) || is_nan(b, double) || is_nan(c, double) {
+            if is_signaling(a, double) || is_signaling(b, double) || is_signaling(c, double) { self.raised |= INVALID; }
+            return if is_nan(a, double) { a } else if is_nan(b, double) { b } else { c } | quiet_bit(double);
+        }
+        let (x, y, z) = (self.read(a, double), self.read(b, double), self.read(c, double));
+        let denormal = is_denormal(x, double) || is_denormal(y, double) || is_denormal(z, double);
+        let x = if kind & 2 != 0 { x ^ sign(double) } else { x };
+        let z = if kind & 1 != 0 { z ^ sign(double) } else { z };
+        let run = |x: u64, y: u64, z: u64| host::fused(double as u64, x, y, z, self.mode(), self.cpu.at);
+        let result = run(x, y, z);
+        let flags = self.cpu.get(RAISED);
+        let over = flags & OVERFLOW != 0 && self.control & (OVERFLOW << 7) == 0;
+        let under = self.control & (UNDERFLOW << 7) == 0 && flags & INEXACT != 0 && magnitude(result, double) <= quiet_bit(double) << 1;
+        if over || under {
+            // Where neither is masked, the result is inexact only if it would be with a wider exponent, as in `compute`.
+            // The same with the product and the sum further from that end tells: by 2 to the 128th, or the 64th.
+            let by = if double { if over { 0x37F0000000000000 } else { 0x47F0000000000000 } } else if over { 0x1F800000 } else { 0x5F800000 };
+            let moved = |v: u64| host::float((MULTIPLY << 1) | double as u64, v, by, 0, self.cpu.at);
+            let first = (magnitude(x, double) > magnitude(y, double)) == over;
+            let (p, q, r) = if first { (moved(x), y, moved(z)) } else { (x, moved(y), moved(z)) };
+            // A sum that was too small to move down is far below the product, which it makes inexact all the same.
+            run(p, q, if r == 0 || r == sign(double) { z } else { r });
+            self.cpu.set(RAISED, (flags & !INEXACT) | (self.cpu.get(RAISED) & INEXACT));
+        }
+        self.finish(result, if denormal { DENORMAL } else { 0 }, double)
+    }
+
     /// Where an overflow isn't masked, the result is only inexact if it would be with a wider exponent. The host
     /// always says it is. The same on operands with smaller exponents tells: for a sum, both less by the same; for a
     /// product or quotient, both between 1 and 2, since then only their fractions decide whether it rounds.

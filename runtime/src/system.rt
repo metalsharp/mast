@@ -277,7 +277,41 @@ pub fn QueryThreadCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
 
 // The modules of a process, as psapi lists them.
 
+/// Of another process, its program alone, which is the first of its modules and what programs look for: where it is, its size
+/// and its entry. None if `h` is this process, or none that can be asked.
+fn others_program<S: Sys>(s: &S, h: u64) -> Option<(u64, u64, u64)> {
+    if this_process(s, h) != Err(ACCESS_DENIED) { return None; }
+    let Ok(p) = crate::door::process(s, h) else { return None; };
+    if p == 0 { return None; }
+    let (peb, small) = crate::door::any_peb(s, p);
+    if peb == 0 && small == 0 { return None; }
+    let place = scratch(s, 8);
+    let get = |from: u64, size: u64| -> u64 {
+        poke(place, 0);
+        if crate::door::read(s, p, from, place, size).1 != 0 { 0 } else { peek(place) }
+    };
+    let base = if small != 0 { get(small + 8, 4) } else { get(peb + 16, 8) };
+    let nt = if base == 0 { 0 } else { base + get(base + 60, 4) };
+    let (entry, size) = if nt == 0 { (0, 0) } else { (get(nt + 40, 4), get(nt + 80, 4)) };
+    if size == 0 { None } else { Some((base, size, if entry == 0 { 0 } else { base + entry })) }
+}
+/// The path of another process's program, if `base` is it: 0 stands for it, also when nothing more can be asked.
+fn others_path<S: Sys>(s: &S, h: u64, base: u64) -> Option<Wide> {
+    if this_process(s, h) != Err(ACCESS_DENIED) { return None; }
+    if base != 0 && match others_program(s, h) { Some((at, _, _)) => at != base, None => true } { return None; }
+    crate::peers::image_of(s, h)
+}
+
 pub fn K32EnumProcessModules<S: Sys>(s: &S, h: u64, to: u64, room: u64, got: u64) -> Answer {
+    match others_program(s, h) {
+        Some((base, _, _)) => {
+            let word = s.word(to);
+            s.w32(got, word)?;
+            if room & 0xFFFFFFFF >= word { s.wp(to, base)?; }
+            return Ok(1);
+        }
+        None => {}
+    }
     if let Err(e) = this_process(s, h) { return refuse(s, e); }
     let count = s.p(MODULE_COUNT);
     let word = s.word(to);
@@ -313,19 +347,33 @@ fn give_name<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Answer
     Ok(n)
 }
 pub fn K32GetModuleBaseNameW<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w.from(w.after_last(92)), false), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::name(m), false), Err(e) => refuse(s, e) }
 }
 pub fn K32GetModuleBaseNameA<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w.from(w.after_last(92)), true), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::name(m), true), Err(e) => refuse(s, e) }
 }
 pub fn K32GetModuleFileNameExW<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w, false), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::full_path(m), false), Err(e) => refuse(s, e) }
 }
 pub fn K32GetModuleFileNameExA<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w, true), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::full_path(m), true), Err(e) => refuse(s, e) }
 }
 /// K32GetModuleInformation: MODULEINFO, its base, size and entry.
 pub fn K32GetModuleInformation<S: Sys>(s: &S, h: u64, base: u64, to: u64, size: u64) -> Answer {
+    match others_program(s, h) {
+        Some((at, bytes, entry)) => if base == 0 || base == at {
+            if size & 0xFFFFFFFF < 24 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+            s.w64(to, at)?;
+            s.w64(to + 8, bytes)?;
+            s.w64(to + 16, entry)?;
+            return Ok(1);
+        },
+        None => {}
+    }
     let m = match module_at(s, h, base) { Ok(m) => m, Err(e) => return refuse(s, e) };
     if size & 0xFFFFFFFF < 24 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
     s.w64(to, peek(m + module::BASE))?;

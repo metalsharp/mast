@@ -511,6 +511,24 @@ UnhookWindowsHookEx bool(handle) implemented
 CallNextHookEx i64(handle,i32,u64,i64) implemented
 module window winuser
 
+module pointer winuser
+EnableMouseInPointer bool(bool) partial
+IsMouseInPointerEnabled bool() implemented
+GetPointerType bool(u32,ptr) implemented
+GetPointerCursorId bool(u32,ptr) implemented
+GetPointerInfo bool(u32,ptr) implemented
+GetPointerInfoHistory bool(u32,ptr,ptr) implemented
+GetPointerFrameInfo bool(u32,ptr,ptr) implemented
+GetPointerFrameInfoHistory bool(u32,ptr,ptr,ptr) implemented
+SkipPointerFrameMessages bool(u32) implemented
+GetPointerTouchInfo bool(u32,ptr) implemented
+GetPointerPenInfo bool(u32,ptr) implemented
+GetPointerTouchInfoHistory bool(u32,ptr,ptr) implemented
+GetPointerPenInfoHistory bool(u32,ptr,ptr) implemented
+GetPointerFrameTouchInfo bool(u32,ptr,ptr) implemented
+GetPointerFramePenInfo bool(u32,ptr,ptr) implemented
+GetPointerFrameTouchInfoHistory bool(u32,ptr,ptr,ptr) implemented
+GetPointerFramePenInfoHistory bool(u32,ptr,ptr,ptr) implemented
 module rawinput winuser
 RegisterRawInputDevices bool(ptr,u32,u32) partial
 GetRegisteredRawInputDevices u32(ptr,ptr,u32) implemented
@@ -552,12 +570,6 @@ GetPointerDevice bool(handle,ptr) implemented
 GetPointerDeviceRects bool(handle,ptr,ptr) implemented
 GetPointerDeviceProperties bool(handle,ptr,ptr) implemented
 GetPointerDeviceCursors bool(handle,ptr,ptr) implemented
-GetPointerType bool(u32,ptr) implemented
-GetPointerInfo bool(u32,ptr) implemented
-GetPointerTouchInfo bool(u32,ptr) implemented
-GetPointerPenInfo bool(u32,ptr) implemented
-EnableMouseInPointer bool(bool) partial
-IsMouseInPointerEnabled bool() implemented
 GetKeyboardLayoutNameW bool(ptr) implemented
 GetKeyboardLayoutNameA bool(ptr) implemented
 ActivateKeyboardLayout handle(handle,u32) partial
@@ -791,19 +803,8 @@ EvaluateProximityToPolygon bool(u32,ptr,ptr,ptr) stub 0 50
 PackTouchHitTestingProximityEvaluation i64(ptr,ptr) stub 0 -
 SetWindowFeedbackSetting bool(handle,u32,u32,u32,ptr) stub 1 -
 GetWindowFeedbackSetting bool(handle,u32,u32,ptr,ptr) stub 0 -
-GetPointerCursorId bool(u32,ptr) stub 0 87
-GetPointerFrameInfo bool(u32,ptr,ptr) stub 0 87
-GetPointerFrameInfoHistory bool(u32,ptr,ptr,ptr) stub 0 87
-GetPointerFramePenInfo bool(u32,ptr,ptr) stub 0 87
-GetPointerFramePenInfoHistory bool(u32,ptr,ptr,ptr) stub 0 87
-GetPointerFrameTouchInfo bool(u32,ptr,ptr) stub 0 87
-GetPointerFrameTouchInfoHistory bool(u32,ptr,ptr,ptr) stub 0 87
-GetPointerInfoHistory bool(u32,ptr,ptr) stub 0 87
-GetPointerPenInfoHistory bool(u32,ptr,ptr) stub 0 87
-GetPointerTouchInfoHistory bool(u32,ptr,ptr) stub 0 87
 GetPointerInputTransform bool(u32,u32,ptr) stub 0 87
 GetRawPointerDeviceData bool(u32,u32,u32,ptr,ptr) stub 0 87
-SkipPointerFrameMessages bool(u32) stub 0 87
 RegisterPointerInputTarget bool(handle,u32) stub 0 5
 RegisterPointerInputTargetEx bool(handle,u32,bool) stub 0 5
 UnregisterPointerInputTarget bool(handle,u32) stub 0 5

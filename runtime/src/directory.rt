@@ -1,0 +1,93 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! ntdsapi.dll on a computer in no domain: there is no directory to bind to, but the principal names of services are only
+//! text, which programs put together before they ask for a ticket.
+
+use crate::effects::*;
+use crate::k_base::{maybe_narrow, maybe_wide};
+use crate::k_memory::free_guest;
+use crate::own::{Buffer, Wide, ascii, scratch};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::text;
+
+const ERROR_NOT_ENOUGH_MEMORY: u64 = 8;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_BUFFER_OVERFLOW: u64 = 111;
+const ERROR_NO_SUCH_DOMAIN: u64 = 1355;
+
+fn read<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+
+/// `class/instance:port/service`, without the parts that are empty. No part may have a slash but the service's name.
+fn spn<S: Sys>(s: &S, class: Wide, instance: Wide, port: u64, service: Wide) -> Option<Wide> {
+    if class.count == 0 || class.find(47) < class.count || instance.count == 0 { return None; }
+    let mut b = Buffer::new(s);
+    b.wide(class);
+    b.unit(47);
+    b.wide(instance);
+    if port & 0xFFFF != 0 { b.unit(58); b.number(port & 0xFFFF, true); }
+    if service.count != 0 { b.unit(47); b.wide(service); }
+    Some(b.done())
+}
+fn make<S: Sys>(s: &S, class: u64, service: u64, instance: u64, port: u64, size: u64, to: u64, narrow: bool) -> Answer {
+    if class == 0 || service == 0 || size == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let (c, v, i) = (read(s, class, narrow)?, read(s, service, narrow)?, read(s, instance, narrow)?);
+    // Without an instance the service's name is that of its computer.
+    let made = if i.count == 0 { spn(s, c, v, port, i) } else { spn(s, c, i, port, v) };
+    let Some(w) = made else { return Ok(ERROR_BAD_PARAMETER); };
+    let room = s.r32(size)?;
+    let (at, count) = if narrow { let (at, count, _) = text::narrow(s, text::ANSI, w, 63); (at, count) } else { (w.at, w.count) };
+    s.w32(size, count + 1)?;
+    if room <= count || to == 0 { return Ok(ERROR_BUFFER_OVERFLOW); }
+    if narrow { s.give(to, at, count + 1)?; } else { s.give_wide(to, w)?; }
+    Ok(0)
+}
+pub fn DsMakeSpnW<S: Sys>(s: &S, class: u64, service: u64, instance: u64, port: u64, _referrer: u64, size: u64, to: u64) -> Answer { make(s, class, service, instance, port, size, to, false) }
+pub fn DsMakeSpnA<S: Sys>(s: &S, class: u64, service: u64, instance: u64, port: u64, _referrer: u64, size: u64, to: u64) -> Answer { make(s, class, service, instance, port, size, to, true) }
+
+/// The names for several instances, or for this computer if none are given: DS_SPN_DNS_HOST 0 and DS_SPN_NB_HOST 2 have no
+/// service's name after them, DS_SPN_NB_DOMAIN 4 and DS_SPN_SERVICE 5 need it, and DS_SPN_DN_HOST 1 and DS_SPN_DOMAIN 3 are
+/// asked of the directory. One block has the pointers and then the names.
+fn get<S: Sys>(s: &S, kind: u64, class: u64, service: u64, port: u64, count: u64, names: u64, ports: u64, got: u64, out: u64, narrow: bool) -> Answer {
+    let (kind, count) = (kind & 0xFFFFFFFF, count & 0xFFFF);
+    if kind > 5 || class == 0 || got == 0 || out == 0 || (count != 0 && names == 0) { return Ok(ERROR_BAD_PARAMETER); }
+    if kind == 1 || kind == 3 { return Ok(ERROR_NO_SUCH_DOMAIN); }
+    let (c, v) = (read(s, class, narrow)?, read(s, service, narrow)?);
+    if (kind >= 4) != (v.count != 0) { return Ok(ERROR_BAD_PARAMETER); }
+    s.span(got, 4, WRITE)?;
+    s.span(out, s.word(out), WRITE)?;
+    let step = s.word(out);
+    let many = if count == 0 { 1 } else { count };
+    let mut b = Buffer::new(s);
+    let starts = scratch(s, 8 * many);
+    let mut i = 0u64;
+    while i < many {
+        let host = if count == 0 { ascii(s, b"DESKTOP") } else { read(s, s.rp(names + step * i)?, narrow)? };
+        let gate = if ports != 0 && count != 0 { s.r16(ports + 2 * i)? } else { port };
+        let Some(w) = spn(s, c, host, gate, v) else { return Ok(ERROR_BAD_PARAMETER); };
+        poke(starts + 8 * i, b.size);
+        if narrow { let (at, size, _) = text::narrow(s, text::ANSI, w, 63); b.bytes(at, size); b.byte(0); } else { b.wide(w); b.unit(0); }
+        i += 1;
+    }
+    let g = guest_keep(s, step * many + b.size);
+    if g == 0 { return Ok(ERROR_NOT_ENOUGH_MEMORY); }
+    s.give(g + step * many, b.at, b.size)?;
+    i = 0;
+    while i < many { s.wp(g + step * i, g + step * many + peek(starts + 8 * i))?; i += 1; }
+    s.w32(got, many)?;
+    s.wp(out, g)?;
+    Ok(0)
+}
+pub fn DsGetSpnW<S: Sys>(s: &S, kind: u64, class: u64, service: u64, port: u64, count: u64, names: u64, ports: u64, got: u64, out: u64) -> Answer { get(s, kind, class, service, port, count, names, ports, got, out, false) }
+pub fn DsGetSpnA<S: Sys>(s: &S, kind: u64, class: u64, service: u64, port: u64, count: u64, names: u64, ports: u64, got: u64, out: u64) -> Answer { get(s, kind, class, service, port, count, names, ports, got, out, true) }
+pub fn DsFreeSpnArrayW<S: Sys>(s: &S, _count: u64, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+pub fn DsFreeSpnArrayA<S: Sys>(s: &S, _count: u64, at: u64) -> Answer { if at != 0 { free_guest(s, at); } Ok(0) }
+
+fn bind<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return Ok(ERROR_BAD_PARAMETER); } s.wp(to, 0)?; Ok(ERROR_NO_SUCH_DOMAIN) }
+pub fn DsBindW<S: Sys>(s: &S, _controller: u64, _domain: u64, to: u64) -> Answer { bind(s, to) }
+pub fn DsBindA<S: Sys>(s: &S, _controller: u64, _domain: u64, to: u64) -> Answer { bind(s, to) }
+pub fn DsUnBindW<S: Sys>(s: &S, at: u64) -> Answer { s.wantp(at, 0)?; Ok(0) }
+pub fn DsUnBindA<S: Sys>(s: &S, at: u64) -> Answer { s.wantp(at, 0)?; Ok(0) }
+pub fn DsServerRegisterSpnW<S: Sys>(_s: &S, _operation: u64, _class: u64, _user: u64) -> Answer { Ok(ERROR_NO_SUCH_DOMAIN) }
+pub fn DsServerRegisterSpnA<S: Sys>(_s: &S, _operation: u64, _class: u64, _user: u64) -> Answer { Ok(ERROR_NO_SUCH_DOMAIN) }

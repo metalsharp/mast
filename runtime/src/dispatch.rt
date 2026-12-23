@@ -13,14 +13,14 @@ use crate::status::*;
 
 /// Ends a function of the API: its scratch space is free again, and a fault becomes an exception.
 pub fn finish(s: &Mac, mark: u64, r: Answer) -> u64 {
-    if s.p(TRACE) != 0 { if let Ok(v) = r { given(s, v); } }
+    if s.p(TRACE) != 0 { match r { Ok(v) => given(s, v), Err(Fault::Access(at, _)) if service(s) => { given(s, 0xC0000005); let _ = at; } _ => {} } }
     s.set_t(SCRATCH, mark);
     match r {
-        Ok(v) => v,
+        Ok(v) => { if s.p(INSTRUMENT) != 0 { instrumented(s); } v }
         Err(Fault::Raise(code)) => exception::raise(s, code, 0, &[]),
         // A system service tells of a bad address by its status. No exception comes of it, as the kernel's own code met it.
         Err(Fault::Access(at, kind)) if service(s) => match exception::refused(s, at, kind) {
-            Some(status) => status,
+            Some(status) => { if s.p(INSTRUMENT) != 0 { instrumented(s); } status }
             None => { s.set_t(RIP, s.t(RIP) - 2); s.t(EXPORT) }
         },
         Err(Fault::Access(at, kind)) => {
@@ -31,6 +31,21 @@ pub fn finish(s: &Mac, mark: u64, r: Answer) -> u64 {
             s.t(EXPORT)
         }
     }
+}
+
+/// A system service is done in a process with an instrumentation callback: the program goes on there, with the address after its
+/// `syscall` in R10. A service that put other registers in place, as NtContinue does, has RCX and RIP apart. Partial: exceptions,
+/// APCs and new threads don't go through it, which Mast begins without the functions of ntdll that Windows enters.
+fn instrumented(s: &Mac) {
+    if s.narrow() || !service(s) || s.t(RCX) != s.t(RIP) { return; }
+    s.set_t(0x50, s.t(RIP));
+    // What the kernel's way out leaves in the registers that a call may change: RDX 0, the stack's and the frame's pointers in R8
+    // and R9, and RIP in RCX, as SYSRET takes it from there.
+    s.set_t(RDX, 0);
+    s.set_t(R8, s.t(RSP));
+    s.set_t(R9, s.t(RBP));
+    s.set_t(RCX, s.p(INSTRUMENT));
+    s.set_t(RIP, s.p(INSTRUMENT));
 }
 
 pub fn stopped(t: u64, stop: u64) -> u64 {
@@ -72,7 +87,8 @@ pub fn missing(t: u64, result: u64, error: u64) -> u64 {
     if peek8(told) == 0 {
         poke8(told, 1);
         let mut b = Buffer::new(&s);
-        put_name(&mut b, id);
+        // A program can also call a system service by its number.
+        if s.t(EXPORT) & 0xC0000000 == 0 { b.text(b"the system service 0x"); b.hex(id, 4, false); } else { put_name(&mut b, id); }
         let name_size = b.size;
         b.text(b" isn't there yet; the program gets a failure from it");
         s.tell(b.at, b.size);
@@ -80,6 +96,7 @@ pub fn missing(t: u64, result: u64, error: u64) -> u64 {
     }
     if !negative(error) { poke32(s.t(TEB) + 0x68, error); }
     s.set_t(SCRATCH, mark);
+    if s.p(INSTRUMENT) != 0 { instrumented(&s); }
     result
 }
 
@@ -98,31 +115,62 @@ pub fn unknown(t: u64) -> u64 {
         s.tell(b.at, b.size);
     }
     s.set_t(SCRATCH, mark);
+    if s.p(INSTRUMENT) != 0 { instrumented(&s); }
     INVALID_SYSTEM_SERVICE
 }
 
-/// For the trace: the text that an argument leads to, if the function's name ends with W and there is one.
+/// For the trace: the text that an argument leads to, if there is one: of 16-bit characters if the function's name ends with
+/// W, bytes with A or for GetProcAddress, and the name that LdrGetProcedureAddress gets as a length and an address.
 fn shown(s: &Mac, b: &mut Buffer<Mac>, number: u64, at: u64) {
     if number & 0x80000000 == 0 || at < 0x10000 { return; }
     let n = name(number & 0xFFFFFF);
-    if peek8(n + host::strlen(n) - 1) != 0x57 { return; }
+    let last = peek8(n + host::strlen(n) - 1);
+    let name = peek8(n) == 0x47 && peek8(n + 3) == 0x50 && peek8(n + 7) == 0x41;                          // GetProcAddress
+    let asked = peek8(n) == 0x4C && peek8(n + 1) == 0x64 && peek8(n + 3) == 0x47 && peek8(n + 6) == 0x50; // LdrGetProcedureAddress
+    if last == 0x41 || name || asked {
+        let (at, most) = if asked { (s.r64(at + 8).unwrap_or(0), s.r16(at).unwrap_or(0)) } else { (at, 200) };
+        let mut i = 0u64;
+        while i < most && i < 200 {
+            let c = match s.r8(at + i) { Ok(c) => c, Err(_) => return };
+            if c == 0 { break; }
+            if c < 32 || c > 126 { return; }
+            i += 1;
+        }
+        if i < 2 { return; }
+        b.text(b" \"");
+        let mut j = 0u64;
+        while j < i { b.byte(s.r8(at + j).unwrap_or(0)); j += 1; }
+        b.text(b"\"");
+        return;
+    }
+    if last != 0x57 { return; }
     let mut i = 0u64;
-    while i < 120 {
+    while i < 300 {
         let c = match s.r16(at + 2 * i) { Ok(c) => c, Err(_) => return };
         if c == 0 { break; }
-        if c < 32 || c > 126 { return; }
+        // Lines and tabs are shown as spaces.
+        if (c < 32 && c != 13 && c != 10 && c != 9) || c > 126 { return; }
         i += 1;
     }
     if i < 2 { return; }
     b.text(b" \"");
     let mut j = 0u64;
-    while j < i { b.byte(s.r16(at + 2 * j).unwrap_or(0)); j += 1; }
+    while j < i { let c = s.r16(at + 2 * j).unwrap_or(0); b.byte(if c < 32 { 32 } else { c }); j += 1; }
     b.text(b"\"");
 }
 
 /// For the trace: a function's result. Those that every program calls all the time aren't told of.
 fn given(s: &Mac, v: u64) {
     let number = s.t(EXPORT);
+    if number & 0xC0000000 == 0 {
+        // A service by its number, and what it put where its first and third arguments lead.
+        if !wanted(s, number) { return; }
+        let mut b = Buffer::new(s);
+        b.text(b"    service 0x"); b.hex(number, 3, false); b.text(b" gave "); b.hex(v, 8, false);
+        for field in [0x50u64, R8].iter() { b.text(b", "); b.hex(s.r64(s.t(*field)).unwrap_or(0), 12, false); }
+        s.tell(b.at, b.size);
+        return;
+    }
     if number & 0x80000000 == 0 { return; }
     // A callback's calls have taken the number's place in what called back.
     let n = if number & 0xFFFFFF < 0x10000 { name(number & 0xFFFFFF) } else { 0 };
@@ -140,6 +188,8 @@ fn given(s: &Mac, v: u64) {
 /// Whether the trace is to tell of this function: with MAST_TRACE=1 of all, else of those that it names, between commas.
 /// A name with `*` at its end stands for all that begin so.
 fn wanted(s: &Mac, number: u64) -> bool {
+    // A function that Mast called in the program is done: that is no call of the program's.
+    if number == 0x80000000 { return false; }
     let list = s.p(TRACE);
     if list == 1 { return true; }
     if number & 0x80000000 == 0 { return false; }
@@ -164,7 +214,7 @@ pub fn trace(t: u64) -> u64 {
     if !wanted(&s, number) { return 0; }
     let mut b = Buffer::new(&s);
     if number & 0x80000000 != 0 { put_name(&mut b, number & 0xFFFFFF); }
-    else if number & 0x40000000 != 0 { let at = crate::bridge::name(&s, number); b.bytes(at, host::strlen(at)); } else { b.text(b"service 0x"); b.hex(number, 3, false); }
+    else if number & 0x40000000 != 0 && crate::bridge::name(&s, number) != 0 { let at = crate::bridge::name(&s, number); b.bytes(at, host::strlen(at)); } else { b.text(b"service 0x"); b.hex(number, 3, false); }
     if s.narrow() && s.t(GATE) == 0 {
         // The guest's stack: where the call returns to, and its arguments.
         let sp = s.t(RSP) & 0xFFFFFFFF;
@@ -182,6 +232,10 @@ pub fn trace(t: u64) -> u64 {
     b.text(b" from ");
     b.hex(match s.r64(s.t(RSP)) { Ok(v) => v, Err(_) => 0 }, 12, false);
     for field in [0x50u64, RDX, R8].iter() { shown(&s, &mut b, number, s.t(*field)); }
+    // The name in the OBJECT_ATTRIBUTES of a service, which is its third argument.
+    if service(&s) && s.r32(s.t(R8)).unwrap_or(0) == 0x30 && s.r64(s.t(R8) + 16).unwrap_or(0) != 0 {
+        if let Ok(w) = s.unicode(s.r64(s.t(R8) + 16).unwrap_or(0)) { b.text(b" \""); let mut i = 0u64; while i < w.count && i < 300 { b.byte(w.get(i) & 0xFF); i += 1; } b.text(b"\""); }
+    }
     s.tell(b.at, b.size);
     s.set_t(SCRATCH, mark);
     0

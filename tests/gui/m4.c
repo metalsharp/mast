@@ -368,6 +368,26 @@ static void test_text(void) {
     HDC dc = GetDC(main_window);
     ABCFLOAT abc;
     CHECK(GetCharABCWidthsFloatW(dc, 'W', 'W', &abc) && abc.abcfB > 1.0f, "GetCharABCWidthsFloatW: %f", abc.abcfB);
+    {
+        // Source's games place each letter by these: the space before it, its black box and the space after it.
+        ABC w; GLYPHMETRICS g; int step; MAT2 same = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+        HFONT big = CreateFontW(-60, 0, 0, 0, FW_NORMAL, 0, 0, 0, 0, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial");
+        HGDIOBJ before = SelectObject(dc, big);
+        for (const WCHAR *c = L"IATg"; *c; c++) {
+            CHECK(GetCharABCWidthsW(dc, *c, *c, &w) && GetCharWidth32W(dc, *c, *c, &step) && w.abcA + (int)w.abcB + w.abcC == step, "%c: %d %u %d, not %d", *c, w.abcA, w.abcB, w.abcC, step);
+            CHECK(GetGlyphOutlineW(dc, *c, GGO_METRICS, &g, 0, NULL, &same) != GDI_ERROR && g.gmptGlyphOrigin.x == w.abcA && g.gmBlackBoxX == w.abcB, "%c's box: %ld %u", *c, g.gmptGlyphOrigin.x, g.gmBlackBoxX);
+        }
+        CHECK(GetCharABCWidthsA(dc, 'I', 'I', &w) && w.abcA > 0 && w.abcC > 0, "I's space: %d %d", w.abcA, w.abcC);
+        DWORD n = GetKerningPairsW(dc, 0, NULL);
+        KERNINGPAIR *k = calloc(n + 1, sizeof *k);
+        int av = 0;
+        CHECK(n > 100 && GetKerningPairsW(dc, n, k) == n, "Arial's kerning pairs: %lu", n);
+        for (DWORD i = 0; i < n; i++) if (k[i].wFirst == 'A' && k[i].wSecond == 'V') av = k[i].iKernAmount;
+        CHECK(av < 0, "A and V: %d", av);
+        free(k);
+        SelectObject(dc, before);
+        DeleteObject(big);
+    }
     FLOAT widths[2];
     CHECK(GetCharWidthFloatW(dc, 'i', 'j', widths) && widths[0] > 0.0f, "GetCharWidthFloatW");
     GCP_RESULTSW r = { sizeof r };

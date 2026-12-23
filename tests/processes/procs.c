@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 
 static HANDLE start(const wchar_t *rest, DWORD flags, STARTUPINFOW *si, BOOL inherit, void *env, const wchar_t *folder, PROCESS_INFORMATION *pi);
 
@@ -497,6 +498,34 @@ static void shell(void) {
     CHECK(popened("shell.bat & echo N=%N%", got, sizeof got) == 3);
     CHECK(!strstr(got, "N=3"));
     DeleteFileA("shell.bat");
+    // CreateProcess runs a batch file itself, as Steam has it do: by the line, by the name, and with spaces in both. This
+    // one starts a program from its own folder, waits for it and hands on its code.
+    CreateDirectoryA("two words", NULL);
+    CHECK(CopyFileA("C:\\Windows\\System32\\cmd.exe", "two words\\again.exe", FALSE));
+    b = fopen("two words\\set up.cmd", "wb");
+    CHECK(b);
+    fputs("@ECHO OFF\r\nif not \"%~1\"==\"a b\" exit /b 1\r\nstart /w \"\" \"%~dp0\\again.exe\" /c exit %2\r\n"
+          "IF %ERRORLEVEL% == 3010 EXIT /B 0\r\nEXIT /B %ERRORLEVEL%\r\n", b);
+    fclose(b);
+    const char *names[4] = {NULL, "two words\\set up.cmd", NULL, NULL};
+    const char *lines[4] = {"\"two words\\set up.cmd\" \"a b\" 7", "anything \"a b\" 3010", "two words\\set up.cmd \"a b\" 5", "\"two words\\SET UP.CMD\" c"};
+    const DWORD codes[4] = {7, 0, 5, 1};
+    for (int i = 0; i < 4; i++) {
+        STARTUPINFOA si = {sizeof si};
+        PROCESS_INFORMATION pi;
+        char line[200];
+        DWORD code = 99;
+        strcpy(line, lines[i]);
+        CHECK(CreateProcessA(names[i], line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        CHECK(WaitForSingleObject(pi.hProcess, 30000) == 0 && GetExitCodeProcess(pi.hProcess, &code));
+        if (code != codes[i]) printf("batch file %d ended with %lu\n", i, code);
+        CHECK(code == codes[i]);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    DeleteFileA("two words\\set up.cmd");
+    DeleteFileA("two words\\again.exe");
+    RemoveDirectoryA("two words");
     CHECK(popened("nosuch_program_here", got, sizeof got) == 9009);
 }
 
@@ -704,6 +733,16 @@ static void peers(void) {
     wchar_t image[MAX_PATH];
     DWORD size = MAX_PATH;
     CHECK(QueryFullProcessImageNameW(p, 0, image, &size) && size == wcslen(image) && size > 9 && !_wcsicmp(image + size - 9, L"procs.exe"));
+    // What asks for a process's name does it in one of these ways.
+    HANDLE q = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, id);
+    HMODULE at = NULL; DWORD need = 0; char narrow[MAX_PATH] = ""; MODULEINFO about = { 0 };
+    CHECK(K32GetModuleFileNameExA(q, NULL, narrow, MAX_PATH) == strlen(narrow) && strlen(narrow) > 9 && !_stricmp(narrow + strlen(narrow) - 9, "procs.exe"));
+    CHECK(K32EnumProcessModules(q, &at, sizeof at, &need) && need == sizeof at && at);
+    CHECK(K32GetModuleBaseNameW(q, at, image, MAX_PATH) == 9 && !_wcsicmp(image, L"procs.exe"));
+    CHECK(K32GetModuleInformation(q, at, &about, sizeof about) && about.lpBaseOfDll == (void *)at && about.SizeOfImage && about.EntryPoint > (void *)at);
+    WORD mz = 0; SIZE_T had = 0;
+    CHECK(ReadProcessMemory(q, at, &mz, 2, &had) && mz == 0x5A4D);
+    CloseHandle(q);
     // Its parent, the spawner, has ended.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     PROCESSENTRY32W e = { sizeof e };

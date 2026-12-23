@@ -30,6 +30,23 @@ for program in "work.exe $rounds $size" "changes.exe"; do
   sed 's/^/  /' "$out/translated.txt"
 done
 
+# Instructions that read the kernel's registers, in both widths, translated and not.
+for kind in x86_64 i686; do
+  $kind-w64-mingw32-gcc -O1 -Wall "$here/system.c" -o "$out/system-$kind.exe"
+  "$mast" run "$out/system-$kind.exe"
+  MAST_INTERPRET=1 "$mast" run "$out/system-$kind.exe"
+done
+
+# AVX, AVX2, FMA, F16C, BMI, AES and what comes with them, the same way: each form against SSE's or against C, faults at the
+# ends of pages, cpuid, and the upper halves of the registers in threads' and exceptions' contexts. Also as a processor
+# without FEAT_AFP translates them.
+for kind in x86_64 i686; do
+  $kind-w64-mingw32-gcc -O1 -msse2 -static "$here/avx.c" -o "$out/avx-$kind.exe"
+  "$mast" run "$out/avx-$kind.exe" 12
+  MAST_NO_AFP=1 "$mast" run "$out/avx-$kind.exe" 6
+  MAST_INTERPRET=1 "$mast" run "$out/avx-$kind.exe" 6
+done
+
 # The cache: the first run translates ahead and waits for it, the second takes what it wrote.
 rm -rf "$MAST_TRANSLATIONS"
 for program in work.exe changes.exe; do

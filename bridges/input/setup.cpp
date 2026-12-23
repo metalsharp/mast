@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 // setupapi.dll and cfgmgr32.dll, as far as programs look for devices with them, from Microsoft's documentation: the HID
-// devices of hid.hpp and the display adapter. Other classes of devices are empty.
+// devices of hid.hpp, the display adapter and the monitors. Other classes of devices are empty.
 //
 // Partial: nothing that installs drivers or reads INF files (SetupCopyOEMInf only copies one), no device can be disabled, and
 // CM_Register_Notification never calls back.
@@ -22,6 +22,7 @@ MBI_STRUCTURE(INTERFACE, "size:self kind:bytes*16 flags:u32 reserved:size")
 namespace {
 
 constexpr GUID HID_INTERFACE = mbi::guid_of("4D1E55B2-F16F-11CF-88CB-001111000030"), HID_CLASS = mbi::guid_of("745A17A0-74D3-11D0-B6FE-00A0C90F57DA"), DISPLAY_CLASS = mbi::guid_of("4D36E968-E325-11CE-BFC1-08002BE10318"),
+    MONITOR_CLASS = mbi::guid_of("4D36E96E-E325-11CE-BFC1-08002BE10318"), MONITOR_INTERFACE = mbi::guid_of("E6F07B5F-EE97-4A90-B076-33F57BF4EAA7"),
     DISPLAY_INTERFACE = mbi::guid_of("5B45201D-F2F2-4F3B-85BB-30FF1F953599"), PCI_BUS = mbi::guid_of("C8EBDFB0-B510-11D0-80E5-00A0C92542E3"), USB_BUS = mbi::guid_of("9D7DEBBC-C85D-11D1-9EB4-006008C3A19A");
 constexpr DWORD BAD_HANDLE = 6, BAD_DATA = 13, BAD_PARAMETER = 87, SMALL = 122, NO_MORE = 259, NO_SUCH = 1168, NO_SUCH_DEVINST = 0xE000020B, INVALID_CLASS = 0xE0000206;
 
@@ -40,9 +41,26 @@ std::vector<Node> nodes;
 std::string upper(std::string s) { for (auto &c : s) c = static_cast<char>(toupper(c)); return s; }
 std::string hex4(WORD v) { char t[8]; snprintf(t, sizeof t, "%04X", v); return t; }
 
+// The paths of the monitors' interfaces, by EnumDisplayDevices, which also puts what they are into the registry.
+std::vector<std::string> monitors() {
+    struct Display { DWORD size; WCHAR name[32], text[128]; DWORD flags; WCHAR id[128], key[128]; };
+    static_assert(sizeof(Display) == 840);
+    std::vector<std::string> all;
+    mbi_addr f = program_function("user32.dll", "EnumDisplayDevicesW");
+    if (!f) return all;
+    for (DWORD i = 0; i < 9; i++) {
+        Display of = { 840, {}, {}, 0, {}, {} }, its = of;
+        uint64_t display[] = { 0, i, reinterpret_cast<uint64_t>(&of), 0 }, monitor[] = { reinterpret_cast<uint64_t>(of.name), 0, reinterpret_cast<uint64_t>(&its), 1 };
+        if (!host->call_program(f, "iWI{io:u32*=210}I", display) || !host->call_program(f, "iWI{io:u32*=210}I", monitor)) break;
+        all.push_back(narrow(its.id));
+    }
+    return all;
+}
+
 // Brings the nodes up to what is there now, and gives those that are.
 std::vector<Node> update() {
     auto devices = hid::devices();
+    auto screens = monitors();
     std::lock_guard g(lock);
     if (nodes.empty()) {
         nodes.push_back({ 1, "HTREE\\ROOT\\0", GUID_NULL, GUID_NULL, GUID_NULL, "", "", "", "", "", "", {}, {}, true });
@@ -50,7 +68,14 @@ std::vector<Node> update() {
         nodes.push_back({ 2, "PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE&REV_A1\\4&1a2b3c4&0&0008", DISPLAY_CLASS, DISPLAY_INTERFACE, PCI_BUS, "\\\\?\\pci#ven_10de&dev_2704&subsys_16eb10de&rev_a1#4&1a2b3c4&0&0008#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", "NVIDIA GeForce RTX 4080", "NVIDIA", "Display", "PCI", "nvlddmkm",
             { "PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE&REV_A1", "PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE" }, { "PCI\\VEN_10DE&DEV_2704", "PCI\\VEN_10DE&CC_030000", "PCI\\VEN_10DE&CC_0300", "PCI\\VEN_10DE" }, true });
     }
-    for (auto &n : nodes) if (n.kind == HID_CLASS) n.there = false;
+    for (auto &n : nodes) if (n.kind == HID_CLASS || n.kind == MONITOR_CLASS) n.there = false;
+    for (auto &path : screens) {
+        auto at = std::find_if(nodes.begin(), nodes.end(), [&](const Node &n) { return n.path == path; });
+        if (at != nodes.end()) { at->there = true; continue; }
+        auto id = path.substr(4, path.rfind('#') - 4);
+        std::replace(id.begin(), id.end(), '#', '\\');
+        nodes.push_back({ static_cast<DWORD>(nodes.size() + 1), id, MONITOR_CLASS, MONITOR_INTERFACE, GUID_NULL, path, "Generic PnP Monitor", "(Standard monitor types)", "Monitor", "DISPLAY", "monitor", { "MONITOR\\MST0001" }, { "*PNP09FF" }, true });
+    }
     for (auto &d : devices) {
         auto at = std::find_if(nodes.begin(), nodes.end(), [&](const Node &n) { return n.path == d->path; });
         if (at != nodes.end()) { at->there = true; continue; }
@@ -475,9 +500,11 @@ DWORD CM_Get_DevNode_PropertyW(DWORD d, const PROPKEY *k, DWORD *type, uint8_t *
 template <class T> DWORD node_registry(DWORD d, ULONG which, ULONG *type, uint8_t *o, ULONG *size) { DEVINFO i = { sizeof i, {}, d, 0 }; return size && which ? answer_of(registry_property<T>(&i, which - 1, type, o, o ? *size : 0, size)) : CR_INVALID_POINTER; }
 DWORD CM_Get_DevNode_Registry_PropertyA(DWORD d, ULONG w, ULONG *t, uint8_t *o, ULONG *n, ULONG) { return node_registry<char>(d, w, t, o, n); }
 DWORD CM_Get_DevNode_Registry_PropertyW(DWORD d, ULONG w, ULONG *t, uint8_t *o, ULONG *n, ULONG) { return node_registry<WCHAR>(d, w, t, o, n); }
+// The configuration manager has the devices' part of a path in capitals, where SetupDiGetDeviceInterfaceDetail has all of it
+// small: SDL looks for the pads that XInput has by an "&IG_" in these.
 template <class T> std::basic_string<T> interfaces(const GUID *kind, const std::string &id) {
     std::basic_string<T> all;
-    for (auto &n : update()) if (kind && n.interface == *kind && (id.empty() || !strcasecmp(id.c_str(), n.id.c_str()))) { all += text_as<T>(n.path); all += T(0); }
+    for (auto &n : update()) if (kind && n.interface == *kind && (id.empty() || !strcasecmp(id.c_str(), n.id.c_str()))) { all += text_as<T>(hid::spelled(n.path)); all += T(0); }
     all += T(0);        // each path ends with a zero, and the list with one more
     return all;
 }

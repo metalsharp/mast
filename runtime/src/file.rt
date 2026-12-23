@@ -162,12 +162,40 @@ fn font<S: Sys>(s: &S, drive: u64, path: u64) -> Option<Found> {
     if drive != 67 || in_fonts(path) != 2 { return None; }
     let at = s.gdi(G_FONT_FILE, path + FONTS.len() as u64 + 1, 0, 0, 0, 0, 0);
     if at == 0 { return None; }
+    if !mac_root(s) { return None; }
+    look(s, s.p(ROOT_FONTS), at).ok()
+}
+// The system's folder has the bridges' DLLs too, whose files the host makes when they are looked at: NVIDIA's NGX, for one,
+// loads its core only from where it saw the file.
+/// Whether a path of C: is the system's folder of this process, 1, or a file right in it, 2; and where the file's name is.
+fn in_system<S: Sys>(s: &S, path: u64) -> (u64, u64) {
+    let folder: &[u8] = if s.narrow() { b"windows/syswow64" } else { b"windows/system32" };
+    for i in 0..folder.len() { if text::lower(peek8(path + i as u64)) != folder[i] as u64 { return (0, 0); } }
+    let rest = path + folder.len() as u64;
+    if peek8(rest) == 0 { return (1, 0); }
+    if peek8(rest) != 47 || peek8(rest + 1) == 0 { return (0, 0); }
+    let mut i = 1u64;
+    while peek8(rest + i) != 0 { if peek8(rest + i) == 47 { return (0, 0); } i += 1; }
+    (2, rest + 1)
+}
+/// What shows below the system layer: a font of the Mac's, or a bridge's DLL.
+fn beneath<S: Sys>(s: &S, drive: u64, path: u64) -> Option<Found> {
+    match font(s, drive, path) { Some(f) => return Some(f), None => {} }
+    if drive != 67 { return None; }
+    let (kind, name) = in_system(s, path);
+    if kind != 2 { return None; }
+    let at = crate::bridge::file(s, name);
+    if at == 0 || !mac_root(s) { return None; }
+    look(s, s.p(ROOT_FONTS), at + 1).ok()
+}
+/// Opens the Mac's root, below which these files are.
+fn mac_root<S: Sys>(s: &S) -> bool {
     if s.p(ROOT_FONTS) == 0 {
         let fd = s.gdi(G_FONT_ROOT, 0, 0, 0, 0, 0, 0);
-        if fd == 0 { return None; }
+        if fd == 0 { return false; }
         s.set_p(ROOT_FONTS, fd - 1);
     }
-    look(s, s.p(ROOT_FONTS), at).ok()
+    true
 }
 /// Whether this is the root of a layer below the container, which no program changes.
 pub fn lower_layer<S: Sys>(s: &S, root: u64) -> bool { root != 0 && (root == s.p(ROOT_SYSTEM) || root == s.p(ROOT_FONTS)) }
@@ -175,7 +203,7 @@ pub fn lower_layer<S: Sys>(s: &S, root: u64) -> bool { root != 0 && (root == s.p
 /// Whether a layer below has a path of C: that shows if the container has nothing there.
 fn below<S: Sys>(s: &S, drive: u64, path: u64) -> Result<bool, u64> {
     if drive != 67 || hidden(s, path)? { return Ok(false); }
-    Ok(there(look(s, s.p(ROOT_SYSTEM), path))?.is_some() || font(s, drive, path).is_some())
+    Ok(there(look(s, s.p(ROOT_SYSTEM), path))?.is_some() || beneath(s, drive, path).is_some())
 }
 fn hide<S: Sys>(s: &S, path: u64) -> Result<(), u64> {
     let (root, to) = place(s, 67, path);
@@ -202,7 +230,7 @@ pub fn find<S: Sys>(s: &S, drive: u64, path: u64) -> Result<Found, u64> {
     match look(s, root, path) { Ok(f) => return Ok(f), Err(e) => if e != 2 && e != 20 { return Err(from_host(e)); } }
     if below != 0 && !hidden(s, path)? {
         match there(look(s, below, path))? { Some(f) => return Ok(f), None => {} }
-        match font(s, drive, path) { Some(f) => return Ok(f), None => {} }
+        match beneath(s, drive, path) { Some(f) => return Ok(f), None => {} }
     }
     let last = name_at(path);
     if last == 0 { return Err(OBJECT_NAME_NOT_FOUND); }
@@ -455,6 +483,16 @@ pub fn names<S: Sys>(s: &S, drive: u64, path: u64) -> Result<(u64, u64), u64> {
             let n = size(list + k);
             // A file is 8, as the host has it.
             if !has(s, at, length, list + k, n) { b.byte(8); b.bytes(list + k, n + 1); }
+            k += n + 1;
+        }
+    }
+    if layered && in_system(s, path).0 == 1 && !hidden(s, path)? {
+        let (list, count) = crate::bridge::files(s);
+        let mut k = 0u64;
+        while k < count {
+            let n = size(list + k);
+            // Two bridges may have the same DLL, and the system layer or the container a file of the name.
+            if !has(s, b.at, b.size, list + k, n) && crate::bridge::file(s, list + k) != 0 { b.byte(8); b.bytes(list + k, n + 1); }
             k += n + 1;
         }
     }

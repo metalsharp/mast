@@ -1,0 +1,250 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// How one thread stops another that calls a graphics engine without the runtime's lock: `Lfree` in host/dispatch.s, and
+/// `ask`, `out_of_guest` and `collect_code` in runtime/src/threads.rt. Memory is as weak as the processor's: a load may give
+/// an old value unless something orders it.
+///
+/// The caller runs translated code, and between that makes calls. The stopper wants the caller out of translated code, reads
+/// its registers, throws the code away and lets it go on. What has to hold: the caller runs no translated code meanwhile, none
+/// that was thrown away after that, and its registers are the ones it had as it left.
+namespace models
+
+/// The words that both use: IN_GUEST, SAFEPOINT, SUSPENDED, a register, the count of collections, and the lock's.
+const IN_GUEST: u16 = 0
+const SAFEPOINT: u16 = 1
+const SUSPENDED: u16 = 2
+const REGISTER: u16 = 3
+const EPOCH: u16 = 4
+const LOCK: u16 = 5
+
+const CALLER: u16 = 0
+/// The pick that is a callback instead of a value.
+const CALLBACK: u8 = 11
+const STOPPER: u16 = 1
+
+@derive(Copy, Eq, Hash, Show)
+enum Call { Guest, Spilled, Out, Back, Look, Epoch, Undo, WantLock, Locked, Held, Asleep, Done }
+
+@derive(Copy, Eq, Hash, Show)
+enum Stop { Begin, Suspend, Ask, Fence, Look, GiveWay, Again, Registers, Collect, LetGo, Done }
+
+@derive(Eq, Hash, Show)
+struct Meeting {
+    mem: verify.WeakMem,
+    call: Call,
+    stop: Stop,
+    /// Calls that the caller still makes, and stops that the stopper still does.
+    calls: u8,
+    /// Times that the engine still calls back, and whether the caller is in such a callback.
+    callbacks: u8,
+    inside: bool,
+    stops: u8,
+    /// Who has the lock: 0 nobody, 1 the caller, 2 the stopper.
+    lock: u8,
+    /// Whether the stopper let the lock go once since it asked.
+    told: bool,
+    /// The collections as the caller saw them when it left translated code, and as they are.
+    seen: u64,
+    epoch: u64,
+    /// The caller's register as it is, and whether the stopper read another.
+    value: u64,
+    wrong: bool,
+}
+
+/// Who steps, and which of the values it may read a load gives.
+@derive(Copy, Eq, Hash)
+struct Step { who: u16, pick: u8 }
+
+/// What each barrier is for: with one left out the model has to break.
+@derive(Copy)
+struct Handshake {
+    caller_fence: bool = true,
+    stopper_fence: bool = true,
+    released: bool = true,
+    acquired: bool = true,
+    epoch_looked_at: bool = true,
+}
+
+fn load(mut mem: verify.WeakMem, who: u16, at: u16, pick: u8, acquire: bool) -> Option<u64> {
+    let versions = if acquire { mem.read_versions(who, at, .Acquire) } else { mem.read_versions(who, at, .Relaxed) }
+    let i = pick.to_u64()
+    if i >= versions.len() { return .None }
+    let value = if acquire { mem.apply_read(who, at, versions[i], .Acquire) } else { mem.apply_read(who, at, versions[i], .Relaxed) }
+    .Some(value)
+}
+/// Taking the lock shows what was written before it was let go last.
+fn take_lock(mut mem: verify.WeakMem, who: u16) {
+    let versions = mem.read_versions(who, LOCK, .Acquire)
+    let _ = mem.apply_read(who, LOCK, versions[versions.len() - 1], .Acquire)
+}
+
+fn call_step(h: Handshake, mut n: Meeting, pick: u8) -> bool {
+    let quiet = pick == 0
+    match n.call {
+        .Guest => {
+            if n.calls == 0 { n.call = .Done; n.mem.write(CALLER, IN_GUEST, 0, .Release); return quiet }
+            n.calls -= 1
+            n.seen = n.epoch
+            n.value += 1
+            n.mem.write(CALLER, REGISTER, n.value, .Relaxed)
+            n.call = .Spilled
+            quiet
+        }
+        .Spilled => {
+            if h.released { n.mem.write(CALLER, IN_GUEST, 0, .Release) } else { n.mem.write(CALLER, IN_GUEST, 0, .Relaxed) }
+            n.call = .Out
+            quiet
+        }
+        // The engine may call the program back: it runs guest code in between, and a stop that it notes there is noted for good.
+        .Out => if pick == CALLBACK {
+            if n.callbacks == 0 { return false }
+            n.callbacks -= 1
+            n.inside = true
+            n.call = .WantLock
+            true
+        } else { n.mem.write(CALLER, IN_GUEST, 1, .Relaxed); n.call = .Back; quiet }
+        .Back => { if h.caller_fence { n.mem.fence_sc(CALLER) }; n.call = .Look; quiet }
+        .Look => {
+            let .Some(asked) = load(mut n.mem, CALLER, SAFEPOINT, pick, false) else { return false }
+            n.call = if asked != 0 { Call.Undo } else { Call.Epoch }
+            true
+        }
+        .Epoch => {
+            let .Some(now) = load(mut n.mem, CALLER, EPOCH, pick, false) else { return false }
+            n.call = if h.epoch_looked_at && now != n.seen { Call.Undo } else { Call.Guest }
+            true
+        }
+        .Undo => { n.mem.write(CALLER, IN_GUEST, 0, .Release); n.call = .WantLock; quiet }
+        .WantLock => {
+            if n.lock != 0 { return false }
+            n.lock = 1
+            take_lock(mut n.mem, CALLER)
+            n.call = .Locked
+            quiet
+        }
+        // At the safepoint: it sleeps, without the lock, for as long as it is suspended.
+        .Locked => {
+            let .Some(asked) = load(mut n.mem, CALLER, SUSPENDED, pick, false) else { return false }
+            if asked != 0 { n.lock = 0; n.call = .Asleep } else { n.call = .Held }
+            true
+        }
+        .Asleep => { if n.stop is .Begin | .Done { n.call = .WantLock; quiet } else { false } }
+        .Held => {
+            n.mem.write(CALLER, SAFEPOINT, 0, .Relaxed)
+            if n.inside {
+                n.mem.write(CALLER, LOCK, 0, .Release)
+                n.lock = 0
+                n.inside = false
+                n.call = .Out
+                return quiet
+            }
+            n.mem.write(CALLER, IN_GUEST, 1, .Relaxed)
+            n.mem.write(CALLER, LOCK, 0, .Release)
+            // With the lock it sees every collection, and goes on in code that is there.
+            n.seen = n.epoch
+            n.lock = 0
+            n.call = .Guest
+            quiet
+        }
+        .Done => false,
+    }
+}
+
+fn stop_step(h: Handshake, mut n: Meeting, pick: u8) -> bool {
+    let quiet = pick == 0
+    match n.stop {
+        .Begin => {
+            if n.stops == 0 { n.stop = .Done; return quiet }
+            if n.lock != 0 { return false }
+            n.stops -= 1
+            n.told = false
+            n.lock = 2
+            take_lock(mut n.mem, STOPPER)
+            n.stop = .Suspend
+            quiet
+        }
+        .Suspend => { n.mem.write(STOPPER, SUSPENDED, 1, .Relaxed); n.stop = .Ask; quiet }
+        .Ask => { n.mem.write(STOPPER, SAFEPOINT, 1, .Relaxed); n.stop = .Fence; quiet }
+        .Fence => { if h.stopper_fence { n.mem.fence_sc(STOPPER) }; n.stop = .Look; quiet }
+        .Look => {
+            let .Some(inside) = load(mut n.mem, STOPPER, IN_GUEST, pick, h.acquired) else { return false }
+            n.stop = if inside != 0 { Stop.GiveWay } else { Stop.Registers }
+            true
+        }
+        // The lock goes for a moment, so that the caller can come to its safepoint.
+        .GiveWay => {
+            // It has written nothing since the last time, so once shows it all.
+            if !n.told { n.mem.write(STOPPER, LOCK, 0, .Release); n.told = true }
+            n.lock = 0
+            n.stop = .Again
+            quiet
+        }
+        .Again => {
+            if n.lock != 0 { return false }
+            n.lock = 2
+            take_lock(mut n.mem, STOPPER)
+            n.stop = .Look
+            quiet
+        }
+        .Registers => {
+            let .Some(value) = load(mut n.mem, STOPPER, REGISTER, pick, false) else { return false }
+            if value != n.value { n.wrong = true }
+            n.stop = .Collect
+            true
+        }
+        .Collect => { n.epoch += 1; n.mem.write(STOPPER, EPOCH, n.epoch, .Relaxed); n.stop = .LetGo; quiet }
+        .LetGo => {
+            n.mem.write(STOPPER, SUSPENDED, 0, .Relaxed)
+            n.mem.write(STOPPER, LOCK, 0, .Release)
+            n.lock = 0
+            n.stop = .Begin
+            quiet
+        }
+        .Done => false,
+    }
+}
+
+impl verify.Model<Meeting, Step> for Handshake {
+    fn init(_m: Self, mut out: Vec<Meeting>) {
+        let mem = verify.WeakMem.new(2, 6)
+        mem.write(CALLER, IN_GUEST, 1, .SeqCst)
+        mem.fence_sc(STOPPER)
+        out.push(Meeting { mem, call: .Guest, stop: .Begin, calls: 2, callbacks: 1, inside: false, stops: 2, lock: 0, told: false, seen: 0, epoch: 0, value: 0, wrong: false })
+    }
+    fn actions(_m: Self, _s: Meeting, mut out: Vec<Step>) {
+        for who: u16 in 0..2 { for pick: u8 in 0..12 { out.push(Step { who, pick }) } }
+    }
+    fn step(m: Self, s: Meeting, a: Step) -> Option<Meeting> {
+        let n = s.clone()
+        let did = if a.who == CALLER { call_step(m, mut n, a.pick) } else { stop_step(m, mut n, a.pick) }
+        if did { .Some(n) } else { .None }
+    }
+    fn check(_m: Self, s: Meeting, mut broken: Vec<verify.FailureId>) {
+        if s.call is .Guest && s.stop is .Registers | .Collect { broken.push(verify.FailureId.invariant("stop", .Custom("runs while stopped"))) }
+        if s.call is .Guest && s.seen != s.epoch { broken.push(verify.FailureId.invariant("stop", .Custom("runs code that went"))) }
+        if s.wrong { broken.push(verify.FailureId.invariant("stop", .Custom("old registers"))) }
+    }
+}
+impl verify.Named<Step> for Handshake {
+    fn action_name(_m: Self, a: Step) -> str { if a.who == CALLER { "caller ${a.pick}" } else { "stopper ${a.pick}" } }
+}
+
+fn explored(h: Handshake) -> verify.Proof<Step> {
+    let sp = verify.spec<Handshake, Meeting, Step>(h)
+    sp.try_explore(name: "stop").verdict
+}
+
+test "a thread that calls without the lock can be stopped" {
+    explored(Handshake {}).assert_proved()
+}
+
+test "each barrier is needed" {
+    verify.assert_all_break([
+        verify.breaks("the caller's barrier", explored(Handshake { caller_fence: false }), .{}),
+        verify.breaks("the stopper's barrier", explored(Handshake { stopper_fence: false }), .{}),
+        verify.breaks("the release as it leaves", explored(Handshake { released: false }), .{}),
+        verify.breaks("the acquire of who looks", explored(Handshake { acquired: false }), .{}),
+        verify.breaks("the count of collections", explored(Handshake { epoch_looked_at: false }), .{}),
+    ])
+}

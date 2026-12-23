@@ -1630,6 +1630,9 @@ GlobalCompact u64(u32) stub 0 -
 LocalCompact u64(u32) stub 0 -
 LocalShrink u64(handle,u32) stub 0 -
 
+module nt memoryapi
+QueryVirtualMemoryInformation bool(handle,ptr,u32,ptr,u64,ptr) partial
+
 module placeholders memoryapi
 UnmapViewOfFileEx bool(ptr,u32) implemented
 VirtualAlloc2 ptr(handle,ptr,u64,u32,u32,ptr,u32) partial

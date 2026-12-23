@@ -77,7 +77,7 @@ pub fn capture_at(t: u64, to: u64) {
 }
 
 /// Takes the processor's state from a CONTEXT, as far as its flags say.
-pub fn restore<S: Sys>(s: &S, from: u64) { restore_at(s.thread(), from) }
+pub fn restore<S: Sys>(s: &S, from: u64) { restore_at(s.thread(), from); crate::k_process::take_upper(s, s.thread(), from); }
 /// The same for the thread of these records.
 pub fn restore_at(t: u64, from: u64) {
     let flags = peek32(from + C_FLAGS);
@@ -195,7 +195,16 @@ pub fn fatal<S: Sys>(s: &S, record: u64, context: u64) -> ! {
 
 /// The entry for an address: its place and the image's base.
 fn lookup<S: Sys>(s: &S, address: u64) -> Option<(u64, u64)> {
-    let m = match module::containing(s, address) { Some(m) => m, None => return crate::unwind_tables::find(s, address) };
+    let m = match module::containing(s, address) {
+        Some(m) => m,
+        None => {
+            let found = crate::unwind_tables::find(s, address);
+            if found.is_some() { return found; }
+            // An image that the program put there as a view of its section has a table of its own, as a DLL has.
+            let Some((base, size)) = crate::vm::image_view(s, address) else { return None; };
+            return match pe::function_entry(s, pe::Image { base, size }, address) { Some(e) => Some((e, base)), None => None };
+        }
+    };
     match pe::function_entry(s, module::image(m), address) { Some(e) => Some((e, peek(m + module::BASE))), None => None }
 }
 pub fn function_entry<S: Sys>(s: &S, address: u64) -> Option<(u64, u64)> { lookup(s, address) }
@@ -423,10 +432,12 @@ pub fn dispatch<S: Sys>(s: &S, record: u64, context: u64) -> ! {
 /// Gives the context to go on with.
 fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
     // The kernel puts both on the thread's stack, the context first.
-    let pointers_at = CONTEXT_SIZE + 0x20 + RECORD_SIZE + 8;
+    let record_at = CONTEXT_SIZE + round_up(crate::k_process::EXTRA, 16);
+    let pointers_at = record_at + RECORD_SIZE + 8;
     let at = stand(s, pointers_at + 0x80, pointers_at + 16 + 1)?.at;
-    let (context, record) = (at, at + CONTEXT_SIZE + 0x20);
+    let (context, record) = (at, at + record_at);
     copy(context, c, CONTEXT_SIZE);
+    crate::k_process::put_upper(s, context);
     copy(record, r, RECORD_SIZE);
     let pointers = at + pointers_at;
     poke(pointers, record);
@@ -475,7 +486,7 @@ fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
         if peek(walk + C_RSP) <= before { break; }
     }
 
-    let filter = s.p(TOP_FILTER);
+    let filter = if s.p(NT_FILTER) != 0 { s.p(NT_FILTER) } else { s.p(TOP_FILTER) };
     if filter != 0 && code != STACK_BUFFER_OVERRUN {
         let answer = signed32(s.call(filter, &[pointers])?);
         if answer == 0xFFFFFFFFFFFFFFFF { return go_on(s, record, context); }
@@ -699,6 +710,12 @@ pub fn stopped<S: Sys>(s: &S, stop: u64) {
             let mut b = Buffer::new(s);
             b.text(b"the program uses an instruction that Mast can't run yet, at 0x");
             b.hex(pc, 12, false);
+            // What it is, as far as the page goes.
+            let mut i = 0u64;
+            while i < 15 {
+                match s.r8(pc + i) { Ok(byte) => { b.text(if i == 0 { b":" } else { b"" }); b.text(b" "); b.hex(byte, 2, false); } Err(_) => i = 15 }
+                i += 1;
+            }
             s.tell(b.at, b.size);
             raise(s, ILLEGAL_INSTRUCTION, 0, &[])
         }

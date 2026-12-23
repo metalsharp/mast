@@ -17,9 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "print.h"
 
 enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE, G_OUTLINE = 13, G_FONT_FILE, G_FONT_FILES, G_FONT_ROOT,
-    G_PATH, G_PATH_MAKE, G_PATH_ROWS, G_ARC, G_TEXT_PATH, G_BLIT_MAPPED, G_FONT_ADD, G_FONT_REMOVE, G_FAMILIES, G_FACES, G_FONT_OUTLINE, G_FONT_DATA };
+    G_PATH, G_PATH_MAKE, G_PATH_ROWS, G_ARC, G_TEXT_PATH, G_BLIT_MAPPED, G_FONT_ADD, G_FONT_REMOVE, G_FAMILIES, G_FACES, G_FONT_OUTLINE, G_FONT_DATA, G_KERNING };
 
 // Where drawing goes: 32-bit pixels (B, G, R, then a byte GDI leaves 0), clipped to rectangles of device
 // coordinates, each left, top, right and bottom.
@@ -403,6 +404,8 @@ typedef struct {
     int64_t ascent, descent, leading, height, average, widest, weight;
     uint64_t italic, underline, strike, pitch;
     int16_t *widths;
+    uint64_t *kerning, kerned; // of G_KERNING, once asked for
+    int has_kerning;
 } Font;
 
 // Faces of Windows that the Mac lacks, and what stands in for them: Selawik, Carlito, Caladea and Inconsolata, which Mast
@@ -719,6 +722,55 @@ static void font_outline(Font *ft, int64_t *o, UniChar *names) {
     for (int i = 0; i < 4; i++) put_name(windows_name(f, ids[i]), names + 128 * i, 128);
 }
 
+// The font's `kern` table, by characters: of each pair the first, the second above bit 16, and above bit 32 what their
+// step changes by in 65536ths of a pixel. Only subtables of format 0, pairs along the line, as GDI has them; the table is
+// OpenType's (version 0) or Apple's (version 1.0).
+static uint64_t kerning_of(Font *ft, uint64_t **out) {
+    if (!ft->has_kerning) {
+        ft->has_kerning = 1;
+        CFDataRef d = CTFontCopyTable(ft->font, kCTFontTableKern, kCTFontTableOptionNoOptions);
+        size_t n = d ? (size_t)CFDataGetLength(d) : 0;
+        const uint8_t *p = d ? CFDataGetBytePtr(d) : NULL;
+        #define U16(at) ((uint32_t)p[at] << 8 | p[(at) + 1])
+        int apple = n >= 8 && U16(0) == 1;
+        size_t at = apple ? 8 : 4, head = apple ? 8 : 6;
+        uint32_t tables = n < 8 ? 0 : apple ? U16(4) << 16 | U16(6) : U16(2);
+        uint16_t *characters = NULL;
+        double k = CTFontGetSize(ft->font) * CTFontGetMatrix(ft->font).a / CTFontGetUnitsPerEm(ft->font);
+        for (uint32_t i = 0; i < tables && at + head + 8 <= n; i++) {
+            size_t length = apple ? (size_t)U16(at) << 16 | U16(at + 2) : U16(at + 2);
+            uint32_t cover = U16(at + 4);
+            // Format 0 of what is horizontal, and neither minimums nor across the line.
+            int plain = apple ? !(cover & 0xE0FF) : (cover & 0xFF07) == 1;
+            uint32_t pairs = U16(at + head);
+            if (plain && !characters) {
+                characters = calloc(65536, sizeof *characters);
+                // The lowest character of each glyph.
+                for (uint32_t c = 0xFFFF; characters && c >= 0x20; c--) {
+                    UniChar u = (UniChar)c;
+                    CGGlyph g = 0;
+                    if ((c < 0xD800 || c > 0xDFFF) && CTFontGetGlyphsForCharacters(ft->font, &u, &g, 1) && g) characters[g] = u;
+                }
+            }
+            if (plain && characters) {
+                uint64_t *more = realloc(ft->kerning, (ft->kerned + pairs + 1) * sizeof *more);
+                if (more) ft->kerning = more;
+                for (uint32_t j = 0; more && j < pairs && at + head + 8 + 6 * (size_t)j + 6 <= n; j++) {
+                    size_t q = at + head + 8 + 6 * (size_t)j;
+                    uint16_t a = characters[U16(q)], b = characters[U16(q + 2)];
+                    if (a && b) more[ft->kerned++] = (uint64_t)a | (uint64_t)b << 16 | (uint64_t)(uint32_t)(int32_t)lround((int16_t)U16(q + 4) * k * 65536) << 32;
+                }
+            }
+            if (length < head) break;
+            at += length;
+        }
+        #undef U16
+        free(characters);
+        if (d) CFRelease(d);
+    }
+    *out = ft->kerning;
+    return ft->kerned;
+}
 // The font that draws a character, and its glyph: the font's own, or the Mac's choice for it.
 static CTFontRef glyph_of(Font *ft, const UniChar *c, int n, CGGlyph *g) {
     g[0] = 0; if (n > 1) g[1] = 0;
@@ -1141,12 +1193,13 @@ uint64_t mast_gdi(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
     // a: the font; b: a table's name, its first letter in the low byte, or 0 for a file of all of them; c gets it, in memory
     // of malloc's. Its size, or 0 for a table that the font hasn't got.
     case G_FONT_DATA: return a ? font_data(((Font *)a)->font, (uint32_t)b, (void **)c) : 0;
+    case G_KERNING: return a ? kerning_of((Font *)a, (uint64_t **)b) : 0; // b: where they are, kept with the font
     case G_FONT_OUTLINE: if (!a) return 0; font_outline((Font *)a, (int64_t *)b, (UniChar *)c); return 1;
     case G_BLIT_MAPPED: blit_mapped((Target *)a, (Mapped *)b); return 1;
     case G_FONT_NEW: return font_new((FontAsk *)a);
     case G_FONT_FREE: {
         Font *ft = (Font *)a;
-        if (ft) { CFRelease(ft->font); free(ft->widths); free(ft); }
+        if (ft) { CFRelease(ft->font); free(ft->widths); free(ft->kerning); free(ft); }
         return 1;
     }
     case G_FONT_METRICS: {
@@ -1199,5 +1252,6 @@ uint64_t mast_gdi(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
     case G_FONT_ROOT: return (uint64_t)(open("/", O_SEARCH | O_DIRECTORY | O_CLOEXEC) + 1);
     case G_CONVERT: convert((Layout *)a, (Layout *)b); return 1;
     }
+    if (what >= PRINT_COUNT && what <= PRINT_LAST) return mast_print(what, a, b, c, d);
     return 0;
 }
