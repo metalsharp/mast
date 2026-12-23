@@ -346,27 +346,37 @@ static CGPoint on_mac(CGPoint p) {
     }
     return p;
 }
-// Without a ClipCursor: a game that fills the screen and hides the pointer has the mouse for itself. The pointer that nobody
-// sees would wander to another display, and a click there would take the keyboard away.
+// Without a ClipCursor that holds it: a game that fills the screen has the mouse for itself, also while it shows its cursor, in
+// a menu. The pointer would wander to another display, and a click there would take the keyboard away. Command-Tab leaves. In
+// a window that doesn't cover its display, or that no engine draws in, only a hidden pointer is held.
 static int cursor_hidden;
-static int fills_and_hides(void) {
-    if (!cursor_hidden) return -1;
-    for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].full_width && slots[i].full && slots[i].window && [slots[i].window isKeyWindow]) return i;
+extern int mast_bridge_draws_in(uint64_t slot);
+void mast_log_display(const char *format, ...);
+static int has_the_mouse(void) {
+    for (int i = 0; i < SLOTS; i++) {
+        Slot *s = &slots[i];
+        if (!s->used || !s->full_width || !s->window || ![s->window isKeyWindow] || ![s->window isVisible]) continue;
+        if (s->full && cursor_hidden) return i;
+        NSScreen *on = [s->window screen];
+        if (on && !s->moving && NSContainsRect([s->window frame], [on frame]) && (cursor_hidden || mast_bridge_draws_in((uint64_t)i + 1))) return i;
+        return -1;
+    }
     return -1;
 }
 static void hold_pointer(void) {
+    int asked = clip_slot >= 0 && slots[clip_slot].used && [slots[clip_slot].window isKeyWindow];
+    int who = asked ? clip_slot : has_the_mouse();
     CGRect whole = clip_asked;
-    int alone = clip_slot < 0 ? fills_and_hides() : -1;
-    if (alone >= 0) {
-        NSRect f = [slots[alone].window frame];
+    if (!asked && who >= 0) {
+        NSRect f = [slots[who].window frame];
         whole = CGRectMake(f.origin.x, [[[NSScreen screens] firstObject] frame].size.height - NSMaxY(f), f.size.width, f.size.height);
-    } else if (clip_slot >= 0 && slots[clip_slot].full_width) {
+    } else if (asked && slots[who].full_width) {
         CGPoint a = on_mac(clip_asked.origin), b = on_mac(CGPointMake(CGRectGetMaxX(clip_asked), CGRectGetMaxY(clip_asked)));
         whole = CGRectMake(a.x, a.y, b.x - a.x, b.y - a.y);
     }
     clip = whole;
-    int who = alone >= 0 ? alone : clip_slot;
-    int hold = !scripted && who >= 0 && slots[who].used && [NSApp isActive] && [slots[who].window isKeyWindow];
+    int hold = !scripted && who >= 0 && [NSApp isActive];
+    if (hold != held) mast_log_display("the pointer is %s: ClipCursor of window %d, window %d has the mouse, cursor %s, program %s", hold ? "held" : "let go", clip_slot + 1, who + 1, cursor_hidden ? "hidden" : "shown", [NSApp isActive] ? "in front" : "behind");
     if (hold) {
         if (!held) { CGEventRef now = CGEventCreate(NULL); held_at = CGEventGetLocation(now); CFRelease(now); }
         keep_inside();
@@ -386,6 +396,12 @@ static void hold_pointer(void) {
     if (not_the_script(kind >= 1 && kind <= 3)) return;
     if (kind == 0) mast_input_moved(e); else mast_input_button((uint32_t)[e buttonNumber], kind <= 3);
     NSPoint p = [e locationInWindow];
+    // An engine's picture may have come after the window filled the screen; and should the Mac's pointer have got out, it is
+    // taken back.
+    if (kind == 0 && slots[slot].full_width) {
+        CGPoint at = [e CGEvent] ? CGEventGetLocation([e CGEvent]) : held_at;
+        if (!held || !CGRectContainsPoint(CGRectInset(clip, -2, -2), at)) hold_pointer();
+    }
     if (held) {
         if (kind == 0) { held_at.x += [e deltaX]; held_at.y += [e deltaY]; keep_inside(); CGWarpMouseCursorPosition(held_at); }
         p = [[self window] convertPointFromScreen:NSMakePoint(held_at.x, [[[NSScreen screens] firstObject] frame].size.height - held_at.y)];
@@ -574,6 +590,16 @@ void mast_log_display(const char *format, ...) {
     static _Atomic int state;
     static FILE *file;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int told = -1;
+    if (told < 0) { const char *l = getenv("MAST_LOG"); told = l && !strcmp(l, "info"); }
+    if (told) {
+        char line[600];
+        va_list with;
+        va_start(with, format);
+        vsnprintf(line, sizeof line, format, with);
+        va_end(with);
+        fprintf(stderr, "mast: %d: %s\n", getpid(), line);
+    }
     if (state == 2) return;
     pthread_mutex_lock(&lock);
     if (!state) {

@@ -112,6 +112,14 @@ static void place_layer(uint64_t hwnd, CAMetalLayer *layer, const int64_t *n, BO
     put(layer, n[WINDOW_SLOT], n[WINDOW_X], n[WINDOW_Y], n[WINDOW_WIDTH], n[WINDOW_HEIGHT], n[WINDOW_VISIBLE] != 0);
 }
 
+// Whether an engine draws in this window, which makes it a game's.
+int mast_bridge_draws_in(uint64_t slot) {
+    int found = 0;
+    pthread_mutex_lock(&lock);
+    for (Layer *l = layers; l && !found; l = l->next) found = l->layer && !l->gone && (uint64_t)l->last[WINDOW_SLOT] == slot;
+    pthread_mutex_unlock(&lock);
+    return found;
+}
 // host/ui.m, on the main thread: how the pictures lie in a window has changed.
 void mast_bridge_place_layers(uint64_t slot) {
     struct { CAMetalLayer *layer; int64_t n[WINDOW_NUMBERS]; } found[16];
