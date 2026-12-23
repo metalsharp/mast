@@ -285,6 +285,17 @@ static void jumps(void) {
     int r = setjmp(back);
     if (r == 0) { kept = 6; depth = 20; deep(); }
     CHECK(r == 77 && kept == 6);
+#ifdef __i386__
+    // What Visual C++ 2015's compiler may call for setjmp.
+    int (*set)(jmp_buf) __attribute__((returns_twice)) = (void *)GetProcAddress(LoadLibraryA("vcruntime140.dll"), "__intrinsic_setjmp");
+    CHECK(set != 0);
+    if (set) {
+        kept = 7;
+        r = set(back);
+        if (r == 0) { kept = 8; depth = 20; deep(); }
+        CHECK(r == 77 && kept == 8);
+    }
+#endif
     CHECK(signal(SIGTERM, on_signal) == SIG_DFL && raise(SIGTERM) == 0 && signals == SIGTERM);
     done("jumps");
 }

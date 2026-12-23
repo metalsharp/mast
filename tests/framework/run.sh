@@ -28,4 +28,12 @@ grep -q "^implemented helper.dll helper  in blocked.exe$" "$out/check/report.txt
 [ "$code" = 2 ] || { echo "mast check: exit $code, not 2"; exit 1; }
 code=0; "$mast" check "$out/programs/exits.exe" > /dev/null || code=$?
 [ "$code" -le 1 ] || { echo "mast check: exits.exe is blocked"; exit 1; }
+# A 32-bit one: what only 32-bit programs have counts, and a Visual C++ runtime that isn't there is named for what it is.
+i686-w64-mingw32-dlltool -k -d "$here/check/msvcp140.def" -l "$out/check/msvcp140.a"
+i686-w64-mingw32-gcc "$here/check/narrow.c" "$out/check/msvcp140.a" -o "$out/check/narrow.exe"
+code=0; "$mast" check "$out/check/narrow.exe" > "$out/check/narrow.txt" || code=$?
+grep -q "^implemented kernel32.dll InterlockedIncrement  in narrow.exe$" "$out/check/narrow.txt"
+grep -q "^absent      msvcp140.dll other  in narrow.exe$" "$out/check/narrow.txt"
+[ "$(grep -c "^absent" "$out/check/narrow.txt")" = 1 ] && grep -q "Visual C++ Redistributable" "$out/check/narrow.txt"
+[ "$code" = 2 ] || { echo "mast check: narrow.exe: exit $code, not 2"; exit 1; }
 echo "mast check: a blocked program and a DLL beside it, as expected"
