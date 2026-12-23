@@ -7,7 +7,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum Section: String, CaseIterable, Identifiable {
-    case start, games, graphics, engines, toolkit, updates, settings
+    case start, games, graphics, engines, toolkit, updates, storage, settings
     var id: String { rawValue }
     @MainActor var title: String { L("section.\(rawValue)") }
 }
@@ -40,6 +40,10 @@ final class Model {
     private(set) var own: [OwnEngine] = []
     private(set) var toolkit = Toolkit.State.absent
     private(set) var lastGame: LastGame?
+    /// Where Steam is installed.
+    private(set) var steams: [URL] = []
+    /// The game whose page is open.
+    var game: String?
     /// What couldn't be saved, or started.
     var trouble: String?
     private(set) var running: String?
@@ -51,6 +55,14 @@ final class Model {
     private(set) var release: Release?
 
     var picker: PickerRequest?
+
+    /// The engines' caches, counted when a page shows them. `nil` while they are.
+    private(set) var caches: [ShaderCaches.Program]?
+    private(set) var translations: Int64 = 0
+    private(set) var picturesSize: Int64 = 0
+    /// What the last clearing did.
+    var said: String?
+    private(set) var clearing = false
 
     @ObservationIgnored private let engines: OwnEngines
     @ObservationIgnored private let setup: ToolkitSetup
@@ -74,6 +86,13 @@ final class Model {
         if let given = ProcessInfo.processInfo.environment["MAST_APP_SECTION"].flatMap(Section.init) { section = given }
     }
 
+    /// From the sidebar, Games is the list again, not the game that was open.
+    func open(_ new: Section) {
+        game = nil
+        said = nil
+        section = new
+    }
+
     var environment: [String: String] { ProcessInfo.processInfo.environment }
     var appVersion: String { installer.map { _ in Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "" } ?? "" }
 
@@ -81,6 +100,8 @@ final class Model {
 
     func start() {
         ToolkitSetup.cleanUp(places)
+        let pictures = pictures
+        Task { try? await Command.aside { pictures.tidy() } }
         findFramework()
         let watcher = FolderWatcher { [weak self] in Task { @MainActor in self?.look() } }
         self.watcher = watcher
@@ -118,15 +139,18 @@ final class Model {
         let steam = Steam(places: places, added: settings.libraries.map { URL(filePath: $0) })
         let places = places, engines = engines
         Task {
-            let result = try? await Command.aside { (steam.find(), engines.list(), Toolkit.state(in: places.toolkit), LastGame(places.lastGame)) }
-            if let (found, own, toolkit, last) = result {
+            let result = try? await Command.aside { (steam.find(), engines.list(), Toolkit.state(in: places.toolkit), LastGame(places.lastGame), Choices.used(places.nextUsed)) }
+            if let (found, own, toolkit, last, used) = result {
                 if libraries != found.libraries { libraries = found.libraries }
+                if steams != found.installs { steams = found.installs }
                 if self.own != own { self.own = own }
                 if self.toolkit != toolkit { self.toolkit = toolkit }
                 if lastGame != last { lastGame = last }
                 watcher?.watch(found.watched + [places.support, places.engines].filter(Files.isFolder))
                 var changed = settings
                 Choices.remember(found.libraries, in: &changed, volumes: places.volumes)
+                // A game has had the choice that was for one.
+                if let next = changed.next, used == next.number { changed.next = nil }
                 if changed != settings { settings = changed } else { writeChoices() }
             }
             looking = false
@@ -148,6 +172,10 @@ final class Model {
     }
 
     private func writeChoices() {
+        // Mullion doesn't make the folder for its log.
+        if settings.more.log == true || settings.games.values.contains(where: { $0.more.log == true }) {
+            try? FileManager.default.createDirectory(at: places.logs, withIntermediateDirectories: true)
+        }
         do { try Choices.write(settings, to: places) } catch { trouble = L("trouble.save") }
     }
 
@@ -192,6 +220,19 @@ final class Model {
     }
 
     func choice(_ game: Game) -> GameChoice { settings.games[game.app] ?? GameChoice() }
+    func isFavourite(_ game: Game) -> Bool { settings.favourites.contains(game.app) }
+    func isHidden(_ game: Game) -> Bool { settings.hidden.contains(game.app) }
+    /// Puts a game's number in a list of the settings, or takes it out.
+    func mark(_ game: Game, _ list: WritableKeyPath<Preferences, [String]>, _ on: Bool) {
+        var all = Set(settings[keyPath: list])
+        if on { all.insert(game.app) } else { all.remove(game.app) }
+        settings[keyPath: list] = all.sorted()
+    }
+    /// The games of a library as they are listed: favourites first, and hidden ones only if the person wants to see them.
+    func listed(_ library: SteamLibrary, _ search: String = "") -> [Game] {
+        let shown = library.games.filter { (search.isEmpty || $0.name.localizedStandardContains(search)) && (settings.showHidden || !isHidden($0)) }
+        return shown.filter(isFavourite) + shown.filter { !isFavourite($0) }
+    }
     func set(_ game: Game, _ change: (inout GameChoice) -> Void) {
         var choice = choice(game)
         change(&choice)
@@ -228,6 +269,7 @@ final class Model {
         // Games that had it get Mast's own again.
         var changed = settings
         if changed.engine == .own(engine.id) { changed.engine = .mullion }
+        if changed.next?.engine == .own(engine.id) { changed.next = nil }
         for (app, choice) in changed.games where choice.engine == .own(engine.id) {
             changed.games[app]?.engine = nil
             if changed.games[app]?.isEmpty == true { changed.games[app] = nil }
@@ -244,7 +286,21 @@ final class Model {
         panel.allowedContentTypes = ["exe", "msi"].compactMap { UTType(filenameExtension: $0) }
         panel.prompt = L("run.open")
         guard panel.runModal() == .OK, let program = panel.url else { return }
-        let process = framework.process(for: program, settings: settings), name = program.lastPathComponent
+        run(program)
+    }
+
+    /// Steam itself, in the container that it is installed in.
+    var canStartSteam: Bool { framework != nil && running == nil && steam != nil }
+    private var steam: URL? { steams.lazy.map { $0.appending(path: "steam.exe") }.first(where: Files.isFile) }
+    func startSteam() {
+        guard let steam else { return }
+        let inside = steam.path.dropFirst(places.containers.path.count + 1)
+        run(steam, container: inside.split(separator: "/").first.map(String.init))
+    }
+
+    private func run(_ program: URL, container: String? = nil) {
+        guard let framework, running == nil else { return }
+        let process = framework.process(for: program, settings: settings, places: places, container: container), name = program.lastPathComponent
         process.terminationHandler = { [weak self] ended in
             let code = ended.terminationStatus
             Task { @MainActor in
@@ -256,7 +312,104 @@ final class Model {
             try process.run()
             trouble = nil
             running = name
+            // The core says for itself when it has used it.
+            if !framework.readsChoices, settings.next != nil { settings.next = nil }
         } catch { trouble = L("run.failed", name) }
+    }
+
+    // Pictures.
+
+    var pictures: Pictures {
+        let server = environment["MAST_APP_PICTURES"].flatMap(URL.init(string:)) ?? Pictures.steam
+        return Pictures(places: places, installs: steams, server: settings.loadPictures ? server : nil)
+    }
+    /// Counts up when a picture was changed, so that views ask for it again.
+    private(set) var pictureChanges = 0
+
+    func choosePicture(_ game: Game) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        changePicture { try $0.choose(url, for: game.app) }
+    }
+    func forgetPicture(_ game: Game) { changePicture { try $0.forgetOwn(game.app) } }
+    func hasOwnPicture(_ game: Game) -> Bool { _ = pictureChanges; return Files.isFile(pictures.own(game.app)) }
+    private func changePicture(_ work: (Pictures) throws -> Void) {
+        do { try work(pictures); trouble = nil } catch { trouble = L("picture.not") }
+        PictureStore.shared.empty()
+        pictureChanges += 1
+    }
+
+    // Caches.
+
+    /// Counts what the engines keep, of all programs or of a game's.
+    func countCaches(of game: Game? = nil) async {
+        let kept = ShaderCaches(places: places), pictures = pictures, folder = game?.folder
+        caches = nil
+        let result = try? await Command.aside {
+            let names = folder.map { ShaderCaches.programs(in: $0) }
+            return (kept.programs(named: names), folder == nil ? kept.translationsSize() : 0, folder == nil ? pictures.size() : 0)
+        }
+        guard !Task.isCancelled else { return }
+        (caches, translations, picturesSize) = result ?? ([], 0, 0)
+    }
+
+    func clear(_ kinds: Set<ShaderCaches.Kind>, of game: Game? = nil) {
+        let kept = ShaderCaches(places: places), folder = game?.folder
+        clearing("cache.unsure", again: game) { kept.clear(kinds, named: folder.map { ShaderCaches.programs(in: $0) }) }
+    }
+    func clearTranslations() {
+        let kept = ShaderCaches(places: places)
+        clearing("trans.busy", again: nil) { kept.clearTranslations() }
+    }
+    func clearPictures() {
+        pictures.clear()
+        PictureStore.shared.empty()
+        picturesSize = pictures.size()
+        pictureChanges += 1
+    }
+
+    private func clearing(_ unsure: String, again game: Game?, _ work: @escaping @Sendable () -> ShaderCaches.Cleared) {
+        guard !clearing else { return }
+        (clearing, said) = (true, nil)
+        Task {
+            if let done = try? await Command.aside(work) {
+                var words: [String] = []
+                if done.unsure { words.append(L(unsure)) } else if done.freed > 0 || done.running.isEmpty { words.append(L("cache.cleared", done.freed.asSize)) }
+                if !done.running.isEmpty { words.append(L("cache.running", done.running.joined(separator: ", "))) }
+                if done.failed { words.append(L("cache.failed")) }
+                said = words.joined(separator: " ")
+            }
+            clearing = false
+            await countCaches(of: game)
+        }
+    }
+
+    // Help.
+
+    func stopPrograms() {
+        guard let framework else { return }
+        let folder = framework.folder
+        Task {
+            let count = (try? await Command.aside { Hosts.stop(in: folder) }) ?? 0
+            said = L("stop.done", count.asNumber)
+        }
+    }
+
+    func saveReport() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Mast.txt"
+        panel.allowedContentTypes = [.plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let app = appVersion, framework = framework, places = places
+        Task {
+            do { try await Command.aside { _ = try Files.write(Data(Report.text(app: app, framework: framework, places: places).utf8), to: url) } } catch { trouble = L("trouble.save") }
+        }
+    }
+
+    func show(_ folder: URL) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(folder)
     }
 
     func pickFolder() -> URL? {

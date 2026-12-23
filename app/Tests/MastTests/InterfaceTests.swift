@@ -63,6 +63,7 @@ struct InterfaceTests {
         }
         #expect(unused.isEmpty, "nothing shows \(unused.sorted())")
         for theme in Preferences.Theme.allCases { #expect(english["theme.\(theme.rawValue)"] != nil) }
+        for kind in ShaderCaches.Kind.allCases { #expect(english["cache.\(kind.rawValue).text"] != nil) }
         for section in Section.allCases { #expect(english["section.\(section.rawValue)"] != nil) }
     }
 

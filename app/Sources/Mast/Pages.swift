@@ -83,20 +83,24 @@ struct GamesPage: View {
     @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
     @Held private var search = ""
-    @Held private var open: String?
 
     var body: some View {
         Page(title: L("games.title"), text: L("games.text")) {
             Trouble()
             Honest()
             if let libraries = model.libraries {
-                if libraries.contains(where: { !$0.games.isEmpty }) { Field(title: L("games.search"), text: $search) }
+                if libraries.contains(where: { !$0.games.isEmpty }) {
+                    HStack(spacing: 12) { Field(title: L("games.search"), text: $search); LayoutSwitch() }
+                }
                 ForEach(libraries) { library in
-                    let games = library.games.filter { search.isEmpty || $0.name.localizedStandardContains(search) }
+                    let games = model.listed(library, search)
                     if search.isEmpty || !games.isEmpty { shelf(library, games) }
                 }
                 if libraries.isEmpty { Note(title: L("games.none"), text: L("games.none.text")) }
-                Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
+                Buttons {
+                    if model.canStartSteam { Button(L("steam.start")) { model.startSteam() }.buttonStyle(SkeletonButton()) }
+                    Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
+                }
             } else {
                 Loading(text: L("games.looking"))
                 Ghosts()
@@ -104,25 +108,71 @@ struct GamesPage: View {
         }
     }
 
-    /// A library and its games. The rows are made as they come into view.
+    /// A library and its games. Rows and pictures are made as they come into view.
     @ViewBuilder private func shelf(_ library: SteamLibrary, _ games: [Game]) -> some View {
-        LazyVStack(spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: L(library.onOtherDrive ? "games.drive" : "games.mac")).font(Face.title).foregroundStyle(paint.ink)
-                    Text(verbatim: library.folder.path).font(Face.mono).foregroundStyle(paint.soft).lineLimit(1).truncationMode(.middle)
-                        .environment(\.layoutDirection, .leftToRight)
+        if model.settings.layout == .list {
+            LazyVStack(spacing: 0) {
+                head(library, games.count).padding(.horizontal, 14).padding(.vertical, 11)
+                ForEach(games) { game in
+                    Line()
+                    GameRow(game: game)
                 }
-                Spacer(minLength: 8)
-                Text(verbatim: L("games.count", library.games.count.asNumber)).font(Face.small).foregroundStyle(paint.soft)
             }
-            .padding(.horizontal, 14).padding(.vertical, 11)
-            ForEach(games) { game in
-                Line()
-                GameRow(game: game, open: open == game.id) { open = open == game.id ? nil : game.id }
+            .framed(paint.line)
+        } else {
+            head(library, games.count)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 16, alignment: .topLeading)], alignment: .leading, spacing: 20) {
+                ForEach(games) { GameTile(game: $0) }
             }
         }
-        .framed(paint.line)
+    }
+
+    private func head(_ library: SteamLibrary, _ count: Int) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: L(library.onOtherDrive ? "games.drive" : "games.mac")).font(Face.title).foregroundStyle(paint.ink)
+                Text(verbatim: library.folder.path).font(Face.mono).foregroundStyle(paint.soft).lineLimit(1).truncationMode(.middle)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            Spacer(minLength: 8)
+            Text(verbatim: L("games.count", count.asNumber)).font(Face.small).foregroundStyle(paint.soft)
+        }
+    }
+}
+
+/// Two small drawings: the games as rows or as pictures.
+struct LayoutSwitch: View {
+    @Environment(\.paint) private var paint
+    @Environment(Model.self) private var model
+    var body: some View {
+        HStack(spacing: 0) { button(.list); Line(vertical: true); button(.grid) }.frame(height: 31).framed(paint.line)
+    }
+    private func button(_ layout: Preferences.Layout) -> some View {
+        let chosen = model.settings.layout == layout
+        return Button { model.settings.layout = layout } label: {
+            Path { p in
+                if layout == .list { for y in [2.0, 7, 12] { p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: 14, y: y)) } } else {
+                    for x in [0.75, 8.25] { for y in [0.75, 8.25] { p.addRect(CGRect(x: x, y: y, width: 5, height: 5)) } }
+                }
+            }
+            .stroke(chosen ? paint.path : paint.soft, lineWidth: chosen ? 1.8 : 1.2).frame(width: 14, height: 14).padding(.horizontal, 11).frame(maxHeight: .infinity)
+        }
+        .buttonStyle(PlainPress())
+        .help(Text(verbatim: L("games.\(layout.rawValue)")))
+        .accessibilityLabel(Text(verbatim: L("games.\(layout.rawValue)")))
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+}
+
+/// What a row and a picture say below the game's name.
+private struct GameLine: View {
+    @Environment(\.paint) private var paint
+    @Environment(Model.self) private var model
+    let game: Game
+    var engine = false
+    var body: some View {
+        let words = [model.isFavourite(game) ? L("games.favourite") : nil, model.isHidden(game) ? L("games.hidden") : nil, engine ? model.choice(game).engine.map(model.name) : nil, game.stateText]
+        Text(verbatim: words.compactMap { $0 }.joined(separator: " · ")).font(Face.small).foregroundStyle(paint.soft).lineLimit(engine ? 2 : 1)
     }
 }
 
@@ -130,59 +180,44 @@ struct GameRow: View {
     @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
     let game: Game
-    let open: Bool
-    let press: () -> Void
 
     var body: some View {
-        let choice = model.choice(game)
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Button(action: press) {
-                    HStack(spacing: 12) {
-                        Path { p in p.move(to: CGPoint(x: 0, y: 0)); p.addLine(to: CGPoint(x: 4, y: 4)); p.addLine(to: CGPoint(x: 0, y: 8)) }
-                            .stroke(paint.path, lineWidth: 1.5).frame(width: 4, height: 8).rotationEffect(.degrees(open ? 90 : 0)).flipsForRightToLeftLayoutDirection(!open)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: game.name).font(Face.title).foregroundStyle(paint.ink).lineLimit(1)
-                            Text(verbatim: state).font(Face.small).foregroundStyle(paint.soft)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 14).padding(.vertical, 9)
-                }
-                .buttonStyle(PlainPress())
-                .accessibilityHint(Text(verbatim: L("games.more")))
-                EnginePicker(engine: choice.engine, general: model.settings.engine, label: L("games.engine", game.name)) { engine in model.set(game) { $0.engine = engine } }
-                    .frame(width: 232).padding(.trailing, 14)
-            }
-            if open {
-                VStack(spacing: 0) {
-                    switchRow(L("hud.title"), choice.metalHUD, model.settings.metalHUD) { on in model.set(game) { $0.metalHUD = on } }
-                    switchRow(L("rt.title"), choice.rayTracing, model.settings.rayTracing) { on in model.set(game) { $0.rayTracing = on } }
-                    if let engine = choice.engine, let problem = model.problem(engine) { Note(title: model.name(engine), text: problem).padding(.vertical, 8) }
-                }
-                .padding(.leading, 30).padding(.trailing, 14).padding(.bottom, 10)
-            }
-        }
-    }
-
-    private var state: String {
-        switch game.state {
-        case .installed: game.size.asSize
-        case .updating: L("games.updating")
-        case .missing: L("games.missing")
-        }
-    }
-
-    private func switchRow(_ title: String, _ value: Bool?, _ general: Bool, set: @escaping (Bool?) -> Void) -> some View {
         HStack(spacing: 12) {
-            Text(verbatim: title).font(Face.text).foregroundStyle(paint.soft).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            PickerButton(label: title, options: [
-                .init(id: "", title: L("as.all", L(general ? "on" : "off"))), .init(id: "1", title: L("on")), .init(id: "0", title: L("off")),
-            ], selected: value.map { $0 ? "1" : "0" } ?? "", soft: value == nil) { set($0.isEmpty ? nil : $0 == "1") }
-            .frame(width: 232)
+            Button { model.game = game.id } label: {
+                HStack(spacing: 12) {
+                    ArtView(game: game, width: 28, height: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: game.name).font(Face.title).foregroundStyle(paint.ink).lineLimit(1)
+                        GameLine(game: game)
+                    }
+                    Spacer(minLength: 0)
+                    Chevron()
+                }
+                .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 7)
+            }
+            .buttonStyle(PlainPress())
+            .accessibilityHint(Text(verbatim: L("games.more")))
+            EnginePicker(engine: model.choice(game).engine, general: model.settings.engine, label: L("games.engine", game.name)) { engine in model.set(game) { $0.engine = engine } }
+                .frame(width: 232).padding(.trailing, 14)
         }
-        .padding(.vertical, 5)
+    }
+}
+
+struct GameTile: View {
+    @Environment(\.paint) private var paint
+    @Environment(Model.self) private var model
+    let game: Game
+    var body: some View {
+        Button { model.game = game.id } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                ArtView(game: game, width: 132, height: 198).padding(.bottom, 5)
+                Text(verbatim: game.name).font(Face.title).foregroundStyle(paint.ink).lineLimit(1)
+                GameLine(game: game, engine: true)
+            }
+            .frame(width: 132, alignment: .leading)
+        }
+        .buttonStyle(PlainPress())
+        .accessibilityHint(Text(verbatim: L("games.more")))
     }
 }
 
@@ -221,7 +256,7 @@ struct GraphicsPage: View {
         Page(title: L("graphics.title"), text: L("graphics.text")) {
             Trouble()
             chain
-            Part(title: L("graphics.next"), text: L("graphics.next.text")) {
+            Part(title: L("graphics.all"), text: L("graphics.all.text")) {
                 Cells(options: model.choices.map { .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text)) }, selected: model.settings.engine.id, least: 220) {
                     if let engine = Engine(id: $0) { model.settings.engine = engine }
                 }
@@ -233,16 +268,28 @@ struct GraphicsPage: View {
                 }
                 Honest()
             }
+            Part(title: L("once.title"), text: L("once.text")) {
+                PickerButton(label: L("once.title"), options: [.init(id: "", title: L("once.none"))] + model.choices.map {
+                    .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text), enabled: model.problem($0) == nil)
+                }, selected: model.settings.next?.engine.id ?? "", soft: model.settings.next == nil) { id in
+                    model.settings.next = Engine(id: id).map { NextGame(engine: $0) }
+                }
+                .frame(width: 280)
+            }
             Part(title: L("graphics.switches")) {
                 Table {
                     Toggle(isOn: $model.settings.metalHUD) { Words(title: L("hud.title"), text: L("hud.text")) }.padding(14)
+                    MoreRows(general: nil, more: model.settings.more, set: change)
                     Toggle(isOn: $model.settings.rayTracing) { Words(title: L("rt.title"), text: L("rt.text")) }.padding(14)
                 }
                 .toggleStyle(SkeletonToggle())
+                Fold(title: L("more.mullion")) { Table { MullionRows(general: nil, more: model.settings.more, set: change) } }
             }
             if let last = model.lastGame, model.framework?.tellsLastGame == true { lastPart(last) }
         }
     }
+
+    private func change(_ work: (inout More) -> Void) { work(&model.settings.more) }
 
     /// The way of the next game's graphics, as Mast's drawings have it.
     private var chain: some View {
@@ -259,7 +306,7 @@ struct GraphicsPage: View {
 
     /// The chosen engine, or Mullion for as long as that one can't be used.
     private var drawing: Engine {
-        let engine = model.settings.engine
+        let engine = model.settings.next?.engine ?? model.settings.engine
         if case .own = engine, model.framework?.readsEngines != true { return .mullion }
         return model.problem(engine) == nil ? engine : .mullion
     }

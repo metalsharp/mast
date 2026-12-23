@@ -44,7 +44,7 @@ enum Language {
 @MainActor func L(_ key: String, _ values: String...) -> String { Language.text(key, values) }
 
 extension Int64 {
-    @MainActor var asSize: String { formatted(ByteCountFormatStyle(style: .file, locale: Language.locale)) }
+    @MainActor var asSize: String { formatted(ByteCountFormatStyle(style: .file, spellsOutZero: false, locale: Language.locale)) }
 }
 extension Int {
     @MainActor var asNumber: String { formatted(IntegerFormatStyle<Int>(locale: Language.locale)) }

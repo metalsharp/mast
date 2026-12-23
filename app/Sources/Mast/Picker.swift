@@ -58,7 +58,8 @@ struct PickerLayer: View {
 
     var body: some View {
         GeometryReader { window in
-            Color.clear.contentShape(Rectangle()).onTapGesture { close() }.accessibilityHidden(true)
+            // A button, as a tap gesture gets no clicks below a view that can have the focus.
+            Button(action: close) { Color.clear.contentShape(Rectangle()) }.buttonStyle(PlainPress()).accessibilityHidden(true)
             VStack(spacing: 0) {
                 ForEach(request.options) { option in
                     Button { choose(option) } label: {

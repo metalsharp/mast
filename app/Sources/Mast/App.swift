@@ -29,7 +29,7 @@ struct MastApp: App {
             }
             CommandGroup(replacing: .sidebar) {
                 ForEach(Array(Section.allCases.enumerated()), id: \.element) { n, section in
-                    Button(section.title) { model.section = section }.keyboardShortcut(KeyEquivalent(Character("\(n + 1)")))
+                    Button(section.title) { model.open(section) }.keyboardShortcut(KeyEquivalent(Character("\(n + 1)")))
                 }
             }
             CommandGroup(replacing: .toolbar) {}
@@ -85,11 +85,12 @@ struct Root: View {
     @ViewBuilder private var page: some View {
         switch model.section {
         case .start: StartPage()
-        case .games: GamesPage()
+        case .games: if let game = model.libraries?.lazy.flatMap(\.games).first(where: { $0.id == model.game }) { GamePage(game: game).id(game.id) } else { GamesPage() }
         case .graphics: GraphicsPage()
         case .engines: EnginesPage()
         case .toolkit: ToolkitPage()
         case .updates: UpdatesPage()
+        case .storage: StoragePage()
         case .settings: SettingsPage()
         }
     }
@@ -135,7 +136,7 @@ struct Sidebar: View {
 
     private func item(_ section: Section) -> some View {
         let chosen = model.section == section
-        return Button { model.section = section } label: {
+        return Button { model.open(section) } label: {
             HStack(spacing: 12) {
                 Glyph(section: section).stroke(chosen ? paint.path : paint.soft, lineWidth: 1.2).frame(width: 16, height: 16)
                     .flipsForRightToLeftLayoutDirection(section == .start || section == .settings).accessibilityHidden(true)

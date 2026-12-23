@@ -199,6 +199,7 @@ struct Glyph: Shape {
             case .engines: box(1.5, 5, 9.5, 9.5); line(5, 5, 5, 1.5); line(5, 1.5, 14.5, 1.5); line(14.5, 1.5, 14.5, 11); line(14.5, 11, 11, 11)
             case .toolkit: line(8, 1.5, 8, 10); line(4.5, 6.8, 8, 10.2); line(11.5, 6.8, 8, 10.2); line(1.5, 10.5, 1.5, 14.5); line(1.5, 14.5, 14.5, 14.5); line(14.5, 14.5, 14.5, 10.5)
             case .updates: box(1.5, 1.5, 13, 13); line(8, 11.8, 8, 4.4); line(4.8, 7.4, 8, 4.2); line(11.2, 7.4, 8, 4.2)
+            case .storage: box(1.5, 1.5, 13, 5); box(1.5, 9.5, 13, 5); line(4, 4, 6.5, 4); line(4, 12, 6.5, 12)
             case .settings: line(1.5, 4, 8, 4); ring(10, 4, 2); line(12, 4, 14.5, 4); line(1.5, 12, 4, 12); ring(6, 12, 2); line(8, 12, 14.5, 12)
             }
         }.offsetBy(dx: r.minX, dy: r.minY)

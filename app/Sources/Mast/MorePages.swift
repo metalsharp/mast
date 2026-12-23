@@ -299,6 +299,13 @@ struct SettingsPage: View {
                 }
                 Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
             }
+            Part(title: L("section.games")) {
+                Table {
+                    Toggle(isOn: $model.settings.showHidden) { Words(title: L("settings.hidden"), text: L("settings.hidden.text", model.settings.hidden.count.asNumber)) }.padding(14)
+                    Toggle(isOn: $model.settings.loadPictures) { Words(title: L("settings.pictures"), text: L("settings.pictures.text")) }.padding(14)
+                }
+                .toggleStyle(SkeletonToggle())
+            }
             Part(title: L("settings.framework"), text: L("settings.framework.text")) {
                 Table {
                     if let framework = model.framework {
