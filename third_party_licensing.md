@@ -115,6 +115,7 @@ Software of the FFmpeg project is used under the LGPL 2.1. This software is base
 | Data | Licence | Copyright |
 | --- | --- | --- |
 | Unicode Character Database 13.0 and the consortium's mapping tables, from which `tools/text-tables.py` makes the tables of characters and code pages | Unicode-3.0, text in `Licenses/rattle/rattle/library/core/src/third_party/unicode/LICENSE` | Unicode, Inc. |
+| Microsoft's root certificates, in `host/microsoft-roots.h`, against which signatures of cabinets and packages are checked. They are the files that Microsoft publishes at `www.microsoft.com/pki/certs` | No licence text comes with them | Microsoft Corporation |
 
 ## Used to build and test, and not in the framework
 
