@@ -281,7 +281,7 @@ final class Model {
     // Programs.
 
     func runProgram() {
-        guard let framework, running == nil else { return }
+        guard framework != nil, running == nil else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = ["exe", "msi"].compactMap { UTType(filenameExtension: $0) }
         panel.prompt = L("run.open")

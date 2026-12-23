@@ -12,18 +12,32 @@ public enum Choices {
         var lines = [LineFile.Line("choices", "1")]
         for library in settings.knownLibraries where canName(library) { lines.append(.init("library", library + "/steamapps/common")) }
         func set(_ all: [String: String]) { for (name, value) in all.sorted(by: { $0.key < $1.key }) { lines.append(.init("set", "\(name)=\(value)")) } }
+        // A program's own variables, and those that are taken from it. The engines' are `set` and `unset`.
+        func own(_ more: More, over general: More = More()) {
+            for name in more.without where !More.isEngines(name) { lines.append(.init("without", name)) }
+            for (name, value) in more.variables.sorted(by: { $0.key < $1.key }) where !More.isEngines(name) && general.variables[name] != value {
+                lines.append(.init("variable", "\(name)=\(value)"))
+            }
+        }
         let general = variables(settings, nil, logs: logs)
         lines.append(.init("game"))
         lines.append(.init("bridges", settings.engine.bridges))
         set(general)
+        own(settings.more)
+        lines += settings.more.options.lines()
         for (_, choice) in settings.games.sorted(by: { $0.key < $1.key }) {
             guard !choice.isEmpty, let folder = choice.folder, canName(folder) else { continue }
             lines.append(.init("game", folder))
             if let engine = choice.engine { lines.append(.init("bridges", engine.bridges)) }
             // Only what is other than for all games: this file is written anew whenever something is chosen.
-            let own = variables(settings, choice, logs: logs)
-            set(own.filter { general[$0.key] != $0.value })
-            for name in general.keys.sorted() where own[name] == nil { lines.append(.init("unset", name)) }
+            let mine = variables(settings, choice, logs: logs)
+            set(mine.filter { general[$0.key] != $0.value })
+            for name in general.keys.sorted() where mine[name] == nil { lines.append(.init("unset", name)) }
+            own(choice.more, over: settings.more)
+            lines += choice.more.options.lines(over: settings.more.options)
+            for (name, order) in choice.overrides.sorted(by: { $0.key < $1.key }) { lines.append(.init("override", "\(name)=\(order.rawValue)")) }
+            if let arguments = choice.arguments { lines.append(.init("arguments", arguments)) }
+            if let start = choice.start { lines.append(.init("start", start)) }
         }
         if let next = settings.next {
             lines.append(.init("next", String(next.number)))
@@ -37,7 +51,7 @@ public enum Choices {
         let more = choice?.more.over(settings.more) ?? settings.more
         let switches = [hud: choice?.metalHUD ?? settings.metalHUD, rayTracing: choice?.rayTracing ?? settings.rayTracing].mapValues { $0 ? "1" : "0" }
         // A variable that the person typed says more than a switch.
-        return more.environment(logs: logs).merging(switches) { typed, _ in typed }
+        return more.environment(logs: logs).merging(switches) { typed, _ in typed }.filter { !more.without.contains($0.key) }
     }
 
     static func canName(_ path: String) -> Bool { path.hasPrefix("/") && path != "/" && LineFile.canHold(path) }

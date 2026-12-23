@@ -56,18 +56,31 @@ public struct GameChoice: Sendable, Equatable, Codable {
     public var metalHUD: Bool?
     public var rayTracing: Bool?
     public var more = More()
+    /// Where DLLs come from, by their names in small letters.
+    public var overrides: [String: DLLOrder] = [:]
+    /// What is added to the command line that Steam starts the game with.
+    public var arguments: String?
+    /// Another program than the one that Steam starts, a path from the game's folder on.
+    public var start: String?
     /// Where the game was last. Its drive may be away while the choices are written.
     public var folder: String?
 
-    public init(engine: Engine? = nil, metalHUD: Bool? = nil, rayTracing: Bool? = nil, more: More = More(), folder: String? = nil) {
+    public init(engine: Engine? = nil, metalHUD: Bool? = nil, rayTracing: Bool? = nil, more: More = More(), overrides: [String: DLLOrder] = [:], folder: String? = nil) {
         self.engine = engine
         self.metalHUD = metalHUD
         self.rayTracing = rayTracing
         self.more = more
+        self.overrides = overrides
         self.folder = folder
     }
 
-    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty }
+    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty && overrides.isEmpty && arguments == nil && start == nil }
+
+    /// Arguments as they can be kept, or nil if there are none or too many.
+    public static func arguments(_ text: String) -> String? {
+        let text = text.trimmingCharacters(in: .whitespaces)
+        return text.isEmpty || text.utf8.count > 2000 || !LineFile.canHold(text) ? nil : text
+    }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -75,6 +88,11 @@ public struct GameChoice: Sendable, Equatable, Codable {
         metalHUD = try? c.decodeIfPresent(Bool.self, forKey: .metalHUD)
         rayTracing = try? c.decodeIfPresent(Bool.self, forKey: .rayTracing)
         more = (try? c.decodeIfPresent(More.self, forKey: .more)) ?? More()
+        for (name, order) in (try? c.decodeIfPresent([String: String].self, forKey: .overrides)) ?? [:] {
+            if let name = Overrides.dll(name), let order = DLLOrder(rawValue: order) { overrides[name] = order }
+        }
+        arguments = (try? c.decodeIfPresent(String.self, forKey: .arguments)).flatMap(Self.arguments)
+        start = (try? c.decodeIfPresent(String.self, forKey: .start)).flatMap { GameFiles.canStart($0) ? $0 : nil }
         folder = try? c.decodeIfPresent(String.self, forKey: .folder)
     }
 }

@@ -19,7 +19,11 @@ public struct More: Sendable, Equatable, Codable {
     public var saver: Bool?
     public var ready: Bool?
     public var log: Bool?
+    /// The engines' variables, and any other, which is the program's own.
     public var variables: [String: String] = [:]
+    /// Those that are taken away.
+    public var without: [String] = []
+    public var options = Options()
 
     public static let limits = [30, 60]
     public static let factors = [1.5, 1.75, 2]
@@ -38,9 +42,11 @@ public struct More: Sendable, Equatable, Codable {
         ready = try? c.decodeIfPresent(Bool.self, forKey: .ready)
         log = try? c.decodeIfPresent(Bool.self, forKey: .log)
         variables = ((try? c.decodeIfPresent([String: String].self, forKey: .variables)) ?? [:]).filter { Self.isVariable($0.key, $0.value) }
+        without = ((try? c.decodeIfPresent([String].self, forKey: .without)) ?? []).filter { Self.isVariable($0, "") }
+        options = (try? c.decodeIfPresent(Options.self, forKey: .options)) ?? Options()
     }
 
-    /// These over those of all games.
+    /// These over those of all games, but for `options`, which `Choices` writes by itself.
     public func over(_ general: More) -> More {
         var all = general
         if let frameLimit { all.frameLimit = frameLimit }
@@ -50,23 +56,45 @@ public struct More: Sendable, Equatable, Codable {
         if let saver { all.saver = saver }
         if let ready { all.ready = ready }
         if let log { all.log = log }
+        all.without = (all.without.filter { variables[$0] == nil } + without).unique
         all.variables.merge(variables) { _, own in own }
+        for name in without { all.variables[name] = nil }
         return all
     }
 
-    /// The engines' own names only, as app/CORE.md has them: a choice is no way to give a process DYLD_… or the like.
+    /// The names that go to the engines, and so to the Mac's process, as app/CORE.md has them. All others go to the Windows program
+    /// alone: a choice is no way to give a process of the Mac's DYLD_… or the like.
     public static let prefixes = ["MULLION_", "DXVK_", "VKD3D_", "MVK_CONFIG_", "METALSHARP_", "WINEMETALGL_", "METALCL_", "D3DM_", "MTL_HUD_"]
 
+    public static func isEngines(_ name: String) -> Bool {
+        prefixes.contains { name.hasPrefix($0) && name.count > $0.count } && name.utf8.allSatisfy { (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }
+    }
     public static func isVariable(_ name: String, _ value: String) -> Bool {
-        prefixes.contains { name.hasPrefix($0) && name.count > $0.count } && name.utf8.count <= 100 && value.utf8.count <= 2000 && LineFile.canHold(value)
-            && name.utf8.allSatisfy { (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }
+        !name.isEmpty && name.utf8.count <= 100 && name.utf8.count + value.utf8.count < 2000 && LineFile.canHold(name) && LineFile.canHold(value)
+            && !name.contains("=") && name.first != " "
+    }
+
+    /// Takes what a person typed: `NAME=value`, or `-NAME` to take one away. Windows tells no small letters from capitals in a name, so
+    /// one that differs only by those is the same.
+    public mutating func add(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespaces)
+        let new = Self.variable(text)
+        let gone = new == nil && text.hasPrefix("-") && !text.contains("=") ? String(text.dropFirst()) : nil
+        guard let name = new?.name ?? gone, Self.isVariable(name, "") else { return false }
+        forget(name)
+        if let new { variables[name] = new.value } else { without.append(name) }
+        return true
+    }
+    public mutating func forget(_ name: String) {
+        variables = variables.filter { $0.key.caseInsensitiveCompare(name) != .orderedSame }
+        without.removeAll { $0.caseInsensitiveCompare(name) == .orderedSame }
     }
 
     /// `NAME=value` as a person types it, with or without quotes around the value.
     public static func variable(_ text: String) -> (name: String, value: String)? {
         let text = text.trimmingCharacters(in: .whitespaces)
         guard let equals = text.firstIndex(of: "=") else { return nil }
-        let name = String(text[..<equals])
+        let name = text[..<equals].trimmingCharacters(in: .whitespaces)
         var value = String(text[text.index(after: equals)...])
         if value.count >= 2, value.first == "\"", value.last == "\"" { value = String(value.dropFirst().dropLast()) }
         return isVariable(name, value) ? (name, value) : nil
@@ -109,7 +137,7 @@ public struct More: Sendable, Equatable, Codable {
         }
         if !mullion.isEmpty { all["MULLION_CONFIG"] = mullion.joined(separator: ";") }
         if !dxvk.isEmpty { all["DXVK_CONFIG"] = dxvk.joined(separator: ";") }
-        for (name, value) in variables {
+        for (name, value) in variables where Self.isEngines(name) {
             // In these two the later option counts, so the person's own go after the switches'.
             if ["MULLION_CONFIG", "DXVK_CONFIG"].contains(name), let ours = all[name] { all[name] = "\(ours);\(value)" } else { all[name] = value }
         }
@@ -123,4 +151,12 @@ public struct NextGame: Sendable, Equatable, Codable {
     /// Tells this choice from earlier ones, so that the core uses it once.
     public var number: Int64
     public init(engine: Engine, number: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) { self.engine = engine; self.number = number }
+}
+
+extension Array where Element: Hashable {
+    /// Each one once, in the same order.
+    var unique: [Element] {
+        var seen = Set<Element>()
+        return filter { seen.insert($0).inserted }
+    }
 }

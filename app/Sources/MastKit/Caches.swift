@@ -10,7 +10,7 @@ import Foundation
 /// only names that an engine's source gives to a cache count, and everything else stays, whatever it is.
 public struct ShaderCaches: Sendable {
     public enum Kind: String, Sendable, CaseIterable, Identifiable {
-        case mullion, vulkan, opengl, opencl, metal
+        case mullion, d3dmetal, vulkan, opengl, opencl, metal
         public var id: String { rawValue }
     }
 
@@ -31,9 +31,11 @@ public struct ShaderCaches: Sendable {
 
     let places: Places
     let hosts: @Sendable () -> [Hosts.Host]
-    public init(places: Places, hosts: @escaping @Sendable () -> [Hosts.Host] = { Hosts.running() }) {
+    let opened: @Sendable (URL) -> [String]
+    public init(places: Places, hosts: @escaping @Sendable () -> [Hosts.Host] = { Hosts.running() }, opened: @escaping @Sendable (URL) -> [String] = { Hosts.opened(below: $0) }) {
         self.places = places
         self.hosts = hosts
+        self.opened = opened
     }
 
     // What belongs to which engine.
@@ -63,7 +65,27 @@ public struct ShaderCaches: Sendable {
     private struct Item { let kind: Kind, url: URL, link: Bool }
 
     /// The caches of one program. A link counts only if it is the one that the host makes for Metal, to where the host makes it.
-    private func items(_ program: String) -> [Item] {
+    private func items(_ program: String) -> [Item] { inBridges(program) + inD3DMetal(program) }
+
+    /// D3DMetal's, which Apple's framework keeps in a place of its own by the process's name. Only `shaders.cache` is one.
+    private func inD3DMetal(_ program: String) -> [Item] {
+        let folder = places.d3dMetal.appending(path: program), cache = folder.appending(path: "shaders.cache")
+        return Self.type(folder) == S_IFDIR && [S_IFDIR, S_IFREG].contains(Self.type(cache)) ? [Item(kind: .d3dmetal, url: cache, link: false)] : []
+    }
+
+    /// The folder of all games' shaders from before the host gave D3DMetal the program's name.
+    static let shared = "mast-host"
+
+    /// The programs to look at. D3DMetal's folder is for programs of others too: without names only those count that Mast has a folder
+    /// for, so that a game that only MetalSharp ran keeps its shaders.
+    private func names(_ wanted: Set<String>?) -> [String] {
+        let ours = Files.names(in: places.shaders)
+        guard let wanted = wanted.map({ Set($0.map { $0.lowercased() }) }) else { return ours + [Self.shared] }
+        let known = Set(ours.map { $0.lowercased() })
+        return ours.filter { wanted.contains($0.lowercased()) } + Files.names(in: places.d3dMetal).filter { wanted.contains($0.lowercased()) && !known.contains($0.lowercased()) }
+    }
+
+    private func inBridges(_ program: String) -> [Item] {
         let folder = places.shaders.appending(path: program)
         guard Self.type(folder) == S_IFDIR else { return [] }
         return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).compactMap { name in
@@ -104,8 +126,7 @@ public struct ShaderCaches: Sendable {
 
     /// Every program with a cache, or those of these names.
     public func programs(named names: Set<String>? = nil) -> [Program] {
-        let wanted = names.map { Set($0.map { $0.lowercased() }) }
-        return Files.names(in: places.shaders).filter { wanted?.contains($0.lowercased()) ?? true }.compactMap { name in
+        self.names(names).compactMap { name in
             var sizes: [Kind: Int64] = [:]
             for item in items(name) { sizes[item.kind, default: 0] += Self.size(item.url) }
             return sizes.isEmpty ? nil : Program(name: name, sizes: sizes)
@@ -116,7 +137,7 @@ public struct ShaderCaches: Sendable {
 
     /// The programs that run now, by their caches, and whether a game runs that can't be told.
     func inUse() -> (programs: Set<String>, unsure: Bool) {
-        let roots = [places.shaders, places.metal].map { Files.real($0).path + "/" }
+        let roots = [places.shaders, places.metal, places.d3dMetal].map { Files.real($0).path + "/" }
         var programs = Set<String>(), unsure = false
         for host in hosts() {
             let names = (host.files ?? []).compactMap { path in
@@ -125,7 +146,7 @@ public struct ShaderCaches: Sendable {
             // The folder for DLLs that all programs share isn't a program's.
             let own = names.filter { !$0.hasPrefix(".") }
             programs.formUnion(own)
-            if own.isEmpty, host.game || host.files == nil { unsure = true }
+            if !own.contains(where: { $0 != Self.shared }), host.game || host.files == nil { unsure = true }
         }
         return (programs, unsure)
     }
@@ -136,11 +157,13 @@ public struct ShaderCaches: Sendable {
         var result = Cleared()
         let running = inUse()
         guard !running.unsure else { result.unsure = true; return result }
-        let wanted = names.map { Set($0.map { $0.lowercased() }) }
-        for name in Files.names(in: places.shaders) where wanted?.contains(name.lowercased()) ?? true {
+        // D3DMetal's can be open in a program that isn't Mast's.
+        let others = kinds.contains(.d3dmetal) ? opened(places.d3dMetal) : [], start = Files.real(places.d3dMetal).path.count + 1
+        let elsewhere = Set(others.compactMap { $0.dropFirst(start).split(separator: "/").first?.lowercased() })
+        for name in self.names(names) {
             let mine = items(name).filter { kinds.contains($0.kind) }
             guard !mine.isEmpty else { continue }
-            if running.programs.contains(name.lowercased()) { result.running.append(name); continue }
+            if running.programs.contains(name.lowercased()) || (elsewhere.contains(name.lowercased()) && mine.contains { $0.kind == .d3dmetal }) { result.running.append(name); continue }
             for item in mine {
                 // The link and its folder stay, as the host made them, and what is in it goes.
                 let gone = item.link ? ((try? FileManager.default.contentsOfDirectory(at: item.url, includingPropertiesForKeys: nil)) ?? []) : [item.url]
@@ -177,16 +200,8 @@ public struct ShaderCaches: Sendable {
 
     // A game's programs.
 
-    /// The names of the programs in a game's folder, which its caches are named by. It looks at no more than `most` files.
-    public static func programs(in game: URL, most: Int = 20_000) -> Set<String> {
-        guard let walk = FileManager.default.enumerator(at: game, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
-        var names = Set<String>(), seen = 0
-        for case let url as URL in walk {
-            seen += 1
-            if seen > most { break }
-            if walk.level > 6 { walk.skipDescendants(); continue }
-            if url.pathExtension.lowercased() == "exe" { names.insert(url.lastPathComponent.lowercased()) }
-        }
-        return names
+    /// The names of the programs in a game's folder, which its caches are named by.
+    public static func programs(in game: URL) -> Set<String> {
+        Set(GameFiles(in: game).programs.map { $0.split(separator: "/").last.map { $0.lowercased() } ?? "" })
     }
 }

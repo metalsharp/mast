@@ -115,10 +115,16 @@ import Testing
 
     @Test func takesOnlyTheEnginesVariables() throws {
         #expect(More.variable(" MULLION_CONFIG=\"a = 1; b = 2\"").map { "\($0.name)|\($0.value)" } == "MULLION_CONFIG|a = 1; b = 2")
-        for bad in ["DYLD_INSERT_LIBRARIES=/x", "PATH=/x", "MULLION_=1", "MULLION_a b=1", "DXVK_HUD", "MULLION_X=a\nset DYLD_X=1", "MAST_BRIDGES=x", "=1"] { #expect(More.variable(bad) == nil) }
+        // Any other name is the Windows program's own, and never gets to the Mac's process.
+        for other in ["DYLD_INSERT_LIBRARIES=/x", "PATH=/x", "MULLION_=1", "MULLION_a b=1", "MAST_BRIDGES=x"] {
+            var s = Preferences()
+            #expect(s.more.add(other) && s.more.environment(logs: Self.logs).isEmpty)
+            #expect(Choices.file(for: s, logs: Self.logs).all("variable") == [other])
+        }
+        for bad in ["DXVK_HUD", "MULLION_X=a\nset DYLD_X=1", "=1"] { #expect(More.variable(bad) == nil) }
         let read = try JSONDecoder().decode(More.self, from: Data(#"{"frameLimit": -4, "metalFX": 99, "reflex": "x", "saver": true, "variables": {"DYLD_X": "1", "DXVK_HUD": "fps"}}"#.utf8))
         var expected = More()
-        expected.saver = true; expected.variables = ["DXVK_HUD": "fps"]
+        expected.saver = true; expected.variables = ["DXVK_HUD": "fps", "DYLD_X": "1"]
         #expect(read == expected)
     }
 

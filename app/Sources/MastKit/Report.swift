@@ -15,10 +15,13 @@ public enum Report {
         if let framework {
             parts += [("mast.framework", framework.folder.path + "\n" + (framework.version() ?? "-")), ("mast doctor", run(framework.command.path, ["doctor"]))]
         } else { parts.append(("mast.framework", "-")) }
-        parts += [("choices.conf", file(places.choices)), ("last-game.conf", file(places.lastGame))]
+        parts += [("choices.conf", hidden(file(places.choices))), ("last-game.conf", file(places.lastGame))]
         for engine in OwnEngines(places: places).list() { parts.append(("engine.conf", file(places.engines.appending(path: "\(engine.id)/engine.conf")))) }
         return clean(parts.map { "== \($0.0)\n\($0.1)\n" }.joined(separator: "\n"), home: home, user: user)
     }
+
+    /// A program's own variable can be a secret, so only its name is told.
+    static func hidden(_ choices: String) -> String { choices.replacing(/(?m)^(variable [^=\n]*=).+$/) { "\($0.output.1)…" } }
 
     static func clean(_ text: String, home: String, user: String) -> String {
         var text = text

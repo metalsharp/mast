@@ -13,6 +13,8 @@ public struct Framework: Sendable, Equatable {
     public var command: URL { folder.appending(path: "Helpers/mast") }
     public var readsChoices: Bool { features["choices"] == 1 }
     public var readsEngines: Bool { features["engines"] == 1 }
+    /// The words for what a game is told and how it is shown.
+    public var readsOptions: Bool { features["options"] == 1 }
     public var tellsLastGame: Bool { features["last-game"] == 1 }
 
     public init?(_ folder: URL) {

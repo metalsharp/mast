@@ -130,7 +130,7 @@ struct CacheTable: View {
     private func size(_ bytes: Int64) -> some View { Text(verbatim: bytes.asSize).font(Face.mono).foregroundStyle(paint.soft).fixedSize() }
 
     static func name(_ kind: ShaderCaches.Kind) -> String {
-        switch kind { case .mullion: "Mullion"; case .vulkan: "DXVK, Vulkan"; case .opengl: "OpenGL"; case .opencl: "OpenCL"; case .metal: "Metal" }
+        switch kind { case .mullion: "Mullion"; case .d3dmetal: "D3DMetal"; case .vulkan: "DXVK, Vulkan"; case .opengl: "OpenGL"; case .opencl: "OpenCL"; case .metal: "Metal" }
     }
 }
 

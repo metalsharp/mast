@@ -60,27 +60,18 @@ struct PickerLayer: View {
         GeometryReader { window in
             // A button, as a tap gesture gets no clicks below a view that can have the focus.
             Button(action: close) { Color.clear.contentShape(Rectangle()) }.buttonStyle(PlainPress()).accessibilityHidden(true)
-            VStack(spacing: 0) {
-                ForEach(request.options) { option in
-                    Button { choose(option) } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            MarkView(option.id == request.selected ? .full : .empty)
-                            Words(title: option.title, text: option.text)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(option.id == at ? paint.shade : .clear)
-                        .opacity(option.enabled ? 1 : 0.45)
-                    }
-                    .buttonStyle(PlainPress())
-                    .disabled(!option.enabled)
-                    .accessibilityAddTraits(option.id == request.selected ? .isSelected : [])
+            ViewThatFits(in: .vertical) {
+                list
+                ScrollViewReader { reader in
+                    ScrollView { list }.onChange(of: at) { if let at { reader.scrollTo(at) } }
                 }
             }
             .frame(width: max(request.frame.width, 270))
             .background(paint.paper)
             .framed(paint.ink)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+            // No higher than the window: a longer list scrolls.
+            .frame(height: max(window.size.height - 16, 0), alignment: .top)
             .offset(x: left(window.size), y: top(window.size))
             .opacity(size == .zero ? 0 : 1)
         }
@@ -90,6 +81,26 @@ struct PickerLayer: View {
         .onKeyPress(.upArrow) { move(-1); return .handled }
         .onKeyPress(.downArrow) { move(1); return .handled }
         .onKeyPress(.return) { if let option = request.options.first(where: { $0.id == at }) { choose(option) }; return .handled }
+    }
+
+    private var list: some View {
+        VStack(spacing: 0) {
+            ForEach(request.options) { option in
+                Button { choose(option) } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        MarkView(option.id == request.selected ? .full : .empty)
+                        Words(title: option.title, text: option.text)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(option.id == at ? paint.shade : .clear)
+                    .opacity(option.enabled ? 1 : 0.45)
+                }
+                .buttonStyle(PlainPress())
+                .disabled(!option.enabled)
+                .accessibilityAddTraits(option.id == request.selected ? .isSelected : [])
+            }
+        }
     }
 
     /// At the button's far edge, and inside the window. Offsets count from the leading side, frames from the left.

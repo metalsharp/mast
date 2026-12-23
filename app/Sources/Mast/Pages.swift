@@ -284,12 +284,17 @@ struct GraphicsPage: View {
                 }
                 .toggleStyle(SkeletonToggle())
                 Fold(title: L("more.mullion")) { Table { MullionRows(general: nil, more: model.settings.more, set: change) } }
+                Fold(title: L("options.screen"), open: options.hasScreen) { ScreenRows(general: nil, options: options, set: option) }
+                Fold(title: L("options.system"), open: options.hasSystem) { SystemRows(general: nil, options: options, set: option) }
+                if let framework = model.framework, !framework.readsOptions, options != Options() { Note(title: L("honest.engine"), text: L("honest.options.text")) }
             }
             if let last = model.lastGame, model.framework?.tellsLastGame == true { lastPart(last) }
         }
     }
 
     private func change(_ work: (inout More) -> Void) { work(&model.settings.more) }
+    private func option(_ work: (inout Options) -> Void) { work(&model.settings.more.options) }
+    private var options: Options { model.settings.more.options }
 
     /// The way of the next game's graphics, as Mast's drawings have it.
     private var chain: some View {

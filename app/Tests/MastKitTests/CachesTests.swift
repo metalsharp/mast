@@ -31,7 +31,7 @@ import Testing
         try Self.fill(stand, "Game.exe")
         try Self.fill(stand, "Other.exe")
         let sizes = try #require(caches.programs(named: ["game.exe"]).first).sizes
-        #expect(Set(sizes.keys) == Set(ShaderCaches.Kind.allCases) && sizes[.mullion]! >= 20_000)
+        #expect(Set(sizes.keys) == Set(ShaderCaches.Kind.allCases).subtracting([.d3dmetal]) && sizes[.mullion]! >= 20_000)
         let before = Self.left(stand, "Game.exe"), cleared = caches.clear([.mullion], named: ["game.exe"])
         #expect(cleared.freed == sizes[.mullion] && cleared.running.isEmpty && !cleared.failed && !cleared.unsure)
         #expect(before.subtracting(Self.left(stand, "Game.exe")) == Set(Self.caches.filter { $0.1 == .mullion }.map(\.0)))
@@ -114,11 +114,5 @@ import Testing
         let free = ShaderCaches(places: stand.places) { [] }
         #expect(free.clearTranslations().freed >= 15_000)
         #expect(Files.names(in: stand.places.translations) == [key, "notes.txt"])
-    }
-
-    @Test func knowsAGamesPrograms() throws {
-        let stand = try Stand()
-        for name in ["Game.exe", "bin/x64/Game-Win64-Shipping.EXE", "data/readme.txt"] { try stand.file("G/\(name)", "x") }
-        #expect(ShaderCaches.programs(in: stand.root.appending(path: "G")) == ["game.exe", "game-win64-shipping.exe"])
     }
 }

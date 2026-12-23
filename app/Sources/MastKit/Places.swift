@@ -13,14 +13,17 @@ public struct Places: Sendable, Equatable {
     public let caches: URL
     /// Where Metal's own caches are for programs whose caches are on another disk: see `metal_folder` in host/bridge.c.
     public let metal: URL
+    /// Where Apple's D3DMetal keeps shaders for every program that uses it, Mast's or not: a folder with the program's name.
+    public let d3dMetal: URL
     public let logs: URL
 
-    /// Without the last three they are in `support`, as tests and pictures have them.
-    public init(support: URL, volumes: URL = URL(filePath: "/Volumes"), caches: URL? = nil, metal: URL? = nil, logs: URL? = nil) {
+    /// Without the last four they are in `support`, as tests and pictures have them.
+    public init(support: URL, volumes: URL = URL(filePath: "/Volumes"), caches: URL? = nil, metal: URL? = nil, d3dMetal: URL? = nil, logs: URL? = nil) {
         self.support = support
         self.volumes = volumes
         self.caches = caches ?? support.appending(path: "Caches")
         self.metal = metal ?? support.appending(path: "Metal")
+        self.d3dMetal = d3dMetal ?? support.appending(path: "d3dm")
         self.logs = logs ?? support.appending(path: "Logs")
     }
 
@@ -33,7 +36,7 @@ public struct Places: Sendable, Equatable {
         confstr(_CS_DARWIN_USER_CACHE_DIR, &folder, folder.count)
         let own = String(decoding: folder.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         return Places(support: library.appending(path: "Application Support/Mast"), volumes: volumes, caches: library.appending(path: "Caches/Mast"),
-                      metal: URL(filePath: own).appending(path: "Mast"), logs: library.appending(path: "Logs/Mast"))
+                      metal: URL(filePath: own).appending(path: "Mast"), d3dMetal: URL(filePath: own).appending(path: "d3dm"), logs: library.appending(path: "Logs/Mast"))
     }
 
     public var settings: URL { support.appending(path: "App/settings.json") }

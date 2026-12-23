@@ -9,11 +9,11 @@ struct GamePage: View {
     @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
     let game: Game
-    @Held private var typed = ""
-    @Held private var wrong: String?
+    /// The programs in its folder, once they are looked for.
+    @Held private var files: GameFiles?
 
     var body: some View {
-        let choice = model.choice(game)
+        let choice = model.choice(game), options = choice.more.options
         Page(title: game.name, text: game.stateText) {
             Trouble()
             HStack(alignment: .top, spacing: 20) {
@@ -34,7 +34,15 @@ struct GamePage: View {
                     ChoiceRow(title: L("rt.title"), values: MoreRows.onOff, value: choice.rayTracing, general: model.settings.rayTracing, forGame: true) { on in model.set(game) { $0.rayTracing = on } }
                 }
                 Fold(title: L("more.mullion")) { Table { MullionRows(general: model.settings.more, more: choice.more, set: change) } }
-                Fold(title: L("vars.title"), open: !choice.more.variables.isEmpty) { variables(choice.more.variables) }
+            }
+            Part(title: L("options.title")) {
+                if let framework = model.framework, !framework.readsOptions { Note(title: L("honest.engine"), text: L("honest.options.text")) }
+                LoaderNote(loaders: files?.loaders ?? [], choice: choice, set: set)
+                Fold(title: L("options.screen"), open: options.hasScreen) { ScreenRows(general: model.settings.more.options, options: options, set: option) }
+                Fold(title: L("options.system"), open: options.hasSystem) { SystemRows(general: model.settings.more.options, options: options, set: option) }
+                Fold(title: L("options.start"), open: choice.start != nil || choice.arguments != nil) { StartRows(choice: choice, files: files, set: set) }
+                Fold(title: L("dlls.title"), open: !choice.overrides.isEmpty) { OverrideRows(all: choice.overrides, set: set) }
+                Fold(title: L("vars.title"), open: !choice.more.variables.isEmpty || !choice.more.without.isEmpty) { VariableRows(more: choice.more, set: change) }
             }
             Part(title: L("cache.title"), text: L("cache.game.text")) {
                 Said()
@@ -53,37 +61,15 @@ struct GamePage: View {
             }
         }
         .task { await model.countCaches(of: game) }
+        .task {
+            let folder = game.folder
+            files = try? await Command.aside { GameFiles(in: folder) }
+        }
     }
 
+    private func set(_ work: (inout GameChoice) -> Void) { model.set(game, work) }
     private func change(_ work: (inout More) -> Void) { model.set(game) { work(&$0.more) } }
-
-    @ViewBuilder private func variables(_ all: [String: String]) -> some View {
-        Text(verbatim: L("vars.text")).font(Face.text).foregroundStyle(paint.soft).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-        if !all.isEmpty {
-            Table {
-                ForEach(all.keys.sorted(), id: \.self) { name in
-                    HStack(spacing: 12) {
-                        Text(verbatim: "\(name)=\(all[name] ?? "")").font(Face.mono).foregroundStyle(paint.ink).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                            .environment(\.layoutDirection, .leftToRight)
-                        Spacer(minLength: 8)
-                        Button(L("remove")) { change { $0.variables[name] = nil } }.buttonStyle(SkeletonButton(kind: .quiet))
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                }
-            }
-        }
-        HStack(spacing: 12) {
-            Field(title: L("vars.field"), text: $typed).onSubmit(add)
-            Button(L("vars.add"), action: add).buttonStyle(SkeletonButton()).disabled(typed.isEmpty)
-        }
-        if let wrong { Note(title: L("vars.wrong", wrong)) }
-    }
-
-    private func add() {
-        guard let (name, value) = More.variable(typed) else { wrong = typed; return }
-        change { $0.variables[name] = value }
-        (typed, wrong) = ("", nil)
-    }
+    private func option(_ work: (inout Options) -> Void) { model.set(game) { work(&$0.more.options) } }
 }
 
 extension Game {

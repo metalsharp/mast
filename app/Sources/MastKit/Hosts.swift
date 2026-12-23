@@ -48,6 +48,14 @@ public enum Hosts {
         }
     }
 
+    /// The files below a folder that any process of the person's has open, as MetalSharp's Wine may.
+    public static func opened(below folder: URL) -> [String] {
+        let start = Files.real(folder).path + "/"
+        var ids = [pid_t](repeating: 0, count: 8192)
+        let count = Int(proc_listallpids(&ids, Int32(ids.count * MemoryLayout<pid_t>.size)))
+        return ids.prefix(max(count, 0)).filter { $0 > 0 }.flatMap { files(of: $0) ?? [] }.filter { $0.hasPrefix(start) }
+    }
+
     /// Ends the Windows programs of one framework: asks first, and after two seconds ends what is left. Says how many there were.
     public static func stop(in framework: URL) -> Int {
         let start = Files.real(framework).path + "/"
