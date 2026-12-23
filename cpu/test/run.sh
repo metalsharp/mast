@@ -9,6 +9,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) root=$(cd "$(dirname "$0")/../.." && pwd)
 cpu="${CPU:-$root/build}" out="$root/build/cpu-test" count=${1:-20} seed=${2:-1} bits=${NARROW:+32}
+# Both kinds can run beside each other.
+out="$out$bits"
 rm -rf "$out" && mkdir -p "$out"
 clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall "$here/cases.c" "$cpu/cpu.o" "$cpu/tables.s" "$here/../host.s" -o "$out/cases"
 python3 "$here/cases.py" "$root/build/probe$bits.txt" "$count" "$seed" ${3:+"$3"} > "$out/all"
