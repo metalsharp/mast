@@ -316,7 +316,7 @@ class Narrow:
                 continue
             if words[0] == 'export32':
                 m = re.match(r'export32\s+(\S+)\s*=\s*(\S+)\s*(.*)$', line)
-                if not m or m.group(2) not in library.exports and m.group(2) not in ('own', 'guest', 'x87', 'sse2'):
+                if not m or m.group(2) not in library.exports and m.group(2) not in library.narrow_names and m.group(2) not in ('own', 'guest', 'x87', 'sse2'):
                     self.stop('narrow', number, 'no function for ' + line)
                 if m.group(2) in ('guest', 'x87', 'sse2') and m.group(2) not in library.exports:
                     # Code of guest32.s, or code that calls a function with numbers from registers.
@@ -342,7 +342,8 @@ class Narrow:
                     functions.append(f)
                     library.narrow_names[f.name] = f
                 else:
-                    library.narrow_names[m.group(1)] = m.group(2)
+                    # Another name of a function, which may itself be one that 64-bit programs haven't.
+                    library.narrow_names[m.group(1)] = m.group(2) if m.group(2) in library.exports else library.narrow_names[m.group(2)]
                 continue
             row = library.exports.get(words[0])
             depth = 0
