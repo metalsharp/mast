@@ -150,9 +150,11 @@ public:
             blocks.pop_front();
         }
     }
-    // Gives all blocks back, and begins at 0.
+    // Gives all blocks back, and begins at 0. Streams begin and go without `lock`: both wait for the engine's thread, which may
+    // be in turn(), waiting for `lock`.
     void reset() {
         std::vector<Header> done;
+        std::unique_ptr<audio::Stream> other = input ? nullptr : fresh();
         {
             Hold h(lock);
             stream->stop();
@@ -163,22 +165,21 @@ public:
             put = 0;
             in_loop = false;
             base = stream->position(nullptr);
-            if (!input) { reopen(); stream->start(); started = true; } else started = false;
+            if (other) { std::swap(stream, other); base = 0; set_volume(); }
+            started = !input;
+            if (started) stream->start();
         }
+        other.reset();
         for (auto h : done) finish(h);
     }
     uint64_t base = 0;
     audio::Device device;
     void set_volume() { if (!input) { stream->volume(0, static_cast<float>(volume & 0xFFFF) / 65535); stream->volume(1, static_cast<float>(volume >> 16) / 65535); } }
     // A stream whose position starts at 0.
-    bool reopen() {
+    std::unique_ptr<audio::Stream> fresh() {
         auto s = audio::open(device, format, std::max(format.rate / 10, 256u), 0);
-        if (!s) return false;
-        stream = std::move(s);
-        base = 0;
-        set_volume();
-        stream->on_turn([this] { turn(); });
-        return true;
+        if (s) s->on_turn([this] { turn(); });
+        return s;
     }
 };
 Handles<Wave> waves(0x10000);
@@ -195,7 +196,8 @@ MMRESULT wave_open(bool input, mbi::out<HANDLE_MM> out, UINT id, const WAVEFORMA
     wave->format = f;
     wave->device = d;
     wave->id = id == WAVE_MAPPER ? 0 : id;
-    if (!wave->reopen()) return MMSYSERR_ALLOCATED;
+    if (!(wave->stream = wave->fresh())) return MMSYSERR_ALLOCATED;
+    wave->set_volume();
     if (!input) { wave->stream->start(); wave->started = true; }
     HANDLE_MM h = waves.add(wave);
     wave->teller.open(h, callback, instance, flags);
@@ -206,9 +208,8 @@ MMRESULT wave_open(bool input, mbi::out<HANDLE_MM> out, UINT id, const WAVEFORMA
 MMRESULT wave_close(bool input, HANDLE_MM h) {
     auto w = waves.get(h);
     if (!w || w->input != input) return MMSYSERR_INVALHANDLE;
-    { Hold g(w->lock); if (!w->blocks.empty()) return WAVERR_STILLPLAYING; w->closing = true; }
+    { Hold g(w->lock); if (!w->blocks.empty()) return WAVERR_STILLPLAYING; w->closing = true; w->stream->stop(); }
     waves.remove(h);
-    w->stream->stop();
     w->teller.tell(input ? 0x3BF : 0x3BC, 0, 0);
     return NOERROR;
 }
@@ -283,8 +284,8 @@ MMRESULT waveOutClose(HANDLE_MM h) { return wave_close(false, h); }
 MMRESULT waveInClose(HANDLE_MM h) { return wave_close(true, h); }
 MMRESULT waveOutWrite(HANDLE_MM h, void *p, UINT n) { return add_block(false, h, { static_cast<uint8_t *>(p) }, n); }
 MMRESULT waveInAddBuffer(HANDLE_MM h, void *p, UINT n) { return add_block(true, h, { static_cast<uint8_t *>(p) }, n); }
-MMRESULT waveOutPause(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->stream->stop(); return NOERROR; }
-MMRESULT waveOutRestart(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->stream->start(); return NOERROR; }
+MMRESULT waveOutPause(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; Hold g(w->lock); w->stream->stop(); return NOERROR; }
+MMRESULT waveOutRestart(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; Hold g(w->lock); w->stream->start(); return NOERROR; }
 MMRESULT waveOutReset(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->reset(); return NOERROR; }
 MMRESULT waveOutBreakLoop(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; Hold g(w->lock); w->loops = 0; return NOERROR; }
 MMRESULT waveOutGetPosition(HANDLE_MM h, MMTIME *t, UINT n) { return position(false, h, t, n); }

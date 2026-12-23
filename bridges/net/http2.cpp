@@ -36,6 +36,7 @@ public:
     std::condition_variable changed;
     std::map<uint32_t, Stream *> streams;                       // null: one whose rest nobody wants
     uint32_t next = 1, most_streams = 100;
+    size_t promised = 0;                                        // places of streams that were given this connection and haven't begun
     int64_t window = 65535, first_window = 65535;               // what we may send, on the whole and at a stream's beginning
     bool closing = false, dead = false, shrink = false, begun = false;
     DWORD error = ABORTED, keep_alive = 0;
@@ -59,7 +60,8 @@ private:
 
 class Stream final : public Wire {
 public:
-    explicit Stream(std::shared_ptr<Session> s) : session(std::move(s)) {
+    // `holds`: one of the session's promised places is this one's.
+    Stream(std::shared_ptr<Session> s, bool holds) : session(std::move(s)), holds(holds) {
         auto &w = *session->wire;
         target = w.target;
         security = w.security;
@@ -70,6 +72,7 @@ public:
     }
     ~Stream() override {
         std::lock_guard g(session->lock);
+        if (holds) session->promised--;
         auto i = session->streams.find(id);
         if (id && i != session->streams.end()) {
             // One whose answer was as long as it said just ends. Another is told that nobody listens.
@@ -99,7 +102,7 @@ public:
     friend class Session;
 private:
     std::shared_ptr<Session> session;
-    bool stopped = false, left_alone = false;
+    bool holds, stopped = false, left_alone = false;
     std::string head;                                           // of the request, until it is whole
     bool begun = false, sent_all = false, chunked = false;
     uint64_t left = 0;                                          // of the body
@@ -350,12 +353,13 @@ DWORD Stream::start(DWORD timeout) {
 
     std::unique_lock g(session->lock);
     // It waits until the server lets another one begin.
-    if (!wait(g, timeout, [&] { return session->closing || session->streams.size() < session->most_streams; })) return TIMEOUT;
+    if (!wait(g, timeout, [&] { return session->closing || session->streams.size() + (holds ? 0 : session->promised) < session->most_streams; })) return TIMEOUT;
     if (stopped) return CANCELLED;
     if (!session->open_to_more()) { advice = once_more; return RESET; }
     id = session->next;
     session->next += 2;
     session->streams[id] = this;
+    if (std::exchange(holds, false)) session->promised--;
     window = session->first_window;
     auto block = hpack::encode(fields, session->shrink);
     session->shrink = false;
@@ -453,18 +457,19 @@ std::shared_ptr<Wire> on_known(const Target &target, const std::string &group, b
     std::vector<std::shared_ptr<Session>> kept;                 // let go of without the lock
     std::lock_guard g(sessions_lock);
     std::shared_ptr<Session> best;
+    bool room = false;                                          // it is taken at once, so that no two see the same
     auto [i, end] = sessions().equal_range(target.key());
     for (; i != end; ++i) if (auto s = i->second.lock()) {
         kept.push_back(s);
         std::lock_guard h(s->lock);
         if (!s->open_to_more() || !(group.empty() || s->wire->group == group || (!marked && s->wire->group.empty()))) continue;
-        bool room = s->streams.size() < s->most_streams;
-        if (room) { best = s; break; }
+        room = s->streams.size() + s->promised < s->most_streams;
+        if (room) { s->promised++; best = s; break; }
         if (queue && !best) best = s;
     }
     if (!best) return nullptr;
     { std::lock_guard h(best->lock); best->last_use = clock::now(); }
-    auto stream = std::make_shared<Stream>(best);
+    auto stream = std::make_shared<Stream>(best, room);
     stream->used = true;
     return stream;
 }
@@ -472,8 +477,9 @@ std::shared_ptr<Wire> on_new(std::shared_ptr<Wire> connection, DWORD keep_alive)
     auto s = std::make_shared<Session>();
     s->wire = std::move(connection);
     s->keep_alive = keep_alive;
+    s->promised = 1;
     s->begin();
-    auto stream = std::make_shared<Stream>(s);
+    auto stream = std::make_shared<Stream>(s, true);
     std::lock_guard g(sessions_lock);
     sessions().emplace(s->wire->target.key(), s);
     return stream;

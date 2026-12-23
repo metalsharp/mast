@@ -630,8 +630,32 @@ static void more() {
     store->Release(); volume->Release(); d->Release(); e->Release();
 }
 
+// waveOutReset while the engine gives blocks back, from four devices at once: neither may wait for the other for ever.
+static LONG resets_now;
+static DWORD WINAPI resetting(void *) {
+    HWAVEOUT h; WAVEFORMATEX f = pcm(1, 22050, 16); static short none[64];
+    if (waveOutOpen(&h, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL)) return 1;
+    for (int n = 0; n < 1500; n++) {
+        WAVEHDR w[8] = {};
+        for (auto &b : w) { b.lpData = (char *)none; b.dwBufferLength = sizeof none; waveOutPrepareHeader(h, &b, sizeof b); waveOutWrite(h, &b, sizeof b); }
+        if (n % 3 == 0) { waveOutPause(h); waveOutRestart(h); }
+        if (n % 5 == 0) Sleep(1);
+        waveOutReset(h);
+        for (auto &b : w) if (!(b.dwFlags & WHDR_DONE) || waveOutUnprepareHeader(h, &b, sizeof b)) return 2;
+        InterlockedIncrement(&resets_now);
+    }
+    return waveOutClose(h);
+}
+static void resets() {
+    HANDLE t[4]; DWORD began = GetTickCount();
+    for (auto &h : t) h = CreateThread(nullptr, 0, resetting, nullptr, 0, nullptr);
+    if (WaitForMultipleObjects(4, t, TRUE, 30000) == WAIT_TIMEOUT) { printf("resets: stuck after %ld\n", resets_now); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+    for (HANDLE h : t) { DWORD c = 9; GetExitCodeThread(h, &c); ZERO(c); CloseHandle(h); }
+    printf("resets: %ld in %lu ms\n", resets_now, GetTickCount() - began);
+    CHECK(resets_now == 6000);
+}
 int main(int count, char **names) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "dsound", dsound }, { "waveout", waveout }, { "timers", timers }, { "midi", midi }, { "files", files }, { "effects", effects }, { "more", more } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "dsound", dsound }, { "waveout", waveout }, { "resets", resets }, { "timers", timers }, { "midi", midi }, { "files", files }, { "effects", effects }, { "more", more } };
     for (int i = 1; i < count; i++) for (auto &t : all) if (!strcmp(names[i], t.name)) { t.run(); printf("%s: done\n", t.name); }
     return failures != 0;
 }

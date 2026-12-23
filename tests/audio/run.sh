@@ -32,6 +32,7 @@ play xaudio2 1000 0.25 1
 play xaudio27 1000 0.25 1
 play dsound 1000 0.25 1.045 35
 play waveout 1000 0.25 1
+play resets
 play timers
 play midi 440 0 0.82 -20 0.1      # what comes after is the instrument's own reverberation
 play files
