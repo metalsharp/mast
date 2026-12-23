@@ -494,7 +494,7 @@ But for Steam's, these are M3's figures, from before clang optimized what Rattle
 faster, 0.7 µs instead of 17.6, so today's calls should cost less than the table says.
 
 **Known costs.** Float code in scalar SSE is checked for zeros, denormals and NaNs before each operation. The first run of a program is mostly
-freshly translated. [x87](m5-32bit.md#x87) in 32-bit code takes 1 to 4 ns an operation, a sine 0.25 µs and an arctangent 2. Nothing here has been compared with Wine by measurement.
+freshly translated. [x87](m5-32bit.md#x87) in 32-bit code takes 1 to 4 ns an operation, a sine 80 ns and an arctangent 110. Nothing here has been compared with Wine by measurement.
 
 ---
 

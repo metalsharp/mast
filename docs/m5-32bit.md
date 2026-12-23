@@ -235,10 +235,12 @@ Nanoseconds a pass of small loops, on an M6 (`fsin` and `fpatan`: one call):
 | Dot product | 6.1 | 6.3 | 259 | 5.9 | 6.3 | 6.3 |
 | Normalize a vector | 8.6 | 8.2 | 754 | 8.8 | 574 | 39.6 |
 | Sums and quotients of doubles | 4.2 | 4.1 | 135 | 3.8 | 203 | 17.1 |
-| `fsin` | 286 | 250 | | 247 | 282 | 252 |
-| `fpatan` | 2,053 | 2,000 | | 2,017 | 2,050 | 1,992 |
+| `fsin` | 286 | 80 | | 80 | 282 | 81 |
+| `fpatan` | 2,053 | 111 | | 111 | 2,050 | 111 |
+| `pow` of a C runtime | 1,452 | 392 | | 380 | 1,526 | 374 |
 
-With 24 bits the matrix took 218 ns and takes 35. The matrix with 64 bits became slower: few of its numbers aren't doubles, but its
+The functions are series in fixed point with 126 bits behind the point, so what they give is the true result rounded once, but for
+about one number in 2^50. With 24 bits the matrix took 218 ns and takes 35. The matrix with 64 bits became slower: few of its numbers aren't doubles, but its
 instructions still get the wide form.
 
 `cpu/test/translator.sh` compares both forms with the interpreter, and `cpu/test/run.sh` the interpreter with Rattle's x86 model.
