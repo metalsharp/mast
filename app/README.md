@@ -1,0 +1,142 @@
+<sub>[Mast](../README.md) / The app</sub>
+
+# The app
+
+**A window for Mast.** It finds the games that Steam has installed, lets a person choose the engine that draws them, sets up Apple's
+D3DMetal and keeps itself up to date. It is written in SwiftUI, has no packages from others, and looks like Mast's drawings.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="pictures/graphics-dark.png">
+  <img src="pictures/graphics-light.png" width="100%" alt="The app's Graphics page: a game's Direct3D goes through the engine Mullion to Metal, below it are the engines to choose from, and then the switches for the Metal HUD and for Vulkan ray tracing.">
+</picture>
+
+| At a glance | |
+| --- | --- |
+| **Needs** | An Apple silicon Mac with macOS 27 and Xcode's command-line tools. Xcode itself isn't needed |
+| **Builds** | `build/app/Mast.app`, 3 MB, in about a minute |
+| **Languages** | English, German, Spanish, French, Italian, Portuguese (Brazil), Russian, Arabic, Chinese (simplified and traditional), Japanese and Korean |
+| **Themes** | Black and white, baby blue and soft red, each light and dark |
+
+**On this page:** [Building](#building) · [What works](#what-works) · [What is where](#what-is-where) · [Where things are kept](#where-things-are-kept) · [Updates](#updates) · [D3DMetal](#d3dmetal) · [Memory and work](#memory-and-work) · [Languages and looks](#languages-and-looks) · [Trying things](#trying-things)
+
+## Building
+
+```sh
+app/build.sh        # or: app/build.sh test, which runs the tests first
+```
+
+| Variable | What it does |
+| --- | --- |
+| `MAST_IDENTITY` | The certificate to sign with. Without it the app is signed ad hoc: it runs here, and can't update itself |
+| `MAST_VERSION` | Another version than the one in `Resources/Info.plist` |
+| `JOBS` | How many files are compiled at once, 4 if it isn't set |
+| `CONFIG` | `debug` builds in seconds, and is needed for [pictures](#trying-things) |
+
+The app looks for `mast.framework` where Settings says, then in itself, beside itself, a folder up, and in `/Library/Frameworks`. So
+the build finds `build/mast.framework` by itself.
+
+## What works
+
+| Function | State |
+| --- | --- |
+| Steam's libraries, inside and outside the Mac | ● Works. New games, removed ones and drives that come and go show up by themselves |
+| Engine and switches for a program started in the app | ● Works, by the variables that Mast has now |
+| Engine and switches for a game that Steam starts | ◐ Kept in `choices.conf`, and waits for the core to read it |
+| A person's own DLLs as an engine | ◐ Made, checked and kept, and waits for the core to load it |
+| What the last game really got | ◐ Shown as soon as the core writes it |
+| D3DMetal's setup | ● Works with a stand-in image. Nobody has gone through it with Apple's yet, as that takes a person's own yes to Apple's licence |
+| Updates | ● Work with a stand-in feed. There is no release yet, and the app says so |
+
+What waits for the core is described in [What the core reads](CORE.md). A framework says in its file `Resources/features` what it can
+do. Until then the pages say "Kept, but not used yet", and the drawing on the Graphics page shows the engine that games really get.
+
+## What is where
+
+| Folder | What it has |
+| --- | --- |
+| `Sources/MastKit` | Everything that the app does, without a window: Steam's files, preferences, engines, disk images, updates |
+| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Theme.swift` its colours, `Emblem.swift` its drawings, `Pages.swift` and `MorePages.swift` its pages |
+| `Resources` | `Info.plist`, and a folder of texts for each language |
+| `Tests` | `MastKitTests` for the first and `MastTests` for texts and colours. All data in them is made up |
+
+`@State` is a macro since macOS 27's SDK, and its plugin comes only with Xcode. `Held.swift` does the same without it.
+
+## Where things are kept
+
+All in `~/Library/Application Support/Mast`, outside the app, so that an update or a new copy of the app finds it again.
+
+| File | What it has |
+| --- | --- |
+| `App/settings.json` | Theme, language and choices. An unreadable one is set aside, not deleted |
+| `App/Updates` | A download, and what an update that isn't finished has done so far |
+| `choices.conf` | The choices, for the core |
+| `Engines` | The person's own engines |
+| `D3DMetal` | Apple's framework, its licence and its acknowledgements |
+
+## Updates
+
+The app asks GitHub's list of releases when it starts, if that is switched on, and when a person clicks. A release needs a tag such as
+`v0.2` and a file `Mast-0.2.zip` with `Mast.app` in it:
+
+```sh
+MAST_IDENTITY="…" MAST_VERSION=0.2 app/build.sh && ditto -c -k --keepParent build/app/Mast.app Mast-0.2.zip
+```
+
+1. **Download.** Its size, and its SHA-256 if GitHub names one, must be right.
+2. **Check.** The app in it must be signed by the same team as the running one, with the same identifier, and really have the
+   version that the release says. Nothing of it runs before.
+3. **Swap.** Both apps change places in one step, so there is never none or half of one.
+4. **Start.** The old one is kept until the new one has started. If it doesn't, the old one comes back and says so.
+
+While a game runs with the framework inside the app, nothing is replaced. A private repository looks the same as one without a release, and
+there is no token in the app. An app for others also has to be notarized by Apple, which `build.sh` doesn't do. Nor does it put
+`mast.framework` into the app: until it does, an update brings a new app and not a new framework.
+
+## D3DMetal
+
+Mast may not bring Apple's framework along. The app opens Apple's download page, and from then on notices when the file is in the
+Downloads folder. A disk image can also be dropped on the page.
+
+- **The licence is the person's own business.** The app reads Apple's text out of the image without opening it, shows all of it, and
+  opens the image only after a click on Agree. It uses `diskutil`, which doesn't open such an image without an answer;
+  `hdiutil attach -plist` does, and must not be used here.
+- **Apple's framework stays as it is.** It is copied whole, its signature must be Apple's before and after, and it isn't signed again.
+- It takes version 4 or later with arm64 code, as `host/bridge.c` does.
+
+## Memory and work
+
+Measured with the release build on an Apple silicon Mac with macOS 27.4, 12 games in two libraries:
+
+| | |
+| --- | --- |
+| Memory after the start (`footprint`) | 22 MB |
+| Memory after a look at most pages, in two languages and two themes | 43 MB |
+| Processor time in 30 idle seconds | 0.00 s |
+| Threads when idle | 3 |
+
+There is no timer. Folders are watched by the kernel's events, drives by the workspace's, long lists are made as they come into view, and
+an animation is only there while something goes on. With Reduce Motion on, the drawings stand still.
+
+## Languages and looks
+
+- A language is a folder in `Resources` and a line in `Words.swift`. The tests compare all of them: the same texts, the same places
+  for names, none left in English, none that nothing shows. **No native speaker has read the translations yet.**
+- Arabic goes from right to left. Mast's emblem and ticks aren't mirrored.
+- Buttons, switches, lists to choose from and the sidebar are drawn by the app, so that macOS doesn't draw them in glass. The menu bar, the
+  panels to choose a file, the window's three buttons and scroll bars are macOS's own.
+- The tests also check that text has a contrast of at least 4.5 to 1 in every theme.
+
+## Trying things
+
+Each of these is a variable for the app's environment. With the first two it leaves the real files alone.
+
+| Variable | What it does |
+| --- | --- |
+| `MAST_APP_SUPPORT` | Another folder instead of `~/Library/Application Support/Mast` |
+| `MAST_APP_VOLUMES` | Another folder instead of `/Volumes` |
+| `MAST_APP_FEED` | Another address for the list of releases |
+| `MAST_APP_SECTION` | The page to begin with: `start`, `games`, `graphics`, `engines`, `toolkit`, `updates` or `settings` |
+| `MAST_APP_PICTURE` | Debug builds only: draws the window into this PNG file without showing it. `MAST_APP_SIZE` and `MAST_APP_SCRIPT` go with it |
+
+One test needs a real certificate and is skipped without `MAST_IDENTITY`: it makes sure that an app of the same team is taken and one
+of another isn't.

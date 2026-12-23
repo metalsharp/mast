@@ -24,12 +24,15 @@ public struct Framework: Sendable, Equatable {
         self.features = features
     }
 
-    /// The one that the person named, then the one in the app, then one beside the app, as in a build.
+    /// The one that the person named, then the one in the app, then one beside the app or a folder up, as build/app/Mast.app and
+    /// build/mast.framework are.
     public static func find(named: String?, app: URL) -> Framework? {
         var places: [URL] = []
         if let named { places.append(URL(filePath: named)) }
         places.append(app.appending(path: "Contents/Frameworks/mast.framework"))
-        places.append(app.deletingLastPathComponent().appending(path: "mast.framework"))
+        let folder = app.deletingLastPathComponent()
+        places.append(folder.appending(path: "mast.framework"))
+        places.append(folder.deletingLastPathComponent().appending(path: "mast.framework"))
         places.append(URL(filePath: "/Library/Frameworks/mast.framework"))
         return places.lazy.compactMap { Framework($0) }.first
     }

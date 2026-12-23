@@ -69,6 +69,8 @@ struct Root: View {
         .frame(minWidth: 860, minHeight: 560)
         .environment(\.paint, paint)
         .environment(\.locale, Language.locale)
+        // Chinese and Japanese have the same signs in different forms.
+        .typesettingLanguage(Locale.Language(identifier: Language.id))
         .environment(\.layoutDirection, Language.isRightToLeft ? .rightToLeft : .leftToRight)
         .tint(paint.path)
         .background(WindowPaint(color: paint.palette.paper))

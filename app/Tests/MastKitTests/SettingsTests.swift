@@ -106,6 +106,8 @@ import Testing
         let new = try #require(Framework(folder))
         #expect(new.readsChoices && !new.readsEngines && !new.tellsLastGame)
         #expect(Framework.find(named: "/nowhere", app: stand.root.appending(path: "F/Mast.app"))?.folder.lastPathComponent == "mast.framework")
+        // build/app/Mast.app and build/mast.framework.
+        #expect(Framework.find(named: nil, app: stand.root.appending(path: "F/app/Mast.app"))?.folder.lastPathComponent == "mast.framework")
         var s = Preferences()
         s.engine = .d3dMetal; s.metalHUD = true
         let program = stand.root.appending(path: "a game.exe"), process = new.process(for: program, settings: s)

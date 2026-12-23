@@ -152,7 +152,7 @@ struct GameRow: View {
                 .buttonStyle(PlainPress())
                 .accessibilityHint(Text(verbatim: L("games.more")))
                 EnginePicker(engine: choice.engine, general: model.settings.engine, label: L("games.engine", game.name)) { engine in model.set(game) { $0.engine = engine } }
-                    .frame(width: 210).padding(.trailing, 14)
+                    .frame(width: 232).padding(.trailing, 14)
             }
             if open {
                 VStack(spacing: 0) {
@@ -180,7 +180,7 @@ struct GameRow: View {
             PickerButton(label: title, options: [
                 .init(id: "", title: L("as.all", L(general ? "on" : "off"))), .init(id: "1", title: L("on")), .init(id: "0", title: L("off")),
             ], selected: value.map { $0 ? "1" : "0" } ?? "", soft: value == nil) { set($0.isEmpty ? nil : $0 == "1") }
-            .frame(width: 210)
+            .frame(width: 232)
         }
         .padding(.vertical, 5)
     }
@@ -249,12 +249,19 @@ struct GraphicsPage: View {
         HStack(spacing: 6) {
             box(L("graphics.game"), "Direct3D")
             ArrowView()
-            box(model.name(model.settings.engine), L("graphics.engine"), chosen: true)
+            box(model.name(drawing), L("graphics.engine"), chosen: true)
             ArrowView()
             box("Metal", L("graphics.mac"))
         }
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
+    }
+
+    /// The chosen engine, or Mullion for as long as that one can't be used.
+    private var drawing: Engine {
+        let engine = model.settings.engine
+        if case .own = engine, model.framework?.readsEngines != true { return .mullion }
+        return model.problem(engine) == nil ? engine : .mullion
     }
 
     private func box(_ title: String, _ text: String, chosen: Bool = false) -> some View {
