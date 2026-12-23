@@ -6,14 +6,14 @@
 # through the interpreter alone and through the translator, and must end the same; so must each form that `blocks.py`
 # names, alone and with many numbers, also as a processor without FEAT_AFP runs them; then code that writes code must
 # see what it wrote, what is translated ahead must be all that jumps and calls reach, and locked instructions must be
-# exact and in order between threads. The same runs of 32-bit code follow, with those of functions' frames near the ends
+# exact and in order between threads, and a store with little room must run the right code. The same runs of 32-bit code follow, with those of functions' frames near the ends
 # of pages, and a program in C that llvm-mingw makes, if it is there. `../build.sh` comes first.
 # `run.sh` with TRANSLATE set compares the translator with the model. CPU is another folder with cpu.o and tables.s.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) root=$(cd "$(dirname "$0")/../.." && pwd)
 cpu="${CPU:-$root/build}" out="$root/build/cpu-translator" count=${1:-10000} seed=${2:-1}
 rm -rf "$out" && mkdir -p "$out"
-for test in blocks changes atomics ahead; do
+for test in blocks changes atomics ahead store; do
   clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall "$here/$test.c" "$cpu/cpu.o" "$cpu/tables.s" "$here/../host.s" -o "$out/$test"
 done
 python3 "$here/blocks.py" "$count" "$seed" > "$out/blocks.txt"
@@ -27,6 +27,8 @@ MAST_NO_AFP=1 EACH=50 "$out/blocks" < "$out/each.txt"
 "$out/changes" 5000
 "$out/ahead"
 "$out/atomics" 10000
+"$out/store" 2000000
+"$out/store" 1000000 9
 export NARROW=1
 python3 "$here/blocks.py" "$count" "$seed" > "$out/narrow.txt"
 "$out/blocks" < "$out/narrow.txt"
