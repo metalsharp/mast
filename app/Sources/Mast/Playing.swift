@@ -1,0 +1,273 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import AppKit
+import MastKit
+import os
+import UniformTypeIdentifiers
+
+/// A program that the app started.
+struct Run: Identifiable, Equatable {
+    let id = UUID()
+    let name: String
+    var launcher: Launcher?
+}
+
+/// A game that waits for Steam. `since` is nil if Steam ran before, as then an earlier sign-in counts too.
+struct Waiting: Equatable {
+    let game: Game
+    let since: Date?
+}
+
+/// A yes or no that another thread asks for.
+final class Flag: Sendable {
+    private let value = OSAllocatedUnfairLock(initialState: false)
+    var isSet: Bool { get { value.withLock { $0 } } set { value.withLock { $0 = newValue } } }
+}
+
+// Starting games and launchers.
+extension Model {
+    var openGame: Game? { game.flatMap { id in libraries?.lazy.flatMap(\.games).first { $0.id == id } ?? others.first { $0.id == id } } }
+    func launcher(_ launcher: Launcher) -> Launcher.Installed? { launchers.first { $0.launcher == launcher } }
+
+    func launch(_ launcher: Launcher.Installed) {
+        guard let framework else { return }
+        run(framework.process(for: Start(launcher), settings: settings, places: places), name: launcher.launcher.name, launcher: launcher.launcher)
+    }
+
+    func canPlay(_ game: Game) -> Bool { framework != nil && game.state != .missing && waiting?.game != game }
+
+    func play(_ game: Game) {
+        guard let framework else { return }
+        trouble = nil
+        guard game.isSteams else {
+            let choice = choice(game), launchers = launchers
+            Task {
+                guard let start = (try? await Command.aside { Start(game, choice: choice, launchers: launchers) }) ?? nil else { return explain(game, L("play.noprogram", game.name)) }
+                run(framework.process(for: start, settings: settings, places: places), name: game.name, launcher: launchers.first { $0.program == start.program }?.launcher)
+            }
+            return
+        }
+        guard let steam = launcher(.steam) else { return explain(game, L("play.nosteam")) }
+        guard let library = libraries?.first(where: { $0.games.contains(game) }), known.contains(library.folder.path) else { return explain(game, L("library.unknown")) }
+        Task {
+            let state = SteamState(steam)
+            let (runs, signedIn) = (try? await Command.aside { (state.runs(), state.isSignedIn()) }) ?? (false, false)
+            if runs, signedIn { return tellSteam(steam, game) }
+            // A game that starts together with Steam doesn't find it. So Steam comes first, and the game when somebody is signed in.
+            waiting = Waiting(game: game, since: runs ? nil : Date())
+            let watcher = FolderWatcher(pause: 1) { Task { @MainActor in self.checkSignIn(ended: false) } }
+            // The folder too, as the core puts a new file in the old one's place at times.
+            watcher.watch([state.registry, steam.root])
+            signIn = watcher
+            run(framework.process(for: Start(steam), settings: settings, places: places), name: Launcher.steam.name, launcher: .steam) { self.checkSignIn(ended: true) }
+        }
+    }
+
+    /// Goes to the game's page, where the reason is at the top.
+    private func explain(_ game: Game, _ text: String) {
+        section = .games
+        self.game = game.id
+        trouble = text
+    }
+
+    private func tellSteam(_ steam: Launcher.Installed, _ game: Game) {
+        guard let framework, let arguments = Launcher.steam.startArguments(game.app) else { return }
+        run(framework.process(for: Start(steam, arguments: arguments), settings: settings, places: places), name: game.name, launcher: .steam)
+    }
+
+    private func checkSignIn(ended: Bool) {
+        guard let waiting, let steam = launcher(.steam) else { return }
+        let state = SteamState(steam)
+        signIn?.watch([state.registry, steam.root])
+        Task {
+            // Steam starts itself again after an update, so the end of the first one says little.
+            let (signedIn, runs) = (try? await Command.aside { (state.isSignedIn(since: waiting.since), !ended || state.runs()) }) ?? (false, false)
+            guard self.waiting == waiting else { return }
+            if signedIn, runs {
+                stopWaiting()
+                tellSteam(steam, waiting.game)
+            } else if !runs {
+                stopWaiting()
+                trouble = L("play.ended", waiting.game.name)
+            }
+        }
+    }
+
+    func stopWaiting() { (waiting, signIn) = (nil, nil) }
+
+    // Launchers and libraries.
+
+    /// The store's own installer, which the person's browser loads.
+    func getInstaller(_ launcher: Launcher) { NSWorkspace.shared.open(launcher.installer) }
+    func openInstaller() { runProgram(in: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) }
+
+    func steamHas(_ library: String) -> Bool { known.contains(library) }
+    /// The game's library, if Mast's Steam is there and doesn't know it yet.
+    func unknownLibrary(of game: Game) -> URL? {
+        guard game.isSteams, launcher(.steam) != nil, let library = libraries?.first(where: { $0.games.contains(game) }) else { return nil }
+        return steamHas(library.id) ? nil : library.folder
+    }
+
+    func addToSteam(_ library: URL) {
+        guard let steam = launcher(.steam) else { return }
+        Task {
+            let problem = await giveSteam(library, steam)
+            trouble = problem
+            if problem == nil { said = L("library.added") }
+            look()
+        }
+    }
+
+    /// Gives what went wrong as a text.
+    private func giveSteam(_ library: URL, _ steam: Launcher.Installed) async -> String? {
+        do {
+            try await Command.aside { try SteamLibraries(steam).add(library, running: SteamState(steam).runs()) }
+            return nil
+        } catch let problem as SteamLibraries.Problem {
+            return switch problem {
+            case .running: L("library.running")
+            case .neverStarted: L("library.never")
+            case .noLetter: L("library.letters")
+            case .unreadable: L("library.unreadable")
+            case .notALibrary: L("games.nolibrary", library.lastPathComponent)
+            }
+        } catch { return error.localizedDescription }
+    }
+
+    // Games that aren't Steam's.
+
+    func addGame() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = ["exe"].compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let program = panel.url.map(Files.real) else { return }
+        let folder = program.deletingLastPathComponent()
+        if let there = others.first(where: { $0.folder.path == folder.path }) { game = there.id; return }
+        settings.own.append(OwnGame(name: program.deletingPathExtension().lastPathComponent, folder: folder.path, program: program.lastPathComponent))
+        game = folder.path
+    }
+
+    func isOwn(_ game: Game) -> Bool { settings.own.contains { $0.id == game.app } }
+    /// The files stay.
+    func forget(_ game: Game) {
+        self.game = nil
+        var changed = settings
+        changed.own.removeAll { $0.id == game.app }
+        changed.games[game.app] = nil
+        settings = changed
+    }
+}
+
+// Taking games over from another app.
+extension Model {
+    static func name(_ app: OldApp) -> String {
+        switch app { case .metalSharp: "MetalSharp-Wine"; case .crossOver: "CrossOver"; case .folder(let url): url.lastPathComponent }
+    }
+
+    func open(_ app: OldApp) {
+        (section, old, oldGames, moved, trouble) = (.settings, app, nil, [], nil)
+        findOld()
+    }
+    func openOldFolder() { if let folder = pickFolder() { open(.folder(folder)) } }
+
+    private func findOld() {
+        guard let app = old else { return }
+        let places = places
+        Task {
+            guard let found = try? await Command.aside({ OldGames(in: app, places: places) }), old == app else { return }
+            oldGames = found
+            // What costs room is the person's to choose.
+            chosen = Set(found.libraries.filter { !$0.inside }.map(\.id) + found.all.filter { game in !isThere(game) && (!game.inside || target(game)?.isClone == true) }.map(\.id))
+        }
+    }
+
+    private var mover: Mover { Mover(places: places, steam: launcher(.steam)) }
+    func target(_ game: OldGame) -> Mover.Target? { mover.target(for: game) }
+    /// It is in Mast already, from an earlier time.
+    func isThere(_ game: OldGame) -> Bool {
+        _ = moved   // The disk says it, and a view looks again only when something of the model's changed.
+        if game.inside { return target(game).map { Files.isFolder($0.folder) } ?? false }
+        return game.store == .steam ? known.contains { game.folder.path.hasPrefix($0 + "/") } : settings.own.contains { $0.folder == game.folder.path }
+    }
+
+    /// Those that would be taken over now.
+    private var plan: (libraries: [OldGames.Library], games: [OldGame]) {
+        guard let found = oldGames else { return ([], []) }
+        let steam = launcher(.steam) != nil
+        let libraries = found.libraries.filter { !$0.inside && steam && chosen.contains($0.id) && !known.contains($0.id) }
+        let games = (found.libraries.filter(\.inside).flatMap(\.games) + found.others).filter { chosen.contains($0.id) && !isThere($0) && ($0.store != .steam || steam) }
+        return (libraries, games)
+    }
+    var hasPlan: Bool { let plan = plan; return !plan.libraries.isEmpty || !plan.games.isEmpty }
+
+    func takeOver() {
+        let (libraries, games) = plan, mover = mover, steam = launcher(.steam), stop = stopsMoving
+        stop.isSet = false
+        (moved, trouble) = ([], nil)
+        moving = ("", 0)
+        Task {
+            var count = 0, notes: [String] = [], changed = settings, own: [OwnGame] = [], added: [String] = []
+            @MainActor func keep(_ game: OldGame, _ folder: URL) {
+                count += 1
+                guard takesSettings else { return }
+                var left = game.left
+                if var choice = game.choice, changed.games[game.key] == nil {
+                    if choice.engine == .d3dMetal, problem(.d3dMetal) != nil { choice.engine = nil; left.append("D3DMetal") }
+                    choice.folder = folder.path
+                    if !choice.isEmpty { changed.games[game.key] = choice }
+                }
+                if !left.isEmpty { notes.append(L("old.left", game.name, left.joined(separator: ", "))) }
+            }
+            for library in libraries {
+                guard let steam else { continue }
+                if let problem = await giveSteam(library.folder, steam) { notes.append("\(library.folder.lastPathComponent): \(problem)"); continue }
+                added.append(library.id)
+                for game in library.games { keep(game, game.folder) }
+            }
+            for game in games {
+                if stop.isSet { break }
+                var folder = game.folder
+                if game.inside {
+                    moving = (game.name, 0)
+                    do {
+                        let target = try await Command.aside {
+                            try mover.copy(game, steamRuns: game.store == .steam && steam.map { SteamState($0).runs() } ?? false) { share in
+                                Task { @MainActor in if self.moving?.name == game.name { self.moving?.share = share } }
+                                return !stop.isSet
+                            }
+                        }
+                        folder = target.folder
+                        if let library = target.library, let steam, !SteamLibraries(steam).has(library), let problem = await giveSteam(library, steam) { notes.append(problem) }
+                    } catch Mover.Problem.cancelled { break } catch {
+                        notes.append("\(game.name): \(text(error))")
+                        continue
+                    }
+                }
+                if game.store != .steam {
+                    own.append(OwnGame(id: game.key, name: game.name, folder: folder.path, program: game.program, store: game.store, number: game.number))
+                }
+                keep(game, folder)
+            }
+            // What the person set meanwhile stays.
+            var now = settings
+            now.own += own.filter { new in !now.own.contains { $0.id == new.id } }
+            now.libraries += added.filter { !now.libraries.contains($0) }
+            for (key, choice) in changed.games where now.games[key] == nil { now.games[key] = choice }
+            settings = now
+            moving = nil
+            moved = [L("old.done", count.asNumber)] + notes
+            look()
+        }
+    }
+
+    private func text(_ error: any Error) -> String {
+        switch error as? Mover.Problem {
+        case .noRoom(let bytes): L("old.noroom", bytes.asSize)
+        case .there: L("old.exists")
+        case .steamRuns: L("library.running")
+        case .noSteam: L("old.steam")
+        case .failed(let text): text
+        case .cancelled, nil: error.localizedDescription
+        }
+    }
+}

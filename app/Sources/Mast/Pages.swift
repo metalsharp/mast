@@ -51,7 +51,7 @@ struct StartPage: View {
                 }
                 Step(number: 4, title: L("start.play"), text: L("start.play.text"), mark: .empty, last: true) {
                     Buttons {
-                        Button(L("run.button")) { model.runProgram() }.buttonStyle(SkeletonButton(kind: .main)).disabled(model.framework == nil || model.running != nil)
+                        Button(L("run.button")) { model.runProgram() }.buttonStyle(SkeletonButton(kind: .main)).disabled(model.framework == nil)
                     }
                 }
             }
@@ -87,19 +87,24 @@ struct GamesPage: View {
     var body: some View {
         Page(title: L("games.title"), text: L("games.text")) {
             Trouble()
+            Said()
             Honest()
             if let libraries = model.libraries {
-                if libraries.contains(where: { !$0.games.isEmpty }) {
+                Launchers()
+                let others = model.others
+                if !others.isEmpty || libraries.contains(where: { !$0.games.isEmpty }) {
                     HStack(spacing: 12) { Field(title: L("games.search"), text: $search); LayoutSwitch() }
                 }
                 ForEach(libraries) { library in
-                    let games = model.listed(library, search)
-                    if search.isEmpty || !games.isEmpty { shelf(library, games) }
+                    let games = model.listed(library.games, search)
+                    if search.isEmpty || !games.isEmpty { shelf(games) { head(library, games.count) } }
                 }
+                let shown = model.listed(others, search)
+                if !shown.isEmpty { shelf(shown) { head(L("others.title"), nil, shown.count) } }
                 if libraries.isEmpty { Note(title: L("games.none"), text: L("games.none.text")) }
                 Buttons {
-                    if model.canStartSteam { Button(L("steam.start")) { model.startSteam() }.buttonStyle(SkeletonButton()) }
                     Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
+                    Button(L("others.add")) { model.addGame() }.buttonStyle(SkeletonButton())
                 }
             } else {
                 Loading(text: L("games.looking"))
@@ -108,11 +113,11 @@ struct GamesPage: View {
         }
     }
 
-    /// A library and its games. Rows and pictures are made as they come into view.
-    @ViewBuilder private func shelf(_ library: SteamLibrary, _ games: [Game]) -> some View {
+    /// Games below their head. Rows and pictures are made as they come into view.
+    @ViewBuilder private func shelf(_ games: [Game], @ViewBuilder head: () -> some View) -> some View {
         if model.settings.layout == .list {
             LazyVStack(spacing: 0) {
-                head(library, games.count).padding(.horizontal, 14).padding(.vertical, 11)
+                head().padding(.horizontal, 14).padding(.vertical, 11)
                 ForEach(games) { game in
                     Line()
                     GameRow(game: game)
@@ -120,7 +125,7 @@ struct GamesPage: View {
             }
             .framed(paint.line)
         } else {
-            head(library, games.count)
+            head()
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 16, alignment: .topLeading)], alignment: .leading, spacing: 20) {
                 ForEach(games) { GameTile(game: $0) }
             }
@@ -128,13 +133,19 @@ struct GamesPage: View {
     }
 
     private func head(_ library: SteamLibrary, _ count: Int) -> some View {
+        head(L(library.onOtherDrive ? "games.drive" : "games.mac"), library.folder, count, unknown: model.launcher(.steam) != nil && !model.steamHas(library.id))
+    }
+    private func head(_ title: String, _ folder: URL?, _ count: Int, unknown: Bool = false) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: L(library.onOtherDrive ? "games.drive" : "games.mac")).font(Face.title).foregroundStyle(paint.ink)
-                Text(verbatim: library.folder.path).font(Face.mono).foregroundStyle(paint.soft).lineLimit(1).truncationMode(.middle)
-                    .environment(\.layoutDirection, .leftToRight)
+                Text(verbatim: title).font(Face.title).foregroundStyle(paint.ink)
+                if let folder {
+                    Text(verbatim: folder.path).font(Face.mono).foregroundStyle(paint.soft).lineLimit(1).truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
             }
             Spacer(minLength: 8)
+            if unknown, let folder { Button(L("library.add")) { model.addToSteam(folder) }.buttonStyle(SkeletonButton()) }
             Text(verbatim: L("games.count", count.asNumber)).font(Face.small).foregroundStyle(paint.soft)
         }
     }
@@ -198,7 +209,8 @@ struct GameRow: View {
             .buttonStyle(PlainPress())
             .accessibilityHint(Text(verbatim: L("games.more")))
             EnginePicker(engine: model.choice(game).engine, general: model.settings.engine, label: L("games.engine", game.name)) { engine in model.set(game) { $0.engine = engine } }
-                .frame(width: 232).padding(.trailing, 14)
+                .frame(width: 212)
+            PlayButton(game: game, small: true).padding(.trailing, 14)
         }
     }
 }
@@ -218,6 +230,7 @@ struct GameTile: View {
         }
         .buttonStyle(PlainPress())
         .accessibilityHint(Text(verbatim: L("games.more")))
+        .overlay(alignment: .topTrailing) { PlayButton(game: game, small: true).padding(.top, 160).padding(.trailing, 8) }
     }
 }
 

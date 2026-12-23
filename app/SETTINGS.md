@@ -13,6 +13,8 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 | ○ | It would make sense, and needs something in the core first |
 | – | It is only about Wine, Rosetta or FEX, and falls away |
 
+**Migrating** in the app's settings takes over those that Mast has, for games without settings in Mast ([how](README.md#migrating)).
+
 ## A game's settings
 
 | MetalSharp | | In Mast |

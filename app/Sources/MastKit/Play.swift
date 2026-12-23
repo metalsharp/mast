@@ -22,7 +22,7 @@ public struct Start: Sendable, Equatable {
     /// program that a person names, so they are put in here. `nil` if there is no program to start.
     public init?(_ game: Game, choice: GameChoice, launchers: [Launcher.Installed]) {
         let launcher = launchers.first { $0.launcher == game.store }
-        if let launcher, game.byLauncher, choice.start == nil, let own = launcher.launcher.arguments(toStart: game.number) {
+        if let launcher, game.byLauncher, choice.start == nil, let own = launcher.launcher.startArguments(game.number) {
             self.init(launcher, arguments: own)
             return
         }

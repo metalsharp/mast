@@ -49,7 +49,7 @@ public enum Launcher: String, Sendable, Codable, CaseIterable, Identifiable {
     }
 
     /// What starts one of its games, by the launcher's own way for that; `nil` if there is none. A launcher that isn't signed in asks for it.
-    func arguments(toStart id: String) -> [String]? {
+    public func startArguments(_ id: String) -> [String]? {
         guard !id.isEmpty, id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || "-_.:".utf8.contains($0) }) else { return nil }
         switch self {
         case .steam: return UInt32(id) == nil ? nil : ["-applaunch", id]

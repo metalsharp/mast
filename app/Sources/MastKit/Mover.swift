@@ -60,6 +60,10 @@ public struct Mover: Sendable {
             // Some room stays free.
             if free2 < game.size + 1 << 30 { throw .noRoom(game.size + 1 << 30 - free2) }
         }
+        // Half copies of the app's own, from a time when it was closed in the middle.
+        for name in (try? manager.contentsOfDirectory(atPath: parent.path)) ?? [] where name.hasPrefix(".mast-") && UUID(uuidString: String(name.dropFirst(6))) != nil {
+            try? manager.removeItem(at: parent.appending(path: name))
+        }
         // Whoever looks sees no half game: it gets its name when it is whole.
         let half = parent.appending(path: ".mast-\(UUID().uuidString)")
         do {

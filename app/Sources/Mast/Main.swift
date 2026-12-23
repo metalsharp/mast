@@ -68,8 +68,16 @@ enum Picture {
             model.picker = PickerRequest(options: (1...30).map { .init(id: String($0), title: "Tool \($0).exe", text: "tools") }, selected: "3", frame: CGRect(x: 690, y: 400, width: 264, height: 28)) { _ in }
         case "next": model.settings.next = NextGame(engine: .d3dMetal)
         case "running": model.said = L("cache.cleared", Int64(48 << 20).asSize) + " " + L("cache.running", "FROSTLINE.exe")
-        // The page of a game, by Steam's number.
-        case _ where Int(name) != nil: model.game = model.libraries?.flatMap(\.games).first { $0.app == name }?.id
+        case "metalsharp": model.open(.metalSharp)
+        case "crossover": model.open(.crossOver)
+        case "moving": model.open(.metalSharp); model.moving = ("Kitebound", 0.42)
+        case "migrate":
+            model.open(.metalSharp)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { model.takeOver() }
+        case _ where name.hasPrefix("play "): if let game = ((model.libraries?.flatMap(\.games) ?? []) + model.others).first(where: { $0.app == name.dropFirst(5) }) { model.play(game) }
+        case "waiting": if let game = model.libraries?.flatMap(\.games).first { model.waiting = Waiting(game: game, since: nil) }
+        // The page of a game, by Steam's number or the app's name for it.
+        case _ where !name.isEmpty: model.game = ((model.libraries?.flatMap(\.games) ?? []) + model.others).first { $0.app == name }?.id
         default: break
         }
     }

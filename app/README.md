@@ -2,7 +2,7 @@
 
 # The app
 
-**A window for Mast.** It finds the games that Steam has installed, lets a person choose the engine that draws them, sets up Apple's
+**A window for Mast.** It finds the games that are installed and starts them, lets a person choose the engine that draws them, sets up Apple's
 D3DMetal and keeps itself up to date. It is written in SwiftUI, has no packages from others, and looks like Mast's drawings.
 
 <picture>
@@ -17,7 +17,7 @@ D3DMetal and keeps itself up to date. It is written in SwiftUI, has no packages 
 | **Languages** | English, German, Spanish, French, Italian, Portuguese (Brazil), Russian, Arabic, Chinese (simplified and traditional), Japanese and Korean |
 | **Themes** | Black and white, baby blue and soft red, each light and dark |
 
-**On this page:** [Building](#building) · [What works](#what-works) · [What is where](#what-is-where) · [Where things are kept](#where-things-are-kept) · [Updates](#updates) · [D3DMetal](#d3dmetal) · [Memory and work](#memory-and-work) · [Languages and looks](#languages-and-looks) · [Trying things](#trying-things)
+**On this page:** [Building](#building) · [What works](#what-works) · [What is where](#what-is-where) · [Where things are kept](#where-things-are-kept) · [Migrating](#migrating) · [Updates](#updates) · [D3DMetal](#d3dmetal) · [Memory and work](#memory-and-work) · [Languages and looks](#languages-and-looks) · [Trying things](#trying-things)
 
 ## Building
 
@@ -40,6 +40,9 @@ the build finds `build/mast.framework` by itself.
 | Function | State |
 | --- | --- |
 | Steam's libraries, inside and outside the Mac | ● Works. New games, removed ones and drives that come and go show up by themselves |
+| Play, on each game's row, picture and page | ◐ Starts Steam, waits until somebody is signed in, then asks it for the game. A game that isn't Steam's is started by its launcher or by itself. [Tried with a stand-in for `mast`](CORE.md#playing-and-steams-libraries), not with a real Steam yet |
+| A button for each launcher in Mast: Steam, Ubisoft Connect, EA app, Epic Games, Battle.net, Rockstar Games, GOG Galaxy | ◐ The same. One that isn't there is offered as its store's own Windows installer, which the browser loads |
+| Migrating from MetalSharp-Wine, CrossOver or any folder with `drive_c` | ◐ [Works on made-up folders](#migrating) |
 | Pictures of games | ● From Steam's cache on the Mac, else from its public server by the game's number, or the person's own |
 | Clearing shader caches, of one game or of all, by engine | ● Works, tried on made-up folders. A game that runs keeps its own. D3DMetal's is [shared with MetalSharp](CORE.md#the-caches-that-the-app-clears) |
 | Engine and switches for a program started in the app | ● Works, by the variables that Mast has now |
@@ -76,6 +79,7 @@ In `~/Library/Application Support/Mast`, outside the app, so that an update or a
 | `App/Pictures` | Pictures that the person chose, small copies |
 | `App/Updates` | A download, and what an update that isn't finished has done so far |
 | `choices.conf` | The choices, for the core |
+| `Games` | Games that were copied from another app and aren't Steam's |
 | `Engines` | The person's own engines |
 | `D3DMetal` | Apple's framework, its licence and its acknowledgements |
 
@@ -88,6 +92,20 @@ In `~/Library/Caches/Mast`, where all of it can be made again:
 | `Translations` | The core's. The app clears it only when no Windows program runs |
 
 Mullion's detailed log and the display log go to `~/Library/Logs/Mast`. D3DMetal's cache is in a folder of Apple's own.
+
+## Migrating
+
+Settings has "Migrate from MetalSharp-Wine", "Migrate from CrossOver" and "Another folder". The app lists what is there with sizes, and
+the person chooses. The old app's folder is only read: nothing in it is changed, moved or deleted, and a test compares it before and after.
+
+| What | What becomes of it |
+| --- | --- |
+| A Steam library outside the old app's folder | Stays where it is and becomes a library of the Steam in Mast |
+| A Steam game inside it | Is copied into Mast's Steam, or into `Mast Games/SteamLibrary` on the disk where it is. On APFS the copy shares its blocks and takes no room |
+| A game of another store, or of none | Is used where it is, or copied to `Games` in Mast's folder or `Mast Games` on its disk |
+| MetalSharp's engine, variables, DLL overrides, arguments, start program, Windows version, processors, priority and Retina for a game | Become Mast's, if the game has no settings in Mast yet. What Mast has nothing for is named |
+| Sign-ins, tokens, Wine's registry and Windows files | Are never opened or copied, but for `system.reg`, where the app reads which games are installed. The account's number in Steam's file about a game becomes 0 in the copy |
+| Saves | Stay. Finder shows where they are |
 
 ## Updates
 
@@ -150,7 +168,7 @@ Each of these is a variable for the app's environment. With the first two it lea
 
 | Variable | What it does |
 | --- | --- |
-| `MAST_APP_SUPPORT` | Another folder instead of `~/Library/Application Support/Mast` |
+| `MAST_APP_SUPPORT` | Another folder instead of `~/Library/Application Support/Mast`. Other apps' folders are then looked for in `Home` in it |
 | `MAST_APP_VOLUMES` | Another folder instead of `/Volumes` |
 | `MAST_APP_FEED` | Another address for the list of releases |
 | `MAST_APP_PICTURES` | Another address for pictures of games |

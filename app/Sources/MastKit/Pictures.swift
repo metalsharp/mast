@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -25,14 +26,18 @@ public struct Pictures: Sendable {
 
     static func isApp(_ app: String) -> Bool { UInt32(app) != nil && app.utf8.allSatisfy { (48...57).contains($0) } }
 
-    public func own(_ app: String) -> URL { places.ownPictures.appending(path: "\(app).jpg") }
+    public func own(_ app: String) -> URL {
+        // The name of a game that isn't Steam's can have anything in it.
+        let name = Self.isApp(app) ? app : SHA256.hash(data: Data(app.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        return places.ownPictures.appending(path: "\(name).jpg")
+    }
     private func kept(_ app: String) -> URL { places.pictures.appending(path: "\(app).jpg") }
     private func absent(_ app: String) -> URL { places.pictures.appending(path: "\(app).none") }
 
     /// The file on this Mac, or nil.
     public func local(_ app: String) -> URL? {
-        guard Self.isApp(app) else { return nil }
         if Files.isFile(own(app)) { return own(app) }
+        guard Self.isApp(app) else { return nil }
         for install in installs {
             let cache = install.appending(path: "appcache/librarycache"), folder = cache.appending(path: app)
             // By game, by game and picture, or all in one folder: as Steam has had it over the years.
@@ -93,11 +98,11 @@ public struct Pictures: Sendable {
 
     /// Keeps a small copy of a picture that the person chose. The file itself isn't needed afterwards.
     public func choose(_ picture: URL, for app: String) throws {
-        guard Self.isApp(app), let image = Self.image(picture, side: Self.side) else { throw CocoaError(.fileReadCorruptFile) }
+        guard let image = Self.image(picture, side: Self.side) else { throw CocoaError(.fileReadCorruptFile) }
         try Self.write(image, to: own(app))
     }
     public func forgetOwn(_ app: String) throws {
-        if Self.isApp(app), Files.isFile(own(app)) { try FileManager.default.removeItem(at: own(app)) }
+        if Files.isFile(own(app)) { try FileManager.default.removeItem(at: own(app)) }
     }
 
     // What was loaded.

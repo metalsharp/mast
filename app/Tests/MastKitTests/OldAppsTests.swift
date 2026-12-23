@@ -131,11 +131,15 @@ private func picture(_ folder: URL) throws -> String { try Files.digest(ofFolder
         #expect(throws: Mover.Problem.steamRuns) { try mover.copy(game, steamRuns: true) { _ in true } }
         #expect(throws: Mover.Problem.cancelled) { try mover.copy(game, steamRuns: false) { _ in false } }
         #expect(throws: Mover.Problem.noSteam) { try Mover(places: stand.places, steam: nil).copy(game, steamRuns: false) { _ in true } }
+        // What a copy left that was cut off goes, and nothing else.
+        let half = "\(PlayTests.container)/Program Files (x86)/Steam/steamapps/common/.mast-"
+        _ = try stand.folder(half + UUID().uuidString)
+        let other = try stand.folder(half + "mine")
         let target = try mover.copy(game, steamRuns: false) { _ in true }, common = target.folder.deletingLastPathComponent()
         #expect(target.library?.path == steam.program.deletingLastPathComponent().path)
         // The game is whole, without the link, without MetalSharp's folder, and no half copy is left.
         #expect(try FileManager.default.subpathsOfDirectory(atPath: target.folder.path).sorted() == ["EasyAntiCheat", "EasyAntiCheat/x.dll", "bin", "bin/Game.exe"])
-        #expect(try FileManager.default.contentsOfDirectory(atPath: common.path) == ["Inside"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: common.path).sorted() == [other.lastPathComponent, "Inside"])
         // Steam finds it, and the account's number is gone. Nothing about accounts came along.
         let games = Steam(places: stand.places).find().libraries.flatMap(\.games)
         #expect(games.first { $0.app == "10" }?.state == .installed)

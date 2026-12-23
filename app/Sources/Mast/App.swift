@@ -18,7 +18,7 @@ struct MastApp: App {
         .defaultSize(width: 1020, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button(L("run.button")) { model.runProgram() }.keyboardShortcut("o").disabled(model.framework == nil || model.running != nil)
+                Button(L("run.button")) { model.runProgram() }.keyboardShortcut("o").disabled(model.framework == nil)
             }
             CommandGroup(replacing: .appSettings) {
                 Button(L("menu.settings")) { model.section = .settings }.keyboardShortcut(",")
@@ -85,13 +85,13 @@ struct Root: View {
     @ViewBuilder private var page: some View {
         switch model.section {
         case .start: StartPage()
-        case .games: if let game = model.libraries?.lazy.flatMap(\.games).first(where: { $0.id == model.game }) { GamePage(game: game).id(game.id) } else { GamesPage() }
+        case .games: if let game = model.openGame { GamePage(game: game).id(game.id) } else { GamesPage() }
         case .graphics: GraphicsPage()
         case .engines: EnginesPage()
         case .toolkit: ToolkitPage()
         case .updates: UpdatesPage()
         case .storage: StoragePage()
-        case .settings: SettingsPage()
+        case .settings: if let old = model.old { OldPage(app: old) } else { SettingsPage() }
         }
     }
 }
@@ -127,9 +127,7 @@ struct Sidebar: View {
                 item(section)
             }
             Spacer()
-            if let name = model.running {
-                Loading(text: L("run.running", name)).padding(.horizontal, 18).padding(.bottom, 10)
-            }
+            Running().padding(.horizontal, 18).padding(.bottom, 10)
         }
         .frame(width: 216, alignment: .leading)
     }

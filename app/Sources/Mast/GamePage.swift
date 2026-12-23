@@ -16,9 +16,15 @@ struct GamePage: View {
         let choice = model.choice(game), options = choice.more.options
         Page(title: game.name, text: game.stateText) {
             Trouble()
+            Said()
             HStack(alignment: .top, spacing: 20) {
                 ArtView(game: game, width: 96, height: 144)
                 VStack(alignment: .leading, spacing: 12) {
+                    PlayButton(game: game)
+                    if let library = model.unknownLibrary(of: game) {
+                        if model.trouble == nil { Note(title: L("library.unknown")) }
+                        Button(L("library.add")) { model.addToSteam(library) }.buttonStyle(SkeletonButton())
+                    }
                     Text(verbatim: L("graphics.engine")).font(Face.title).foregroundStyle(paint.ink)
                     EnginePicker(engine: choice.engine, general: model.settings.engine, label: L("games.engine", game.name)) { engine in model.set(game) { $0.engine = engine } }.frame(width: 280)
                     if let engine = choice.engine, let problem = model.problem(engine) { Note(title: model.name(engine), text: problem) }
@@ -45,7 +51,6 @@ struct GamePage: View {
                 Fold(title: L("vars.title"), open: !choice.more.variables.isEmpty || !choice.more.without.isEmpty) { VariableRows(more: choice.more, set: change) }
             }
             Part(title: L("cache.title"), text: L("cache.game.text")) {
-                Said()
                 CacheTable(game: game)
             }
             Part(title: L("games.place")) {
@@ -55,6 +60,9 @@ struct GamePage: View {
                     Row(title: L("picture.title"), text: L("picture.text")) {
                         if model.hasOwnPicture(game) { Button(L("picture.reset")) { model.forgetPicture(game) }.buttonStyle(SkeletonButton()) }
                         Button(L("choose")) { model.choosePicture(game) }.buttonStyle(SkeletonButton())
+                    }
+                    if model.isOwn(game) {
+                        Row(title: L("others.forget"), text: L("others.forget.text")) { Button(L("remove")) { model.forget(game) }.buttonStyle(SkeletonButton()) }
                     }
                 }
                 .toggleStyle(SkeletonToggle())
@@ -75,7 +83,7 @@ struct GamePage: View {
 extension Game {
     @MainActor var stateText: String {
         switch state {
-        case .installed: size.asSize
+        case .installed: [isSteams ? nil : store?.name, size > 0 ? size.asSize : nil].compactMap { $0 }.joined(separator: " · ")
         case .updating: L("games.updating")
         case .missing: L("games.missing")
         }

@@ -95,10 +95,10 @@ struct Hive {
 
     @Test func startsSteamsGamesThroughSteam() throws {
         let stand = try Stand(), steam = try Self.steam(stand)
-        #expect(Launcher.steam.arguments(toStart: "440") == ["-applaunch", "440"])
-        #expect(Launcher.steam.arguments(toStart: "440 -x") == nil)
-        #expect(Launcher.epic.arguments(toStart: "a:b:C") == ["com.epicgames.launcher://apps/a%3Ab%3AC?action=launch&silent=true"])
-        #expect(Launcher.epic.arguments(toStart: "a/../b") == nil)
+        #expect(Launcher.steam.startArguments("440") == ["-applaunch", "440"])
+        #expect(Launcher.steam.startArguments("440 -x") == nil)
+        #expect(Launcher.epic.startArguments("a:b:C") == ["com.epicgames.launcher://apps/a%3Ab%3AC?action=launch&silent=true"])
+        #expect(Launcher.epic.startArguments("a/../b") == nil)
         let made = try stand.folder("mast.framework/Helpers")
         try stand.file("mast.framework/Helpers/mast", "#!/bin/sh\n")
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: made.appending(path: "mast").path)

@@ -46,7 +46,21 @@ final class Model {
     var game: String?
     /// What couldn't be saved, or started.
     var trouble: String?
-    private(set) var running: String?
+    /// The programs that the app started and that haven't ended.
+    var runs: [Run] = []
+    /// The Steam game that starts when somebody is signed in to Steam.
+    var waiting: Waiting?
+    private(set) var launchers: [Launcher.Installed] = []
+    private(set) var known: Set<String> = []
+    private var stores: [Game] = []
+
+    /// The app whose games are being taken over, and what it has: nil while it is looked for.
+    var old: OldApp?
+    var oldGames: OldGames?
+    var chosen: Set<String> = []
+    var takesSettings = true
+    var moving: (name: String, share: Double)?
+    var moved: [String] = []
 
     var toolkitStep = ToolkitStep.idle
     private(set) var watchesDownloads = false
@@ -69,6 +83,8 @@ final class Model {
     @ObservationIgnored let installer: Installer?
     @ObservationIgnored private var watcher: FolderWatcher?
     @ObservationIgnored private var downloads: FolderWatcher?
+    @ObservationIgnored var signIn: FolderWatcher?
+    @ObservationIgnored let stopsMoving = Flag()
     @ObservationIgnored private var handled = Set<String>()
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var looking = false
@@ -89,8 +105,10 @@ final class Model {
     /// From the sidebar, Games is the list again, not the game that was open.
     func open(_ new: Section) {
         game = nil
+        old = moving == nil ? nil : old
         said = nil
         section = new
+        if new == .games { look() }
     }
 
     var environment: [String: String] { ProcessInfo.processInfo.environment }
@@ -143,6 +161,9 @@ final class Model {
             if let (found, own, toolkit, last, used) = result {
                 if libraries != found.libraries { libraries = found.libraries }
                 if steams != found.installs { steams = found.installs }
+                if launchers != found.launchers { launchers = found.launchers }
+                if known != found.known { known = found.known }
+                if stores != found.others { stores = found.others }
                 if self.own != own { self.own = own }
                 if self.toolkit != toolkit { self.toolkit = toolkit }
                 if lastGame != last { lastGame = last }
@@ -228,9 +249,9 @@ final class Model {
         if on { all.insert(game.app) } else { all.remove(game.app) }
         settings[keyPath: list] = all.sorted()
     }
-    /// The games of a library as they are listed: favourites first, and hidden ones only if the person wants to see them.
-    func listed(_ library: SteamLibrary, _ search: String = "") -> [Game] {
-        let shown = library.games.filter { (search.isEmpty || $0.name.localizedStandardContains(search)) && (settings.showHidden || !isHidden($0)) }
+    /// Games as they are listed: favourites first, and hidden ones only if the person wants to see them.
+    func listed(_ games: [Game], _ search: String = "") -> [Game] {
+        let shown = games.filter { (search.isEmpty || $0.name.localizedStandardContains(search)) && (settings.showHidden || !isHidden($0)) }
         return shown.filter(isFavourite) + shown.filter { !isFavourite($0) }
     }
     func set(_ game: Game, _ change: (inout GameChoice) -> Void) {
@@ -280,41 +301,44 @@ final class Model {
 
     // Programs.
 
-    func runProgram() {
-        guard framework != nil, running == nil else { return }
+    /// `folder` is where the panel begins.
+    func runProgram(in folder: URL? = nil) {
+        guard framework != nil else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = ["exe", "msi"].compactMap { UTType(filenameExtension: $0) }
         panel.prompt = L("run.open")
-        guard panel.runModal() == .OK, let program = panel.url else { return }
-        run(program)
+        if let folder { panel.directoryURL = folder }
+        guard panel.runModal() == .OK, let framework, let program = panel.url else { return }
+        run(framework.process(for: program, settings: settings, places: places), name: program.lastPathComponent)
     }
 
-    /// Steam itself, in the container that it is installed in.
-    var canStartSteam: Bool { framework != nil && running == nil && steam != nil }
-    private var steam: URL? { steams.lazy.map { $0.appending(path: "steam.exe") }.first(where: Files.isFile) }
-    func startSteam() {
-        guard let steam else { return }
-        let inside = steam.path.dropFirst(places.containers.path.count + 1)
-        run(steam, container: inside.split(separator: "/").first.map(String.init))
-    }
-
-    private func run(_ program: URL, container: String? = nil) {
-        guard let framework, running == nil else { return }
-        let process = framework.process(for: program, settings: settings, places: places, container: container), name = program.lastPathComponent
-        process.terminationHandler = { [weak self] ended in
-            let code = ended.terminationStatus
+    /// `ended` hears of the end. A launcher's exit code says nothing to a person, but for those of a program that wasn't started.
+    func run(_ process: Process, name: String, launcher: Launcher? = nil, ended: (@MainActor () -> Void)? = nil) {
+        let run = Run(name: name, launcher: launcher)
+        process.terminationHandler = { [weak self] process in
+            let code = process.terminationStatus
             Task { @MainActor in
-                self?.running = nil
-                if code != 0 { self?.trouble = L("run.ended", name, String(code)) }
+                guard let self else { return }
+                self.runs.removeAll { $0.id == run.id }
+                if launcher == nil ? code != 0 : code == 126 || code == 127 { self.trouble = L("run.ended", name, String(code)) }
+                // An installer or a launcher may have changed what there is.
+                self.look()
+                ended?()
             }
         }
         do {
             try process.run()
             trouble = nil
-            running = name
+            runs.append(run)
             // The core says for itself when it has used it.
-            if !framework.readsChoices, settings.next != nil { settings.next = nil }
+            if framework?.readsChoices == false, settings.next != nil { settings.next = nil }
         } catch { trouble = L("run.failed", name) }
+    }
+
+    /// The games that aren't Steam's: those that launchers in Mast installed, and those that the person added or took over.
+    var others: [Game] {
+        let own = settings.own.filter { own in !stores.contains { $0.folder.path == own.folder } }.map(Game.init)
+        return (stores + own).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     // Pictures.

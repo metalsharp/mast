@@ -299,6 +299,7 @@ struct SettingsPage: View {
                 }
                 Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
             }
+            MigratePart()
             Part(title: L("section.games")) {
                 Table {
                     Toggle(isOn: $model.settings.showHidden) { Words(title: L("settings.hidden"), text: L("settings.hidden.text", model.settings.hidden.count.asNumber)) }.padding(14)

@@ -257,6 +257,24 @@ both, and the app says so. For all games it clears only those of programs that h
 MetalSharp ever ran keeps its shaders. A cache that any process has open stays, whoever's it is. `d3dm/mast-host` is what all games shared
 until the framework had `options 1`; it goes with "for all games", and a game that has only that one open can't be told.
 
+## Playing, and Steam's libraries
+
+The app starts everything through `mast run --container ID PROGRAM …`. For a Steam game it relies on things of the core that nobody has
+promised, all in `Sources/MastKit/Play.swift`, `Registry.swift` and `SteamLibraries.swift`:
+
+- **Steam runs** if a `mast-host` process was started with that container's `steam.exe`, or has a file open in Steam's folder outside
+  `steamapps`.
+- **Somebody is signed in** if the last `ActiveUser` below `…\Valve\Steam\ActiveProcess` in `.mast.registry` isn't 0, and was written after
+  the app started Steam if Steam didn't run before. The app reads that file as `registry.rt` lays it out, never writes it, and keeps only
+  the yes or no. It looks when the file or its folder changes.
+- **A library is added** by one more line at the end of `.mast.grants`, unless the folder has a letter, and one more block in Steam's
+  `config/libraryfolders.vdf` and `steamapps/libraryfolders.vdf`. Only while Steam doesn't run, as it writes its list when it ends.
+
+A command for each would be better than a file's format: whether a launcher runs and is signed in, and giving a folder a letter. Neither
+way has been tried with a real Steam.
+
+The core leaves `start` and `arguments` out for a program that a person names, so for a game that the app starts itself the app puts both in.
+
 ## What works without this
 
 The app starts a single program through `mast run` with `MAST_BRIDGES` and the variables in that command's own environment: the next
