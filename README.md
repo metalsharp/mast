@@ -28,7 +28,31 @@ ___
   <img src="assets/how-it-works-light.svg" width="100%" alt="How a Windows program runs in Mast, in five steps. Load: mast-host maps, relocates and binds the program and its DLLs and starts its first thread. Translate: x86 code becomes arm64 code block by block, with x86's registers kept in arm64's. Call: a call of Windows goes through a stub DLL and a thunk to Mast's own function, and its result comes back in rax. Answer: files, the registry, threads, windows and processes are built on what macOS has. Bridge: native libraries pass graphics to Metal, sound to Core Audio, controllers to Game Controller, text to Core Text and network to Network.">
 </picture>
 
-Commands, building, tests and what is where in this repository are in the [technical guide](docs/technical.md).
+## Docs
+
+| Using and building Mast | |
+| --- | --- |
+| [Technical guide](docs/technical.md) | Commands, what is where in this repository, building and testing |
+| [Signature table](signatures/README.md) | How each Windows function is described, and how to add one |
+| [Platform facts](docs/platform-facts.md) | What was measured or looked up about macOS and Windows |
+| [Differences from Windows](docs/deviations.md) | Where Mast's windows differ from Microsoft's pages, and why |
+
+| Progress | |
+| --- | --- |
+| [M0](docs/m0.md) | The compiler for arm64 and the proof that the plan works |
+| [M1](docs/m1.md) | The loader, the interpreter, files and the registry |
+| [M2](docs/m2.md) | The translator from x86-64 to arm64 |
+| [M3](docs/m3.md) | Threads, child processes, the translation cache and speed |
+| [M4](docs/m4.md) | Windows, controls, dialogs, the shell and C++ runtimes |
+| [M5](docs/m5.md) | In progress: graphics, sound, controllers, launchers and media |
+| [32-bit programs](docs/m5-32bit.md) | How 32-bit x86 programs run, part of M5 |
+| [Blood](docs/blood.md) | Where the Blood language could help Mast, not started |
+
+| Rules and origins | |
+| --- | --- |
+| [Clean-room rules](CLEANROOM.md) | What Mast's code may and may not come from |
+| [Provenance](PROVENANCE.md) | The source of each Windows function in Mast |
+| [Third-party licensing](third_party_licensing.md) | What others wrote that Mast contains, and its licences |
 
 ## License
 
