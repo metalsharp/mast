@@ -1,6 +1,17 @@
+<sub>[Mast](../README.md) / [Docs](../README.md#docs) / Technical guide</sub>
+
 # Technical guide
 
 How to run, build and test Mast, and what is where in this repository. [How it works](../README.md#how-it-works) has the picture.
+
+| At a glance | |
+| --- | --- |
+| **Needs** | An Apple silicon Mac with macOS 27, Xcode's command-line tools, Homebrew, Rust, Lean |
+| **Builds** | `build/mast.framework`, signed with a certificate and a provisioning profile of your own |
+| **Takes** | About 50 minutes for the runtime; `host/build.sh` alone is much quicker |
+| **Languages** | Rattle for the core, assembly for the lowest level, C, C++ and Objective-C for what faces the Mac |
+
+**On this page:** [The command](#the-command) · [How it is built](#how-it-is-built) · [Building and testing](#building-and-testing) · [What is where](#what-is-where) · [Milestones](#what-each-milestone-has-and-lacks)
 
 ## The command
 
@@ -8,25 +19,20 @@ How to run, build and test Mast, and what is where in this repository. [How it w
 build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
 ```
 
-## What is where
-
-| Folder | What it has |
+| Command | What it does |
 | --- | --- |
-| `runtime/` | The loader, the NT layer and the Windows API of Tiers 0 and 1, in Rattle, and its tests under fake effects |
-| `cpu/` | The interpreter of x86-64 code and the translator to arm64, in Rattle, the decode tables from Rattle's x86 model, the tests, and the simulation theorem in Lean (`cpu/proof`) |
-| `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; the C and Objective-C that faces the Mac; and how the framework is put together |
-| `bridges/` | Native libraries that implement DLLs on the Mac's own frameworks: audio, input, network, drawing, media, services |
-| `third_party/` | The libraries, fonts and Mono that come along: their pinned sources, builds and licences, see [third_party_licensing.md](../third_party_licensing.md) |
-| `include/` | `mast.h`, the framework's C API, and `mbi.h`, the interface of bridges |
-| `signatures/` | The signature table: one row for each export of each DLL. See its [README](../signatures/README.md) |
-| `resources/` | The system layer's registry and files |
-| `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, the translator's programs, the exit tests of M1, M2 and M3 (`tests/corpus` and `tests/stress`, with programs downloaded to `build/corpus` and `build/downloads`), and the speed budgets (`tests/speed`) |
-| `api-layer/` | How Rattle code is compiled, and M0's test of it |
-| `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
-| `src/` | Also the graphics engines, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
-| `tools/` | Scripts to set up |
-| `docs/` | What each milestone showed, and what was measured or looked up |
-| `build/` | All that is generated |
+| `mast run` | Runs a program and gives its exit code. `--in`, `--container`, `--env` and `--trace` go before the program |
+| `mast inspect` | Says what a program is, without running it |
+| `mast check` | Lists each Windows function that a program imports and how much of it Mast has. It ends with 0, 1 or 2 |
+| `mast containers` | Lists the containers, gives the path of one, or deletes it |
+| `mast doctor` | Looks whether this Mac has what Mast needs |
+
+## How it is built
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/technical-build-dark.svg">
+  <img src="../assets/docs/technical-build-light.svg" width="100%" alt="How build.sh makes mast.framework, in four parts. Tables: tools/signatures.py checks the rows in signatures/ against their functions and makes stub DLLs, thunks, wrappers and the list for mast check. Rattle: the sources in cpu/ and runtime/ go through AnTT, Rattle's checker, and through Mast's arm64 backend and clang, to objects that need no runtime of their own. Native code: host/, bridges/, the engines in src/ and third_party/. Framework: host/build.sh links, gathers and signs, and build/ has mast.framework.">
+</picture>
 
 ## Building and testing
 
@@ -41,6 +47,9 @@ and Rust. If Lean should not go to your home folder, set `ELAN_HOME` to another.
 
 `build.sh` builds `build/mast.framework`, and `build.sh test` runs every test after it. Signing needs a certificate
 and a provisioning profile, named by `MAST_IDENTITY` and `MAST_PROFILE`: see `host/build.sh`. The parts one by one:
+
+<details open>
+<summary><b>The parts one by one</b></summary>
 
 ```sh
 tools/build-antt.sh               # Rattle's proof checker, once: 6 minutes
@@ -83,7 +92,38 @@ SPEC=1 src/mast-rattle/arm64-model/check.sh all 4000000   # what it does against
 src/mast-rattle/arm64-model/litmus.sh               # and how its threads see each other's memory
 ```
 
+</details>
+
+## What is where
+
+| Folder | What it has |
+| --- | --- |
+| `runtime/` | The loader, the NT layer and the Windows API of Tiers 0 and 1, in Rattle, and its tests under fake effects |
+| `cpu/` | The interpreter of x86-64 code and the translator to arm64, in Rattle, the decode tables from Rattle's x86 model, the tests, and the simulation theorem in Lean (`cpu/proof`) |
+| `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; the C and Objective-C that faces the Mac; and how the framework is put together |
+| `bridges/` | Native libraries that implement DLLs on the Mac's own frameworks: audio, input, network, drawing, media, services |
+| `third_party/` | The libraries, fonts and Mono that come along: their pinned sources, builds and licences, see [third_party_licensing.md](../third_party_licensing.md) |
+| `include/` | `mast.h`, the framework's C API, and `mbi.h`, the interface of bridges |
+| `signatures/` | The signature table: one row for each export of each DLL. See its [README](../signatures/README.md) |
+| `resources/` | The system layer's registry and files |
+| `tests/` | Conformance tests in C with a runner in Lean, the framework's tests, fuzzing, the translator's programs, the exit tests of M1, M2 and M3 (`tests/corpus` and `tests/stress`, with programs downloaded to `build/corpus` and `build/downloads`), and the speed budgets (`tests/speed`) |
+| `api-layer/` | How Rattle code is compiled, and M0's test of it |
+| `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
+| `src/` | Also the graphics engines, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
+| `tools/` | Scripts to set up, and `drawings.py`, which draws the pictures of these pages |
+| `docs/` | The specification, what each milestone showed, and what was measured or looked up |
+| `assets/` | Pictures, each for light and for dark pages |
+| `build/` | All that is generated |
+
 ## What each milestone has and lacks
 
-[M0](m0.md), [M1](m1.md), [M2](m2.md), [M3](m3.md), [M4](m4.md), [M5 so far](m5.md) and [its 32-bit programs](m5-32bit.md). Also
-[where windows differ](deviations.md) and [what was measured or looked up about the Mac](platform-facts.md).
+| | |
+| --- | --- |
+| [The specification](specification.md) | What Mast is to be, and where each part of it stands |
+| [M0](m0.md) · [M1](m1.md) · [M2](m2.md) · [M3](m3.md) · [M4](m4.md) | Complete |
+| [M5](m5.md) and [its 32-bit programs](m5-32bit.md) | In progress |
+| [Differences](deviations.md) · [Platform facts](platform-facts.md) | Where windows differ, and what was measured or looked up about the Mac |
+
+---
+
+[Docs](../README.md#docs) · Next: [Signature table](../signatures/README.md) →

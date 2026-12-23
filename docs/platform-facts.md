@@ -1,6 +1,31 @@
+<sub>[Mast](../README.md) / [Docs](../README.md#docs) / Platform facts</sub>
+
 # Platform facts
 
+What Mast rests on and had to be measured or looked up first: how the Mac's processor and kernel behave, how Windows numbers its services,
+and which graphics API the programs of the first alpha use.
+
 What M0 had to confirm, on 20 December 2026. "Here" is an M6 with macOS 27.4.
+
+**On this page:** [What the Mac gives](#what-the-mac-gives) · [Service numbers](#service-numbers) · [All the findings](#all-the-findings) · [Alpha programs](#the-graphics-api-of-each-alpha-program)
+
+## What the Mac gives
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/facts-mac-dark.svg">
+  <img src="../assets/docs/facts-mac-light.svg" width="100%" alt="Four things that an entitled process gets: pages of 4 KB instead of 16, the lowest 4 GB for the program, x86's memory order on each thread, and x86's flags PF and AF from the processor. All come from the entitlement com.apple.developer.cross-architecture-support, which only a provisioning profile gives. Below, which chips also treat NaNs as x86 does: M1 and M2 no, M3 and M4 yes, M5 by its architecture level, M6 yes.">
+</picture>
+
+## Service numbers
+
+A program's `syscall` has a number in `eax`. Mast has to tell the numbers of Windows from its own.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/facts-numbers-dark.svg">
+  <img src="../assets/docs/facts-numbers-light.svg" width="100%" alt="The 32 bits of a service number. Windows 11 uses bits 0 to 11 for the index and bits 12 and 13 for the table, and the rest is always 0. Mast's own numbers have the top bit set and the number of the exported function below it. Table 0 has 489 services and table 1 has 1,485, and none has its top bit set.">
+</picture>
+
+## All the findings
 
 | Fact | Finding | How |
 | --- | --- | --- |
@@ -27,3 +52,7 @@ From the files where the program is on this Mac: what its import table names, or
 | Quake 4 | OpenGL, 32-bit | Not installed here. The console [log](https://forums.tomshardware.com/threads/8600gt-quake-4.840997/) of its Windows demo loads `opengl32` and makes a GL context |
 
 `mast check` will confirm each again before the list is fixed.
+
+---
+
+[Docs](../README.md#docs) · Next: [Differences from Windows](deviations.md) →

@@ -1,14 +1,23 @@
+<sub>[Mast](README.md) / [Docs](README.md#docs) / Third-party licensing</sub>
+
 # Third-party licensing
 
 What Mast contains, builds from or loads that others wrote, with its licence. Mast's own code (loader, translator, runtime, Windows
 API, host, tools, tests, and the bridges in `bridges/`) is © 2026 MetalSharp, under AGPL-3.0-only: [LICENSE](LICENSE). None of Mast's own code comes from the
 projects below; [CLEANROOM.md](CLEANROOM.md) has the rules.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/docs/licensing-map-dark.svg">
+  <img src="assets/docs/licensing-map-light.svg" width="100%" alt="What is in mast.framework and its licence. libmast.dylib and the helpers: Mast's own code with Rattle's library in it, AGPL-3.0 and Apache-2.0. Mast's own bridges: AGPL-3.0. The engines Mullion, DXVK, MetalVulkan, WineMetalGL and MetalCL: LGPL, Zlib and Apache-2.0. Bundled libraries such as FFmpeg, GStreamer, GnuTLS, SDL and libusb: LGPL, Zlib and BSD. Mono: MIT, Ms-PL, Zlib and others. Fonts: OFL, Apache-2.0 and Bitstream Vera. Resources/Licenses has the full texts. Apple's D3DMetal and any program or font of Microsoft's are not in it. Every engine and library is a file of its own that can be replaced.">
+</picture>
+
 The full texts are in the framework too, in `Resources/Licenses`, put there by [third_party/licences.sh](third_party/licences.sh), and
 each engine's in `Bridges/<engine>/LICENSE`. Two longer lists belong to this page:
 
 - [third_party/LICENSES-native.md](third_party/LICENSES-native.md): every native library and font, with version, copyright and address.
 - [third_party/wine-mono/LICENSES.md](third_party/wine-mono/LICENSES.md): every part of the Mono image.
+
+**On this page:** [Where everything is](#where-everything-is) · [Engines](#graphics-and-compute-engines) · [Rattle](#rattle-and-the-processors-model) · [Mono](#mono-and-net) · [Media, TLS, controllers, fonts](#media-tls-controllers-and-fonts) · [Data](#data) · [Build tools](#used-to-build-and-test-and-not-in-the-framework) · [Passing Mast on](#what-this-asks-of-whoever-passes-mast-on)
 
 ## Where everything is
 
@@ -60,8 +69,9 @@ What is built into them:
 | SPIRV-LLVM-Translator | MetalCL | NCSA | 2003-2014 University of Illinois at Urbana-Champaign, and others |
 | OpenCL's headers | MetalCL | Apache-2.0 | The Khronos Group Inc. |
 
-**Apple's D3DMetal is not in Mast and may not be passed on with it.** The bridge loads the copy that a person got from Apple
-in the Game Porting Toolkit, whose own licence applies.
+> [!WARNING]
+> **Apple's D3DMetal is not in Mast and may not be passed on with it.** The bridge loads the copy that a person got from Apple
+> in the Game Porting Toolkit, whose own licence applies.
 
 ## Rattle and the processor's model
 
@@ -134,4 +144,9 @@ owners' and aren't in the repository.
 - **Patents are another matter.** H.264, HEVC, AAC and MPEG-4 part 2 are patented in some countries, and these licences
   don't cover that. Macs decode the first three. VC-1, WMV, WMA and ASF aren't decoded.
 
-These are the licences as the projects state them, gathered by the people and tools that build Mast. No lawyer has reviewed this page.
+> [!NOTE]
+> These are the licences as the projects state them, gathered by the people and tools that build Mast. No lawyer has reviewed this page.
+
+---
+
+← [Provenance](PROVENANCE.md) · [Docs](README.md#docs)

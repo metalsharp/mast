@@ -5,7 +5,8 @@
 
   signatures.py build CLANG     stub images, thunks, wrappers, the API-set schema and the signature database
   signatures.py links           the addresses of the pages that describe the functions, one a line
-  signatures.py provenance      PROVENANCE.md, from the table and from the last report of the conformance tests
+  signatures.py provenance      docs/provenance and its list in PROVENANCE.md, from the table and from the last report of the
+                                conformance tests
 
 `signatures/README.md` has the format of the tables."""
 
@@ -646,16 +647,39 @@ def provenance():
             parts = line.split('\t')
             if len(parts) >= 3 and parts[2].isdigit():
                 fields[parts[0]] = int(parts[2])
-    rows = []
+    # A page for each first letter, as GitHub shows no file of all of them.
+    pages = {}
     for f in sorted(functions, key=lambda f: f.name.lower()):
         source = '[Microsoft Learn](%s)' % f.doc if f.doc else ('guest code, see `signatures/guest.s`' if f.guest else 'no page of its own')
         tested = '%d fields' % fields[f.name] if fields.get(f.name) else '–'
         where = 'the Mac\'s C library' if f.host else ('x86 code' if f.guest else '`runtime/src/%s.rt`' % f.module)
-        rows.append('| `%s` | %s | %s | %s | %s | %s | Waits | Waits |' % (f.name, ', '.join(dlls.get(f.id, [])), f.status, where, source, tested))
-    head = open(os.path.join(ROOT, 'PROVENANCE.md')).read().split('<!-- rows -->')[0]
-    write(os.path.join(ROOT, 'PROVENANCE.md'), head + '<!-- rows -->\n\n| Function | DLLs | Status | Code | Written from | Conformance tests | Review | Scan |\n'
-          '| --- | --- | --- | --- | --- | --- | --- | --- |\n' + '\n'.join(rows) + '\n')
-    print('%d rows, %d with tests' % (len(rows), sum(1 for f in functions if fields.get(f.name))))
+        row = '| `%s` | %s | %s | %s | %s | %s | Waits | Waits |' % (f.name, ', '.join(dlls.get(f.id, [])), f.status, where, source, tested)
+        pages.setdefault(f.name[0].upper() if f.name[0].isalpha() else 'Other', []).append((f, row))
+    if 'Other' in pages:
+        pages['Other'] = pages.pop('Other')
+    folder = os.path.join(ROOT, 'docs/provenance')
+    os.makedirs(folder, exist_ok=True)
+    for old in glob.glob(os.path.join(folder, '*.md')):
+        os.remove(old)
+    names = list(pages)
+    links = ' · '.join('[%s](%s.md)' % (n, n.lower()) for n in names)
+    listed = []
+    for name, rows in pages.items():
+        counts = [sum(1 for f, _ in rows if f.status == status) for status in STATUSES]
+        listed.append('| [**%s**](docs/provenance/%s.md) | %s |' % (name, name.lower(), ' | '.join('{:,}'.format(n) for n in [
+            len(rows)] + counts + [sum(1 for f, _ in rows if fields.get(f.name))])))
+        write(os.path.join(folder, name.lower() + '.md'),
+              '<sub>[Mast](../../README.md) / [Docs](../../README.md#docs) / [Provenance](../../PROVENANCE.md) / %s</sub>\n\n# Provenance: %s\n\n'
+              '%s\n\nMade by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) says what the columns mean.\n\n'
+              '| Function | DLLs | Status | Code | Written from | Conformance tests | Review | Scan |\n'
+              '| --- | --- | --- | --- | --- | --- | --- | --- |\n%s\n' % (name, name, links, '\n'.join(row for _, row in rows)))
+    total = [len(functions)] + [sum(1 for f in functions if f.status == status) for status in STATUSES] + [sum(1 for f in functions if fields.get(f.name))]
+    path = os.path.join(ROOT, 'PROVENANCE.md')
+    head, rest = open(path).read().split('<!-- rows -->')
+    write(path, head + '<!-- rows -->\n\n| Functions | All | Conformant | Implemented | Partial | Stub | With conformance tests |\n'
+          '| --- | --: | --: | --: | --: | --: | --: |\n' + '\n'.join(listed) + '\n| **All** | %s |\n\n<!-- rows end -->' % ' | '.join('**{:,}**'.format(n) for n in total)
+          + rest.split('<!-- rows end -->')[1])
+    print('%d rows, %d with tests' % (total[0], total[-1]))
 
 
 if len(sys.argv) == 3 and sys.argv[1] == 'build':

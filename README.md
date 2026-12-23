@@ -32,6 +32,7 @@ ___
 
 | Using and building Mast | |
 | --- | --- |
+| [Specification](docs/specification.md) | What Mast is, how each part works, and how far each one is |
 | [Technical guide](docs/technical.md) | Commands, what is where in this repository, building and testing |
 | [Signature table](signatures/README.md) | How each Windows function is described, and how much of it is there |
 | [Platform facts](docs/platform-facts.md) | What was measured or looked up about macOS and Windows |

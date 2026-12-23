@@ -1,9 +1,30 @@
+<sub>[Mast](../README.md) / [Docs](../README.md#docs) / Signature table</sub>
+
 # The signature table
+
+**One row for each function that Mast's DLLs export, and all that is made from it.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/signatures-row-dark.svg">
+  <img src="../assets/docs/signatures-row-light.svg" width="100%" alt="One row of the table has a name, a result, arguments and a status, such as CreateFileW, handle, (wstr,u32,u32,ptr,...), implemented. tools/signatures.py build stops if the row and its function in runtime/src have different arguments. It makes five things from the row: a stub, which is an export in the DLL's PE image with a number; a thunk, one for all functions of the same shape; a wrapper in runtime/src/api.rt; an entry in the database for mast check; and the row in the provenance table. 32-bit programs use the same rows, and what differs is in structures, narrow and messages.">
+</picture>
 
 One file for each DLL. `tools/signatures.py build` makes from them the stub images under
 `build/resources/system/Windows/System32`, the thunks in `build/thunks.s`, the API's wrappers in
 `runtime/src/api.rt`, the API-set schema in `runtime/src/sets.rt`, and the database `build/signatures.json`. It
 stops when a row and its function in `runtime/src` don't have the same arguments.
+
+| On 22 December 2026 | Functions |
+| --- | --- |
+| In the table | 10,698, over 143 DLLs |
+| `conformant` | 14 |
+| `implemented` | 6,679 |
+| `partial` | 1,909 |
+| `stub` | 2,096 |
+
+**On this page:** [Lines](#lines) · [Types and statuses](#types-and-statuses) · [32-bit programs](#32-bit-programs): [kinds](#kinds), [structures](#structures), [narrow](#narrow), [messages](#messages)
+
+## Lines
 
 A line that starts with `#` is a comment. The others:
 
@@ -17,6 +38,8 @@ A line that starts with `#` is a comment. The others:
 | `same DLL [NAME …]` | This DLL exports the same functions as another, all of them or those named |
 | `alias NEW OLD` | Each function with a service number whose name starts with `OLD` is also exported with `NEW` in its place, as `Zw` for `Nt` |
 | `data NAME SIZE` | A variable of that many bytes |
+
+## Types and statuses
 
 Types: `u8 u16 u32 i16 i32 u64 i64 f32 f64 ptr handle str wstr bool status void`.
 
@@ -115,3 +138,7 @@ stands for `#32770`. What isn't named is `size` for `wParam` and `long` for `lPa
 A message without a line carries numbers.
 
 `notify [CLASS] NAME CODE STRUCTURE` says what `lParam` of `WM_NOTIFY` leads to for a code. Those of a class come before those of all.
+
+---
+
+← [Technical guide](../docs/technical.md) · [Docs](../README.md#docs) · [Provenance](../PROVENANCE.md) →

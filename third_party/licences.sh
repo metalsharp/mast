@@ -8,7 +8,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 to=$1
 mkdir -p "$to/native" "$to/wine-mono" "$to/rattle"
-cp third_party_licensing.md LICENSE "$to/"
+cp LICENSE "$to/"
+# The page without what only leads to other files of the repository: its picture and the lines to other pages.
+awk '/^<picture>/ { skip = 1 } !skip && !/^<sub>/ && !/^← / { print } /^<\/picture>/ { skip = 0 }' third_party_licensing.md | cat -s > "$to/third_party_licensing.md"
 cp -R third_party/licenses/. "$to/native/"
 cp third_party/LICENSES-native.md "$to/native/README.md"
 cp third_party/wine-mono/LICENSES.md "$to/wine-mono/README.md"

@@ -1,7 +1,24 @@
+<sub>[Mast](../README.md) / [Docs](../README.md#docs) / 32-bit programs</sub>
+
 # 32-bit programs
 
-32-bit x86 moved from M6 to M5 on 2026-12-21, by the owner's decision: installers are 32-bit, Steam's among them,
+**How 32-bit x86 programs run on Mast's one 64-bit API.** 32-bit x86 moved from M6 to M5 on 2026-12-21, by the owner's decision: installers are 32-bit, Steam's among them,
 and so are many games. This is the design. What is built and tested stands at the end.
+
+| At a glance | |
+| --- | --- |
+| **State** | Built, but for a game: **no real 32-bit game has run yet** |
+| **A process** | Is 32-bit or 64-bit for its whole life |
+| **The API** | The same functions as for 64-bit programs, with a description of what differs |
+| **Runs** | Steam and its installer, and the redistributables that it runs before games |
+| **Doesn't** | D3DMetal, DLSS, ray tracing |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-space-dark.svg">
+  <img src="../assets/docs/narrow-space-light.svg" width="100%" alt="Where things lie in a 32-bit process. Below 4 GB is what the program can reach: its image and DLLs, heaps, stacks, 32-bit thread and process blocks, stand-ins for objects, and windows onto native memory. Above 4 GB is what it never sees: the runtime's own memory, the 64-bit blocks, converted structures, the bridges and their objects. The limit is 0x7FFE0000, or 0xFFFF0000 for a program marked large address aware.">
+</picture>
+
+**On this page:** [The process](#the-process) · [The boundary](#the-boundary) · [Calls into the guest](#calls-into-the-guest) · [Bridges](#bridges) · [What a bridge has to add](#what-a-bridge-has-to-add) · [Exceptions](#exceptions) · [Order of work](#order-of-work) · [What is built and tested](#what-is-built-and-tested)
 
 ## The process
 
@@ -22,6 +39,11 @@ is 1 in a 32-bit one, and `s.narrow()` asks for it.
   `PROCESSOR_ARCHITECTURE` is x86, `PROCESSOR_ARCHITEW6432` AMD64, `ProgramFiles` is `C:\Program Files (x86)`.
 
 ## The boundary
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-call-dark.svg">
+  <img src="../assets/docs/narrow-call-light.svg" width="100%" alt="A 32-bit call into the 64-bit API. The program pushes its arguments in slots of 4 bytes. The stub does mov eax, number and syscall. narrow.rt reads the slots by the function's description. Structures with pointers in them are copied to the 64-bit layout. The function is the same one that 64-bit programs call. Then the structures are copied back, and the result goes to eax, edx:eax or st(0). A u32, ptr, handle and size take one slot, a u64 and f64 two.">
+</picture>
 
 The API stays one: 64-bit Rattle. A 32-bit stub enters it with an ordinary export number.
 
@@ -77,9 +99,12 @@ send one. `signatures/messages` says which message has which structure, by windo
 **COM.** Objects of Mast's have vtables of 32-bit stubs with 4-byte entries in a narrow process, from the same
 descriptions of methods. An interface of the guest's is called through `Guest::call`.
 
-**Bridges.** See the next section.
-
 ## Bridges
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-objects-dark.svg">
+  <img src="../assets/docs/narrow-objects-light.svg" width="100%" alt="Two stand-ins for objects between program and bridge. A proxy, when the program calls a native object: the program has a 32-bit pointer to 16 bytes below 4 GB with a table of 32-bit stubs, and the native object's method is looked up at each call. A face, when native code calls an object of the program's: the bridge has a 64-bit pointer to a table of 64-bit thunks, one for all interfaces, and the program's object's table is read at each call. There is one stand-in for each address, so comparing pointers works as on Windows.">
+</picture>
 
 A bridge is one arm64 library for both kinds of process. `bridge.conf` says with `narrow yes`, or `narrow` and names of
 DLLs, that 32-bit programs can use it; without such a line it is skipped for them. All conversion is in C on the host's
@@ -209,3 +234,7 @@ A process of one kind starts, waits for and shares objects with one of the other
   arguments.
 - 1782 functions aren't in mingw-w64's headers, so `tests/narrow/run.sh` can't compare them.
 - Type libraries aren't read in 32-bit programs. Direct input's force feedback there is untested.
+
+---
+
+← [M5](m5.md) · [Docs](../README.md#docs) · [Blood](blood.md) →

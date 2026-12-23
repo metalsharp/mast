@@ -1,7 +1,23 @@
+<sub>[Mast](../README.md) / [Docs](../README.md#docs) / Blood</sub>
+
 # Blood in Mast
 
-Blood 0.0.19 is the first public release, of 22 December 2026 (<https://github.com/anomalyco/blood/releases/tag/v0.0.19>, MIT).
+**Where the Blood language could help Mast.** Blood 0.0.19 is the first public release, of 22 December 2026 (<https://github.com/anomalyco/blood/releases/tag/v0.0.19>, MIT).
 This is what its own documents say, read on that day, and what follows for Mast. Nothing here has been measured yet.
+
+| At a glance | |
+| --- | --- |
+| **State** | Not started: it follows the remaining work of M1 to M5 |
+| **What Blood is** | A compiled language with effects and a checker of finite models, in its first public release |
+| **Where it goes** | Readers of outside data first, models of threads next, new API modules last |
+| **Where it doesn't** | The translator and the processor's semantics stay in Rattle; its cryptography isn't used |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/blood-places-dark.svg">
+  <img src="../assets/docs/blood-places-light.svg" width="100%" alt="Three steps, none of them there yet. First, readers of what comes from outside: cabinets, compound files, RTF, XML and installer tables. Second, models of where threads meet, which stand beside the runtime and not in it. Third, new modules of the Windows API. Readers and new modules meet Rattle through a few functions in C. Rattle keeps the translator, the processor's meaning, the proofs and the API as it is. Blood's cryptography and TLS are not used, as its own authors call them unaudited.">
+</picture>
+
+**On this page:** [The four checks](#the-four-checks-of-the-specification) · [For](#what-speaks-for-it) · [Against](#what-speaks-against-it) · [Where it would matter most](#where-it-would-matter-most)
 
 ## The four checks of the specification
 
@@ -44,3 +60,7 @@ To be decided by trying, in this order. The translator and the CPU's semantics s
    objects' waits, the thread pool, the translation cache's publishing.
 3. **New modules of the API layer**, behind the same C interface as the specification says, once 1 has shown what a call,
    a trap and a foreign thread cost.
+
+---
+
+← [32-bit programs](m5-32bit.md) · [Docs](../README.md#docs)
