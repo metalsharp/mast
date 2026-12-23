@@ -8,11 +8,12 @@ import Foundation
 /// letter in Steam's container, as the core gives one to a folder that a person picks in Steam, and then a line in Steam's own list.
 /// Steam reads that list when it starts and writes it when it ends, so it mustn't run meanwhile.
 public struct SteamLibraries: Sendable {
-    public enum Problem: Error, Equatable { case running, neverStarted, noLetter, unreadable, notALibrary }
+    public enum Problem: Error, Equatable { case running, busy, neverStarted, noLetter, unreadable, notALibrary }
     public let steam: Launcher.Installed
     public init(_ steam: Launcher.Installed) { self.steam = steam }
 
     private var folder: URL { steam.program.deletingLastPathComponent() }
+    private var grants: URL { steam.root.appending(path: ".mast.grants") }
     private var lists: [URL] { ["config/libraryfolders.vdf", "steamapps/libraryfolders.vdf"].map { folder.appending(path: $0) } }
 
     /// Whether Steam has this library by now.
@@ -23,8 +24,11 @@ public struct SteamLibraries: Sendable {
         }
     }
 
-    public func add(_ library: URL, running: Bool) throws {
-        if running { throw Problem.running }
+    /// What runs in Steam's container. Neither file may change then: Steam has its list in memory, and any program the letters.
+    public enum Use: Sendable { case none, steam, other }
+
+    public func add(_ library: URL, use: Use) throws {
+        switch use { case .steam: throw Problem.running; case .other: throw Problem.busy; case .none: break }
         let library = Files.real(library)
         guard Files.isFolder(library.appending(path: "steamapps")) else { throw Problem.notALibrary }
         if has(library) { return }
@@ -33,6 +37,8 @@ public struct SteamLibraries: Sendable {
         // Everything is made ready before anything is written.
         let path = try letter(for: library)
         let new = try there.map { ($0, try Self.adding(path.path, contentID: Self.contentID(library), to: $0)) }
+        // How Steam's lists were before this change stays beside them.
+        for list in there { try Files.write(try Data(contentsOf: list), to: list.appendingPathExtension("before-mast")) }
         if let line = path.line { try append(line) }
         for (list, text) in new { try Files.write(Data(text.utf8), to: list) }
     }
@@ -44,20 +50,30 @@ public struct SteamLibraries: Sendable {
         for (letter, drive) in drives.sorted(by: { $0.key < $1.key }) where !drive.readOnly && drive.named == named && Files.real(drive.folder).path == library.path {
             return (named ? "\(letter):\\\(name)" : "\(letter):\\", nil)
         }
-        guard LineFile.canHold(library.path), let free = "FGHIJKLMNOPQRSTUVWXY".first(where: { drives[$0] == nil }) else { throw Problem.noLetter }
+        // Also a letter whose line can't be read is somebody's.
+        let taken = Set((Files.data(grants, limit: 1 << 20) ?? Data()).split(separator: 10).compactMap { $0.first.map { Character(UnicodeScalar($0)).uppercased() } })
+        guard LineFile.canHold(library.path), let free = "FGHIJKLMNOPQRSTUVWXY".first(where: { drives[$0] == nil && !taken.contains(String($0)) }) else { throw Problem.noLetter }
         return (named ? "\(free):\\\(name)" : "\(free):\\", "\(free)\t\(named ? "\t" : "")\(library.path)\n")
     }
 
-    /// The core only ever adds to this file, and so does this.
+    /// One more line at the end. The whole file is written anew beside the old one and takes its place at once, so nobody reads half of it.
     private func append(_ line: String) throws {
-        let file = open(steam.root.appending(path: ".mast.grants").path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
+        var text = Data()
+        if FileManager.default.fileExists(atPath: grants.path) { text = try Data(contentsOf: grants) }
+        if let last = text.last, last != 10 { text.append(10) }
+        text += Data(line.utf8)
+        let new = steam.root.appending(path: ".mast.grants.\(UUID().uuidString)")
+        let file = open(new.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(file) }
-        var last: UInt8 = 10
-        let size = lseek(file, 0, SEEK_END)
-        if size > 0 { pread(file, &last, 1, size - 1) }
-        let bytes = Array(((last == 10 ? "" : "\n") + line).utf8)
-        guard write(file, bytes, bytes.count) == bytes.count else { throw POSIXError(.EIO) }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: text)
+            try handle.synchronize()
+            guard rename(new.path, grants.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        } catch {
+            unlink(new.path)
+            throw error
+        }
     }
 
     /// Whether Windows takes it as a folder's name.

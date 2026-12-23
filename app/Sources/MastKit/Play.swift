@@ -61,6 +61,17 @@ public struct SteamState: Sendable {
         }
     }
 
+    /// What runs in Steam's container: Steam, or any other program with a file open in it or started from it.
+    public func use() -> SteamLibraries.Use {
+        if runs() { return .steam }
+        let root = Files.real(steam.root).path + "/"
+        return Hosts.running().contains { host in
+            // Where macOS doesn't say what a process has open, it may be this container's.
+            guard let files = host.files else { return true }
+            return files.contains { $0.hasPrefix(root) } || Hosts.arguments(of: host.id).contains { $0.hasPrefix(root) || $0 == steam.container }
+        } ? .other : .none
+    }
+
     /// Steam writes the number of who is signed in to the registry, and 0 when nobody is. Only whether there is one is looked at. One that
     /// was there before `date` can be from a Steam that was stopped.
     public func isSignedIn(since date: Date? = nil) -> Bool { Files.data(registry, limit: 64 << 20).map { Self.isSignedIn($0, since: date) } ?? false }

@@ -149,26 +149,34 @@ struct Hive {
         let stand = try Stand(), steam = try Self.steam(stand), libraries = SteamLibraries(steam)
         let one = stand.root.appending(path: "Volumes/Games/SteamLibrary"), two = stand.root.appending(path: "Volumes/Games/B\u{FC}cher")
         for folder in [one, two] { try SteamLibraries.make(at: folder) }
-        #expect(throws: SteamLibraries.Problem.neverStarted) { try libraries.add(one, running: false) }
-        #expect(throws: SteamLibraries.Problem.running) { try libraries.add(one, running: true) }
+        #expect(throws: SteamLibraries.Problem.neverStarted) { try libraries.add(one, use: .none) }
+        #expect(throws: SteamLibraries.Problem.running) { try libraries.add(one, use: .steam) }
+        #expect(throws: SteamLibraries.Problem.busy) { try libraries.add(one, use: .other) }
         #expect(!stand.has(steam.root.appending(path: ".mast.grants")))
         let list = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"apps\"\n\t\t{\n\t\t\t\"10\"\t\t\"1\"\n\t\t}\n\t}\n}\n"
         for place in ["config", "steamapps"] { try stand.file("\(Self.container)/Program Files (x86)/Steam/\(place)/libraryfolders.vdf", list) }
-        try stand.file("\(Self.container)/.mast.grants", "f\t\(one.path)\nG\t/elsewhere\nH\t/half")
-        try libraries.add(one, running: false)
-        try libraries.add(two, running: false)
-        try libraries.add(one, running: false)
+        try stand.file("\(Self.container)/.mast.grants", "f\t\(one.path)\nG\t/elsewhere\nI?\nH\t/half")
+        try libraries.add(one, use: .none)
+        try libraries.add(two, use: .none)
+        try libraries.add(one, use: .none)
         // A letter that may only be read is no good for Steam, a line without its end stays apart, and nothing old is lost.
         let grants = try String(contentsOf: steam.root.appending(path: ".mast.grants"), encoding: .utf8)
-        #expect(grants == "f\t\(one.path)\nG\t/elsewhere\nH\t/half\nI\t\t\(one.path)\nJ\t\t\(two.path)\n")
+        #expect(grants == "f\t\(one.path)\nG\t/elsewhere\nI?\nH\t/half\nJ\t\t\(one.path)\nK\t\t\(two.path)\n")
+        let left = try FileManager.default.contentsOfDirectory(atPath: steam.root.path).filter { $0.hasPrefix(".mast.grants") }
+        #expect(left == [".mast.grants"])
+        // The lists from before the last change are kept: the first library is in them, the second isn't.
+        for place in ["config", "steamapps"] {
+            let before = try String(contentsOf: steam.program.deletingLastPathComponent().appending(path: "\(place)/libraryfolders.vdf.before-mast"), encoding: .utf8)
+            #expect(before.contains("SteamLibrary") && !before.contains("K:"))
+        }
         let text = try String(contentsOf: steam.program.deletingLastPathComponent().appending(path: "config/libraryfolders.vdf"), encoding: .utf8)
-        #expect(text.hasPrefix(String(list.dropLast(2))) && text.contains("\"path\"\t\t\"I:\\\\SteamLibrary\""))
+        #expect(text.hasPrefix(String(list.dropLast(2))) && text.contains("\"path\"\t\t\"J:\\\\SteamLibrary\""))
         #expect(libraries.has(one) && libraries.has(two) && libraries.has(steam.program.deletingLastPathComponent()))
         let found = Steam(places: stand.places).find()
         #expect(found.known.contains(Files.real(one).path))
         try stand.file("\(Self.container)/Program Files (x86)/Steam/config/libraryfolders.vdf", "\"libraryfolders\" {")
         try stand.file("\(Self.container)/Program Files (x86)/Steam/steamapps/libraryfolders.vdf", "\"libraryfolders\" {")
-        #expect(throws: SteamLibraries.Problem.unreadable) { try libraries.add(two, running: false) }
+        #expect(throws: SteamLibraries.Problem.unreadable) { try libraries.add(two, use: .none) }
     }
 
     @Test func givesEachFolderTheRightPath() throws {

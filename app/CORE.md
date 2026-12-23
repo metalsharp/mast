@@ -268,10 +268,11 @@ promised, all in `Sources/MastKit/Play.swift`, `Registry.swift` and `SteamLibrar
   the app started Steam if Steam didn't run before. The app reads that file as `registry.rt` lays it out, never writes it, and keeps only
   the yes or no. It looks when the file or its folder changes.
 - **A library is added** by one more line at the end of `.mast.grants`, unless the folder has a letter, and one more block in Steam's
-  `config/libraryfolders.vdf` and `steamapps/libraryfolders.vdf`. Only while Steam doesn't run, as it writes its list when it ends.
+  `config/libraryfolders.vdf` and `steamapps/libraryfolders.vdf`. Only while nothing runs in that container. No letter that is in the file
+  is given again, the file is replaced by a rename, and Steam's lists from before stay beside them as `libraryfolders.vdf.before-mast`.
 
-A command for each would be better than a file's format: whether a launcher runs and is signed in, and giving a folder a letter. Neither
-way has been tried with a real Steam.
+The core allows both for now. It plans a command that says whether a container's program runs, and one that gives a folder a letter. They
+will be named in [`Resources/features`](#what-the-framework-can-do), and until then this way stays. Neither has been tried with a real Steam.
 
 The core leaves `start` and `arguments` out for a program that a person names, so for a game that the app starts itself the app puts both in.
 

@@ -122,11 +122,12 @@ extension Model {
     /// Gives what went wrong as a text.
     private func giveSteam(_ library: URL, _ steam: Launcher.Installed) async -> String? {
         do {
-            try await Command.aside { try SteamLibraries(steam).add(library, running: SteamState(steam).runs()) }
+            try await Command.aside { try SteamLibraries(steam).add(library, use: SteamState(steam).use()) }
             return nil
         } catch let problem as SteamLibraries.Problem {
             return switch problem {
             case .running: L("library.running")
+            case .busy: L("library.busy")
             case .neverStarted: L("library.never")
             case .noLetter: L("library.letters")
             case .unreadable: L("library.unreadable")

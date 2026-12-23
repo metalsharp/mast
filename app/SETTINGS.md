@@ -14,6 +14,7 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 | – | It is only about Wine, Rosetta or FEX, and falls away |
 
 **Migrating** in the app's settings takes over those that Mast has, for games without settings in Mast ([how](README.md#migrating)).
+**Not tried with a real Steam yet:** starting a game through it, and giving it a library. Only made-up folders and a stand-in have been used.
 
 ## A game's settings
 
