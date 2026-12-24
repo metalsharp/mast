@@ -319,7 +319,7 @@ void mast_watch_update(void) {
     NSDictionary *job = @{
         @"Label": JOB,
         @"ProgramArguments": command,
-        @"AssociatedBundleIdentifiers": @[@"framework.mast.app"],
+        @"AssociatedBundleIdentifiers": @[@"framework.mast.desk", @"framework.mast.app"],
         @"WatchPaths": [[folders allObjects] sortedArrayUsingSelector:@selector(compare:)],
         @"ThrottleInterval": @5,
         @"ProcessType": @"Background",

@@ -1,7 +1,20 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import CoreServices
 import Foundation
+
+/// The small app beside the framework that Finder opens .exe and .msi files with: host/app.m. Launch Services doesn't look for apps
+/// inside of others by itself.
+public enum Opener {
+    public static func place(in app: URL) -> URL { app.appending(path: "Contents/Frameworks/Mast.app") }
+
+    @discardableResult
+    public static func register(in app: URL) -> Bool {
+        let opener = place(in: app)
+        return Files.isFolder(opener) && LSRegisterURL(opener as CFURL, false) == noErr
+    }
+}
 
 /// The mast.framework that the app uses, and what it says that it can do.
 public struct Framework: Sendable, Equatable {

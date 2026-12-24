@@ -5,10 +5,10 @@
 **A window for Mast.** It finds the games that are installed and starts them, lets a person choose the engine that draws them, sets up Apple's
 D3DMetal and keeps itself up to date. It is written in SwiftUI, has no packages from others, and looks like Mast's drawings.
 
-<picture>
+<a href="pictures/graphics-light.png"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="pictures/graphics-dark.png">
   <img src="pictures/graphics-light.png" width="100%" alt="The app's Graphics page: a game's Direct3D goes through the engine Mullion to Metal, below it are the engines to choose from, then the one for the next game alone, and then the switches.">
-</picture>
+</picture></a>
 
 | At a glance | |
 | --- | --- |
@@ -28,6 +28,7 @@ app/build.sh        # or: app/build.sh test, which runs the tests first
 | Variable | What it does |
 | --- | --- |
 | `MAST_IDENTITY` | The certificate to sign with. Without it the app is signed ad hoc: it runs here, and can't update itself |
+| `MAST_FRAMEWORK` | A built `mast.framework` to put into the app. With it `Mast.app` is complete: put it into Applications, and that is all to install |
 | `MAST_VERSION` | Another version than the one in `Resources/Info.plist` |
 | `JOBS` | How many files are compiled at once, 4 if it isn't set |
 | `CONFIG` | `debug` builds in seconds, and is needed for [pictures](#trying-things) |

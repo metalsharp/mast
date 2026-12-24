@@ -4,7 +4,7 @@
 #
 # app/build.sh [test]: builds build/app/Mast.app, and with `test` runs the tests first. It needs Xcode's command-line tools
 # and nothing else. MAST_IDENTITY names a certificate to sign with; without it the app is signed ad hoc, which is enough to run it
-# here, and such an app can't update itself. MAST_VERSION gives it another version than Info.plist's.
+# here, and such an app can't update itself. MAST_FRAMEWORK is a built mast.framework to put into it. MAST_VERSION gives it another version than Info.plist's.
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd .. && pwd)
@@ -47,7 +47,15 @@ if [ ! -f "$out/Mast.icns" ] || [ "$root/assets/Mast.icon/icon.json" -nt "$out/M
 fi
 cp "$out/Mast.icns" "$app/Contents/Resources/Mast.icns"
 
+# With a framework, the app has all that Mast is: the framework, as it was signed, and beside it the small app that Finder opens .exe
+# files with.
+if [ -n "${MAST_FRAMEWORK:-}" ]; then
+  mkdir "$app/Contents/Frameworks"
+  cp -Rc "$MAST_FRAMEWORK" "$app/Contents/Frameworks/mast.framework"
+  cp -Rc "$(dirname "$MAST_FRAMEWORK")/Mast.app" "$app/Contents/Frameworks/Mast.app"
+fi
+
 xattr -cr "$app"
 codesign --force --options runtime --timestamp=none --sign "${MAST_IDENTITY:--}" "$app" 2>&1 | grep -v 'replacing existing signature' || true
-codesign --verify --strict "$app"
+codesign --verify --strict ${MAST_FRAMEWORK:+--deep} "$app"
 echo "built $app"

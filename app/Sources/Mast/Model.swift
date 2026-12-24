@@ -121,6 +121,7 @@ final class Model {
         let pictures = pictures
         Task { try? await Command.aside { pictures.tidy() } }
         findFramework()
+        Opener.register(in: Bundle.main.bundleURL)
         let watcher = FolderWatcher { [weak self] in Task { @MainActor in self?.look() } }
         self.watcher = watcher
         look()
