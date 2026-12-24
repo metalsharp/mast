@@ -73,6 +73,7 @@ pub fn put32<S: Vm>(s: &S, at: u64, value: u64) {
     ('runtime/src/narrow_exception.rt', '    let flags = peek32(from);\n    if flags & 1 != 0 {\n        poke(t + RIP,', '    let flags = peek32(from);\n    poke(t + ARM_HOW, 2);\n    if flags & 1 != 0 {\n        poke(t + RIP,'),
     ('signatures/guest32.s', '    mov ecx, eax\n    mov eax, 0x80000000\n    syscall\n', '    mov ecx, eax\n    mov eax, 0x80000000\n    .byte 0x9A\n    .long 0x7FFE2010\n    .word 0x2B\n'),
     # The end of a run: into the runtime as every other call, see `stub`.
+    ('host/bundles.m', '@"LSMinimumSystemVersion": @"27.0"', '@"LSMinimumSystemVersion": @"15.0"'),
     # The array of a thread's blocks is also in the Mac's slots, if the thread runs with those.
     ('runtime/src/module.rt', 'else { poke(peek(t + TEB) + 0x58, at); } }', 'else { crate::host::mast_intel_array(t, at); } }'),
     ('runtime/src/host.rt', 'pub fn mast_arm_apart(a: u64, b: u64) -> u64 { 0 }', 'pub fn mast_arm_apart(a: u64, b: u64) -> u64 { 0 }\npub fn mast_intel_array(a: u64, b: u64) -> u64 { 0 }'),

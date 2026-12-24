@@ -96,6 +96,19 @@ cp -R build/resources/system build/resources/system.hive build/resources/signatu
 rm -rf "$version/Resources/system/Windows/SysArm64"
 cp -R resources/files/. "$version/Resources/system/"
 grep -v '^#' resources/folders | while IFS= read -r folder; do mkdir -p "$version/Resources/system/$folder"; done
+# Mast's icon, as host/build.sh makes it.
+if [ ! -e "$work/Mast.icns" ] || [ assets/Mast.icon -nt "$work/Mast.icns" ]; then
+  compile -fobjc-arc -Wall -Werror tools/icon.m -o "$work/icon" -framework Foundation -framework CoreGraphics -framework ImageIO
+  "$work/icon" assets/Mast.icon "$work/mast-icon.png"
+  rm -rf "$work/Mast.iconset" && mkdir "$work/Mast.iconset"
+  for size in 16 32 128 256 512; do
+    sips -z $size $size "$work/mast-icon.png" --out "$work/Mast.iconset/icon_${size}x${size}.png" > /dev/null
+    sips -z $((size * 2)) $((size * 2)) "$work/mast-icon.png" --out "$work/Mast.iconset/icon_${size}x${size}@2x.png" > /dev/null
+  done
+  iconutil -c icns "$work/Mast.iconset" -o "$work/Mast.icns"
+fi
+cp "$work/Mast.icns" "$version/Resources/Mast.icns"
+mkdir -p "$app/Contents/Resources" && cp "$work/Mast.icns" "$app/Contents/Resources/Mast.icns"
 ln -s A "$framework/Versions/Current"
 for name in mast Headers Libraries Helpers Resources Bridges; do ln -s "Versions/Current/$name" "$framework/$name"; done
 
@@ -114,4 +127,18 @@ sign "$game"
 sign --identifier framework.mast.command "$version/Helpers/mast"
 sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
 sign "$framework"
+
+# Mast.app, beside the framework. This one is for tests: it doesn't tell the Mac that it opens Windows programs, which is the main
+# build's to say on a Mac that has both.
+mastapp=$(dirname "$framework")/Mast.app
+rm -rf "$mastapp"
+mkdir -p "$mastapp/Contents/MacOS" "$mastapp/Contents/Resources"
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include host/app.m -o "$mastapp/Contents/MacOS/Mast" -framework AppKit -framework UniformTypeIdentifiers
+cp "$work/Mast.icns" "$mastapp/Contents/Resources/Mast.icns"
+cp host/MastApp.plist "$mastapp/Contents/Info.plist"
+plutil -replace LSMinimumSystemVersion -string 15.0 "$mastapp/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string framework.mast.intel.app "$mastapp/Contents/Info.plist"
+for key in CFBundleDocumentTypes UTImportedTypeDeclarations; do plutil -remove $key "$mastapp/Contents/Info.plist"; done
+xattr -cr "$mastapp"
+sign "$mastapp"
 echo "$framework"
