@@ -824,6 +824,12 @@ static NSArray *in_window(NSView *v) {
     for (id e in [[v window] accessibilityChildren]) if (e == v || [e isKindOfClass:[VoiceElement class]]) [a addObject:e];
     return a;
 }
+/// The open menus' elements.
+static NSArray *in_menus(void) {
+    NSMutableArray *a = [NSMutableArray array];
+    for (NSNumber *k in [[windows allKeys] sortedArrayUsingSelector:@selector(compare:)]) { VoiceWindow *w = [windows objectForKey:k]; if (w->menu && w->known && mast_ui_voice_view(w->id)) [a addObjectsFromArray:w->inside]; }
+    return a;
+}
 int mast_voice_write(uint64_t which, const char *path) {
     __block double longest = 0;
     __block int ok = 0;
@@ -837,6 +843,7 @@ int mast_voice_write(uint64_t which, const char *path) {
             longest = fmax(longest, now() - from);
             VoiceWindow *w = [windows objectForKey:@(which)];
             settled = !v || (w && w->known && !w->dirty && !in_flight(w));
+            for (VoiceWindow *m in [windows allValues]) if (m->menu && mast_ui_voice_view(m->id) && (!m->known || m->dirty || in_flight(m))) settled = NO;
         });
         if (settled) break;
         usleep(50000);
@@ -851,6 +858,7 @@ int mast_voice_write(uint64_t which, const char *path) {
             fprintf(f, "window \"%s\"\n", [[[v window] accessibilityTitle] UTF8String]);
             NSRect whole = [[v window] convertRectToScreen:[v convertRect:[v bounds] toView:nil]];
             for (id e in in_window(v)) write_element(f, e, 1, whole);
+            for (id e in in_menus()) write_element(f, e, 0, whole);
             id focus = [[v window] accessibilityFocusedUIElement];
             if ([focus isKindOfClass:[VoiceElement class]]) fprintf(f, "focus %s \"%s\"\n", [[focus accessibilityRole] UTF8String], [text_of([focus accessibilityLabel] ?: [focus accessibilityValue]) UTF8String]);
             if (longest > 0.5) fprintf(f, "! AppKit waited %.0f ms\n", 1000 * longest);
@@ -869,7 +877,7 @@ int mast_voice_do(uint64_t which, char *what) {
     for (int tries = 0; tries < 60 && !ok; tries++) {
         on_main_now(^{
             NSView *v = mast_ui_voice_view(which);
-            VoiceElement *e = v ? find(in_window(v), [NSString stringWithUTF8String:part[1]], [NSString stringWithUTF8String:part[2]]) : nil;
+            VoiceElement *e = v ? find([in_menus() arrayByAddingObjectsFromArray:in_window(v)], [NSString stringWithUTF8String:part[1]], [NSString stringWithUTF8String:part[2]]) : nil;
             if (!e) return;
             NSString *text = [[NSString stringWithUTF8String:with] stringByReplacingOccurrencesOfString:@"\\n" withString:@"\r\n"];
             unsigned long a = 0, n = 0;
