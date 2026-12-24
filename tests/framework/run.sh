@@ -3,24 +3,25 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # tests/framework/run.sh: tests build/mast.framework's functions, containers and layers with ordinary programs of
-# mingw-w64. `host/build.sh` comes first.
+# mingw-w64. `host/build.sh` comes first. MAST_FRAMEWORK names another package to test.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=tests/framework out=build/tests/framework
+framework=${MAST_FRAMEWORK:-$PWD/build/mast.framework} folder=$(dirname "${MAST_FRAMEWORK:-$PWD/build/mast.framework}")
 rm -rf "$out" && mkdir -p "$out/programs" "$out/containers"
 x86_64-w64-mingw32-windres "$here/named.rc" -o "$out/named.o"
 x86_64-w64-mingw32-gcc -O1 -municode "$here/exits.c" -o "$out/programs/exits.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/layers.c" -o "$out/programs/layers.exe"
 x86_64-w64-mingw32-gcc -O1 -municode "$here/exits.c" "$out/named.o" -o "$out/programs/named.exe"
 x86_64-w64-mingw32-gcc -O1 -municode -DMISSING "$here/exits.c" -luser32 -o "$out/programs/missing.exe"
-clang -fblocks -F build -framework mast -Wl,-rpath,@executable_path/../.. "$here/api.c" -o "$out/api"
+clang -fblocks -F "$folder" -framework mast -Wl,-rpath,"$folder" "$here/api.c" -o "$out/api"
 MAST_CONTAINERS="$PWD/$out/containers" "$out/api" "$out/programs"
 
 # mast check: a program that needs user32, which Mast hasn't yet, and a DLL beside it, whose imports count too.
 mkdir -p "$out/check"
 x86_64-w64-mingw32-gcc -shared "$here/check/helper.c" -o "$out/check/helper.dll"
 x86_64-w64-mingw32-gcc "$here/check/blocked.c" -L"$out/check" -lhelper -luser32 -o "$out/check/blocked.exe"
-mast=build/mast.framework/Helpers/mast
+mast=$framework/Helpers/mast
 code=0; "$mast" check "$out/check/blocked.exe" > "$out/check/report.txt" || code=$?
 grep -q "^absent      user32.dll UserHandleGrantAccess  in blocked.exe$" "$out/check/report.txt"
 grep -q "kernel32.dll GetTickCount64  in helper.dll$" "$out/check/report.txt"

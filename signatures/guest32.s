@@ -406,6 +406,12 @@ _EH_prolog:
 "\name\()@quick":
 .endm
 
+// A thread begins here with its function in eax and the argument in ebx, which a call takes from the stack.
+QUICK RtlUserThreadStart
+    push ebx
+    push eax
+    push 0
+
 QUICK GetCurrentThreadId
     mov eax, fs:[0x24]
     ret

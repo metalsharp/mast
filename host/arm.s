@@ -102,6 +102,9 @@ Lbegins:
     ldp x2, x3, [x9, #0x40]
     ldp q0, q1, [x9, #XMM0]
     ldp q2, q3, [x9, #(XMM0 + 32)]
+    add x9, x9, #A
+    ldp q4, q5, [x9, #(A_V - A + 16 * 4)]
+    ldp q6, q7, [x9, #(A_V - A + 16 * 6)]
     add x16, x16, #FRAME_BELOW
     mov sp, x16
     br x17
@@ -152,6 +155,8 @@ _mast_arm_left:
 .globl _mast_arm_entry
 _mast_arm_entry:
     ldr x16, [x18, #TEB_THREAD]
+    ldr x9, [x16, #A_RUNS]
+    cbz x9, Lnatives
     add x9, x16, #A
     stp x0, x1, [x9, #(A_X - A + 8 * 0)]
     stp x2, x3, [x9, #(A_X - A + 8 * 2)]
@@ -245,6 +250,11 @@ _mast_arm_entry:
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #32
     ret
+    // Native code called a function of the program's by its own address, which nothing had told Mast of, see on_fault in
+    // bridge.c. What that function calls is brought here as if native code called it.
+Lnatives:
+    mov x16, x17
+    b _mast_guest_entry
 Lother: b _mast_arm_other_stack
 Larrange: b _mast_arm_arrange
 .globl _mast_arm_end

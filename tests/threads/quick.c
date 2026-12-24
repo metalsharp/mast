@@ -99,7 +99,7 @@ static double each(LARGE_INTEGER a, LARGE_INTEGER b, int n) { return (double)(b.
 int main(int argc, char **argv) {
     turns = argc > 1 ? atoi(argv[1]) : 20000;
 #ifdef _WIN64
-    CHECK(GetCurrentThreadId() == __readgsdword(0x48) && GetCurrentProcessId() == __readgsdword(0x40));
+    CHECK(GetCurrentThreadId() == ((DWORD *)NtCurrentTeb())[0x48 / 4] && GetCurrentProcessId() == ((DWORD *)NtCurrentTeb())[0x40 / 4]);
 #else
     CHECK(GetCurrentThreadId() == __readfsdword(0x24) && GetCurrentProcessId() == __readfsdword(0x20));
 #endif

@@ -54,6 +54,7 @@
 #define ASK_INPUT_REPORT 28   // a: that handle, b: a report, c: its size: 1 if the program wants them
 
 #define ASK_REMOTE 31         // a: a window in one of another process, b: where the name goes that that one takes frames by
+#define ASK_PUT 33            // a: where in the guest's memory, b: 64 bits, which go there even if the guest may only read it
 #define ASK_REMOTE_LAYER 32   // a: that window, b: the number that its frames have, or 0
 #define REMOTE_NAME 64
 

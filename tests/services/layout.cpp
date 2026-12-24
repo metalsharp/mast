@@ -24,7 +24,7 @@ template <class T> constexpr char size_of() {
     else return sizeof(T) <= 4 ? '4' : sizeof(T) == 8 ? '8' : 's';
 }
 struct Method { size_t place; std::string sizes; };
-template <class C, class R, class... A> static Method method(R (STDMETHODCALLTYPE C::*f)(A...)) { size_t at = 0; memcpy(&at, &f, sizeof at); return { (at - 1) / sizeof(void *), { size_of<R>(), 'p', size_of<A>()... } }; }
+template <class C, class R, class... A> static Method method(R (STDMETHODCALLTYPE C::*f)(A...)) { size_t at = 0; memcpy(&at, &f, sizeof at); return { at / sizeof(void *), { size_of<R>(), 'p', size_of<A>()... } }; }
 // The same of the bridge's types.
 static std::string sizes_of(const char *t) {
     std::string all;

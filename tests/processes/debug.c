@@ -82,6 +82,7 @@ static int child(const char *what) {
         HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
         if (ready) SetEvent(ready);
         for (int i = 0; i < 2000 && !remote_ran; i++) Sleep(10);
+        Sleep(100);                                      // The thread that set it returns first.
         return 10 + remote_ran;
     }
     if (!strcmp(what, "parent")) {
@@ -333,7 +334,7 @@ static void others(void) {
     CloseHandle(ready); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
-static void suspended(void) {
+static void suspended_at(int own_code) {
     PROCESS_INFORMATION pi; DWORD code = 0; CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
     CHECK(start("short", CREATE_SUSPENDED, &pi), "start");
     CHECK(GetThreadContext(pi.hThread, &c), "its registers");
@@ -347,11 +348,22 @@ static void suspended(void) {
     IMAGE_DOS_HEADER *d = (void *)GetModuleHandleA(NULL); IMAGE_NT_HEADERS *h = (void *)((BYTE *)d + d->e_lfanew);
     CHECK((BYTE *)ENTRY(c) == (BYTE *)base + h->OptionalHeader.AddressOfEntryPoint, "its entry point %p, image %p", (void *)ENTRY(c), base);
     ENTRY(c) = (ULONG_PTR)there(base, elsewhere);
+    if (own_code) {
+        // As Steam does with a game: the thread begins in code that was put there, which goes on to where it stood.
+        BYTE code[16] = { 0x48, 0xB8 }; int n = sizeof(void *) == 8 ? 2 : 1; void *to = (void *)PC(c); SIZE_T wrote;
+        if (n == 1) code[0] = 0xB9;                             // mov ecx, to; jmp ecx: eax has the entry point
+        memcpy(code + n, &to, sizeof to); n += sizeof to; code[n++] = 0xFF; code[n++] = sizeof to == 8 ? 0xE0 : 0xE1;
+        void *at = VirtualAllocEx(pi.hProcess, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(at && WriteProcessMemory(pi.hProcess, at, code, n, &wrote) && wrote == (SIZE_T)n, "code of its own");
+        PC(c) = (ULONG_PTR)at;
+    }
     CHECK(SetThreadContext(pi.hThread, &c), "another one");
     CHECK(ResumeThread(pi.hThread) == 1, "let it go");
     CHECK(WaitForSingleObject(pi.hProcess, 10000) == 0 && GetExitCodeProcess(pi.hProcess, &code) && code == 55, "it began there: %lu", code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
+
+static void suspended(void) { suspended_at(0); suspended_at(1); }
 
 /// A debugger that goes takes its program with it, or leaves it.
 static int leaves(const char *what) {

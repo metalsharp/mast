@@ -40,3 +40,9 @@
 
 // What a call leaves below the guest's stack pointer: the frame of x64 for the functions of the API, see arm.s.
 #define FRAME_BELOW 72
+
+#ifndef __ASSEMBLER__
+#include <signal.h>
+// Whether a signal was about the code of an ARM64 program, and what follows from it is done.
+int mast_arm_signal(int number, siginfo_t *info, void *context);
+#endif

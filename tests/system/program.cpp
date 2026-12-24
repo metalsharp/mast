@@ -187,7 +187,7 @@ static void disks() {
 // The PEB leads to the loader's lock, whose RTL_CRITICAL_SECTION tells the thread that has it.
 static void loader_lock() {
 #ifdef _WIN64
-    char *peb = (char *)__readgsqword(0x60); CRITICAL_SECTION *lock = *(CRITICAL_SECTION **)(peb + 0x110);
+    char *peb = ((char **)NtCurrentTeb())[12]; CRITICAL_SECTION *lock = *(CRITICAL_SECTION **)(peb + 0x110);
 #else
     char *peb = (char *)__readfsdword(0x30); CRITICAL_SECTION *lock = *(CRITICAL_SECTION **)(peb + 0xA0);
 #endif
@@ -354,9 +354,13 @@ static void signed_content() {
 }
 static void memory() {
     bitmaps();
-    // Code runs from a heap made for it: mov eax, 77; ret.
+    // Code runs from a heap made for it: mov eax, 77; ret, or mov w0, 77; ret.
     HANDLE code = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
+#ifdef __aarch64__
+    static const unsigned give[] = { 0x52800000 | 77 << 5, 0xD65F03C0 };
+#else
     static const unsigned char give[] = { 0xB8, 77, 0, 0, 0, 0xC3 };
+#endif
     void *small = HeapAlloc(code, 0, sizeof give), *large = HeapAlloc(code, 0, 0x90000);
     CHECK(small && large);
     memcpy(small, give, sizeof give);

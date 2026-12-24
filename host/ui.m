@@ -851,6 +851,7 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 //   log TEXT           a line in MAST_INPUT_LOG, with the front window's title
 //   windows PREFIX     every window's picture, as `screen`, in PREFIX-process-number.png
 //   frames PREFIX      what the program's Metal layers last got, also while the Mac is locked, see host/frame.m
+//   more               goes on with lines that come to the file later, for as long as the program runs
 //   counts             with MAST_JIT_STATS, the operations that the interpreter ran most since the last time, on stderr
 // MAST_INPUT_SCRIPT may name several files with '|' between them, for a program and the programs it starts, which
 // have its environment: a file whose first step is `program NAME` is for the process whose name (its FileDescription,
@@ -1151,7 +1152,14 @@ static void *run_script(void *arg) {
     const char *log = getenv("MAST_INPUT_LOG");
     script_log = log && *log ? fopen(log, "a") : NULL;
     char line[1024];
-    while (fgets(line, sizeof line, f)) {
+    int more = 0;
+    for (;;) {
+        if (!fgets(line, sizeof line, f)) {
+            if (!more) break;
+            clearerr(f);
+            usleep(100000);
+            continue;
+        }
         size_t n = strlen(line);
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (!n || line[0] == '#') continue;
@@ -1159,6 +1167,7 @@ static void *run_script(void *arg) {
         if (rest) *rest++ = 0; else rest = line + n;
         int ok = 1;
         if (!strcmp(line, "program")) {}
+        else if (!strcmp(line, "more")) more = 1;    // Lines that come to the file later are done as they come.
         else if (!strcmp(line, "layout")) on_main(^{ mast_layout_next(); });
         else if (!strcmp(line, "wait")) usleep((useconds_t)atoi(rest) * 1000);
         else if (!strcmp(line, "window")) {
@@ -1230,10 +1239,12 @@ static void *run_script(void *arg) {
                 int count = line[0] == 'd' ? 5 : 3;
                 for (int k = 0; k < count; k++) {
                     uint64_t what = steps[k];
+                    // As long as a person's finger is down: a game that looks at the button once a frame misses less.
+                    if (what >= 4 && what <= 6) usleep(50000);
                     dispatch_semaphore_t done = dispatch_semaphore_create(0);
                     on_main(^{
                         if (what) mast_input_button((uint32_t)button - 1, (what - 1) / 3 != 1);
-                        to_runtime(EV_MOUSE, id, what, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, 0);
+                        to_runtime(EV_MOUSE, id, what, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, what && (what - 1) / 3 != 1 ? 16 << button : 0);
                         dispatch_semaphore_signal(done);
                     });
                     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);

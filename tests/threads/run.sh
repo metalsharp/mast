@@ -55,6 +55,7 @@ for compiler in x86_64 i686; do
   (cd "$out" && "$mast" run "late-$compiler.exe") || failed=$((failed + 1))
 done
 
+if [ "$(x86_64-w64-mingw32-gcc -dumpmachine | cut -c1-7)" != aarch64 ]; then    # ARM64 programs, see tests/arm/suites.sh, aren't translated.
 # The code cache under pressure: a budget of 4 MB, which the program's code fills many times over while four
 # threads run it. Generations are dropped and the answers are the interpreter's.
 python3 tests/threads/cache.py "$out/cache.c"
@@ -69,5 +70,6 @@ if cmp -s "$out/cache-interpreted.txt" "$out/cache-translated.txt" && [ "${colle
   echo "  4 MB budget: $line; the interpreter's answers"
 else
   echo "  FAILED: $line"; diff "$out/cache-interpreted.txt" "$out/cache-translated.txt" | head -5; failed=$((failed + 1))
+fi
 fi
 [ "$failed" = 0 ] && echo "threads: passed" || { echo "threads: $failed runs failed"; exit 1; }

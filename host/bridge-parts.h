@@ -34,6 +34,7 @@ typedef struct {
     char kind;                      // the letter; '{' for a pointer to structures, 's' for {by:NAME} too
     uint8_t where;                  // 0 in x, 1 in d, 2 on the stack, 3 two of x
     uint16_t at;                    // the register, or the place on the stack
+    uint16_t far;                   // the place on the stack of an ARM64 program, where each argument has 8 bytes or more
     uint16_t size;                  // of a structure, or how many reals it has
     char way;                       // of '{': i, o, or b for both
     char counted;                   // 0 one, '*' as argument `number` says, '@' as what it points to does, '=' `number`
@@ -52,6 +53,7 @@ typedef struct Types {
     uint8_t before, after;          // whether arguments or results have interfaces to look at
     uint8_t cdecl;
     uint16_t stack;                 // bytes of arguments on the Mac's stack, a multiple of 16
+    uint16_t far;                   // and what all take there
     uint16_t slots;                 // of 4 bytes on the stack of a 32-bit program
     const void *result_ref;
     struct Types *next;
@@ -67,6 +69,7 @@ typedef struct {
 
 // host/bridge.c
 extern int bridge_level, bridge_narrow;     // what is logged; whether the process is a 32-bit program's
+extern int bridge_arm;                      // or an ARM64 program's
 extern uint8_t **bridge_pages;              // the guest's page table
 extern __thread uint64_t bridge_current;    // the records of this thread
 void bridge_say(const char *format, ...) __attribute__((format(printf, 1, 2)));

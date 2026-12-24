@@ -4,6 +4,7 @@
 // What differs between 32-bit and 64-bit programs of a bridge's, whose native side is echo.m. This is built for both, and
 // has to give the same in both.
 
+#include <stddef.h>
 #include <windows.h>
 #include <setjmp.h>
 #include <stdint.h>
