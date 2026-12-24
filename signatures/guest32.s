@@ -528,15 +528,20 @@ QUICK TlsSetValue
     pop esi
     pop ebx
 .endm
-QUICK QueryPerformanceCounter
+// Both precise clocks must round the same counter to 100 ns.
+.irp name, QueryPerformanceCounter, QueryInterruptTimePrecise
+QUICK \name
     CLOCK
     mov ecx, [esp + 20]
     mov [ecx], eax
     mov [ecx + 4], edx
     CLOCK_END
+    .ifc \name, QueryPerformanceCounter
     mov eax, 1
+    .endif
     ret 4
 9:
+.endr
 QUICK QueryPerformanceFrequency
     mov ecx, [esp + 4]
     mov dword ptr [ecx], 10000000
