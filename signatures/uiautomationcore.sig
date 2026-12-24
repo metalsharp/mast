@@ -1,4 +1,4 @@
-# uiautomationcore.dll: UI Automation's side of the providers. No client runs on Mast.
+# uiautomationcore.dll: UI Automation's side of the providers. No Windows client runs on Mast: VoiceOver asks, see voice.rt.
 dll uiautomationcore.dll 0x18AA00000
 
 module uia uiautomationcoreapi

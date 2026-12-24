@@ -320,7 +320,7 @@ through one interface, `Sys`, so tests can run it on a Mac that isn't there: wit
 | **Input methods** | Type into programs. Programs can't draw the composition themselves | ◐ |
 | **Printing** | [The Mac's printers and panels](m6.md#printing), pages as pictures. Not yet tried with a real printer | ◐ |
 | **Dark mode, sleep and wake** | Not told to programs | ○ |
-| **VoiceOver, by UI Automation** | Providers are taken, and nothing asks them | ○ |
+| **[VoiceOver](m7.md#voiceover)** | Reads and uses standard controls, and what programs say through UI Automation or `IAccessible`. Not yet tried by a person | ◐ |
 
 </details>
 
@@ -592,7 +592,7 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 
 | What | When |
 | --- | --- |
-| WinRT's own classes, programs with WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
+| WinRT's own classes, programs with WebView2, fetching .NET 5 and later | M7, Tier 4 |
 | Sandbox as the default | M7 |
 | Record and replay | M7 |
 | Compatibility table, updates, notarised release | M7 |
