@@ -16,7 +16,7 @@ How to run, build and test Mast, and what is where in this repository. [How it w
 ## The command
 
 ```sh
-build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, check, trace, apps, containers, doctor, version, help
+build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, check, trace, debug, apps, containers, doctor, version, help
 ```
 
 | Command | What it does |
@@ -25,6 +25,7 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, che
 | `mast inspect` | Says what a program is, without running it |
 | `mast check` | Lists each Windows function that a program imports and how much of it Mast has. It ends with 0, 1 or 2 |
 | `mast trace` | Runs a program, and each of its processes writes its calls to Windows into a file |
+| `mast debug` | Starts a program for the Mac's `lldb`: see [A debugger for a program](m7.md#a-debugger-for-a-program) |
 | `mast apps` | Lists the Mac's apps of Windows programs, adds one, or brings them up to date: see [Starting programs](launching.md) |
 | `mast containers` | Lists the containers, gives the path of one, or deletes it |
 | `mast doctor` | Looks whether this Mac has what Mast needs |
@@ -85,6 +86,7 @@ tests/setups/run.sh               # what redistributables need: INF files, the a
 tests/shaders/run.sh              # d3dcompiler_47.dll: reflection, disassembly, the compiler, and what Direct3D 9 and 11 draw with its shaders
 tests/ole/run.sh                  # COM, documents, XML; also tests/system, tests/display, tests/urls
 tests/dotnet/build.sh && tests/dotnet/run.sh   # .NET programs on Mono
+tests/dotnet10/run.sh          # .NET 10 on Microsoft's runtime, see m7.md
 tests/locale/run.sh               # the user's locale and languages, and the keyboard's layout
 tests/exit/m5.sh                  # M5's exit test, with a game of your own
 tests/exit/m4.sh                  # M4's exit test: Notepad++, PuTTY and 7-Zip through Mast.app

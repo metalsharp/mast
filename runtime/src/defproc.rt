@@ -9,10 +9,10 @@
 
 use crate::effects::*;
 use crate::look::{self, color};
-use crate::own::Wide;
+use crate::own::{Buffer, Wide};
 use crate::region::Rect;
 use crate::state::*;
-use crate::window::{self, handle, record, W_STYLE, W_EXSTYLE, W_PARENT, W_W, W_H, W_CL, W_CT, W_CR, W_CB, W_MENU, W_FLAGS,
+use crate::window::{self, handle, record, W_STYLE, W_EXSTYLE, W_PARENT, W_X, W_Y, W_W, W_H, W_CL, W_CT, W_CR, W_CB, W_MENU, W_FLAGS,
                     W_ICON, W_ICON_SMALL, W_UNICODE, WS_CHILD, WS_VSCROLL, WS_HSCROLL, WS_THICKFRAME, WS_BORDER, WS_DLGFRAME,
                     WS_CAPTION, WS_VISIBLE, WS_EX_CLIENTEDGE, WS_EX_STATICEDGE, WS_EX_DLGMODALFRAME, MENU_HEIGHT, SCROLL_SIZE};
 
@@ -87,8 +87,14 @@ fn shaped_caption(w: u64) -> bool { peek(w + window::W_REGION) != 0 && peek(w + 
 /// WM_NCPAINT's work: borders, the menu bar, the scroll bars and their corner.
 pub fn paint_frame<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
     if peek(w + W_STYLE) & WS_VISIBLE == 0 { return Ok(()); }
-    let f = frame(s, w);
     let dc = crate::gdi::get_dc(s, w, true, false);
+    frame_on(s, w, dc, shaped_caption(w))?;
+    crate::gdi::release(s, dc);
+    Ok(())
+}
+/// The same on any DC, whose origin is the window's corner.
+fn frame_on<S: Sys>(s: &S, w: u64, dc: u64, caption: bool) -> Result<(), Fault> {
+    let f = frame(s, w);
     // The client area isn't the frame's to draw on.
     let _ = crate::gdi::ExcludeClipRect(s, dc, f.client.l as u64, f.client.t as u64, f.client.r as u64, f.client.b as u64);
     let style = peek(w + W_STYLE);
@@ -118,17 +124,57 @@ pub fn paint_frame<S: Sys>(s: &S, w: u64) -> Result<(), Fault> {
     } else if style & WS_CAPTION != WS_CAPTION && (style & (WS_BORDER | WS_DLGFRAME | WS_THICKFRAME) != 0 || ex & WS_EX_DLGMODALFRAME != 0) {
         look::frame(s, dc, Rect::new(0, 0, whole.r, whole.b), color(s, look::COLOR_WINDOWFRAME));
     }
-    if shaped_caption(w) {
+    if caption {
         let r = Rect::new(0, 0, whole.r, window::title_height(s));
         look::fill(s, dc, r, color(s, look::COLOR_BTNFACE));
         crate::gdi::SetBkMode(s, dc, 1)?;
+        let old = crate::gdi::SelectObject(s, dc, look::ui_font(s))?;
         crate::gdi::draw_text_at(s, dc, 8, 6, window::window_text(w));
+        let _ = crate::gdi::SelectObject(s, dc, old)?;
     }
     if f.menu.width() > 0 { crate::menu::draw_bar(s, w, dc, f.menu); }
     if f.vscroll.width() > 0 { crate::scroll::draw_window_bar(s, w, dc, f.vscroll, true); }
     if f.hscroll.width() > 0 { crate::scroll::draw_window_bar(s, w, dc, f.hscroll, false); }
     if f.corner.width() > 0 { look::fill(s, dc, f.corner, color(s, look::COLOR_BTNFACE)); }
-    crate::gdi::release(s, dc);
+    Ok(())
+}
+/// WM_PRINT's work: the parts of the window that the flags ask for, with its corner, or without the frame that of the client area,
+/// at the DC's origin. PRF_CHECKVISIBLE 1, PRF_NONCLIENT 2, PRF_CLIENT 4, PRF_ERASEBKGND 8, PRF_CHILDREN 0x10. PRF_OWNED isn't heard.
+fn print<S: Sys>(s: &S, w: u64, dc: u64, flags: u64) -> Result<(), Fault> {
+    if flags & 1 != 0 && peek(w + W_STYLE) & WS_VISIBLE == 0 { return Ok(()); }
+    let h = window::handle(w);
+    let c = frame(s, w).client;
+    let whole = flags & 2 != 0;
+    if crate::gdi::SaveDC(s, dc)? == 0 { return Ok(()); }
+    if whole {
+        let child = peek(w + W_STYLE) & WS_CHILD != 0;
+        crate::gdi::SaveDC(s, dc)?;
+        frame_on(s, w, dc, !child && peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION)?;
+        crate::gdi::RestoreDC(s, dc, u64::MAX)?;
+        crate::gdi::OffsetViewportOrgEx(s, dc, c.l as u64, c.t as u64, 0)?;
+    }
+    crate::gdi::IntersectClipRect(s, dc, 0, 0, c.width() as u64, c.height() as u64)?;
+    if flags & 8 != 0 { crate::gdi::SaveDC(s, dc)?; let _ = window::send(s, w, 0x14, dc, 0)?; crate::gdi::RestoreDC(s, dc, u64::MAX)?; }
+    if flags & 4 != 0 { crate::gdi::SaveDC(s, dc)?; let _ = window::send(s, w, 0x318, dc, flags)?; crate::gdi::RestoreDC(s, dc, u64::MAX)?; }
+    if flags & 0x10 != 0 && record(s, h) == w {
+        // From the lowest to the one on top. A child's procedure may take others away: each is looked up by its handle.
+        let mut handles = Buffer::new(s);
+        let mut k = peek(w + window::W_CHILD);
+        while k != 0 { if !crate::foreign::is(k) && peek(k + W_STYLE) & WS_VISIBLE != 0 { handles.u64(window::handle(k)); } k = peek(k + window::W_NEXT); }
+        let mut n = handles.size;
+        while n != 0 {
+            n -= 8;
+            let k = record(s, peek(handles.at + n));
+            if k == 0 { continue; }
+            let inner = frame(s, k).client;
+            let (x, y) = (peek(k + W_X) as i64 + if whole { 0 } else { inner.l }, peek(k + W_Y) as i64 + if whole { 0 } else { inner.t });
+            crate::gdi::SaveDC(s, dc)?;
+            crate::gdi::OffsetViewportOrgEx(s, dc, x as u64, y as u64, 0)?;
+            let _ = window::send(s, k, 0x317, dc, flags)?;
+            crate::gdi::RestoreDC(s, dc, u64::MAX)?;
+        }
+    }
+    crate::gdi::RestoreDC(s, dc, u64::MAX)?;
     Ok(())
 }
 
@@ -369,12 +415,7 @@ pub fn def<S: Sys>(s: &S, h: u64, message: u64, wp: u64, lp: u64, narrow: bool) 
         0x218 | 0x219 => Ok(1),
         // WM_QUERYUISTATE: nothing hidden.
         0x129 => Ok(0),
-        // WM_PRINT: the frame and the client area.
-        0x317 => {
-            if lp & 0x2 != 0 { paint_frame(s, w)?; }
-            if lp & 0x4 != 0 { let _ = window::send(s, w, 0x318, wp, lp)?; }
-            Ok(0)
-        }
+        0x317 => { print(s, w, wp, lp & 0xFFFFFFFF)?; Ok(0) }
         _ => Ok(0),
     }
 }

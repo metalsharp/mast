@@ -769,9 +769,9 @@ SetLastErrorEx void(u32,u32) implemented
 GetSystemDpiForProcess u32(handle) implemented
 GetDpiAwarenessContextForProcess handle(handle) implemented
 GetDpiFromDpiAwarenessContext u32(handle) implemented
-GetThreadDpiHostingBehavior i32() stub 0 -
-SetThreadDpiHostingBehavior i32(i32) stub 0 -
-GetWindowDpiHostingBehavior i32(handle) stub 0 -
+GetThreadDpiHostingBehavior i32() implemented
+SetThreadDpiHostingBehavior i32(i32) implemented
+GetWindowDpiHostingBehavior i32(handle) implemented
 GetDialogDpiChangeBehavior i32(handle) stub 0 -
 SetDialogDpiChangeBehavior bool(handle,i32,i32) stub 1 -
 GetDialogControlDpiChangeBehavior i32(handle) stub 0 -

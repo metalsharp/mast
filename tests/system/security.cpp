@@ -234,6 +234,12 @@ static void request(int port, bool manual, bool good_name, bool newest) {
     IS(chain->TrustStatus.dwErrorStatus, 0);
     CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &pp, &ps));
     IS(ps.dwError, good_name ? 0 : (DWORD)CERT_E_CN_NO_MATCH);
+    // Right or not, it doesn't end at Microsoft's root, whichever is asked for.
+    for (DWORD flags = 0; flags <= 0x20000; flags += 0x20000) {
+        CERT_CHAIN_POLICY_PARA mp = { sizeof mp, flags };
+        CHECK(CertVerifyCertificateChainPolicy((LPCSTR)7, chain, &mp, &ps));
+        IS(ps.dwError, (DWORD)CERT_E_UNTRUSTEDROOT);
+    }
     CertFreeCertificateChain(chain);
     CertFreeCertificateChainEngine(engine);
     CertCloseStore(roots, 0);

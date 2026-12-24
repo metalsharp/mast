@@ -8,7 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$PWD/build/tests/processes
 rm -rf "$out" && mkdir -p "$out"
-x86_64-w64-mingw32-gcc -O2 -Wall -static tests/processes/procs.c -o "$out/procs.exe"
+x86_64-w64-mingw32-gcc -O2 -Wall -static tests/processes/procs.c -o "$out/procs.exe" -lntdll
+mkdir -p "$out/32" && i686-w64-mingw32-gcc -O2 -Wall -static tests/processes/procs.c -o "$out/32/procs.exe" -lntdll
 export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations"
 mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 failed=0
@@ -17,9 +18,14 @@ echo "translated:"
 echo "interpreted:"
 (cd "$out" && MAST_INTERPRET=1 "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))
 if [ $# = 0 ]; then
+  for part in peers folders; do echo "32 bits, $part:"; (cd "$out/32" && "$mast" run procs.exe $part) || failed=$((failed + 1)); done
   for c in x86_64 i686; do
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/pseudo.c -o "$out/pseudo-$c.exe"
     (cd "$out" && "$mast" run "pseudo-$c.exe") || failed=$((failed + 1))
+    # The end of a process whose thread owned a critical section.
+    $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/orphan.c -o "$out/orphan-$c.exe"
+    code=0; said=$(cd "$out" && perl -e 'alarm 30; exec @ARGV' "$mast" run "orphan-$c.exe" | tr -d '\r' | tr '\n' ' ') || code=$?
+    [ "$code $said" = "23 ends held " ] && echo "orphan, $c: passed" || { echo "orphan, $c: FAILED: $code $said"; failed=$((failed + 1)); }
     # What an installer puts into the registry's environment, two starts.
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/variables.c -o "$out/variables-$c.exe" -lgdi32
     for how in set ""; do (cd "$out" && MAST_CONTAINERS="$out/variables-$c" "$mast" run "variables-$c.exe" $how) || failed=$((failed + 1)); done

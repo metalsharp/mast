@@ -67,6 +67,9 @@ int64_t mast_trace_to(const char *folder, const char *list) {
     return 0;
 }
 
+// For `mast debug`: debugserver.exe starts the program that is started next, and serves on this port, see runtime/src/debugserver.rt.
+int64_t mast_debug_on(const char *port) { return setenv("MAST_DEBUG_PORT", port, 1); }
+
 static int newer(const void *a, const void *b) { return strcmp(*(char *const *)b, *(char *const *)a); }
 // Names begin with the date, so that the last in order are the newest.
 static void tidy(const char *folder) {

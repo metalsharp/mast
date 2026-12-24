@@ -25,6 +25,11 @@ try() { # name, program
 if wanted program; then
     "$tools/aarch64-w64-mingw32-clang" -O1 -Wall -Wno-unused-variable tests/arm/program.c -o "$out/program/program.exe" && try program "$out/program/program.exe" || failed=$((failed + 1))
 fi
+if wanted program; then
+    # `mast debug` has x86's registers alone, and says so.
+    said=$(timeout 30 "$mast" debug --port 0 "$out/program/program.exe" 2>&1 < /dev/null) || true
+    [[ $said == *"for ARM64"* ]] && echo "mast debug refuses ARM64" || { echo "FAILED: mast debug with a program for ARM64"; failed=$((failed + 1)); }
+fi
 if wanted gcc; then
     "$tools/aarch64-w64-mingw32-clang++" -O1 -static tests/arm/gcc.cpp -o "$out/program/gcc.exe" && try gcc "$out/program/gcc.exe" || failed=$((failed + 1))
 fi

@@ -405,8 +405,8 @@ SystemTimeToFileTime bool(ptr,ptr) implemented
 FileTimeToSystemTime bool(ptr,ptr) implemented
 GetTimeZoneInformation u32(ptr) partial
 GetDynamicTimeZoneInformation u32(ptr) partial
-SystemTimeToTzSpecificLocalTime bool(ptr,ptr,ptr) partial
-TzSpecificLocalTimeToSystemTime bool(ptr,ptr,ptr) partial
+SystemTimeToTzSpecificLocalTime bool(ptr,ptr,ptr) implemented
+TzSpecificLocalTimeToSystemTime bool(ptr,ptr,ptr) implemented
 
 module k_text fileapi
 FileTimeToLocalFileTime bool(ptr,ptr) implemented
@@ -1234,8 +1234,8 @@ GetDurationFormat i32(u32,u32,ptr,u64,wstr,ptr,i32) implemented
 GetDurationFormatEx i32(wstr,u32,ptr,u64,wstr,ptr,i32) implemented
 GetStringScripts i32(u32,ptr,i32,ptr,i32) partial
 VerifyScripts bool(u32,ptr,i32,ptr,i32) implemented
-SystemTimeToTzSpecificLocalTimeEx bool(ptr,ptr,ptr) partial timezoneapi
-TzSpecificLocalTimeToSystemTimeEx bool(ptr,ptr,ptr) partial timezoneapi
+SystemTimeToTzSpecificLocalTimeEx bool(ptr,ptr,ptr) implemented timezoneapi
+TzSpecificLocalTimeToSystemTimeEx bool(ptr,ptr,ptr) implemented timezoneapi
 LocalFileTimeToLocalSystemTime bool(ptr,ptr,ptr) implemented timezoneapi
 LocalSystemTimeToLocalFileTime bool(ptr,ptr,ptr) implemented timezoneapi
 # What the user's settings and the machine's clock say isn't a program's to change.

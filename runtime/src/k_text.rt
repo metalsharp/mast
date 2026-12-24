@@ -418,6 +418,68 @@ fn change<S: Sys>(s: &S, from: u64, until: u64) -> u64 {
     while high - low > 60 { let middle = (low + high) / 2; if s.ahead(middle).0 == start { low = middle; } else { high = middle; } }
     high - high % 60
 }
+/// What Windows calls the Mac's zone, such as `W. Europe Standard Time`, which is its key in the registry's Time Zones too.
+/// A zone that Windows has no name for is `Standard Time`.
+pub fn zone_called<S: Sys>(s: &S) -> Wide {
+    let (name, size) = s.zone_name();
+    let all = crate::zone_names::ZONES;
+    // `Windows' name=the Mac's,the Mac's;`
+    let (mut i, mut start, mut names) = (0usize, 0usize, 0usize);
+    let mut word = 0usize;
+    while i < all.len() && size != 0 {
+        let c = all[i];
+        if c == 61 { names = i; word = i + 1; }
+        if c == 44 || c == 59 {
+            if (i - word) as u64 == size {
+                let mut k = 0usize;
+                while word + k < i && all[word + k] as u64 == peek8(name + k as u64) { k += 1; }
+                if word + k == i {
+                    let mut b = Buffer::new(s);
+                    let mut k = start;
+                    while k < names { b.unit(all[k] as u64); k += 1; }
+                    return b.done();
+                }
+            }
+            word = i + 1;
+            if c == 59 { start = i + 1; }
+        }
+        i += 1;
+    }
+    ascii(s, b"Standard Time")
+}
+/// The name of a zone's summer time: `Daylight` for `Standard`.
+pub fn summer_called<S: Sys>(s: &S, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < name.count {
+        if name.from(i).starts(b"Standard") { b.ascii(b"Daylight"); i += 8; } else { b.unit(name.get(i)); i += 1; }
+    }
+    b.done()
+}
+/// When a rule of a TIME_ZONE_INFORMATION is in a year, in its local time in units of 100 ns: a date, or without a year the
+/// day of the week that is the first to fourth of the month, or with 5 the last.
+fn when(p: u64, year: u64) -> u64 {
+    let (month, day) = (peek16(p + 2), peek16(p + 6));
+    let day = if peek16(p) != 0 { days(peek16(p), month, day) } else {
+        let first = days(year, month, 1);
+        let mut n = (peek16(p + 4) + 7 - date(first).3) % 7 + 7 * (day - if day != 0 { 1 } else { 0 });
+        while n >= month_days(year, month) { n -= 7; }
+        first + n
+    };
+    (((day * 24 + peek16(p + 8)) * 60 + peek16(p + 10)) * 60 + peek16(p + 12)) * 10000000
+}
+/// How much UTC has more than a program's zone at a time, which is one in UTC or in the zone.
+fn behind(p: u64, time: u64, utc: bool) -> u64 {
+    let units = |at: u64| -> u64 { signed32(peek32(p + at)).wrapping_mul(600000000) };
+    let bias = units(0);
+    let (months, year) = ((peek16(p + 70), peek16(p + 154)), date(if utc { time.wrapping_sub(bias) } else { time } / 864000000000).0);
+    if months.0 == 0 || months.1 == 0 || months.0 > 12 || months.1 > 12 { return bias; }
+    let (plain, moved) = (bias.wrapping_add(units(84)), bias.wrapping_add(units(168)));
+    let (winter, summer) = (when(p + 68, year), when(p + 152, year));
+    let (winter, summer) = if utc { (winter.wrapping_add(moved), summer.wrapping_add(plain)) } else { (winter, summer) };
+    let now = if summer < winter { time >= summer && time < winter } else { time >= summer || time < winter };
+    if now { moved } else { plain }
+}
 /// TIME_ZONE_INFORMATION for the rules of the year that a time is in. The bias is what UTC has more.
 pub fn zone<S: Sys>(s: &S, p: u64, time: u64) -> u64 {
     fill(p, 0, 172);
@@ -426,9 +488,10 @@ pub fn zone<S: Sys>(s: &S, p: u64, time: u64) -> u64 {
     let (first, second) = { let a = change(s, start, start + 31622400); (a, if a == 0 { 0 } else { change(s, a, start + 31622400) }) };
     let (now, summer) = s.ahead(unix(time));
     let minutes = |seconds: u64| -> u64 { (if negative(seconds) { minus(minus(seconds) / 60) } else { seconds / 60 }) & 0xFFFFFFFF };
-    let put_name = |at: u64, words: &[u8]| { let w = ascii(s, words); copy(at, w.at, 2 * w.count); };
-    put_name(p + 4, b"Standard Time");
-    put_name(p + 88, b"Daylight Time");
+    let name = zone_called(s);
+    let other = summer_called(s, name).first(31);
+    copy(p + 4, name.at, 2 * name.first(31).count);
+    copy(p + 88, other.at, 2 * other.count);
     if first == 0 || second == 0 { poke32(p, minutes(minus(now))); return 0; }
     let standard = if s.ahead(first).1 { second } else { first };
     let daylight = if standard == first { second } else { first };
@@ -442,22 +505,32 @@ pub fn zone<S: Sys>(s: &S, p: u64, time: u64) -> u64 {
         let (y, month, day, week) = date(local / 86400);
         poke16(p + *at + 2, month);
         poke16(p + *at + 4, week);
-        poke16(p + *at + 6, if day + 7 > month_days(y, month) && day > 28 { 5 } else { (day + 6) / 7 });
+        poke16(p + *at + 6, if day + 7 > month_days(y, month) { 5 } else { (day + 6) / 7 });
         poke16(p + *at + 8, local / 3600 % 24);
         poke16(p + *at + 10, local / 60 % 60);
     }
     if summer { 2 } else { 1 }
 }
 pub fn GetTimeZoneInformation<S: Sys>(s: &S, to: u64) -> Answer { let p = s.span(to, 172, WRITE)?; Ok(zone(s, p, s.now())) }
-pub fn GetDynamicTimeZoneInformation<S: Sys>(s: &S, to: u64) -> Answer { let p = s.span(to, 432, WRITE)?; fill(p, 0, 432); Ok(zone(s, p, s.now())) }
-/// The Mac's own zone is the only one that is here.
+pub fn GetDynamicTimeZoneInformation<S: Sys>(s: &S, to: u64) -> Answer { let p = s.span(to, 432, WRITE)?;
+    fill(p, 0, 432);
+    let name = zone_called(s);
+    copy(p + 172, name.at, 2 * name.count);
+    Ok(zone(s, p, s.now()))
+}
+/// In the zone that the program gives, by its rules, or in the Mac's.
 pub fn SystemTimeToTzSpecificLocalTime<S: Sys>(s: &S, given: u64, from: u64, to: u64) -> Answer {
-    if given != 0 { s.span(given, 172, READ)?; }
-    match system_time(s.span(from, 16, READ)?) { Some(t) => { put_system(s.span(to, 16, WRITE)?, t.wrapping_add(ahead(s, t))); Ok(1) } None => fail(s, ERROR_BAD_PARAMETER) }
+    let zone = if given != 0 { s.span(given, 172, READ)? } else { 0 };
+    match system_time(s.span(from, 16, READ)?) {
+        Some(t) if zone != 0 => { put_system(s.span(to, 16, WRITE)?, t.wrapping_sub(behind(zone, t, true))); Ok(1) }
+        Some(t) => { put_system(s.span(to, 16, WRITE)?, t.wrapping_add(ahead(s, t))); Ok(1) }
+        None => fail(s, ERROR_BAD_PARAMETER),
+    }
 }
 pub fn TzSpecificLocalTimeToSystemTime<S: Sys>(s: &S, given: u64, from: u64, to: u64) -> Answer {
-    if given != 0 { s.span(given, 172, READ)?; }
+    let zone = if given != 0 { s.span(given, 172, READ)? } else { 0 };
     match system_time(s.span(from, 16, READ)?) {
+        Some(t) if zone != 0 => { put_system(s.span(to, 16, WRITE)?, t.wrapping_add(behind(zone, t, false))); Ok(1) }
         Some(t) => { let first = t.wrapping_sub(ahead(s, t)); put_system(s.span(to, 16, WRITE)?, t.wrapping_sub(ahead(s, first))); Ok(1) }
         None => fail(s, ERROR_BAD_PARAMETER),
     }

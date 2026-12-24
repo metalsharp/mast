@@ -260,6 +260,9 @@ static INT_PTR CALLBACK form_proc(HWND d, UINT m, WPARAM wp, LPARAM lp) {
 static void test_basics(void) {
     wchar_t s[64];
     CHECK(LoadStringW(instance, 1, s, 64) == 13 && !wcscmp(s, L"Mast GUI test"), "LoadString: %ls", s);
+    // With no room it gives the place of the text, and writes nothing beside that.
+    struct { const wchar_t *at; void *next; } place = { NULL, (void *)1 };
+    CHECK(LoadStringW(instance, 1, (LPWSTR)&place.at, 0) == 13 && place.at && !wcsncmp(place.at, L"Mast GUI test", 13) && place.next == (void *)1, "LoadString's place");
     RECT r = { 0, 0, 100, 50 }, q;
     CHECK(InflateRect(&r, 5, 5) && r.left == -5 && r.bottom == 55, "InflateRect");
     SetRect(&q, 0, 0, 10, 10);
