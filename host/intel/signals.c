@@ -206,7 +206,8 @@ static uint32_t meaning(uint64_t t, ucontext_t *u, int number) {
         return privileged((const uint8_t *)F(t, CPU_RIP)) ? STOP_PRIVILEGED : STOP_PROTECTION;
     case 14:
         if ((uint64_t)((int64_t)(at << 16) >> 16) != at) return STOP_PROTECTION;
-        F(t, CPU_FAULT_KIND) = error & 16 ? 8 : error >> 1 & 1;
+        // Where there is no memory at all, only the address says that it was to run.
+        F(t, CPU_FAULT_KIND) = error & 16 || at == F(t, CPU_RIP) ? 8 : error >> 1 & 1;
         return STOP_ACCESS;
     case 16: return STOP_X87;
     case 19: return STOP_FLOAT;
@@ -226,9 +227,10 @@ static void of_native_code(int number, ucontext_t *u) {
     write(2, line, n < (int)sizeof line ? n : (int)sizeof line);
     // It may be a function of the program's that native code called as if it were its own: then whose call it was helps.
     if (pc < 0x200000000 || pc >> 40 == 1)
-        for (uint64_t *s = (uint64_t *)(u->uc_mcontext->__ss.__rsp & ~7ull), i = 0, k = 0; i < 64 && k < 4; i++)
-            if (s[i] > 0x200000000 && dladdr((void *)s[i], &at) && at.dli_sname) {
-                n = snprintf(line, sizeof line, "mast:   from %s+0x%llx\n", at.dli_sname, s[i] - (uint64_t)at.dli_saddr);
+        for (uint64_t i = 0, k = 0, from; i < 64 && k < 4; i++)
+            if (mach_vm_read_overwrite(mach_task_self(), (u->uc_mcontext->__ss.__rsp & ~7ull) + 8 * i, 8, (uint64_t)&from, &(mach_vm_size_t){0}) == KERN_SUCCESS
+                && from > 0x200000000 && dladdr((void *)from, &at) && at.dli_sname) {
+                n = snprintf(line, sizeof line, "mast:   from %s+0x%llx\n", at.dli_sname, from - (uint64_t)at.dli_saddr);
                 write(2, line, n < (int)sizeof line ? n : (int)sizeof line);
                 k++;
             }

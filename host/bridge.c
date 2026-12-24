@@ -379,6 +379,11 @@ static const char *described(Types *t, Argument *a, const char *c) {
         t->before = 1;
         return a->counted ? NULL : end;
     }
+#if defined(__x86_64__)
+    if (!bridge_narrow && (a->structure = known_structure(t->scope, a->name, a->length))) {
+        if (!(way == 2 && !memcmp(c + 1, "by", 2)) && structure_leads(a->structure)) t->before = 1; else a->structure = NULL;
+    }
+#endif
     // What isn't described is passed as it is, which a 64-bit program doesn't notice.
     if (bridge_narrow && !(a->structure = known_structure(t->scope, a->name, a->length)))
         bridge_say("a bridge has a function with a structure that it doesn't describe: %.*s", (int)a->length, a->name);
@@ -738,6 +743,7 @@ static void see_guest_object(uint64_t object, const mbi_interface *of, Scope *sc
     for (uint32_t i = 0; i < some; i++) if (doors[i]) mast_bridge_asks(ASK_PUT, vtable + 8 * i, doors[i], 0, 0);
 }
 void bridge_see_function(uint64_t function, const char *text, const void *const *refs, Scope *scope) {
+    function = bridge_door_out(function);
     if (!function || !text || !guests(function)) return;
     os_unfair_lock_lock(&tables);
     if (!table_find(&by_guest, function)) {
@@ -765,6 +771,46 @@ static inline __attribute__((always_inline)) uint64_t slot_of(uint64_t t, const 
     }
     return stack[i - 4];
 }
+
+#if defined(__x86_64__)
+// The functions in structures that a 64-bit program gives a bridge are doors while the function runs, and what the bridge copies from
+// there stays one. The program's own memory has what it had afterwards.
+typedef struct { uint64_t *place[64], door[64], had[64]; int count; } Lent;
+static void lend_object(void *of, uint64_t object, const mbi_interface *is, Scope *scope) { (void)of; see_guest_object(object, is, scope); }
+static void lend_function(void *of, uint64_t *place, const char *types, Scope *scope) {
+    Lent *l = of;
+    uint64_t had, door;
+    memcpy(&had, place, 8);
+    if (!guests(had) || l->count == 64) return;
+    bridge_see_function(had, types, NULL, scope);
+    door = door_in(had);
+    l->place[l->count] = place;
+    l->door[l->count] = door;
+    l->had[l->count++] = had;
+    mast_bridge_asks(ASK_PUT, (uint64_t)place, door, 0, 0);
+}
+static void lend_doors(Lent *l, uint64_t t, const Types *types, const uint64_t *stack) {
+    Seen seen = { lend_object, lend_function, l };
+    for (int i = 0; i < types->count; i++) {
+        const Argument *a = &types->a[i];
+        uint64_t at = a->kind == '{' && a->structure && a->way != 'o' ? slot_of(t, types, stack, i) : 0, n = 1;
+        if (at < 0x10000) continue;
+        if (a->counted == '=') n = a->number;
+        else if (a->counted && a->number < types->count) {
+            n = slot_of(t, types, stack, (int)a->number);
+            n = a->counted == '*' ? (uint32_t)n : n < 0x10000 ? 0 : *(const uint32_t *)n;
+        }
+        for (uint64_t k = 0; k < n && k < 0x10000; k++) structure_walk(a->structure, at + k * structure_size(a->structure, 1), &seen);
+    }
+}
+static void take_doors(const Lent *l) {
+    for (int i = l->count - 1; i >= 0; i--) {
+        uint64_t now;
+        memcpy(&now, l->place[i], 8);
+        if (now == l->door[i]) mast_bridge_asks(ASK_PUT, (uint64_t)l->place[i], l->had[i], 0, 0);
+    }
+}
+#endif
 
 // The guest called this native function. It gives 0, or the address of an argument on the guest's stack that isn't there.
 static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Native *n, int locked) {
@@ -896,6 +942,11 @@ static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Na
     }
     if (locked) mast_runtime_unlock();
     bridge_current = t;
+#if defined(__x86_64__)
+    Lent lent;
+    lent.count = 0;
+    if (types->before) lend_doors(&lent, t, types, stack);
+#endif
     if (types->before)
         for (int i = 0; i < types->count; i++) {
             if (types->a[i].kind == 'O') see_guest_object(slot_of(t, types, stack, i), types->a[i].ref, types->scope);
@@ -938,6 +989,9 @@ static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Na
         }
     mast_native_invoke(n->function, registers, room, types->stack);
     uint64_t result = registers[0];
+#if defined(__x86_64__)
+    if (lent.count) take_doors(&lent);
+#endif
     if (DOORED && doors_in) {
         result = door_out(result);
         for (int i = 0; i < types->count; i++) {
