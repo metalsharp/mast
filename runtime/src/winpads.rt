@@ -1,0 +1,388 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows.Gaming.Input: the controllers that Mast's XInput has, as a Gamepad, a RawGameController and a UINavigationController
+//! each. They are the same Microsoft controller here as in `bridges/input`. No arcade stick, flight stick or wheel is known as one:
+//! their lists are empty, and a stick or wheel is there for DirectInput and HID.
+//!
+//! A controller's three objects last from when it is seen until it is gone, so a program can compare them. A thread looks for
+//! changes while someone listens to them; it also tells a new listener of the controllers that are there already.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::Buffer;
+use crate::state::*;
+use crate::winclasses::*;
+use crate::winids::*;
+
+/// How many controllers there can be.
+const PADS: u64 = 4;
+/// Which of the four a controller is, and what its motors do: four doubles.
+const P_PLACE: u64 = 0x58;
+const P_MOTORS: u64 = 0x60;
+const P_SIZE: u64 = 0x80;
+/// The three objects of a controller.
+const GAMEPAD: u64 = 0;
+const RAW: u64 = 1;
+const NAVIGATION: u64 = 2;
+/// What is listened to: one of those that came, or with this one that went.
+const WENT: u64 = 0x10;
+
+// XINPUT_GAMEPAD's buttons.
+const UP: u64 = 0x1;
+const DOWN: u64 = 0x2;
+const LEFT: u64 = 0x4;
+const RIGHT: u64 = 0x8;
+const START: u64 = 0x10;
+const BACK: u64 = 0x20;
+const LEFT_STICK: u64 = 0x40;
+const RIGHT_STICK: u64 = 0x80;
+const LEFT_SHOULDER: u64 = 0x100;
+const RIGHT_SHOULDER: u64 = 0x200;
+const A: u64 = 0x1000;
+const B: u64 = 0x2000;
+const X: u64 = 0x4000;
+const Y: u64 = 0x8000;
+/// XInput's button for each bit of GamepadButtons, and its GameControllerButtonLabel. The two in the middle are named as on
+/// the controller of the Xbox 360, which this one is.
+const BUTTONS: [(u64, u64); 14] = [(START, 2), (BACK, 1), (A, 9), (B, 10), (X, 11), (Y, 12), (UP, 5), (DOWN, 6), (LEFT, 7), (RIGHT, 8), (LEFT_SHOULDER, 13), (RIGHT_SHOULDER, 16),
+    (LEFT_STICK, 15), (RIGHT_STICK, 18)];
+/// The buttons of a RawGameController in the order of the controller's HID report: places in `BUTTONS`.
+const RAW_BUTTONS: [u64; 10] = [2, 3, 4, 5, 10, 11, 1, 0, 12, 13];
+/// XInput's own threshold for a trigger that counts as a button.
+const PRESSED: u64 = 30;
+
+// XInput.
+
+/// One of XInput's functions, 0 when it isn't there.
+fn xinput<S: Sys>(s: &S, i: u64) -> u64 {
+    let place = facts(s) + R_XINPUT + 8 * i;
+    if peek(place) == 0 {
+        let name: &[u8] = match i { 0 => b"XInputGetState", 1 => b"XInputSetState", _ => b"XInputGetCapabilities" };
+        // By its whole path, for a mod's file of the same name may lie beside the program.
+        poke(place, crate::bridge::export(s, b"C:\\Windows\\System32\\xinput1_4.dll", name));
+    }
+    peek(place)
+}
+/// What a controller reports, as XINPUT_GAMEPAD has it: the buttons, both triggers, and both sticks' axes, with their signs.
+struct State { there: bool, buttons: u64, left: u64, right: u64, sticks: [u64; 4] }
+fn state<S: Sys>(s: &S, place: u64) -> Result<State, Fault> {
+    let nothing = State { there: false, buttons: 0, left: 0, right: 0, sticks: [0, 0, 0, 0] };
+    let f = xinput(s, 0);
+    let r = if f == 0 { 0 } else { room(s, 16) };
+    if r == 0 { return Ok(nothing); }
+    let e = s.call(f, &[place, r])? & 0xFFFFFFFF;
+    let v = State { there: e == 0, buttons: peek16(r + 4), left: peek8(r + 6), right: peek8(r + 7), sticks: [peek16(r + 8), peek16(r + 10), peek16(r + 12), peek16(r + 14)] };
+    free(s, r);
+    Ok(if e == 0 { v } else { nothing })
+}
+/// Brings the objects in line with the controllers that are there.
+fn look<S: Sys>(s: &S) -> Result<(), Fault> {
+    let mut i = 0u64;
+    while i < PADS {
+        let there = state(s, i)?.there;
+        let row = facts(s) + R_PADS + 32 * i;
+        let had = peek(row) != 0;
+        if there && !had {
+            let (a, b, c) = (made(s, T_GAMEPAD, 0, P_SIZE), made(s, T_RAW, 0, P_SIZE), made(s, T_NAVIGATION, 0, P_SIZE));
+            if a == 0 || b == 0 || c == 0 { release(s, a)?; release(s, b)?; release(s, c)?; return Ok(()); }
+            poke(a + P_PLACE, i);
+            poke(b + P_PLACE, i);
+            poke(c + P_PLACE, i);
+            poke(row, a);
+            poke(row + 8, b);
+            poke(row + 16, c);
+        }
+        if !there && had {
+            let gone = [peek(row), peek(row + 8), peek(row + 16)];
+            poke(row, 0);
+            poke(row + 8, 0);
+            poke(row + 16, 0);
+            for o in gone.iter() { release(s, *o)?; }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+/// One of a controller's objects, or 0 if it isn't there. The record has the reference.
+fn at_place<S: Sys>(s: &S, place: u64, which: u64) -> u64 { peek(facts(s) + R_PADS + 32 * place + 8 * which) }
+fn there<S: Sys>(s: &S, o: u64) -> bool { let i = peek(o + P_PLACE); at_place(s, i, GAMEPAD) == o || at_place(s, i, RAW) == o || at_place(s, i, NAVIGATION) == o }
+/// What a controller reports; nothing pressed once it is gone.
+fn reading<S: Sys>(s: &S, o: u64) -> Result<State, Fault> {
+    if there(s, o) { return state(s, peek(o + P_PLACE)); }
+    Ok(State { there: false, buttons: 0, left: 0, right: 0, sticks: [0, 0, 0, 0] })
+}
+/// Microseconds, of which the documentation only says that later readings have more.
+fn moment<S: Sys>(s: &S) -> u64 { s.ticks() / 10 }
+
+// The numbers. An axis goes from -1 to 1.
+
+fn signed(v: u64) -> f64 { if v & 0x8000 != 0 { 0.0 - ((0x10000 - (v & 0xFFFF)) as f64) } else { (v & 0xFFFF) as f64 } }
+fn axis(v: u64) -> u64 { let r = signed(v) / 32767.0; (if r < -1.0 { -1.0 } else { r }).to_bits() }
+fn trigger(v: u64) -> u64 { (v as f64 / 255.0).to_bits() }
+/// Whether an axis is more than half the way to one side or the other.
+fn high(v: u64) -> bool { v & 0x8000 == 0 && v > 0x4000 }
+fn low(v: u64) -> bool { v & 0x8000 != 0 && v < 0xC000 }
+
+fn list_now<S: Sys>(s: &S, which: u64, e: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    look(s)?;
+    let (mut n, mut i) = (0u64, 0u64);
+    while i < PADS { if at_place(s, i, which) != 0 { n += 1; } i += 1; }
+    let l = list(s, e, n);
+    if l == 0 { return give_object(s, to, 0); }
+    // A reference is only a number in the object here: no program runs meanwhile, so the controllers are the same.
+    (n, i) = (0, 0);
+    while i < PADS { let o = at_place(s, i, which); if o != 0 { poke(o + 8, peek(o + 8) + 1); set_item(l, n, o); n += 1; } i += 1; }
+    give_object(s, to, l)
+}
+/// FromGameController: the object of another kind of the same controller, or none.
+fn same_one<S: Sys>(s: &S, from: u64, which: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if from == 0 { return Ok(E_INVALIDARG); }
+    let mut o = 0u64;
+    for t in [T_GAMEPAD, T_RAW, T_NAVIGATION].iter() { if o == 0 { o = of_type(s, from, *t)?; } }
+    if o == 0 || !there(s, o) { return Ok(S_OK); }
+    let other = at_place(s, peek(o + P_PLACE), which);
+    add_ref(s, other)?;
+    give64(s, to, other)
+}
+
+// Who listens.
+
+fn listen_to<S: Sys>(s: &S, what: u64, calls: u64, to: u64) -> Answer {
+    let r = facts(s);
+    if what & WENT != 0 { look(s)?; }
+    let (h, answer) = listen(s, r + R_WATCHERS, what, calls, to)?;
+    if h == 0 { return Ok(answer); }
+    // Who hears of those that go hears of the ones that are there now.
+    let mut i = 0u64;
+    while what & WENT != 0 && i < PADS { let o = at_place(s, i, what & 3); if o != 0 { poke(o + 8, peek(o + 8) + 1); poke(h + H_TOLD + 8 * i, o); } i += 1; }
+    if peek(r + R_WATCH) == 0 {
+        let start = start_of(s, 0);
+        if start != 0 { if let Ok((t, _)) = crate::threads::create(s, 0, 0, start, 0, 0) { poke(r + R_WATCH, 1); let _ = crate::object::close(s, t); } }
+    }
+    Ok(answer)
+}
+/// Tells one listener of one change that it hasn't heard of; whether there was one.
+fn tell_one<S: Sys>(s: &S, went: bool) -> Result<bool, Fault> {
+    let mut h = peek(facts(s) + R_WATCHERS);
+    while h != 0 {
+        let what = peek(h + H_WHAT);
+        let mut i = 0u64;
+        while i < PADS && went == (what & WENT != 0) {
+            let (now, told) = (at_place(s, i, what & 3), peek(h + H_TOLD + 8 * i));
+            if now != told {
+                if now != 0 { poke(now + 8, peek(now + 8) + 1); }
+                poke(h + H_TOLD + 8 * i, now);
+                // For the one kind of listener what is new counts, and for the other what was there.
+                let (news, calls) = (if went { told } else { now }, peek(h + H_CALLS));
+                if news != 0 { add_ref(s, news)?; notify(s, calls, 0, news)?; release(s, news)?; }
+                release(s, told)?;
+                return Ok(true);
+            }
+            i += 1;
+        }
+        h = peek(h);
+    }
+    Ok(false)
+}
+/// The start of the thread that looks for controllers, ten times a second, until nobody listens.
+pub fn MastRtPads<S: Sys>(s: &S, _none: u64) -> Answer {
+    crate::apartment::CoInitializeEx(s, 0, 0)?;
+    while peek(facts(s) + R_WATCHERS) != 0 {
+        look(s)?;
+        while tell_one(s, true)? {}
+        while tell_one(s, false)? {}
+        crate::sync::pause(s, 1000000, false)?;
+    }
+    poke(facts(s) + R_WATCH, 0);
+    crate::apartment::CoUninitialize(s)?;
+    Ok(0)
+}
+
+// The methods.
+
+/// What each class's statics are of: the kind of object, or none.
+fn statics<S: Sys>(s: &S, which: u64, e: u64, slot: u64, a: &[u64]) -> Answer {
+    let place = facts(s) + R_WATCHERS;
+    match slot {
+        6 => if which == NONE { listen_never(s, a[0], a[1]) } else { listen_to(s, which, a[0], a[1]) },
+        8 => if which == NONE { listen_never(s, a[0], a[1]) } else { listen_to(s, which | WENT, a[0], a[1]) },
+        7 | 9 => if which == NONE { Ok(S_OK) } else { unlisten(s, place, a[0]) },
+        10 => if which == NONE { let l = list(s, e, 0); give_object(s, a[0], l) } else { list_now(s, which, e, a[0]) },
+        _ => from_controller(s, which, slot - 5, a),
+    }
+}
+fn from_controller<S: Sys>(s: &S, which: u64, slot: u64, a: &[u64]) -> Answer {
+    if slot != 6 { return Ok(E_NOTIMPL); }
+    if which != NONE { return same_one(s, a[0], which, a[1]); }
+    if a[0] == 0 { return Ok(E_INVALIDARG); }
+    give_none(s, a[1])
+}
+const NONE: u64 = 0xFF;
+pub fn call<S: Sys>(s: &S, o: u64, i: u64, slot: u64, a: &[u64]) -> Answer {
+    match i {
+        I_GAMEPADS => statics(s, GAMEPAD, E_GAMEPAD, slot, a),
+        I_RAWS => statics(s, RAW, E_RAW, slot, a),
+        I_NAVIGATIONS => statics(s, NAVIGATION, E_NAVIGATION, slot, a),
+        I_ARCADES => statics(s, NONE, E_ARCADE, slot, a),
+        I_FLIGHTS => statics(s, NONE, E_FLIGHT, slot, a),
+        I_WHEELS => statics(s, NONE, E_WHEEL, slot, a),
+        I_GAMEPADS2 => from_controller(s, GAMEPAD, slot, a),
+        I_NAVIGATIONS2 => from_controller(s, NAVIGATION, slot, a),
+        I_ARCADES2 | I_WHEELS2 => from_controller(s, NONE, slot, a),
+        I_CONTROLLER => controller(s, o, slot, a),
+        // No battery is known of.
+        I_BATTERY => if slot == 6 { give_none(s, a[0]) } else { Ok(E_NOTIMPL) },
+        I_GAMEPAD => gamepad(s, o, slot, a),
+        I_GAMEPAD2 => if slot == 6 { give32(s, a[1], label(a[0])) } else { Ok(E_NOTIMPL) },
+        I_RAW => raw(s, o, slot, a),
+        I_RAW2 => raw_more(s, o, slot, a),
+        _ => navigation(s, o, slot, a),
+    }
+}
+fn controller<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    match slot {
+        // Headsets and whose controller it is: neither is known, so neither changes.
+        6 | 8 | 10 => listen_never(s, a[0], a[1]),
+        7 | 9 | 11 => Ok(S_OK),
+        12 | 14 => give_none(s, a[0]),
+        13 => {
+            // XINPUT_CAPABILITIES has 20 bytes, and in its flags XINPUT_CAPS_WIRELESS 2.
+            if a[0] == 0 { return Ok(E_POINTER); }
+            let (f, r) = (xinput(s, 2), room(s, 24));
+            if f == 0 || r == 0 { free(s, r); return give_bool(s, a[0], false); }
+            s.clear(r, 24)?;
+            let e = s.call(f, &[peek(o + P_PLACE), 0, r])? & 0xFFFFFFFF;
+            let flags = peek16(r + 2);
+            free(s, r);
+            give_bool(s, a[0], e == 0 && flags & 2 != 0)
+        }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// The label of one of GamepadButtons.
+fn label(button: u64) -> u64 {
+    let mut i = 0usize;
+    while i < BUTTONS.len() { if button & 0xFFFFFFFF == 1u64 << (i as u64) { return BUTTONS[i].1; } i += 1; }
+    0
+}
+fn gamepad<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    match slot {
+        6 => { if a[0] == 0 { return Ok(E_POINTER); } s.give(a[0], o + P_MOTORS, 32)?; Ok(S_OK) }
+        7 => {
+            // GamepadVibration's four doubles come by their address, and to an ARM64 program's callee in registers.
+            let mut m = [0u64; 4];
+            let mut k = 0u64;
+            while k < 4 {
+                let v = if s.arm() { real(s, 0, k) } else { s.r64(a[0] + 8 * k)? };
+                let r = f64::from_bits(v);
+                m[k as usize] = if r > 1.0 { 1.0f64.to_bits() } else if r > 0.0 { v } else { 0 };
+                poke(o + P_MOTORS + 8 * k, m[k as usize]);
+                k += 1;
+            }
+            // The motors in the triggers are of a later controller than XInput's.
+            let (f, r) = (xinput(s, 1), room(s, 8));
+            if f != 0 && r != 0 && there(s, o) {
+                poke16(r, (f64::from_bits(m[0]) * 65535.0) as u64);
+                poke16(r + 2, (f64::from_bits(m[1]) * 65535.0) as u64);
+                s.call(f, &[peek(o + P_PLACE), r])?;
+            }
+            free(s, r);
+            Ok(S_OK)
+        }
+        8 => {
+            if a[0] == 0 { return Ok(E_POINTER); }
+            let r = reading(s, o)?;
+            let mut buttons = 0u64;
+            let mut i = 0usize;
+            while i < BUTTONS.len() { if r.buttons & BUTTONS[i].0 != 0 { buttons |= 1u64 << (i as u64); } i += 1; }
+            s.w64(a[0], moment(s))?;
+            s.w64(a[0] + 8, buttons)?;
+            s.w64(a[0] + 16, trigger(r.left))?;
+            s.w64(a[0] + 24, trigger(r.right))?;
+            let mut k = 0u64;
+            while k < 4 { s.w64(a[0] + 32 + 8 * k, axis(r.sticks[k as usize]))?; k += 1; }
+            Ok(S_OK)
+        }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// GameControllerSwitchPosition of the four buttons of the cross.
+fn cross(b: u64) -> u64 {
+    let (up, down, left, right) = (b & UP != 0 && b & DOWN == 0, b & DOWN != 0 && b & UP == 0, b & LEFT != 0 && b & RIGHT == 0, b & RIGHT != 0 && b & LEFT == 0);
+    if up { if right { 2 } else if left { 8 } else { 1 } } else if down { if right { 4 } else if left { 6 } else { 5 } } else if right { 3 } else if left { 7 } else { 0 }
+}
+/// An axis from 0 to 1, as a raw controller has it. As in the HID report, up is 0.
+fn unsigned(v: u64, turned: bool) -> u64 { let r = (signed(v) + 32768.0) / 65535.0; (if turned { 1.0 - r } else { r }).to_bits() }
+fn raw<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    match slot {
+        // The sticks' four axes and the two triggers.
+        6 => give32(s, a[0], 6),
+        7 => give32(s, a[0], RAW_BUTTONS.len() as u64),
+        8 => { let l = list(s, E_MOTOR, 0); give_object(s, a[0], l) }
+        // As in bridges/input/input.hpp.
+        9 => give16(s, a[0], 0x028E),
+        10 => give16(s, a[0], 0x045E),
+        11 => give32(s, a[0], 1),
+        12 => { let n = a[0] & 0xFFFFFFFF; if n >= RAW_BUTTONS.len() as u64 { return Ok(E_INVALIDARG); } give32(s, a[1], BUTTONS[RAW_BUTTONS[n as usize] as usize].1) }
+        13 => {
+            if a[6] == 0 { return Ok(E_POINTER); }
+            let r = reading(s, o)?;
+            let mut i = 0u64;
+            while i < least(a[0] & 0xFFFFFFFF, RAW_BUTTONS.len() as u64) { s.w8(a[1] + i, if r.buttons & BUTTONS[RAW_BUTTONS[i as usize] as usize].0 != 0 { 1 } else { 0 })?; i += 1; }
+            if a[2] & 0xFFFFFFFF != 0 { s.w32(a[3], cross(r.buttons))?; }
+            i = 0;
+            while i < least(a[4] & 0xFFFFFFFF, 6) {
+                let v = if i == 4 { trigger(r.left) } else if i == 5 { trigger(r.right) } else { unsigned(r.sticks[i as usize], i & 1 != 0) };
+                s.w64(a[5] + 8 * i, v)?;
+                i += 1;
+            }
+            give64(s, a[6], moment(s))
+        }
+        // EightWay.
+        14 => if a[0] & 0xFFFFFFFF != 0 { Ok(E_INVALIDARG) } else { give32(s, a[1], 2) },
+        _ => Ok(E_NOTIMPL),
+    }
+}
+fn raw_more<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    match slot {
+        6 => { let l = list(s, E_HAPTICS, 0); give_object(s, a[0], l) }
+        7 => {
+            let mut b = Buffer::new(s);
+            b.ascii(b"VID_045E&PID_028E&IG_0");
+            b.unit(48 + peek(o + P_PLACE));
+            let w = b.done();
+            give_text(s, a[0], w)
+        }
+        8 => give_words(s, a[0], b"Controller (XBOX 360 For Windows)"),
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// RequiredUINavigationButtons and OptionalUINavigationButtons, as the documentation gives them to a gamepad's controls.
+fn navigation<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    match slot {
+        6 => {
+            if a[0] == 0 { return Ok(E_POINTER); }
+            let r = reading(s, o)?;
+            let b = r.buttons;
+            let needed = [b & START != 0, b & BACK != 0, b & A != 0, b & B != 0, b & UP != 0 || high(r.sticks[1]), b & DOWN != 0 || low(r.sticks[1]), b & LEFT != 0 || low(r.sticks[0]), b & RIGHT != 0 || high(r.sticks[0])];
+            let more = [b & X != 0, b & Y != 0, b & LEFT_STICK != 0, b & RIGHT_STICK != 0, r.left > PRESSED, r.right > PRESSED, b & LEFT_SHOULDER != 0, b & RIGHT_SHOULDER != 0,
+                high(r.sticks[3]), low(r.sticks[3]), low(r.sticks[2]), high(r.sticks[2])];
+            let (mut x, mut y) = (0u64, 0u64);
+            let mut i = 0usize;
+            while i < needed.len() { if needed[i] { x |= 1u64 << (i as u64); } i += 1; }
+            i = 0;
+            while i < more.len() { if more[i] { y |= 1u64 << (i as u64); } i += 1; }
+            s.w64(a[0], moment(s))?;
+            s.w32(a[0] + 8, x)?;
+            s.w32(a[0] + 12, y)?;
+            Ok(S_OK)
+        }
+        7 => give32(s, a[1], match a[0] & 0xFFFFFFFF { 1 => 11, 2 => 12, 4 => 15, 8 => 18, 0x10 => 14, 0x20 => 17, 0x40 => 13, 0x80 => 16, _ => 0 }),
+        8 => give32(s, a[1], match a[0] & 0xFFFFFFFF { 1 => 2, 2 => 1, 4 => 9, 8 => 10, 0x10 => 5, 0x20 => 6, 0x40 => 7, 0x80 => 8, _ => 0 }),
+        _ => Ok(E_NOTIMPL),
+    }
+}

@@ -854,9 +854,9 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `MastNetPoint_Unadvise` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNotifyNews` | iphlpapi.dll | implemented | `runtime/src/netwatch.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifynews) | – | Waits | Waits |
 | `MastNotifyStart` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifystart) | – | Waits | Waits |
-| `MastObject_AddRef` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_QueryInterface` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_Release` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_AddRef` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll, wintypes.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_QueryInterface` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll, wintypes.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_Release` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll, wintypes.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_Close` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_Count` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_CreateDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
@@ -973,6 +973,52 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `MastRichEdit50Proc` | msftedit.dll | implemented | `runtime/src/rich.rt` | no page of its own | – | Waits | Waits |
 | `MastRpc_Listen` | rpcrt4.dll | implemented | `runtime/src/rpc.rt` | no page of its own | – | Waits | Waits |
 | `MastRpc_Serve` | rpcrt4.dll | implemented | `runtime/src/rpc.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_10` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_11` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_12` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_13` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_14` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_15` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_16` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_17` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_18` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_19` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_20` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_21` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_22` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_23` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_24` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_25` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_26` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_27` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_28` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_29` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_3` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_30` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_31` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_32` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_33` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_34` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_35` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_36` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_37` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_38` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_39` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_4` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_40` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_41` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_42` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_43` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_44` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_5` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_6` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_7` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_8` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRt_9` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | no page of its own | – | Waits | Waits |
+| `MastRtNetwork` | wintypes.dll | implemented | `runtime/src/winfacts.rt` | no page of its own | – | Waits | Waits |
+| `MastRtPads` | wintypes.dll | implemented | `runtime/src/winpads.rt` | no page of its own | – | Waits | Waits |
+| `MastRtQueue` | wintypes.dll | implemented | `runtime/src/winqueue.rt` | no page of its own | – | Waits | Waits |
+| `MastRtQueueProc` | wintypes.dll | implemented | `runtime/src/winqueue.rt` | no page of its own | – | Waits | Waits |
 | `MastRunning_EnumRunning` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastRunning_GetObject` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |
 | `MastRunning_GetTimeOfLastChange` | ole32.dll | implemented | `runtime/src/moniker.rt` | no page of its own | – | Waits | Waits |

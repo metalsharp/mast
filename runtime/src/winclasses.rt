@@ -1,0 +1,710 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! wintypes.dll: the classes of the Windows Runtime that are Windows' own, as far as Mast has them. RoGetActivationFactory looks
+//! for a class here that the program didn't register. Which ones there are is `RT_CLASSES`, and docs/m7.md says what each does; any
+//! other isn't registered, and a program does what it does on a Windows without it.
+//!
+//! An object has a type, and that a list of interfaces, `parts`. The first one's vtable is at the object's start and that of the
+//! k-th at 16 + 8 * k. A vtable isn't an interface's: there is one for each k, all with the same functions, MastRt_3 for the
+//! method at place 3 and so on. Such a function sees by the vtable where the object starts, there which type it is, and so
+//! which interface was called. So a list of anything is one type, and what it is of only says the identifiers.
+//!
+//! A 32-bit program finds no class here: a method takes its own arguments off the stack there, and one function for a place can't
+//! know how many.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, same};
+use crate::state::*;
+use crate::winids::*;
+use crate::winrt::{give_new, new_string, text};
+
+const ILLEGAL_CALL: u64 = 0x8000000E;
+const ILLEGAL_DELEGATE: u64 = 0x80000018;
+
+/// Which type an object is of, and where its own data begins: the first of it is what a generic one is of.
+pub const TYPE: u64 = 16;
+pub const KIND: u64 = 0x50;
+pub const OWN: u64 = 0x58;
+/// The most interfaces of one type.
+const MOST: u64 = 8;
+/// Where the vtables' block has the starts of this DLL's threads.
+pub const STARTS: u64 = ROOM * MOST;
+
+pub const T_VIEW: u64 = 1;
+pub const T_ITERATOR: u64 = 2;
+pub const T_ASYNC: u64 = 3;
+pub const T_ASYNC_PROGRESS: u64 = 4;
+pub const T_GAMEPAD: u64 = 5;
+pub const T_RAW: u64 = 6;
+pub const T_NAVIGATION: u64 = 7;
+pub const T_VALUE: u64 = 8;
+pub const T_VALUES: u64 = 9;
+pub const T_EMPTY: u64 = 10;
+pub const T_URI: u64 = 11;
+pub const T_DECODER: u64 = 12;
+pub const T_ENTRY: u64 = 13;
+pub const T_DEFERRAL: u64 = 14;
+pub const T_PROPERTY_SET: u64 = 15;
+pub const T_VALUE_SET: u64 = 16;
+pub const T_STRING_MAP: u64 = 17;
+pub const T_MAP_VIEW: u64 = 18;
+pub const T_PAIR: u64 = 19;
+pub const T_MAP_CHANGE: u64 = 20;
+pub const T_MEMORY: u64 = 21;
+pub const T_MEMORY_REFERENCE: u64 = 22;
+pub const T_UI: u64 = 23;
+pub const T_ACCESSIBILITY: u64 = 24;
+pub const T_VERSION: u64 = 25;
+pub const T_DEVICE: u64 = 26;
+pub const T_LANGUAGE: u64 = 27;
+pub const T_PROFILE: u64 = 28;
+pub const T_COST: u64 = 29;
+pub const T_ADAPTER: u64 = 30;
+pub const T_ITEM: u64 = 31;
+pub const T_PLAN: u64 = 32;
+pub const T_SECURITY: u64 = 33;
+pub const T_HOST: u64 = 34;
+pub const T_IP: u64 = 35;
+pub const T_BUFFER: u64 = 36;
+pub const T_WRITER: u64 = 37;
+pub const T_READER: u64 = 38;
+pub const T_RANDOM: u64 = 39;
+pub const T_INPUT: u64 = 40;
+pub const T_OUTPUT: u64 = 41;
+pub const T_QUEUE: u64 = 42;
+pub const T_QUEUE_CONTROLLER: u64 = 43;
+pub const T_TIMER: u64 = 44;
+pub const T_SHUTDOWN: u64 = 45;
+/// The factory of a class has this and its place in `RT_CLASSES` as its type.
+const T_FACTORY: u64 = 64;
+
+/// The interfaces of a type, the default one first.
+fn parts(t: u64) -> [u64; 8] {
+    if t >= T_FACTORY { let c = RT_CLASSES[(t - T_FACTORY) as usize]; return [I_FACTORY, c.1, c.2, c.3, 0, 0, 0, 0]; }
+    match t {
+        T_VIEW => [I_VIEW, I_ITERABLE, 0, 0, 0, 0, 0, 0],
+        T_ITERATOR => [I_ITERATOR, 0, 0, 0, 0, 0, 0, 0],
+        T_ASYNC => [I_ASYNC, I_ASYNC_INFO, 0, 0, 0, 0, 0, 0],
+        T_ASYNC_PROGRESS => [I_ASYNC_PROGRESS, I_ASYNC_INFO, 0, 0, 0, 0, 0, 0],
+        T_GAMEPAD => [I_GAMEPAD, I_CONTROLLER, I_GAMEPAD2, I_BATTERY, 0, 0, 0, 0],
+        T_RAW => [I_RAW, I_CONTROLLER, I_RAW2, I_BATTERY, 0, 0, 0, 0],
+        T_NAVIGATION => [I_NAVIGATION, I_CONTROLLER, I_BATTERY, 0, 0, 0, 0, 0],
+        T_VALUE => [I_REFERENCE, I_VALUE, 0, 0, 0, 0, 0, 0],
+        T_VALUES => [I_REFERENCES, I_VALUE, 0, 0, 0, 0, 0, 0],
+        T_EMPTY => [I_VALUE, 0, 0, 0, 0, 0, 0, 0],
+        T_URI => [I_URI, I_URI_CANONICAL, I_STRINGABLE, 0, 0, 0, 0, 0],
+        T_DECODER => [I_DECODER, I_VIEW, I_ITERABLE, 0, 0, 0, 0, 0],
+        T_ENTRY => [I_DECODER_ENTRY, 0, 0, 0, 0, 0, 0, 0],
+        T_DEFERRAL => [I_DEFERRAL, I_CLOSABLE, 0, 0, 0, 0, 0, 0],
+        T_PROPERTY_SET | T_VALUE_SET => [I_PROPERTY_SET, I_OBSERVABLE, I_MAP, I_ITERABLE, 0, 0, 0, 0],
+        T_STRING_MAP => [I_MAP, I_ITERABLE, I_OBSERVABLE, 0, 0, 0, 0, 0],
+        T_MAP_VIEW => [I_MAP_VIEW, I_ITERABLE, 0, 0, 0, 0, 0, 0],
+        T_PAIR => [I_PAIR, 0, 0, 0, 0, 0, 0, 0],
+        T_MAP_CHANGE => [I_MAP_CHANGE, 0, 0, 0, 0, 0, 0, 0],
+        T_MEMORY => [I_MEMORY, I_CLOSABLE, 0, 0, 0, 0, 0, 0],
+        T_MEMORY_REFERENCE => [I_MEMORY_REFERENCE, I_CLOSABLE, I_MEMORY_BYTES, 0, 0, 0, 0, 0],
+        T_UI => [I_UI, I_UI2, I_UI3, I_UI4, I_UI5, I_UI6, 0, 0],
+        T_ACCESSIBILITY => [I_ACCESSIBILITY, 0, 0, 0, 0, 0, 0, 0],
+        T_VERSION => [I_VERSION, I_VERSION2, 0, 0, 0, 0, 0, 0],
+        T_DEVICE => [I_DEVICE, I_DEVICE2, 0, 0, 0, 0, 0, 0],
+        T_LANGUAGE => [I_LANGUAGE, I_LANGUAGE2, I_SUBTAGS, 0, 0, 0, 0, 0],
+        T_PROFILE => [I_PROFILE, I_PROFILE2, 0, 0, 0, 0, 0, 0],
+        T_COST => [I_COST, I_COST2, 0, 0, 0, 0, 0, 0],
+        T_ADAPTER => [I_ADAPTER, 0, 0, 0, 0, 0, 0, 0],
+        T_ITEM => [I_ITEM, 0, 0, 0, 0, 0, 0, 0],
+        T_PLAN => [I_PLAN, 0, 0, 0, 0, 0, 0, 0],
+        T_SECURITY => [I_SECURITY, 0, 0, 0, 0, 0, 0, 0],
+        T_HOST => [I_HOST, I_STRINGABLE, 0, 0, 0, 0, 0, 0],
+        T_IP => [I_IP, 0, 0, 0, 0, 0, 0, 0],
+        T_BUFFER => [I_BUFFER, I_BUFFER_BYTES, 0, 0, 0, 0, 0, 0],
+        T_WRITER => [I_WRITER, I_CLOSABLE, 0, 0, 0, 0, 0, 0],
+        T_READER => [I_READER, I_CLOSABLE, 0, 0, 0, 0, 0, 0],
+        T_RANDOM => [I_RANDOM, I_OUTPUT, I_CLOSABLE, I_INPUT, 0, 0, 0, 0],
+        T_INPUT => [I_INPUT, I_CLOSABLE, 0, 0, 0, 0, 0, 0],
+        T_OUTPUT => [I_OUTPUT, I_CLOSABLE, 0, 0, 0, 0, 0, 0],
+        T_QUEUE => [I_QUEUE, I_QUEUE2, 0, 0, 0, 0, 0, 0],
+        T_QUEUE_CONTROLLER => [I_QUEUE_CONTROLLER, 0, 0, 0, 0, 0, 0, 0],
+        T_TIMER => [I_TIMER, 0, 0, 0, 0, 0, 0, 0],
+        T_SHUTDOWN => [I_SHUTDOWN, 0, 0, 0, 0, 0, 0, 0],
+        _ => [0, 0, 0, 0, 0, 0, 0, 0],
+    }
+}
+/// The classes with a factory: their names, and what the factory has beside IActivationFactory. RoActivateInstance makes the
+/// first eight, see `activate`.
+pub const RT_CLASSES: [(&[u8], u64, u64, u64); 34] = [
+    (b"Windows.Foundation.Collections.PropertySet", 0, 0, 0),
+    (b"Windows.Foundation.Collections.ValueSet", 0, 0, 0),
+    (b"Windows.Foundation.Collections.StringMap", 0, 0, 0),
+    (b"Windows.UI.ViewManagement.UISettings", 0, 0, 0),
+    (b"Windows.UI.ViewManagement.AccessibilitySettings", 0, 0, 0),
+    (b"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation", 0, 0, 0),
+    (b"Windows.Storage.Streams.DataWriter", I_WRITER_NEW, 0, 0),
+    (b"Windows.Storage.Streams.InMemoryRandomAccessStream", 0, 0, 0),
+    (b"Windows.Gaming.Input.Gamepad", I_GAMEPADS, I_GAMEPADS2, 0),
+    (b"Windows.Gaming.Input.RawGameController", I_RAWS, 0, 0),
+    (b"Windows.Gaming.Input.UINavigationController", I_NAVIGATIONS, I_NAVIGATIONS2, 0),
+    (b"Windows.Gaming.Input.ArcadeStick", I_ARCADES, I_ARCADES2, 0),
+    (b"Windows.Gaming.Input.FlightStick", I_FLIGHTS, 0, 0),
+    (b"Windows.Gaming.Input.RacingWheel", I_WHEELS, I_WHEELS2, 0),
+    (b"Windows.Foundation.PropertyValue", I_VALUES, 0, 0),
+    (b"Windows.Foundation.Uri", I_URIS, I_URI_ESCAPES, 0),
+    (b"Windows.Foundation.WwwFormUrlDecoder", I_DECODERS, 0, 0),
+    (b"Windows.Foundation.Deferral", I_DEFERRALS, 0, 0),
+    (b"Windows.Foundation.MemoryBuffer", I_MEMORIES, 0, 0),
+    (b"Windows.System.Profile.AnalyticsInfo", I_ANALYTICS, 0, 0),
+    (b"Windows.Foundation.Metadata.ApiInformation", I_API, 0, 0),
+    (b"Windows.Globalization.Language", I_LANGUAGE_NEW, I_LANGUAGES, I_LANGUAGES2),
+    (b"Windows.Globalization.ApplicationLanguages", I_APP_LANGUAGES, 0, 0),
+    (b"Windows.System.UserProfile.GlobalizationPreferences", I_PREFERENCES, 0, 0),
+    (b"Windows.Networking.Connectivity.NetworkInformation", I_NETWORK, 0, 0),
+    (b"Windows.Networking.HostName", I_HOST_NEW, I_HOSTS, 0),
+    (b"Windows.Security.Credentials.KeyCredentialManager", I_KEYS, 0, 0),
+    (b"Windows.Security.Credentials.UI.UserConsentVerifier", I_CONSENT, 0, 0),
+    (b"Windows.Graphics.Capture.GraphicsCaptureSession", I_CAPTURE, 0, 0),
+    (b"Windows.Storage.Streams.Buffer", I_BUFFER_NEW, I_BUFFERS, 0),
+    (b"Windows.Storage.Streams.DataReader", I_READER_NEW, I_READERS, 0),
+    (b"Windows.System.DispatcherQueue", I_QUEUES, 0, 0),
+    (b"Windows.System.DispatcherQueueController", I_QUEUE_CONTROLLERS, 0, 0),
+    (b"Windows.System.DispatcherQueueTimer", 0, 0, 0),
+];
+/// How many of them have a factory: the last one is only named.
+const WITH_FACTORY: u64 = 33;
+/// The name of a type that isn't generic.
+fn plain_name(t: u64) -> &'static [u8] {
+    match t {
+        T_GAMEPAD => b"Windows.Gaming.Input.Gamepad", T_RAW => b"Windows.Gaming.Input.RawGameController", T_NAVIGATION => b"Windows.Gaming.Input.UINavigationController",
+        T_EMPTY => b"Windows.Foundation.PropertyValue", T_URI => b"Windows.Foundation.Uri", T_DECODER => b"Windows.Foundation.WwwFormUrlDecoder", T_ENTRY => b"Windows.Foundation.WwwFormUrlDecoderEntry",
+        T_DEFERRAL => b"Windows.Foundation.Deferral", T_PROPERTY_SET => b"Windows.Foundation.Collections.PropertySet", T_VALUE_SET => b"Windows.Foundation.Collections.ValueSet",
+        T_STRING_MAP => b"Windows.Foundation.Collections.StringMap", T_MAP_CHANGE => b"Windows.Foundation.Collections.IMapChangedEventArgs`1<String>",
+        T_MEMORY => b"Windows.Foundation.MemoryBuffer", T_MEMORY_REFERENCE => b"Windows.Foundation.IMemoryBufferReference", T_UI => b"Windows.UI.ViewManagement.UISettings",
+        T_ACCESSIBILITY => b"Windows.UI.ViewManagement.AccessibilitySettings", T_VERSION => b"Windows.System.Profile.AnalyticsVersionInfo",
+        T_DEVICE => b"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation", T_LANGUAGE => b"Windows.Globalization.Language",
+        T_PROFILE => b"Windows.Networking.Connectivity.ConnectionProfile", T_COST => b"Windows.Networking.Connectivity.ConnectionCost", T_ADAPTER => b"Windows.Networking.Connectivity.NetworkAdapter",
+        T_ITEM => b"Windows.Networking.Connectivity.NetworkItem", T_PLAN => b"Windows.Networking.Connectivity.DataPlanStatus", T_SECURITY => b"Windows.Networking.Connectivity.NetworkSecuritySettings",
+        T_HOST => b"Windows.Networking.HostName", T_IP => b"Windows.Networking.Connectivity.IPInformation", T_BUFFER => b"Windows.Storage.Streams.Buffer",
+        T_WRITER => b"Windows.Storage.Streams.DataWriter", T_READER => b"Windows.Storage.Streams.DataReader", T_RANDOM => b"Windows.Storage.Streams.InMemoryRandomAccessStream",
+        T_INPUT => b"Windows.Storage.Streams.IInputStream", T_OUTPUT => b"Windows.Storage.Streams.IOutputStream", T_QUEUE => b"Windows.System.DispatcherQueue",
+        T_QUEUE_CONTROLLER => b"Windows.System.DispatcherQueueController", T_TIMER => b"Windows.System.DispatcherQueueTimer", T_SHUTDOWN => b"Windows.System.DispatcherQueueShutdownStartingEventArgs",
+        _ => b"",
+    }
+}
+fn name<S: Sys>(s: &S, o: u64) -> Wide {
+    let (t, e) = (peek(o + TYPE), peek(o + KIND));
+    if t >= T_FACTORY { return ascii(s, RT_CLASSES[(t - T_FACTORY) as usize].0); }
+    let (before, of, after): (&[u8], &[u8], &[u8]) = match t {
+        T_VIEW => (b"Windows.Foundation.Collections.IVectorView`1<", ELEMENTS[e as usize], b">"),
+        T_ITERATOR => (b"Windows.Foundation.Collections.IIterator`1<", ELEMENTS[e as usize], b">"),
+        T_VALUE => (b"Windows.Foundation.IReference`1<", VALUES[(e - 1) as usize], b">"),
+        T_VALUES => (b"Windows.Foundation.IReferenceArray`1<", VALUES[(e - 1) as usize], b">"),
+        T_MAP_VIEW => (b"Windows.Foundation.Collections.IMapView`2<String, ", if e == 0 { b"Object" } else { b"String" }, b">"),
+        T_PAIR => (b"Windows.Foundation.Collections.IKeyValuePair`2<String, ", if e == 0 { b"Object" } else { b"String" }, b">"),
+        T_ASYNC | T_ASYNC_PROGRESS => match e {
+            A_ACTION => (b"Windows.Foundation.IAsyncAction", b"", b""),
+            A_BOOL => (b"Windows.Foundation.IAsyncOperation`1<", b"Boolean", b">"),
+            A_U32 => (b"Windows.Foundation.IAsyncOperation`1<", b"UInt32", b">"),
+            A_AVAILABILITY => (b"Windows.Foundation.IAsyncOperation`1<", b"Windows.Security.Credentials.UI.UserConsentVerifierAvailability", b">"),
+            A_READ => (b"Windows.Foundation.IAsyncOperationWithProgress`2<", b"Windows.Storage.Streams.IBuffer", b", UInt32>"),
+            _ => (b"Windows.Foundation.IAsyncOperationWithProgress`2<", b"UInt32", b", UInt32>"),
+        },
+        _ => (plain_name(t), b"", b""),
+    };
+    let mut b = Buffer::new(s);
+    b.ascii(before);
+    b.ascii(of);
+    b.ascii(after);
+    b.done()
+}
+/// The identifier of one of an object's interfaces.
+fn iid_of(o: u64, i: u64) -> (u64, u64) {
+    if i < I_GENERIC { return IIDS[(i - 1) as usize]; }
+    let e = peek(o + KIND);
+    let t = peek(o + TYPE);
+    // What a map goes through is its pairs.
+    let list = if t == T_PROPERTY_SET || t == T_VALUE_SET || t == T_STRING_MAP || t == T_MAP_VIEW { E_PAIR + e } else { e };
+    match i {
+        I_VIEW => LISTS[(3 * list) as usize],
+        I_ITERABLE => LISTS[(3 * list + 1) as usize],
+        I_ITERATOR => LISTS[(3 * list + 2) as usize],
+        I_REFERENCE => REFERENCES[(e - 1) as usize].0,
+        I_REFERENCES => REFERENCES[(e - 1) as usize].1,
+        I_ASYNC | I_ASYNC_PROGRESS => OPERATIONS[e as usize],
+        _ => { let m = MAPS[(i - I_MAP) as usize]; if e == 0 { m.0 } else { m.1 } }
+    }
+}
+
+// What `comobj` asks.
+
+/// Where the vtable of a class is in its object.
+pub fn part_place(class: u64) -> u64 { if class == WRT { 0 } else { TYPE + 8 * (class - WRT) } }
+/// Which class an object gives for an IID. IInspectable is AF86E2E0-B12D-4C6A-9C5A-D7AA65101E90.
+pub fn offers(o: u64, iid: (u64, u64)) -> u64 {
+    if iid == (0x4C6AB12DAF86E2E0, 0x901E1065AAD75A9C) || iid == crate::marshal::IAGILEOBJECT { return WRT; }
+    let p = parts(peek(o + TYPE));
+    let mut k = 0u64;
+    while k < MOST && p[k as usize] != 0 {
+        if iid_of(o, p[k as usize]) == iid { return WRT + k; }
+        k += 1;
+    }
+    NO_CLASS
+}
+/// What an object lets go of with its last reference.
+pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let t = peek(o + TYPE);
+    match t {
+        T_VIEW | T_DECODER => drop_items(s, o)?,
+        T_ITERATOR => { release(s, peek(o + IT_LIST))?; }
+        T_ASYNC | T_ASYNC_PROGRESS => { let e = peek(o + KIND); release(s, peek(o + O_DONE))?; release(s, peek(o + O_PROGRESS))?; if e == A_READ { release(s, peek(o + O_RESULT))?; } }
+        T_GAMEPAD | T_RAW | T_NAVIGATION => {}
+        T_VALUE | T_VALUES | T_URI | T_ENTRY | T_DEFERRAL | T_PROPERTY_SET | T_VALUE_SET | T_STRING_MAP | T_MAP_VIEW | T_PAIR | T_MAP_CHANGE | T_MEMORY | T_MEMORY_REFERENCE => crate::winbase::gone(s, o, t)?,
+        T_UI | T_ACCESSIBILITY | T_LANGUAGE | T_HOST | T_IP => crate::winfacts::gone(s, o, t)?,
+        T_BUFFER | T_WRITER | T_READER | T_RANDOM | T_INPUT | T_OUTPUT => crate::winstreams::gone(s, o, t)?,
+        T_QUEUE | T_QUEUE_CONTROLLER | T_TIMER | T_SHUTDOWN => crate::winqueue::gone(s, o, t)?,
+        _ => {}
+    }
+    Ok(())
+}
+/// The names of the methods, for `comobj` to fill the vtables with.
+pub const METHODS: [&[u8]; 42] = [b"MastRt_3", b"MastRt_4", b"MastRt_5", b"MastRt_6", b"MastRt_7", b"MastRt_8", b"MastRt_9", b"MastRt_10", b"MastRt_11", b"MastRt_12", b"MastRt_13", b"MastRt_14", b"MastRt_15",
+    b"MastRt_16", b"MastRt_17", b"MastRt_18", b"MastRt_19", b"MastRt_20", b"MastRt_21", b"MastRt_22", b"MastRt_23", b"MastRt_24", b"MastRt_25", b"MastRt_26", b"MastRt_27", b"MastRt_28", b"MastRt_29", b"MastRt_30",
+    b"MastRt_31", b"MastRt_32", b"MastRt_33", b"MastRt_34", b"MastRt_35", b"MastRt_36", b"MastRt_37", b"MastRt_38", b"MastRt_39", b"MastRt_40", b"MastRt_41", b"MastRt_42", b"MastRt_43", b"MastRt_44"];
+
+/// A new object of a type with one reference: `size` bytes from its start on, zeroed. 0 without memory.
+pub fn made<S: Sys>(s: &S, t: u64, kind: u64, size: u64) -> u64 {
+    let o = new(s, WRT, size);
+    if o == 0 { return 0; }
+    let p = parts(t);
+    let mut k = 1u64;
+    while k < MOST && p[k as usize] != 0 { give_part(s, o, WRT + k); k += 1; }
+    poke(o + TYPE, t);
+    poke(o + KIND, kind);
+    o
+}
+/// The pointer to an object's k-th interface, for whoever has the reference to the object.
+pub fn part(o: u64, k: u64) -> u64 { if o == 0 { 0 } else { o + part_place(WRT + k) } }
+/// The object of a pointer to any interface of one of a type of Mast's, or 0.
+pub fn of_type<S: Sys>(s: &S, p: u64, t: u64) -> Result<u64, Fault> {
+    if p == 0 { return Ok(0); }
+    let class = class_of(s, p)?;
+    if class < WRT || class == NO_CLASS { return Ok(0); }
+    let o = p - part_place(class);
+    Ok(if peek(o + TYPE) == t { o } else { 0 })
+}
+/// The process's record of all of this.
+///   0 the last token   8 the last operation's number   10 controllers that are told of   18 whether a thread looks for them
+///   20 XInputGetState, XInputSetState and XInputGetCapabilities   40 the four controllers' objects, 32 bytes each
+///   C0 who hears of the network   C8 whether a thread waits for it   D0 the dispatcher queues   D8 the language that
+///   the program chose, an HSTRING   E0 whether the queues' window class is there   100 the factories
+pub const R_WATCHERS: u64 = 0x10;
+pub const R_WATCH: u64 = 0x18;
+pub const R_XINPUT: u64 = 0x20;
+pub const R_PADS: u64 = 0x40;
+pub const R_NETWORK: u64 = 0xC0;
+pub const R_NETWORK_WATCH: u64 = 0xC8;
+pub const R_QUEUES: u64 = 0xD0;
+pub const R_LANGUAGE: u64 = 0xD8;
+pub const R_QUEUE_CLASS: u64 = 0xE0;
+const R_FACTORIES: u64 = 0x100;
+pub fn facts<S: Sys>(s: &S) -> u64 {
+    if s.p(WRT_RECORD) == 0 { let r = keep(R_FACTORIES + 8 * 64); fill(r, 0, R_FACTORIES + 8 * 64); s.set_p(WRT_RECORD, r); }
+    s.p(WRT_RECORD)
+}
+/// The start of one of this DLL's threads, by its place after the vtables.
+pub fn start_of<S: Sys>(s: &S, i: u64) -> u64 { if s.p(WRT_TABLES) == 0 { vtable(s, WRT); } if s.p(WRT_TABLES) == 0 { 0 } else { peek(s.p(WRT_TABLES) + STARTS + 8 * i) } }
+
+// The factories.
+
+/// The factory of a class, which isn't the caller's to release, or 0 if the class isn't here.
+pub fn factory<S: Sys>(s: &S, class: Wide) -> u64 {
+    let mut i = 0u64;
+    while i < WITH_FACTORY && !class.is(RT_CLASSES[i as usize].0) { i += 1; }
+    if i == WITH_FACTORY { return 0; }
+    let place = facts(s) + R_FACTORIES + 8 * i;
+    if peek(place) == 0 { poke(place, made(s, T_FACTORY + i, 0, OWN)); }
+    peek(place)
+}
+/// The DLL's own way to a factory, for a program that loads it itself. It gives IActivationFactory.
+pub fn DllGetActivationFactory<S: Sys>(s: &S, class: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    if s.narrow() { return Ok(NOT_AVAILABLE); }
+    let w = text(s, class)?;
+    let f = factory(s, w);
+    if f == 0 { return Ok(NOT_AVAILABLE); }
+    add_ref(s, f)?;
+    give_object(s, to, f)
+}
+const NOT_AVAILABLE: u64 = 0x80040111;
+/// The factories last as long as the process.
+pub fn DllCanUnloadNow<S: Sys>(_s: &S) -> Answer { Ok(S_FALSE) }
+fn activate<S: Sys>(s: &S, i: u64, to: u64) -> Answer {
+    let o = match i {
+        0 => crate::winbase::new_map(s, T_PROPERTY_SET, 0),
+        1 => crate::winbase::new_map(s, T_VALUE_SET, 0),
+        2 => crate::winbase::new_map(s, T_STRING_MAP, 1),
+        3 => crate::winfacts::new_ui(s),
+        4 => crate::winfacts::new_accessibility(s),
+        5 => made(s, T_DEVICE, 0, OWN),
+        6 => crate::winstreams::new_writer(s, 0),
+        7 => crate::winstreams::new_memory_stream(s),
+        _ => return Ok(E_NOTIMPL),
+    };
+    give_object(s, to, o)
+}
+
+// What methods give.
+
+pub fn give_object<S: Sys>(s: &S, to: u64, o: u64) -> Answer {
+    if to == 0 { release(s, o)?; return Ok(E_POINTER); }
+    s.w64(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// An object that needn't be there.
+pub fn give_none<S: Sys>(s: &S, to: u64) -> Answer { give64(s, to, 0) }
+pub fn give64<S: Sys>(s: &S, to: u64, v: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w64(to, v)?; Ok(S_OK) }
+pub fn give32<S: Sys>(s: &S, to: u64, v: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w32(to, v)?; Ok(S_OK) }
+pub fn give16<S: Sys>(s: &S, to: u64, v: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w16(to, v)?; Ok(S_OK) }
+pub fn give_bool<S: Sys>(s: &S, to: u64, v: bool) -> Answer { if to == 0 { return Ok(E_POINTER); } s.w8(to, if v { 1 } else { 0 })?; Ok(S_OK) }
+pub fn give_text<S: Sys>(s: &S, to: u64, w: Wide) -> Answer { if to == 0 { return Ok(E_POINTER); } give_new(s, w, to) }
+pub fn give_words<S: Sys>(s: &S, to: u64, t: &[u8]) -> Answer { let w = ascii(s, t); give_text(s, to, w) }
+/// The n-th real number of a method's arguments, which is its argument at `place` from the object on. Only before the program
+/// was called: the registers have it.
+pub fn real<S: Sys>(s: &S, place: u64, n: u64) -> u64 { if s.arm() { s.t(A_V + 16 * n) } else { s.t(VECTORS + 16 * place) } }
+
+// The methods.
+
+/// One method of any object: the pointer that it was called with, the method's place, and its arguments.
+fn method<S: Sys>(s: &S, slot: u64, p: u64, a: &[u64]) -> Answer {
+    let class = class_of(s, p)?;
+    if class < WRT || class >= WRT + MOST { return Ok(E_UNEXPECTED); }
+    let o = p - part_place(class);
+    let t = peek(o + TYPE);
+    let i = parts(t)[(class - WRT) as usize];
+    if i == I_BUFFER_BYTES || i == I_MEMORY_BYTES { return crate::winstreams::bytes_of(s, o, i, slot, a); }
+    match slot {
+        3 => return iids(s, o, a[0], a[1]),
+        4 => { let w = name(s, o); return give_text(s, a[0], w); }
+        // BaseTrust.
+        5 => return give32(s, a[0], 0),
+        _ => {}
+    }
+    if i == I_FACTORY { return if slot == 6 { activate(s, t - T_FACTORY, a[0]) } else { Ok(E_NOTIMPL) }; }
+    if i >= I_GAMEPAD && i <= I_WHEELS2 { return crate::winpads::call(s, o, i, slot, a); }
+    if i >= I_VALUE && i <= I_MEMORY_REFERENCE { return crate::winbase::call(s, o, i, slot, a); }
+    if i >= I_UI && i <= I_CAPTURE { return crate::winfacts::call(s, o, i, slot, a); }
+    if i >= I_BUFFER && i <= I_RANDOM { return crate::winstreams::call(s, o, i, slot, a); }
+    if i >= I_QUEUE && i <= I_SHUTDOWN { return crate::winqueue::call(s, o, i, slot, a); }
+    match i {
+        I_VIEW => view(s, o, slot, a),
+        I_ITERABLE => if slot != 6 { Ok(E_NOTIMPL) } else if t == T_VIEW || t == T_DECODER { iterator(s, o, a[0]) } else { crate::winbase::pairs(s, o, a[0]) },
+        I_ITERATOR => step(s, o, slot, a),
+        I_ASYNC_INFO => operation(s, o, slot, a),
+        I_ASYNC | I_ASYNC_PROGRESS => outcome(s, o, if i == I_ASYNC { slot + 2 } else { slot }, a),
+        _ => crate::winbase::call(s, o, i, slot, a),
+    }
+}
+/// GetIids: the program frees the list.
+fn iids<S: Sys>(s: &S, o: u64, count: u64, to: u64) -> Answer {
+    if count == 0 || to == 0 { return Ok(E_POINTER); }
+    let p = parts(peek(o + TYPE));
+    let mut n = 0u64;
+    while n < MOST && p[n as usize] != 0 { n += 1; }
+    let r = room(s, 16 * n);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut k = 0u64;
+    while k < n { put_guid(s, r + 16 * k, iid_of(o, p[k as usize]))?; k += 1; }
+    s.w32(count, n)?;
+    s.w64(to, r)?;
+    Ok(S_OK)
+}
+
+// Lists. They don't change, and what they are of is 8 bytes: an HSTRING or an object, each with a reference.
+
+pub const V_COUNT: u64 = 0x58;
+pub const V_ITEMS: u64 = 0x60;
+pub const V_SIZE: u64 = 0x68;
+const IT_LIST: u64 = 0x58;
+const IT_AT: u64 = 0x60;
+
+/// A list with room for what `set_item` puts there. 0 without memory.
+pub fn list<S: Sys>(s: &S, e: u64, count: u64) -> u64 { let o = made(s, T_VIEW, e, V_SIZE); if o != 0 { room_for(o, count); } o }
+pub fn room_for(o: u64, count: u64) {
+    let items = keep(8 * count + 8);
+    fill(items, 0, 8 * count + 8);
+    poke(o + V_ITEMS, items);
+    poke(o + V_COUNT, count);
+}
+/// Takes the caller's reference.
+pub fn set_item(o: u64, i: u64, v: u64) { poke(peek(o + V_ITEMS) + 8 * i, v); }
+/// A list of one text.
+pub fn list_of<S: Sys>(s: &S, w: Wide) -> u64 { let o = list(s, E_TEXT, 1); if o != 0 { set_item(o, 0, new_string(s, w)); } o }
+fn drop_items<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let items = peek(o + V_ITEMS);
+    let mut i = 0u64;
+    while i < peek(o + V_COUNT) { let v = peek(items + 8 * i); if peek(o + KIND) == E_TEXT { crate::winrt::WindowsDeleteString(s, v)?; } else { release(s, v)?; } i += 1; }
+    poke(o + V_COUNT, 0);
+    if items != 0 { give_back(items); }
+    Ok(())
+}
+fn give_item<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer {
+    let v = peek(peek(o + V_ITEMS) + 8 * i);
+    if peek(o + KIND) == E_TEXT { return crate::winrt::WindowsDuplicateString(s, v, to); }
+    add_ref(s, v)?;
+    give64(s, to, v)
+}
+/// Gives up to `room` from `start` on; how many.
+fn give_many<S: Sys>(s: &S, o: u64, start: u64, room: u64, to: u64) -> Result<u64, Fault> {
+    let left = peek(o + V_COUNT) - start;
+    let n = if room < left { room } else { left };
+    let mut i = 0u64;
+    while i < n { give_item(s, o, start + i, to + 8 * i)?; i += 1; }
+    Ok(n)
+}
+fn view<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    let count = peek(o + V_COUNT);
+    let start = a[0] & 0xFFFFFFFF;
+    match slot {
+        6 => { if a[1] == 0 { return Ok(E_POINTER); } s.w64(a[1], 0)?; if start >= count { return Ok(E_BOUNDS); } give_item(s, o, start, a[1]) }
+        7 => give32(s, a[0], count),
+        8 => {
+            if a[1] == 0 || a[2] == 0 { return Ok(E_POINTER); }
+            let wanted = if peek(o + KIND) == E_TEXT || a[0] == 0 { a[0] } else { whole(s, a[0])? };
+            let mut i = 0u64;
+            while i < count {
+                let v = peek(peek(o + V_ITEMS) + 8 * i);
+                if v == wanted || (peek(o + KIND) == E_TEXT && equal(text(s, v)?, text(s, wanted)?)) { break; }
+                i += 1;
+            }
+            s.w32(a[1], if i < count { i } else { 0 })?;
+            give_bool(s, a[2], i < count)
+        }
+        9 => {
+            let room = a[1] & 0xFFFFFFFF;
+            if a[3] == 0 || (room != 0 && a[2] == 0) { return Ok(E_POINTER); }
+            s.w32(a[3], 0)?;
+            if start > count { return Ok(E_BOUNDS); }
+            let n = give_many(s, o, start, room, a[2])?;
+            give32(s, a[3], n)
+        }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+pub fn equal(a: Wide, b: Wide) -> bool { a.count == b.count && same(a.at, b.at, 2 * a.count) }
+/// An iterator over a list, which keeps it.
+pub fn iterator<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let i = made(s, T_ITERATOR, peek(o + KIND), 0x68);
+    if i != 0 { add_ref(s, o)?; poke(i + IT_LIST, o); }
+    give_object(s, to, i)
+}
+fn step<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    let l = peek(o + IT_LIST);
+    let (at, count) = (peek(o + IT_AT), peek(l + V_COUNT));
+    match slot {
+        6 => { if a[0] == 0 { return Ok(E_POINTER); } s.w64(a[0], 0)?; if at >= count { return Ok(E_BOUNDS); } give_item(s, l, at, a[0]) }
+        7 => give_bool(s, a[0], at < count),
+        8 => { if at >= count { return if a[0] == 0 { Ok(E_POINTER) } else { s.w8(a[0], 0)?; Ok(E_BOUNDS) }; } poke(o + IT_AT, at + 1); give_bool(s, a[0], at + 1 < count) }
+        9 => {
+            let room = a[0] & 0xFFFFFFFF;
+            if a[2] == 0 || (room != 0 && a[1] == 0) { return Ok(E_POINTER); }
+            let n = give_many(s, l, at, room, a[1])?;
+            poke(o + IT_AT, at + n);
+            give32(s, a[2], n)
+        }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+
+// Events. Who listens is a list of records in the runtime's memory: the next, the token, what it is for, the program's object,
+// and four words of whoever raises it.
+
+pub const H_NEXT: u64 = 0;
+pub const H_TOKEN: u64 = 8;
+pub const H_WHAT: u64 = 16;
+pub const H_CALLS: u64 = 24;
+pub const H_TOLD: u64 = 32;
+const H_SIZE: u64 = 64;
+
+/// A token that nobody else got.
+pub fn token<S: Sys>(s: &S) -> u64 { let r = facts(s); poke(r, peek(r) + 1); peek(r) }
+/// Adds a handler to the list whose first record is at `place`, and gives the record, or 0 with what the method answers.
+pub fn listen<S: Sys>(s: &S, place: u64, what: u64, calls: u64, to: u64) -> Result<(u64, u64), Fault> {
+    if calls == 0 || to == 0 { return Ok((0, E_POINTER)); }
+    s.w64(to, 0)?;
+    add_ref(s, calls)?;
+    let h = keep(H_SIZE);
+    fill(h, 0, H_SIZE);
+    poke(h + H_TOKEN, token(s));
+    poke(h + H_WHAT, what);
+    poke(h + H_CALLS, calls);
+    let mut at = place;
+    while peek(at) != 0 { at = peek(at); }
+    poke(at, h);
+    s.w64(to, peek(h + H_TOKEN))?;
+    Ok((h, S_OK))
+}
+/// A handler of an event that can't happen here is only given a token.
+pub fn listen_never<S: Sys>(s: &S, calls: u64, to: u64) -> Answer { if calls == 0 { return Ok(E_POINTER); } let n = token(s); give64(s, to, n) }
+/// Takes a handler away. One that isn't there is none of anybody's.
+pub fn unlisten<S: Sys>(s: &S, place: u64, number: u64) -> Answer {
+    let mut at = place;
+    while peek(at) != 0 && peek(peek(at) + H_TOKEN) != number { at = peek(at); }
+    let h = peek(at);
+    if h == 0 || number == 0 { return Ok(S_OK); }
+    poke(at, peek(h + H_NEXT));
+    let mut held = [peek(h + H_CALLS), peek(h + H_TOLD), peek(h + H_TOLD + 8), peek(h + H_TOLD + 16), peek(h + H_TOLD + 24)];
+    give_back(h);
+    let mut i = 0usize;
+    while i < 5 { release(s, held[i])?; held[i] = 0; i += 1; }
+    Ok(S_OK)
+}
+pub fn unlisten_all<S: Sys>(s: &S, place: u64) -> Result<(), Fault> {
+    while peek(place) != 0 { let n = peek(peek(place) + H_TOKEN); unlisten(s, place, n)?; }
+    Ok(())
+}
+/// Calls everybody who listens to `what` with the sender and the event's arguments, in the order they came. The program may
+/// add and take away handlers meanwhile, so each is found anew by its token.
+pub fn raise<S: Sys>(s: &S, place: u64, what: u64, sender: u64, arguments: u64) -> Result<(), Fault> {
+    let last = peek(facts(s));
+    let mut done = 0u64;
+    loop {
+        let mut h = peek(place);
+        while h != 0 && !(peek(h + H_WHAT) == what && peek(h + H_TOKEN) > done) { h = peek(h); }
+        if h == 0 || peek(h + H_TOKEN) > last { return Ok(()); }
+        done = peek(h + H_TOKEN);
+        notify(s, peek(h + H_CALLS), sender, arguments)?;
+    }
+}
+/// Calls a delegate, which stays meanwhile. What it answers is its own business.
+pub fn notify<S: Sys>(s: &S, calls: u64, sender: u64, arguments: u64) -> Result<(), Fault> {
+    add_ref(s, calls)?;
+    invoke(s, calls, 3, &[sender, arguments])?;
+    release(s, calls)?;
+    Ok(())
+}
+
+// Operations that go on by themselves, IAsyncAction and IAsyncOperation. Most here have ended before the program sees them.
+
+const O_STATUS: u64 = 0x58;
+const O_RESULT: u64 = 0x60;
+const O_ERROR: u64 = 0x68;
+const O_DONE: u64 = 0x70;
+const O_PROGRESS: u64 = 0x78;
+const O_NUMBER: u64 = 0x80;
+const O_SIZE: u64 = 0x88;
+const STARTED: u64 = 0;
+const COMPLETED: u64 = 1;
+const FAILED: u64 = 3;
+
+/// An operation that has yet to end.
+pub fn begin<S: Sys>(s: &S, kind: u64) -> u64 {
+    let o = made(s, if kind == A_READ || kind == A_WRITE { T_ASYNC_PROGRESS } else { T_ASYNC }, kind, O_SIZE);
+    if o != 0 { let r = facts(s); poke(r + 8, peek(r + 8) + 1); poke(o + O_NUMBER, peek(r + 8)); }
+    o
+}
+/// Ends it: with a result, whose reference it takes, or with an error.
+pub fn end<S: Sys>(s: &S, o: u64, result: u64, error: u64) -> Result<(), Fault> {
+    if peek(o + O_STATUS) != STARTED { return Ok(()); }
+    poke(o + O_RESULT, result);
+    poke(o + O_ERROR, error);
+    poke(o + O_STATUS, if failed(error) { FAILED } else { COMPLETED });
+    let calls = peek(o + O_DONE);
+    if calls != 0 { notify(s, calls, o, peek(o + O_STATUS))?; }
+    Ok(())
+}
+/// Gives an operation that has ended already.
+pub fn give_ended<S: Sys>(s: &S, to: u64, kind: u64, result: u64, error: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let o = begin(s, kind);
+    if o != 0 { end(s, o, result, error)?; }
+    give_object(s, to, o)
+}
+fn operation<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    match slot {
+        6 => give32(s, a[0], peek(o + O_NUMBER)),
+        7 => give32(s, a[0], peek(o + O_STATUS)),
+        8 => give32(s, a[0], peek(o + O_ERROR)),
+        // Cancel and Close: what has ended stays as it is, and what hasn't goes on.
+        9 => Ok(S_OK),
+        10 => Ok(if peek(o + O_STATUS) == STARTED { ILLEGAL_CALL } else { S_OK }),
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// The methods of IAsyncOperationWithProgress; the other interfaces have those from the third on.
+fn outcome<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    let place = if slot < 8 { O_PROGRESS } else { O_DONE };
+    match slot {
+        6 | 8 => {
+            if a[0] == 0 { return Ok(E_POINTER); }
+            if peek(o + place) != 0 { return Ok(ILLEGAL_DELEGATE); }
+            add_ref(s, a[0])?;
+            poke(o + place, a[0]);
+            if slot == 8 && peek(o + O_STATUS) != STARTED { notify(s, a[0], o, peek(o + O_STATUS))?; }
+            Ok(S_OK)
+        }
+        7 | 9 => { let h = peek(o + place); add_ref(s, h)?; give64(s, a[0], h) }
+        10 => {
+            if peek(o + O_STATUS) == STARTED { return Ok(ILLEGAL_CALL); }
+            if peek(o + O_STATUS) == FAILED { return Ok(peek(o + O_ERROR)); }
+            let v = peek(o + O_RESULT);
+            match peek(o + KIND) {
+                A_ACTION => Ok(S_OK),
+                A_BOOL => give_bool(s, a[0], v != 0),
+                A_READ => { add_ref(s, v)?; give64(s, a[0], v) }
+                _ => give32(s, a[0], v),
+            }
+        }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+
+/// A copy of a list of the program's into the runtime's memory, which `give_back` takes.
+pub fn kept_copy<S: Sys>(s: &S, from: u64, size: u64) -> Result<u64, Fault> {
+    let at = keep(size + 8);
+    if size != 0 { copy(at, s.span(from, size, 1)?, size); }
+    Ok(at)
+}
+
+pub fn MastRt_3<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 3, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_4<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 4, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_5<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 5, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_6<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 6, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_7<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 7, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_8<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 8, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_9<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 9, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_10<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 10, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_11<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 11, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_12<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 12, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_13<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 13, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_14<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 14, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_15<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 15, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_16<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 16, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_17<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 17, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_18<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 18, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_19<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 19, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_20<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 20, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_21<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 21, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_22<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 22, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_23<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 23, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_24<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 24, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_25<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 25, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_26<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 26, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_27<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 27, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_28<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 28, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_29<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 29, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_30<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 30, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_31<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 31, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_32<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 32, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_33<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 33, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_34<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 34, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_35<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 35, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_36<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 36, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_37<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 37, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_38<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 38, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_39<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 39, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_40<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 40, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_41<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 41, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_42<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 42, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_43<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 43, p, &[a, b, c, d, e, f, g]) }
+pub fn MastRt_44<S: Sys>(s: &S, p: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> Answer { method(s, 44, p, &[a, b, c, d, e, f, g]) }
