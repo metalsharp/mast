@@ -96,7 +96,7 @@ static int saw(DWORD event) { for (int i = 0; i < events; i++) if (seen[i] == ev
 static DWORD WINAPI sets_later(void *e) { Sleep(60); SetEvent((HANDLE)e); return 0; }
 static void window_events(void) {
     MSG m;
-    HWINEVENTHOOK a = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, on_event, 0, 0, WINEVENT_OUTOFCONTEXT), b = SetWinEventHook(0x4321, 0x4321, GetModuleHandleA(NULL), at_once, 0, 0, WINEVENT_INCONTEXT);
+    HWINEVENTHOOK a = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, on_event, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT), b = SetWinEventHook(0x4321, 0x4321, GetModuleHandleA(NULL), at_once, 0, 0, WINEVENT_INCONTEXT);
     CHECK(a && b, "SetWinEventHook");
     CHECK(!SetWinEventHook(2, 1, NULL, on_event, 0, 0, 0) && GetLastError() == ERROR_INVALID_HOOK_FILTER, "events the wrong way round");
     event_window = CreateWindowA("hooked", "events", WS_OVERLAPPEDWINDOW, 10, 10, 200, 100, NULL, NULL, NULL, NULL);
@@ -109,6 +109,12 @@ static void window_events(void) {
     CHECK(in_turn == 1, "one that is called at once");
     while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m);
     CHECK(saw(EVENT_OBJECT_CREATE) && saw(EVENT_OBJECT_SHOW) && saw(EVENT_OBJECT_LOCATIONCHANGE) && saw(EVENT_OBJECT_NAMECHANGE) && saw(EVENT_SYSTEM_FOREGROUND) && saw(EVENT_OBJECT_FOCUS) == (GetFocus() == event_window) && saw(0x4321), "the events, %d", events);
+    ShowWindow(event_window, SW_MINIMIZE);
+    PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE);
+    CHECK(saw(EVENT_SYSTEM_MINIMIZESTART) && !saw(EVENT_SYSTEM_MINIMIZEEND), "minimized");
+    ShowWindow(event_window, SW_RESTORE);
+    PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE);
+    CHECK(saw(EVENT_SYSTEM_MINIMIZEEND), "and back");
     DestroyWindow(event_window);
     PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE);
     CHECK(saw(EVENT_OBJECT_HIDE) && saw(EVENT_OBJECT_DESTROY), "its end");
@@ -135,7 +141,72 @@ static void window_events(void) {
     DestroyWindow(h);
 }
 
-int main(void) {
+// Another process's windows: this program again, which makes one, moves it, minimizes it and takes it away.
+static DWORD theirs[64], their_thread, their_process, only_mine;
+static int they;
+static RECT their_place;
+static void CALLBACK on_theirs(HWINEVENTHOOK hook, DWORD event, HWND h, LONG object, LONG child, DWORD thread, DWORD time) {
+    char name[32] = "";
+    (void)hook; (void)time;
+    GetClassNameA(h, name, sizeof name);
+    if (event == 0x4322) { CHECK(object == -7 && child == 8 && thread == their_thread && time, "what the other program tells"); GetWindowRect(h, &their_place); }
+    else if (event != EVENT_OBJECT_DESTROY && strcmp(name, "theirs")) return;
+    if (they < 64) theirs[they++] = event;
+}
+static void CALLBACK on_mine(HWINEVENTHOOK hook, DWORD event, HWND h, LONG object, LONG child, DWORD thread, DWORD time) { (void)hook; (void)event; (void)h; (void)object; (void)child; (void)thread; (void)time; only_mine++; }
+static int heard(DWORD event) { int n = 0; for (int i = 0; i < they; i++) n += theirs[i] == event; return n; }
+static int other_process(void) {
+    WNDCLASSA c = {0};
+    c.lpfnWndProc = DefWindowProcA;
+    c.lpszClassName = "theirs";
+    RegisterClassA(&c);
+    HWND h = CreateWindowA("theirs", "theirs", WS_OVERLAPPEDWINDOW, 30, 30, 200, 100, NULL, NULL, NULL, NULL);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    SetWindowPos(h, NULL, 44, 55, 222, 111, SWP_NOZORDER | SWP_NOACTIVATE);
+    NotifyWinEvent(0x4322, h, -7, 8);
+    // The one that watches looks at the place of the window.
+    Sleep(300);
+    ShowWindow(h, SW_SHOWMINNOACTIVE);
+    ShowWindow(h, SW_RESTORE);
+    // It asks for the window's class as well.
+    Sleep(300);
+    DestroyWindow(h);
+    return 0;
+}
+static void events_of_others(void) {
+    char line[MAX_PATH + 16], path[MAX_PATH];
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    MSG m;
+    GetModuleFileNameA(NULL, path, sizeof path);
+    sprintf(line, "\"%s\" other", path);
+    HWINEVENTHOOK all = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, on_theirs, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK mine = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, on_mine, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+    CHECK(all && mine, "hooks");
+    for (int round = 0; round < 2; round++) {
+        they = 0;
+        CHECK(CreateProcessA(NULL, line, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi), "the other process");
+        their_thread = pi.dwThreadId;
+        their_process = pi.dwProcessId;
+        ResumeThread(pi.hThread);
+        while (MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 10000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m);
+        for (int i = 0; i < 20; i++) { PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE); Sleep(5); }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (round) break;
+        CHECK(heard(EVENT_OBJECT_CREATE) == 1 && heard(EVENT_OBJECT_SHOW) == 1 && heard(EVENT_OBJECT_LOCATIONCHANGE) && heard(0x4322) == 1 && heard(EVENT_SYSTEM_MINIMIZESTART) == 1
+            && heard(EVENT_SYSTEM_MINIMIZEEND) == 1 && heard(EVENT_OBJECT_DESTROY), "another process's events, %d: %lx %lx %lx %lx %lx %lx %lx %lx", they, theirs[0], theirs[1], theirs[2], theirs[3], theirs[4], theirs[5], theirs[6], theirs[7]);
+        CHECK(their_place.left == 44 && their_place.top == 55 && their_place.right == 44 + 222, "its window is there to be asked");
+        // Without the hook nothing comes.
+        CHECK(UnhookWinEvent(all), "UnhookWinEvent");
+    }
+    CHECK(they == 0, "nothing without a hook, %d", they);
+    CHECK(only_mine == 0, "nothing for a hook that is for this process, %lu", only_mine);
+    UnhookWinEvent(mine);
+}
+
+int main(int count, char **words) {
+    if (count == 2 && !strcmp(words[1], "other")) return other_process();
     WNDCLASSA c = {0};
     c.lpfnWndProc = plain;
     c.lpszClassName = "hooked";
@@ -236,6 +307,7 @@ int main(void) {
     CHECK(DestroyWindow(h) && !IsWindow(h) && destroyed == 2, "destroyed: %d", destroyed);
     UnhookWindowsHookEx(cbt);
     window_events();
+    events_of_others();
     printf("hooks: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }
