@@ -558,12 +558,14 @@ static uint64_t bits_of(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
     return NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
 }
 - (BOOL)says { return [[self accessibilityRole] isEqualToString:NSAccessibilityStaticTextRole]; }
-- (NSString *)accessibilityLabel { return [self says] ? nil : name; }
+/// An item or a cell with a value beside its name.
+- (BOOL)twice { return r.role == R_LISTITEM && [value length] && [name length] && differ(name, value); }
+- (NSString *)accessibilityLabel { return [self says] && ![self twice] ? nil : name; }
 - (NSString *)accessibilityTitle { return nil; }
 - (NSString *)accessibilityHelp { return [self isText] ? nil : help; }
 - (NSString *)accessibilityPlaceholderValue { return [self isText] || r.role == R_TEXT ? help : nil; }
 - (id)accessibilityValue {
-    if ([self says]) return [value length] && ![name length] ? value : name;
+    if ([self says]) return [value length] && (![name length] || [self twice]) ? value : name;
     if (r.role == R_CHECKBUTTON || r.role == R_RADIOBUTTON) return @((r.state & S_MIXED) ? 2 : (r.state & S_CHECKED) ? 1 : 0);
     if (r.role == R_PAGETAB) return @((r.state & S_SELECTED) ? 1 : 0);
     // What stands before a menu's item.
