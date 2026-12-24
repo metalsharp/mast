@@ -14,7 +14,12 @@ static int checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; printf("quick.c:%d: %s (last error %lu)\n", __LINE__, #x, GetLastError()); } } while (0)
 #define THREADS 8
 
-static CRITICAL_SECTION section; static SRWLOCK lock = SRWLOCK_INIT; static CONDITION_VARIABLE filled = CONDITION_VARIABLE_INIT, emptied = CONDITION_VARIABLE_INIT;
+// The locks lie where a program put them, and that may be across 16 bytes, in a packed structure.
+static char places[2][256] __attribute__((aligned(16)));
+static CRITICAL_SECTION *at_section = (void *)places[0]; static SRWLOCK *at_lock = (void *)places[1];
+#define section (*at_section)
+#define lock (*at_lock)
+static CONDITION_VARIABLE filled = CONDITION_VARIABLE_INIT, emptied = CONDITION_VARIABLE_INIT;
 static volatile LONG inside, readers, wrong; static LONG64 plain; static int turns;
 static HANDLE go;
 static void all(LPTHREAD_START_ROUTINE f) {
@@ -144,6 +149,20 @@ int main(int argc, char **argv) {
     CHECK(TryAcquireSRWLockExclusive(&lock) && !TryAcquireSRWLockShared(&lock)); ReleaseSRWLockExclusive(&lock);
     all(buffer); CHECK(!queue && produced == consumed && produced == THREADS / 2 * (turns / 4));
     all(address); CHECK(under == (LONG64)THREADS * turns && !word);
+    // The same with the words that count across 16 bytes: LockCount is 8 bytes into the section, or 4.
+    static const int odds[] = { 1, 6, 10, 14 };
+    for (int n = 0; n < 4; n++) {
+        int odd = odds[n];
+        DeleteCriticalSection(&section);
+        at_section = (void *)(places[0] + 64 + odd); at_lock = (void *)(places[1] + 64 + (16 - sizeof(void *) / 2) - (odd == 1)); lock.Ptr = NULL;
+        InitializeCriticalSection(&section);
+        int most = turns; turns = most / 8;
+        plain = 0; all(sections); CHECK(!wrong && !inside && plain == (LONG64)THREADS * turns);
+        CHECK(TryEnterCriticalSection(&section)); LeaveCriticalSection(&section);
+        plain = 0; all(slim); CHECK(!wrong && !lock.Ptr && !inside && !readers);
+        produced = consumed = 0; all(buffer); CHECK(!queue && produced == consumed && produced == THREADS / 2 * (turns / 4));
+        turns = most;
+    }
     // A wait that ends by its time leaves nothing behind.
     EnterCriticalSection(&section); CHECK(!SleepConditionVariableCS(&filled, &section, 20) && GetLastError() == ERROR_TIMEOUT); LeaveCriticalSection(&section);
     LONG zero = 0; CHECK(!WaitOnAddress(&word, &zero, 4, 20) && GetLastError() == ERROR_TIMEOUT);

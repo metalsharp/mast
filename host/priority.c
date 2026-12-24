@@ -58,12 +58,37 @@ void mast_thread_level(uint64_t given) {
     }
 }
 
+// Puts `new` in the bits `part` of the aligned word at `at` if they are `old`, and leaves its others alone.
+static int exchange_part(uint64_t *at, uint64_t part, uint64_t old, uint64_t new) {
+    for (uint64_t word = __atomic_load_n(at, __ATOMIC_SEQ_CST); (word & part) == old;)
+        if (__atomic_compare_exchange_n(at, &word, (word & ~part) | new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 1;
+    return 0;
+}
+
 // Words that the program's own code changes too, without the runtime's lock: see `signatures/guest.s`. Whether the word of 4 or
-// 8 bytes was `old` and is `new` now. What this thread reads afterwards is read after that.
+// 8 bytes was `old` and is `new` now. What this thread reads afterwards is read after that. The word is anywhere, as a program may
+// have its critical section in a packed structure. The Mac's atomic instructions take only what lies in 16 aligned bytes: what
+// crosses them is changed as `exchange` of cpu/src/memory.rt does it, under the same lock.
+extern void x86_host_split(uint64_t on);
 uint64_t mast_exchange(uint64_t at, uint64_t size, uint64_t old, uint64_t new) {
+    int done;
+    if ((at & 15) + size > 16) {
+        uint64_t *low = (uint64_t *)(at & ~7ull), all = size == 4 ? 0xFFFFFFFF : ~0ull;
+        int by = (int)(at & 7) * 8;
+        old &= all, new &= all;
+        x86_host_split(1);
+        done = exchange_part(low, all << by, old << by, new << by);
+        if (done && !exchange_part(low + 1, all >> (64 - by), old >> (64 - by), new >> (64 - by))) {
+            exchange_part(low, all << by, new << by, old << by);
+            done = 0;
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        x86_host_split(0);
+        return (uint64_t)done;
+    }
     uint32_t narrow = (uint32_t)old;
-    int done = size == 4 ? __atomic_compare_exchange_n((uint32_t *)at, &narrow, (uint32_t)new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
-                         : __atomic_compare_exchange_n((uint64_t *)at, &old, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    done = size == 4 ? __atomic_compare_exchange_n((uint32_t *)at, &narrow, (uint32_t)new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+                     : __atomic_compare_exchange_n((uint64_t *)at, &old, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return (uint64_t)done;
 }
