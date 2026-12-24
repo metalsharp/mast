@@ -164,12 +164,17 @@ QUICK TlsSetValue
     or rax, rdx
     mul r8
 .endm
-QUICK QueryPerformanceCounter
+// Both precise clocks must round the same counter to 100 ns.
+.irp name, QueryPerformanceCounter, QueryInterruptTimePrecise
+QUICK \name
     CLOCK
     mov [rcx], rdx
+    .ifc \name, QueryPerformanceCounter
     mov eax, 1
+    .endif
     ret
 9:
+.endr
 QUICK QueryPerformanceFrequency
     mov qword ptr [rcx], 10000000
     mov eax, 1
