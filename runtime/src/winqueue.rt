@@ -1,0 +1,375 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows.System's DispatcherQueue: functions that run one after the other on one thread, and its timers. coremessaging.dll has the
+//! function that begins one on the program's own thread.
+//!
+//! A queue has a window for messages on its thread, so it works as long as the thread gets and dispatches messages, as Microsoft's
+//! page asks. Each function has a message of its own, and what else waits for the thread comes in between. A thread that a
+//! queue has for itself does nothing else.
+//!
+//! The end: ShutdownStarting, then what is left once nobody has a deferral, then ShutdownCompleted, and last the operation that
+//! ShutdownQueueAsync gave, all on the queue's thread.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, fill, give_back, keep};
+use crate::state::*;
+use crate::winclasses::*;
+use crate::winids::*;
+
+/// The number of the queue's thread, and its window.
+const Q_THREAD: u64 = 0x58;
+const Q_WINDOW: u64 = 0x60;
+/// What waits, a list for each priority from the highest on: the next one and the program's function.
+const Q_LISTS: u64 = 0x68;
+const Q_STATE: u64 = 0x80;
+/// Who listens to both events, each by its number here.
+const Q_LISTENERS: u64 = 0x88;
+const Q_DEFERRALS: u64 = 0x90;
+/// The operations that end with the queue, a list like the others.
+const Q_ENDS: u64 = 0x98;
+/// The timers that run, each with a reference.
+const Q_TIMERS: u64 = 0xA0;
+/// The process's next queue. The list has a reference to each until its end.
+const Q_NEXT: u64 = 0xA8;
+/// Whether the thread is the queue's own, and its apartment.
+const Q_DEDICATED: u64 = 0xB0;
+const Q_APARTMENT: u64 = 0xB8;
+const Q_SIZE: u64 = 0xC0;
+
+const RUNS: u64 = 0;
+const STARTING: u64 = 1;
+/// What is left still runs.
+const LAST: u64 = 2;
+const ENDED: u64 = 3;
+/// The events, and the messages: one of the functions, and a step of the end.
+const COMPLETED: u64 = 2;
+const RUN: u64 = 0x401;
+const FINISH: u64 = 0x402;
+
+/// A controller's, a timer's and a shutdown event's queue.
+const OF: u64 = 0x58;
+const M_INTERVAL: u64 = 0x60;
+const M_ONCE: u64 = 0x68;
+/// The number of the timer while it runs, a new one each time.
+const M_RUNS: u64 = 0x70;
+const M_LISTENERS: u64 = 0x78;
+const M_NEXT: u64 = 0x80;
+const M_SIZE: u64 = 0x88;
+
+pub fn gone<S: Sys>(s: &S, o: u64, t: u64) -> Result<(), Fault> {
+    if t != T_QUEUE {
+        if t == T_TIMER { unlisten_all(s, o + M_LISTENERS)?; }
+        release(s, peek(o + OF))?;
+        return Ok(());
+    }
+    unlisten_all(s, o + Q_LISTENERS)?;
+    let mut k = 0u64;
+    while k < 3 { while peek(o + Q_LISTS + 8 * k) != 0 { let f = first(o + Q_LISTS + 8 * k); release(s, f)?; } k += 1; }
+    Ok(())
+}
+/// Lists of an object each: puts one at the end, and takes the first with its reference, or 0.
+fn queue_up(place: u64, v: u64) {
+    let e = keep(16);
+    poke(e, 0);
+    poke(e + 8, v);
+    let mut at = place;
+    while peek(at) != 0 { at = peek(at); }
+    poke(at, e);
+}
+fn first(place: u64) -> u64 {
+    let e = peek(place);
+    if e == 0 { return 0; }
+    let v = peek(e + 8);
+    poke(place, peek(e));
+    give_back(e);
+    v
+}
+fn is_empty(q: u64) -> bool { peek(q + Q_LISTS) == 0 && peek(q + Q_LISTS + 8) == 0 && peek(q + Q_LISTS + 16) == 0 }
+
+pub fn call<S: Sys>(s: &S, o: u64, i: u64, slot: u64, a: &[u64]) -> Answer {
+    match i {
+        I_QUEUES => { let q = here(s); add_ref(s, q)?; give64(s, a[0], q) }
+        I_QUEUE_CONTROLLERS => dedicated(s, 1, a[0]),
+        I_QUEUE_CONTROLLER => if slot == 6 { let q = peek(o + OF); add_ref(s, q)?; give64(s, a[0], q) } else { shut_down(s, peek(o + OF), a[0]) },
+        I_QUEUE2 => give_bool(s, a[0], peek(o + Q_THREAD) == s.t(THREAD_ID)),
+        I_QUEUE => match slot {
+            6 => {
+                let t = made(s, T_TIMER, 0, M_SIZE);
+                if t != 0 { add_ref(s, o)?; poke(t + OF, o); }
+                give_object(s, a[0], t)
+            }
+            7 => enqueue(s, o, 0, a[0], a[1]),
+            8 => enqueue(s, o, a[0] & 0xFFFFFFFF, a[1], a[2]),
+            9 => Ok(listen(s, o + Q_LISTENERS, STARTING, a[0], a[1])?.1),
+            11 => Ok(listen(s, o + Q_LISTENERS, COMPLETED, a[0], a[1])?.1),
+            _ => unlisten(s, o + Q_LISTENERS, a[0]),
+        },
+        I_SHUTDOWN => {
+            // The end waits until the program calls Complete.
+            let q = peek(o + OF);
+            let d = crate::winbase::deferral(s, 1, q)?;
+            if d != 0 { poke(q + Q_DEFERRALS, peek(q + Q_DEFERRALS) + 1); }
+            give_object(s, a[0], d)
+        }
+        I_TIMER => timer(s, o, slot, a),
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// The queue of the thread, or 0.
+fn here<S: Sys>(s: &S) -> u64 {
+    let mut q = peek(facts(s) + R_QUEUES);
+    while q != 0 && peek(q + Q_THREAD) != s.t(THREAD_ID) { q = peek(q + Q_NEXT); }
+    q
+}
+/// TryEnqueue. DispatcherQueuePriority: Low -10, Normal 0 and High 10.
+fn enqueue<S: Sys>(s: &S, q: u64, priority: u64, f: u64, to: u64) -> Answer {
+    if f == 0 || to == 0 { return Ok(E_POINTER); }
+    let place = match priority { 10 => 0u64, 0 => 1, 0xFFFFFFF6 => 2, _ => return Ok(E_INVALIDARG) };
+    s.w8(to, 0)?;
+    if peek(q + Q_STATE) == ENDED { return Ok(S_OK); }
+    add_ref(s, f)?;
+    // A message whose thread has ended without the queue's goes nowhere.
+    if peek(q + Q_STATE) == ENDED || crate::window::PostMessageW(s, peek(q + Q_WINDOW), RUN, 0, 0)? == 0 { release(s, f)?; return Ok(S_OK); }
+    queue_up(q + Q_LISTS + 8 * place, f);
+    give_bool(s, to, true)
+}
+
+// Beginning.
+
+/// A window class for the queues of the process, once, and this thread's window.
+fn window<S: Sys>(s: &S) -> Result<u64, Fault> {
+    let place = facts(s) + R_QUEUE_CLASS;
+    let name = { let mut b = Buffer::new(s); b.ascii(b"MastDispatcherQueue"); let w = b.done(); task_text(s, w) };
+    if name == 0 { return Ok(0); }
+    if peek(place) == 0 {
+        // WNDCLASSEXW: its size, the procedure at 8 and the name at 64.
+        let k = room(s, 80);
+        if k == 0 { free(s, name); return Ok(0); }
+        fill(k, 0, 80);
+        poke32(k, 80);
+        poke(k + 8, start_of(s, 3));
+        poke(k + 64, name);
+        crate::window::RegisterClassExW(s, k)?;
+        free(s, k);
+        poke(place, 1);
+    }
+    // HWND_MESSAGE.
+    let h = crate::window::CreateWindowExW(s, 0, name, 0, 0, 0, 0, 0, 0, 0xFFFFFFFFFFFFFFFD, 0, 0, 0)?;
+    free(s, name);
+    Ok(h)
+}
+/// Makes the thread the queue's.
+fn settle<S: Sys>(s: &S, q: u64) -> Result<bool, Fault> {
+    let h = window(s)?;
+    if h == 0 { return Ok(false); }
+    poke(q + Q_THREAD, s.t(THREAD_ID));
+    let r = facts(s) + R_QUEUES;
+    add_ref(s, q)?;
+    poke(q + Q_NEXT, peek(r));
+    poke(r, q);
+    poke(q + Q_WINDOW, h);
+    Ok(true)
+}
+/// A controller, which takes the reference to its queue.
+fn controller<S: Sys>(s: &S, q: u64, to: u64) -> Answer {
+    let c = made(s, T_QUEUE_CONTROLLER, 0, 0x60);
+    if c == 0 { release(s, q)?; } else { poke(c + OF, q); }
+    give_object(s, to, c)
+}
+fn dedicated<S: Sys>(s: &S, apartment: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let q = made(s, T_QUEUE, 0, Q_SIZE);
+    let start = start_of(s, 2);
+    if q == 0 || start == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(q + Q_DEDICATED, 1);
+    poke(q + Q_APARTMENT, apartment);
+    // The thread's own reference.
+    add_ref(s, q)?;
+    match crate::threads::create(s, 0, 0, start, q, 0) {
+        Ok((h, _)) => { let _ = crate::object::close(s, h); }
+        Err(_) => { release(s, q)?; release(s, q)?; return Ok(E_OUTOFMEMORY); }
+    }
+    while peek(q + Q_WINDOW) == 0 && peek(q + Q_STATE) != ENDED { crate::sync::pause(s, 1000, false)?; }
+    if peek(q + Q_WINDOW) == 0 { release(s, q)?; return Ok(E_FAIL); }
+    controller(s, q, to)
+}
+/// The options are a structure of 12 bytes: by its address, or to an ARM64 program's callee in two registers. A 32-bit
+/// program's has them one by one, and gets nothing: see `winclasses`.
+pub fn CreateDispatcherQueueController<S: Sys>(s: &S, a: u64, b: u64, c: u64, d: u64) -> Answer {
+    if s.narrow() { s.want32(d, 0)?; return Ok(E_NOTIMPL); }
+    let to = if s.arm() { c } else { b };
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let (size, kind, apartment) = if s.arm() { (a & 0xFFFFFFFF, a >> 32, b & 0xFFFFFFFF) } else { (s.r32(a)?, s.r32(a + 4)?, s.r32(a + 8)?) };
+    if size != 12 || apartment > 2 { return Ok(E_INVALIDARG); }
+    if kind == 1 { return dedicated(s, apartment, to); }
+    if kind != 2 { return Ok(E_INVALIDARG); }
+    if here(s) != 0 { return Ok(E_FAIL); }
+    let q = made(s, T_QUEUE, 0, Q_SIZE);
+    if q == 0 { return Ok(E_OUTOFMEMORY); }
+    if !settle(s, q)? { release(s, q)?; return Ok(E_FAIL); }
+    controller(s, q, to)
+}
+/// The start of a queue's own thread.
+pub fn MastRtQueue<S: Sys>(s: &S, q: u64) -> Answer {
+    let apartment = peek(q + Q_APARTMENT);
+    // COINIT_APARTMENTTHREADED.
+    if apartment != 0 { crate::apartment::CoInitializeEx(s, 0, 2)?; }
+    let m = room(s, 64);
+    if m != 0 && settle(s, q)? {
+        while peek(q + Q_STATE) != ENDED {
+            if crate::user::GetMessageW(s, m, 0, 0, 0)? == 0 { continue; }
+            crate::user::TranslateMessage(s, m)?;
+            crate::user::DispatchMessageW(s, m)?;
+        }
+        leave(s, q)?;
+    } else { poke(q + Q_STATE, ENDED); }
+    free(s, m);
+    release(s, q)?;
+    if apartment != 0 { crate::apartment::CoUninitialize(s)?; }
+    Ok(0)
+}
+
+// Running and ending.
+
+pub fn MastRtQueueProc<S: Sys>(s: &S, h: u64, message: u64, w: u64, l: u64) -> Answer {
+    let message = message & 0xFFFFFFFF;
+    let mut q = peek(facts(s) + R_QUEUES);
+    while q != 0 && peek(q + Q_WINDOW) != h { q = peek(q + Q_NEXT); }
+    if q == 0 || (message != RUN && message != FINISH && message != 0x113) { return crate::defproc::DefWindowProcW(s, h, message, w, l); }
+    add_ref(s, q)?;
+    if message == RUN {
+        let mut k = 0u64;
+        while k < 2 && peek(q + Q_LISTS + 8 * k) == 0 { k += 1; }
+        let f = first(q + Q_LISTS + 8 * k);
+        if f != 0 { invoke(s, f, 3, &[])?; release(s, f)?; }
+    } else if message == FINISH {
+        if peek(q + Q_STATE) == RUNS {
+            poke(q + Q_STATE, STARTING);
+            let e = made(s, T_SHUTDOWN, 0, 0x60);
+            if e != 0 {
+                add_ref(s, q)?;
+                poke(e + OF, q);
+                raise(s, q + Q_LISTENERS, STARTING, q, e)?;
+                release(s, e)?;
+            }
+        }
+        if peek(q + Q_STATE) == STARTING && peek(q + Q_DEFERRALS) == 0 { poke(q + Q_STATE, LAST); }
+    } else { tick(s, q, w)?; }
+    if peek(q + Q_STATE) == LAST && is_empty(q) {
+        poke(q + Q_STATE, ENDED);
+        while peek(q + Q_TIMERS) != 0 { stop(s, peek(q + Q_TIMERS))?; }
+        raise(s, q + Q_LISTENERS, COMPLETED, q, 0)?;
+        // A thread of the queue's own ends its loop first.
+        if peek(q + Q_DEDICATED) == 0 { leave(s, q)?; }
+    }
+    release(s, q)?;
+    Ok(0)
+}
+/// The thread has no queue any more, and who waited for that hears of it.
+fn leave<S: Sys>(s: &S, q: u64) -> Result<(), Fault> {
+    let mut at = facts(s) + R_QUEUES;
+    while peek(at) != 0 && peek(at) != q { at = peek(at) + Q_NEXT; }
+    if peek(at) == q { poke(at, peek(q + Q_NEXT)); }
+    crate::window::DestroyWindow(s, peek(q + Q_WINDOW))?;
+    loop {
+        let o = first(q + Q_ENDS);
+        if o == 0 { break; }
+        end(s, o, 0, S_OK)?;
+        release(s, o)?;
+    }
+    release(s, q)?;
+    Ok(())
+}
+fn shut_down<S: Sys>(s: &S, q: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    if left(s, q) { return give_ended(s, to, A_ACTION, 0, S_OK); }
+    let o = begin(s, A_ACTION);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, o)?;
+    queue_up(q + Q_ENDS, o);
+    if peek(q + Q_STATE) == RUNS { crate::window::PostMessageW(s, peek(q + Q_WINDOW), FINISH, 0, 0)?; }
+    give_object(s, to, o)
+}
+/// Whether a queue has left its thread, so that nobody ends another operation.
+fn left<S: Sys>(s: &S, q: u64) -> bool {
+    let mut at = peek(facts(s) + R_QUEUES);
+    while at != 0 && at != q { at = peek(at + Q_NEXT); }
+    at == 0
+}
+/// A deferral of the end is complete.
+pub fn went_on<S: Sys>(s: &S, q: u64) -> Result<(), Fault> {
+    poke(q + Q_DEFERRALS, peek(q + Q_DEFERRALS) - 1);
+    if peek(q + Q_DEFERRALS) == 0 { crate::window::PostMessageW(s, peek(q + Q_WINDOW), FINISH, 0, 0)?; }
+    Ok(())
+}
+
+// Timers, which are SetTimer's of the queue's window: they come when nothing else is there to do.
+
+fn timer<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    match slot {
+        6 => give64(s, a[0], peek(o + M_INTERVAL)),
+        7 => {
+            if a[0] >> 63 != 0 { return Ok(E_INVALIDARG); }
+            poke(o + M_INTERVAL, a[0]);
+            if peek(o + M_RUNS) != 0 { start(s, o)?; }
+            Ok(S_OK)
+        }
+        8 => give_bool(s, a[0], peek(o + M_RUNS) != 0),
+        9 => give_bool(s, a[0], peek(o + M_ONCE) == 0),
+        10 => {
+            // The documentation: a timer that runs starts anew with the new value.
+            let once = if a[0] & 0xFF == 0 { 1 } else { 0 };
+            if peek(o + M_ONCE) != once { poke(o + M_ONCE, once); if peek(o + M_RUNS) != 0 { start(s, o)?; } }
+            Ok(S_OK)
+        }
+        11 => { start(s, o)?; Ok(S_OK) }
+        12 => { stop(s, o)?; Ok(S_OK) }
+        13 => Ok(listen(s, o + M_LISTENERS, 0, a[0], a[1])?.1),
+        14 => unlisten(s, o + M_LISTENERS, a[0]),
+        _ => Ok(E_NOTIMPL),
+    }
+}
+fn start<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    let q = peek(o + OF);
+    add_ref(s, o)?;
+    stop(s, o)?;
+    if peek(q + Q_STATE) != ENDED {
+        let n = token(s);
+        let ms = peek(o + M_INTERVAL) / 10000 + if peek(o + M_INTERVAL) % 10000 != 0 { 1 } else { 0 };
+        if crate::timers::SetTimer(s, peek(q + Q_WINDOW), n, if ms > 0x7FFFFFFF { 0x7FFFFFFF } else { ms }, 0)? != 0 {
+            // The list has a reference while the timer runs.
+            add_ref(s, o)?;
+            poke(o + M_RUNS, n);
+            poke(o + M_NEXT, peek(q + Q_TIMERS));
+            poke(q + Q_TIMERS, o);
+        }
+    }
+    release(s, o)?;
+    Ok(())
+}
+fn stop<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    if peek(o + M_RUNS) == 0 { return Ok(()); }
+    let q = peek(o + OF);
+    crate::timers::KillTimer(s, peek(q + Q_WINDOW), peek(o + M_RUNS))?;
+    poke(o + M_RUNS, 0);
+    let mut at = q + Q_TIMERS;
+    while peek(at) != 0 && peek(at) != o { at = peek(at) + M_NEXT; }
+    if peek(at) == o { poke(at, peek(o + M_NEXT)); }
+    release(s, o)?;
+    Ok(())
+}
+fn tick<S: Sys>(s: &S, q: u64, n: u64) -> Result<(), Fault> {
+    let mut o = peek(q + Q_TIMERS);
+    while o != 0 && peek(o + M_RUNS) != n { o = peek(o + M_NEXT); }
+    if o == 0 { return Ok(()); }
+    add_ref(s, o)?;
+    if peek(o + M_ONCE) != 0 { stop(s, o)?; }
+    raise(s, o + M_LISTENERS, 0, o, 0)?;
+    release(s, o)?;
+    Ok(())
+}

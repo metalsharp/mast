@@ -338,7 +338,7 @@ through one interface, `Sys`, so tests can run it on a Mac that isn't there: wit
 | **Video** | Media Foundation and DirectShow play; nothing is written or captured | ◐ |
 | **Speech** | Speaks with the Mac's voices. Doesn't listen | ◐ |
 | **.NET Framework** | Mono, by a `mscoree.dll` of Mast's own | ● |
-| **WinRT** | Strings, and classes that a program brings. None of Windows' own | ◐ |
+| **WinRT** | Strings, classes that a program brings, and 33 of Windows' own for 64-bit programs: controllers, boxes and maps, addresses, facts of the system, buffers and dispatcher queues | ◐ |
 | **.NET 5 and later** | On Microsoft's runtime, once that is installed | ● |
 | **WebView2** | Its runtime installs and its engine starts. No program with a page in it was tried | ◐ |
 
@@ -592,7 +592,7 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 
 | What | When |
 | --- | --- |
-| WinRT's own classes, programs with WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
+| More of WinRT's own classes, programs with WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
 | Sandbox as the default | M7 |
 | Record and replay | M7 |
 | Compatibility table, updates, notarised release | M7 |

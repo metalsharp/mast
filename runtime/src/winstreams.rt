@@ -1,0 +1,475 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows.Storage.Streams, as far as it is in memory: Buffer, InMemoryRandomAccessStream with the streams that it gives, and
+//! DataWriter and DataReader over both. There are no other streams in Mast, so a reader or a writer over one of the program's
+//! own making isn't made: it would have to wait for it. A program's own buffer is as good as Mast's anywhere.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, copy, fill, give_back, keep};
+use crate::state::*;
+use crate::winbase::{CLOSED, memory};
+use crate::winclasses::*;
+use crate::winids::*;
+use crate::winrt::text;
+
+/// HRESULT_FROM_WIN32 of ERROR_INVALID_OPERATION and ERROR_NO_UNICODE_TRANSLATION.
+const NOT_NOW: u64 = 0x800710DD;
+const NO_TRANSLATION: u64 = 0x80070459;
+
+/// What an object lets go of with its last reference.
+pub fn gone<S: Sys>(s: &S, o: u64, t: u64) -> Result<(), Fault> {
+    match t {
+        T_BUFFER => free(s, peek(o + B_AT)),
+        T_WRITER | T_READER => { if peek(o + W_AT) != 0 { give_back(peek(o + W_AT)); } release(s, peek(o + W_STREAM))?; }
+        _ => let_go(peek(o + S_DATA)),
+    }
+    Ok(())
+}
+pub fn call<S: Sys>(s: &S, o: u64, i: u64, slot: u64, a: &[u64]) -> Answer {
+    match i {
+        I_BUFFER_NEW => { let b = new_buffer(s, a[0] & 0xFFFFFFFF); give_object(s, a[1], b) }
+        I_BUFFERS => if slot == 6 { copy_of_memory(s, a[0], a[1]) } else { Ok(E_NOTIMPL) },
+        I_BUFFER => match slot {
+            6 => give32(s, a[0], peek(o + B_CAPACITY)),
+            7 => give32(s, a[0], peek(o + B_LENGTH)),
+            8 => { let n = a[0] & 0xFFFFFFFF; if n > peek(o + B_CAPACITY) { return Ok(E_INVALIDARG); } poke(o + B_LENGTH, n); Ok(S_OK) }
+            _ => Ok(E_NOTIMPL),
+        },
+        I_WRITER_NEW | I_READER_NEW => {
+            if a[1] == 0 || a[0] == 0 { return Ok(E_POINTER); }
+            s.w64(a[1], 0)?;
+            if stream_of(s, a[0])? == 0 { return Ok(E_NOTIMPL); }
+            add_ref(s, a[0])?;
+            let o = if i == I_WRITER_NEW { new_writer(s, a[0]) } else { new_reader(s, a[0]) };
+            give_object(s, a[1], o)
+        }
+        I_READERS => {
+            if a[1] == 0 || a[0] == 0 { return Ok(E_POINTER); }
+            s.w64(a[1], 0)?;
+            let Some((at, n, _)) = look(s, a[0])? else { return Ok(E_INVALIDARG); };
+            let r = new_reader(s, 0);
+            if r != 0 { append(s, r, at, n)?; }
+            give_object(s, a[1], r)
+        }
+        I_WRITER => writer(s, o, slot, a),
+        I_READER => reader(s, o, slot, a),
+        _ => stream(s, o, i, slot, a),
+    }
+}
+/// The one method of the two interfaces that give the program the bytes themselves.
+pub fn bytes_of<S: Sys>(s: &S, o: u64, i: u64, slot: u64, a: &[u64]) -> Answer {
+    if slot != 3 { return Ok(E_NOTIMPL); }
+    if i == I_BUFFER_BYTES { return give64(s, a[0], peek(o + B_AT)); }
+    let (at, n) = memory(o);
+    if a[0] == 0 || a[1] == 0 { return Ok(E_POINTER); }
+    s.w64(a[0], at)?;
+    s.w32(a[1], n)?;
+    Ok(if at == 0 { CLOSED } else { S_OK })
+}
+/// IClosable of a stream, a reader or a writer: these close their stream too.
+pub fn close<S: Sys>(s: &S, o: u64) -> Answer {
+    let t = peek(o + TYPE);
+    if t == T_WRITER || t == T_READER {
+        let held = peek(o + W_STREAM);
+        poke(o + W_STREAM, 0);
+        poke(o + W_CLOSED, 1);
+        if held != 0 { let inner = stream_of(s, held)?; if inner != 0 { close(s, inner)?; } release(s, held)?; }
+        return Ok(S_OK);
+    }
+    let d = peek(o + S_DATA);
+    poke(o + S_DATA, 0);
+    let_go(d);
+    Ok(S_OK)
+}
+
+// Buffer. The bytes are in the program's memory, for it gets them.
+
+const B_CAPACITY: u64 = 0x58;
+const B_LENGTH: u64 = 0x60;
+const B_AT: u64 = 0x68;
+pub fn new_buffer<S: Sys>(s: &S, capacity: u64) -> u64 {
+    let at = room(s, capacity + 1);
+    if at == 0 { return 0; }
+    let o = made(s, T_BUFFER, 0, 0x70);
+    if o == 0 { free(s, at); return 0; }
+    fill(at, 0, capacity + 1);
+    poke(o + B_CAPACITY, capacity);
+    poke(o + B_AT, at);
+    o
+}
+/// Where a buffer of Mast's has its bytes.
+pub fn bytes(o: u64) -> u64 { peek(o + B_AT) }
+/// A buffer full of a copy of bytes.
+fn buffer_with<S: Sys>(s: &S, at: u64, n: u64) -> u64 { let b = new_buffer(s, n); if b != 0 { copy(bytes(b), at, n); poke(b + B_LENGTH, n); } b }
+/// Any IBuffer's bytes, length and capacity.
+fn look<S: Sys>(s: &S, p: u64) -> Result<Option<(u64, u64, u64)>, Fault> {
+    let own = of_type(s, p, T_BUFFER)?;
+    if own != 0 { return Ok(Some((peek(own + B_AT), peek(own + B_LENGTH), peek(own + B_CAPACITY)))); }
+    let r = room(s, 32);
+    if p == 0 || r == 0 { return Ok(None); }
+    fill(r, 0, 32);
+    put_guid(s, r, IIDS[(I_BUFFER_BYTES - 1) as usize])?;
+    let mut done = query_at(s, p, r, r + 16)?;
+    let q = s.r64(r + 16)?;
+    if !failed(done) && q != 0 {
+        s.w64(r, 0)?;
+        done = invoke(s, q, 3, &[r])?;
+        if !failed(done) { done = invoke(s, p, 7, &[r + 8])?; }
+        if !failed(done) { done = invoke(s, p, 6, &[r + 16])?; }
+        release(s, q)?;
+    }
+    let found = (s.r64(r)?, s.r32(r + 8)?, s.r32(r + 16)?);
+    free(s, r);
+    if failed(done) || q == 0 || (found.0 == 0 && found.1 != 0) { return Ok(None); }
+    s.span(found.0, found.1, READ)?;
+    Ok(Some(found))
+}
+/// CreateCopyFromMemoryBuffer, from anybody's IMemoryBuffer.
+fn copy_of_memory<S: Sys>(s: &S, from: u64, to: u64) -> Answer {
+    if from == 0 || to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let r = room(s, 48);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    fill(r, 0, 48);
+    let mut done = invoke(s, from, 6, &[r + 16])?;
+    let m = s.r64(r + 16)?;
+    let mut b = 0u64;
+    if !failed(done) && m != 0 {
+        put_guid(s, r, IIDS[(I_MEMORY_BYTES - 1) as usize])?;
+        done = query_at(s, m, r, r + 24)?;
+        let q = s.r64(r + 24)?;
+        if !failed(done) && q != 0 {
+            done = invoke(s, q, 3, &[r + 32, r + 40])?;
+            if !failed(done) { let (at, n) = (s.r64(r + 32)?, s.r32(r + 40)?); s.span(at, n, READ)?; b = buffer_with(s, at, n); }
+            release(s, q)?;
+        }
+        release(s, m)?;
+    }
+    free(s, r);
+    if failed(done) { return Ok(done); }
+    give_object(s, to, b)
+}
+
+// Streams. Several can be over the same bytes, a record of its own: how many are, where they are, how many, and for how many
+// there is room. Each has a place in them.
+
+const S_DATA: u64 = 0x58;
+const S_POSITION: u64 = 0x60;
+const D_COUNT: u64 = 0;
+const D_AT: u64 = 8;
+const D_SIZE: u64 = 16;
+const D_ROOM: u64 = 24;
+/// The most that a stream holds: an IBuffer can't have more.
+const MOST: u64 = 0xFFFFFFFF;
+
+pub fn new_memory_stream<S: Sys>(s: &S) -> u64 {
+    let d = keep(32);
+    fill(d, 0, 32);
+    let o = over(s, T_RANDOM, d, 0);
+    if o == 0 { give_back(d); }
+    o
+}
+fn over<S: Sys>(s: &S, t: u64, d: u64, position: u64) -> u64 {
+    let o = made(s, t, 0, 0x68);
+    if o != 0 { poke(d + D_COUNT, peek(d + D_COUNT) + 1); poke(o + S_DATA, d); poke(o + S_POSITION, position); }
+    o
+}
+fn let_go(d: u64) {
+    if d == 0 { return; }
+    poke(d + D_COUNT, peek(d + D_COUNT) - 1);
+    if peek(d + D_COUNT) != 0 { return; }
+    if peek(d + D_AT) != 0 { give_back(peek(d + D_AT)); }
+    give_back(d);
+}
+/// The stream of Mast's of a pointer, or 0.
+fn stream_of<S: Sys>(s: &S, p: u64) -> Result<u64, Fault> {
+    let o = of_type(s, p, T_RANDOM)?;
+    if o != 0 { return Ok(o); }
+    let o = of_type(s, p, T_INPUT)?;
+    if o != 0 { Ok(o) } else { of_type(s, p, T_OUTPUT) }
+}
+/// Makes the bytes at (at, room) of a record at least `n`, keeping `size` of them.
+fn grown(at: u64, size: u64, old: u64, n: u64) -> (u64, u64) {
+    if n <= old { return (at, old); }
+    let more = if n < 2 * old { 2 * old } else { n + 256 };
+    let new = keep(more);
+    if size != 0 { copy(new, at, size); }
+    if at != 0 { give_back(at); }
+    (new, more)
+}
+fn resize(d: u64, n: u64) {
+    let size = peek(d + D_SIZE);
+    let (at, have) = grown(peek(d + D_AT), size, peek(d + D_ROOM), n);
+    poke(d + D_AT, at);
+    poke(d + D_ROOM, have);
+    if n > size { fill(at + size, 0, n - size); }
+    poke(d + D_SIZE, n);
+}
+/// Writes at a stream's place, and moves that.
+fn put(o: u64, at: u64, n: u64) -> u64 {
+    let (d, p) = (peek(o + S_DATA), peek(o + S_POSITION));
+    if d == 0 { return CLOSED; }
+    // The documentation: Seek doesn't look whether the place is there, and reading or writing then fails.
+    if p > peek(d + D_SIZE) || p + n > MOST { return E_BOUNDS; }
+    if p + n > peek(d + D_SIZE) { resize(d, p + n); }
+    if n != 0 { copy(peek(d + D_AT) + p, at, n); }
+    poke(o + S_POSITION, p + n);
+    S_OK
+}
+/// Where the next bytes of a stream are, up to `n`, or why not; moves its place.
+fn take(o: u64, n: u64) -> Result<(u64, u64), u64> {
+    let (d, p) = (peek(o + S_DATA), peek(o + S_POSITION));
+    if d == 0 { return Err(CLOSED); }
+    if p > peek(d + D_SIZE) { return Err(E_BOUNDS); }
+    let left = peek(d + D_SIZE) - p;
+    let n = if n < left { n } else { left };
+    poke(o + S_POSITION, p + n);
+    Ok((peek(d + D_AT) + p, n))
+}
+fn stream<S: Sys>(s: &S, o: u64, i: u64, slot: u64, a: &[u64]) -> Answer {
+    let d = peek(o + S_DATA);
+    if i == I_RANDOM && slot >= 13 { return give_bool(s, a[0], d != 0); }
+    if d == 0 { return Ok(CLOSED); }
+    if i == I_INPUT { return read(s, o, a[0], a[1] & 0xFFFFFFFF, a[3]); }
+    if i == I_OUTPUT {
+        if slot == 7 { return give_ended(s, a[0], A_BOOL, 1, S_OK); }
+        if a[0] == 0 || a[1] == 0 { return Ok(E_POINTER); }
+        let Some((at, n, _)) = look(s, a[0])? else { return Ok(E_INVALIDARG); };
+        // `look` may have called the program.
+        let done = put(o, at, n);
+        return give_ended(s, a[1], A_WRITE, if failed(done) { 0 } else { n }, done);
+    }
+    match slot {
+        6 => give64(s, a[0], peek(d + D_SIZE)),
+        7 => { if a[0] > MOST { return Ok(E_OUTOFMEMORY); } resize(d, a[0]); Ok(S_OK) }
+        8 | 9 => { let n = over(s, if slot == 8 { T_INPUT } else { T_OUTPUT }, d, a[0]); give_object(s, a[1], n) }
+        10 => give64(s, a[0], peek(o + S_POSITION)),
+        11 => { poke(o + S_POSITION, a[0]); Ok(S_OK) }
+        12 => { let n = over(s, T_RANDOM, d, 0); give_object(s, a[0], n) }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// ReadAsync: into the program's buffer, which is the result too.
+fn read<S: Sys>(s: &S, o: u64, buffer: u64, count: u64, to: u64) -> Answer {
+    if buffer == 0 || to == 0 { return Ok(E_POINTER); }
+    let Some((at, _, capacity)) = look(s, buffer)? else { return Ok(E_INVALIDARG); };
+    if count > capacity { return Ok(E_INVALIDARG); }
+    s.span(at, count, WRITE)?;
+    let n = match take(o, count) { Ok((from, n)) => { if n != 0 { copy(at, from, n); } n } Err(e) => return give_ended(s, to, A_READ, 0, e) };
+    let done = invoke(s, buffer, 8, &[n])?;
+    if failed(done) { return give_ended(s, to, A_READ, 0, done); }
+    add_ref(s, buffer)?;
+    give_ended(s, to, A_READ, buffer, S_OK)
+}
+
+// DataWriter and DataReader. Both have bytes of their own in the runtime's memory: what wasn't stored yet, and what was loaded.
+
+const W_AT: u64 = 0x58;
+const W_COUNT: u64 = 0x60;
+const W_ROOM: u64 = 0x68;
+/// The pointer to a stream that the program gave.
+const W_STREAM: u64 = 0x70;
+/// UnicodeEncoding: UTF-8, UTF-16 and UTF-16 with the higher byte first.
+const W_ENCODING: u64 = 0x78;
+const W_ORDER: u64 = 0x80;
+const W_CLOSED: u64 = 0x88;
+/// How far a reader is, and its InputStreamOptions.
+const W_READ: u64 = 0x90;
+const W_OPTIONS: u64 = 0x98;
+const W_SIZE: u64 = 0xA0;
+const BIG: u64 = 1;
+
+/// Takes the reference to the stream, or has none.
+pub fn new_writer<S: Sys>(s: &S, stream: u64) -> u64 {
+    let o = made(s, T_WRITER, 0, W_SIZE);
+    if o != 0 { poke(o + W_STREAM, stream); poke(o + W_ORDER, BIG); }
+    o
+}
+fn new_reader<S: Sys>(s: &S, stream: u64) -> u64 {
+    let o = made(s, T_READER, 0, W_SIZE);
+    if o != 0 { poke(o + W_STREAM, stream); poke(o + W_ORDER, BIG); }
+    o
+}
+fn append<S: Sys>(s: &S, o: u64, at: u64, n: u64) -> Result<(), Fault> {
+    if n == 0 { return Ok(()); }
+    let from = s.span(at, n, READ)?;
+    add(o, from, n);
+    Ok(())
+}
+fn add(o: u64, at: u64, n: u64) {
+    let count = peek(o + W_COUNT);
+    let (to, have) = grown(peek(o + W_AT), count, peek(o + W_ROOM), count + n);
+    poke(o + W_AT, to);
+    poke(o + W_ROOM, have);
+    copy(to + count, at, n);
+    poke(o + W_COUNT, count + n);
+}
+/// Adds a number of `n` bytes in the writer's order.
+fn add_number(o: u64, v: u64, n: u64) {
+    let b = keep(8);
+    poke(b, 0);
+    let mut k = 0u64;
+    while k < n { poke8(b + if peek(o + W_ORDER) == BIG { n - 1 - k } else { k }, (v >> (8 * k)) & 0xFF); k += 1; }
+    add(o, b, n);
+    give_back(b);
+}
+/// The properties that both have, in the same places.
+fn shared<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    let v = a[0] & 0xFFFFFFFF;
+    match slot {
+        6 => give32(s, a[0], peek(o + W_COUNT) - peek(o + W_READ)),
+        7 => give32(s, a[0], peek(o + W_ENCODING)),
+        8 => { if v > 2 { return Ok(E_INVALIDARG); } poke(o + W_ENCODING, v); Ok(S_OK) }
+        9 => give32(s, a[0], peek(o + W_ORDER)),
+        _ => { if v > 1 { return Ok(E_INVALIDARG); } poke(o + W_ORDER, v); Ok(S_OK) }
+    }
+}
+/// The stream, which isn't the reader's or writer's any more.
+fn detach<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } let held = peek(o + W_STREAM); poke(o + W_STREAM, 0); give64(s, to, held) }
+/// The bytes that are left, in a buffer.
+fn detach_bytes<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let (at, n) = (peek(o + W_AT) + peek(o + W_READ), peek(o + W_COUNT) - peek(o + W_READ));
+    let b = buffer_with(s, at, n);
+    if b != 0 { poke(o + W_COUNT, 0); poke(o + W_READ, 0); }
+    give_object(s, to, b)
+}
+fn writer<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    if peek(o + W_CLOSED) != 0 { return Ok(CLOSED); }
+    match slot {
+        6..=10 => return shared(s, o, slot, a),
+        11 => add_number(o, a[0] & 0xFF, 1),
+        12 => { let n = a[0] & 0xFFFFFFFF; if n != 0 && a[1] == 0 { return Ok(E_POINTER); } append(s, o, a[1], n)?; }
+        13 | 14 => {
+            if a[0] == 0 { return Ok(E_POINTER); }
+            let Some((at, n, _)) = look(s, a[0])? else { return Ok(E_INVALIDARG); };
+            let (start, count) = if slot == 13 { (0, n) } else { (a[1] & 0xFFFFFFFF, a[2] & 0xFFFFFFFF) };
+            if start + count > n { return Ok(E_BOUNDS); }
+            append(s, o, at + start, count)?;
+        }
+        15 => add_number(o, if a[0] & 0xFF != 0 { 1 } else { 0 }, 1),
+        16 => {
+            // By its address, or to an ARM64 program's callee in two registers. Its first three parts are numbers.
+            let g = if s.arm() { (a[0], a[1]) } else { guid(s, a[0])? };
+            add_number(o, g.0 & 0xFFFFFFFF, 4);
+            add_number(o, g.0 >> 32 & 0xFFFF, 2);
+            add_number(o, g.0 >> 48, 2);
+            let mut k = 0u64;
+            while k < 8 { add_number(o, g.1 >> (8 * k) & 0xFF, 1); k += 1; }
+        }
+        17 | 20 => add_number(o, a[0], 2),
+        18 | 21 => add_number(o, a[0], 4),
+        19 | 22 | 25 | 26 => add_number(o, a[0], 8),
+        23 => add_number(o, real(s, 1, 0), 4),
+        24 => add_number(o, real(s, 1, 0), 8),
+        27 | 28 => {
+            let w = text(s, a[0])?;
+            if a[1] == 0 { return Ok(E_POINTER); }
+            let e = peek(o + W_ENCODING);
+            let mut n = 2 * w.count;
+            if e == 0 {
+                let (at, size, _) = crate::text::narrow(s, crate::text::UTF8, w, 63);
+                n = size;
+                if slot == 27 && n != 0 { add(o, at, n); }
+            } else if slot == 27 {
+                let mut i = 0u64;
+                while i < w.count { let c = w.get(i); add_pair(o, if e == 1 { c } else { swapped(c) }); i += 1; }
+            }
+            return give32(s, a[1], n);
+        }
+        29 => {
+            let to = stream_of(s, peek(o + W_STREAM))?;
+            if to == 0 { return Ok(NOT_NOW); }
+            let n = peek(o + W_COUNT);
+            let done = put(to, peek(o + W_AT), n);
+            if !failed(done) { poke(o + W_COUNT, 0); }
+            return give_ended(s, a[0], A_U32, if failed(done) { 0 } else { n }, done);
+        }
+        30 => return if peek(o + W_STREAM) == 0 { Ok(NOT_NOW) } else { give_ended(s, a[0], A_BOOL, 1, S_OK) },
+        31 => return detach_bytes(s, o, a[0]),
+        32 => return detach(s, o, a[0]),
+        _ => return Ok(E_NOTIMPL),
+    }
+    Ok(S_OK)
+}
+fn swapped(c: u64) -> u64 { c >> 8 | (c & 0xFF) << 8 }
+fn add_pair(o: u64, c: u64) { let order = peek(o + W_ORDER); poke(o + W_ORDER, 0); add_number(o, c, 2); poke(o + W_ORDER, order); }
+/// The next `n` bytes of a reader, or 0 if there aren't as many.
+fn next(o: u64, n: u64) -> u64 {
+    let at = peek(o + W_READ);
+    if n > peek(o + W_COUNT) - at { return 0; }
+    poke(o + W_READ, at + n);
+    peek(o + W_AT) + at
+}
+fn number(o: u64, at: u64, n: u64) -> u64 { let (mut v, mut k) = (0u64, 0u64); while k < n { v |= peek8(at + if peek(o + W_ORDER) == BIG { n - 1 - k } else { k }) << (8 * k); k += 1; } v }
+fn reader<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    if peek(o + W_CLOSED) != 0 { return Ok(CLOSED); }
+    let size = match slot { 13 | 16 => 1, 17 => 16, 18 | 21 => 2, 19 | 22 | 24 => 4, 20 | 23 | 25 | 27 | 28 => 8, _ => 0 };
+    if size != 0 {
+        if a[0] == 0 { return Ok(E_POINTER); }
+        let at = next(o, size);
+        if at == 0 { return Ok(E_BOUNDS); }
+        if size == 16 {
+            let g = number(o, at, 4) | number(o, at + 4, 2) << 32 | number(o, at + 6, 2) << 48;
+            put_guid(s, a[0], (g, peek(at + 8)))?;
+            return Ok(S_OK);
+        }
+        let v = number(o, at, size);
+        return match size { 1 => { s.w8(a[0], if slot == 16 && v != 0 { 1 } else { v })?; Ok(S_OK) } 2 => give16(s, a[0], v), 4 => give32(s, a[0], v), _ => give64(s, a[0], v) };
+    }
+    let n = a[0] & 0xFFFFFFFF;
+    match slot {
+        6..=10 => shared(s, o, slot, a),
+        11 => give32(s, a[0], peek(o + W_OPTIONS)),
+        12 => { if n > 3 { return Ok(E_INVALIDARG); } poke(o + W_OPTIONS, n); Ok(S_OK) }
+        14 => {
+            if n == 0 { return Ok(S_OK); }
+            if a[1] == 0 { return Ok(E_POINTER); }
+            let to = s.span(a[1], n, WRITE)?;
+            let at = next(o, n);
+            if at == 0 { return Ok(E_BOUNDS); }
+            copy(to, at, n);
+            Ok(S_OK)
+        }
+        15 => {
+            if a[1] == 0 { return Ok(E_POINTER); }
+            s.w64(a[1], 0)?;
+            let at = if n == 0 { 0 } else { next(o, n) };
+            if at == 0 && n != 0 { return Ok(E_BOUNDS); }
+            let b = buffer_with(s, at, n);
+            give_object(s, a[1], b)
+        }
+        26 => {
+            if a[1] == 0 { return Ok(E_POINTER); }
+            s.w64(a[1], 0)?;
+            let e = peek(o + W_ENCODING);
+            // The count is of the encoding's units: bytes in UTF-8, pairs in UTF-16.
+            let size = if e == 0 { n } else { 2 * n };
+            if size == 0 { return Ok(S_OK); }
+            let at = next(o, size);
+            if at == 0 { return Ok(E_BOUNDS); }
+            if e == 0 {
+                let (w, valid) = crate::text::widen(s, crate::text::UTF8, at, size);
+                if !valid { return Ok(NO_TRANSLATION); }
+                return give_text(s, a[1], w);
+            }
+            let mut b = Buffer::new(s);
+            let mut i = 0u64;
+            while i < n { let c = peek16(at + 2 * i); b.unit(if e == 1 { c } else { swapped(c) }); i += 1; }
+            let w: Wide = b.done();
+            give_text(s, a[1], w)
+        }
+        29 => {
+            let from = stream_of(s, peek(o + W_STREAM))?;
+            if from == 0 { return Ok(NOT_NOW); }
+            match take(from, n) {
+                Ok((at, n)) => { if n != 0 { add(o, at, n); } give_ended(s, a[1], A_U32, n, S_OK) }
+                Err(e) => give_ended(s, a[1], A_U32, 0, e),
+            }
+        }
+        30 => detach_bytes(s, o, a[0]),
+        31 => detach(s, o, a[0]),
+        _ => Ok(E_NOTIMPL),
+    }
+}

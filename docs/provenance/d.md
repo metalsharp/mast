@@ -313,6 +313,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DllCanUnloadNow` | msxml3.dll | implemented | `runtime/src/xmldom.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
 | `DllCanUnloadNow` | netprofm.dll | implemented | `runtime/src/netlist.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
 | `DllCanUnloadNow` | oleaut32.dll | implemented | `runtime/src/dispatch_api.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-dllcanunloadnow) | – | Waits | Waits |
+| `DllCanUnloadNow` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllcanunloadnow) | – | Waits | Waits |
+| `DllGetActivationFactory` | wintypes.dll | implemented | `runtime/src/winclasses.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/previous-versions/br205771(v=vs.85)) | – | Waits | Waits |
 | `DllGetClassObject` | hnetcfg.dll | implemented | `runtime/src/firewall.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
 | `DllGetClassObject` | inseng.dll | implemented | `runtime/src/inseng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |
 | `DllGetClassObject` | mscoree.dll | implemented | `runtime/src/clr.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-dllgetclassobject) | – | Waits | Waits |

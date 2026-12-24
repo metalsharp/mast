@@ -1,0 +1,597 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Windows.Foundation: PropertyValue and the boxes that it makes, Uri with WwwFormUrlDecoder, Deferral, MemoryBuffer, and the maps
+//! PropertySet, ValueSet and StringMap.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::k_normal::IdnToAscii;
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, lower};
+use crate::shell_more::unescaped;
+use crate::shl_urls::{canonical, combined, piece};
+use crate::state::*;
+use crate::winclasses::*;
+use crate::winids::*;
+use crate::winrt::{WindowsDeleteString, WindowsDuplicateString, new_string, text};
+
+const TYPE_MISMATCH: u64 = 0x80028CA0;
+pub const CLOSED: u64 = 0x80000013;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+/// What an object lets go of with its last reference.
+pub fn gone<S: Sys>(s: &S, o: u64, t: u64) -> Result<(), Fault> {
+    match t {
+        T_VALUE => drop_one(s, peek(o + KIND), o + B_VALUE)?,
+        T_VALUES => {
+            let (e, at) = (peek(o + KIND), peek(o + B_AT));
+            let mut i = 0u64;
+            while i < peek(o + B_COUNT) { drop_one(s, e, at + size_of(e) * i)?; i += 1; }
+            if at != 0 { give_back(at); }
+        }
+        T_URI | T_ENTRY => { WindowsDeleteString(s, peek(o + U_RAW))?; WindowsDeleteString(s, peek(o + U_TEXT))?; }
+        T_DEFERRAL => { release(s, peek(o + D_CALLS))?; }
+        T_PAIR => { WindowsDeleteString(s, peek(o + P_KEY))?; drop_value(s, peek(o + KIND), peek(o + P_VALUE))?; }
+        T_MAP_CHANGE => { WindowsDeleteString(s, peek(o + P_KEY))?; }
+        T_MEMORY | T_MEMORY_REFERENCE => { unlisten_all(s, o + Y_LISTENERS)?; release(s, peek(o + Y_HOLDS))?; }
+        _ => { unlisten_all(s, o + M_LISTENERS)?; clear(s, o)?; }
+    }
+    Ok(())
+}
+pub fn call<S: Sys>(s: &S, o: u64, i: u64, slot: u64, a: &[u64]) -> Answer {
+    match i {
+        I_VALUES => create(s, slot, a),
+        I_VALUE => value(s, o, slot, a),
+        I_REFERENCE => if slot == 6 { give_value(s, o, a[0]) } else { Ok(E_NOTIMPL) },
+        I_REFERENCES => if slot == 6 { give_values(s, o, a[0], a[1]) } else { Ok(E_NOTIMPL) },
+        I_URI | I_URI_CANONICAL | I_STRINGABLE => if peek(o + TYPE) == T_HOST { crate::winfacts::call(s, o, I_HOST, 8, a) } else { uri(s, o, if i == I_URI { slot } else if i == I_URI_CANONICAL { slot + 17 } else { 23 }, a) },
+        I_URIS => match slot {
+            6 => { let w = text(s, a[0])?; new_uri(s, w, w, a[1]) }
+            7 => { let (b, w) = (text(s, a[0])?, text(s, a[1])?); let u = combined(s, b, w, 0); new_uri(s, u, u, a[2]) }
+            _ => Ok(E_NOTIMPL),
+        },
+        I_URI_ESCAPES => { let w = text(s, a[0])?; let r = if slot == 6 { unescaped(s, w, UTF8) } else { escaped(s, w, true) }; give_text(s, a[1], r) }
+        I_DECODERS => { let w = text(s, a[0])?; let d = decoder(s, w); give_object(s, a[1], d) }
+        I_DECODER => first_value(s, o, a[0], a[1]),
+        I_DECODER_ENTRY => WindowsDuplicateString(s, peek(o + if slot == 6 { U_RAW } else { U_TEXT }), a[0]),
+        I_DEFERRALS => {
+            if a[0] == 0 { return Ok(E_POINTER); }
+            let d = deferral(s, 0, a[0])?;
+            give_object(s, a[1], d)
+        }
+        I_DEFERRAL => complete(s, o),
+        I_CLOSABLE => match peek(o + TYPE) {
+            T_DEFERRAL => complete(s, o),
+            T_MEMORY | T_MEMORY_REFERENCE => close_memory(s, o),
+            _ => crate::winstreams::close(s, o),
+        },
+        // A marker without methods.
+        I_PROPERTY_SET => Ok(E_NOTIMPL),
+        I_MAP_CHANGE => if slot == 6 { give32(s, a[0], peek(o + P_VALUE)) } else { WindowsDuplicateString(s, peek(o + P_KEY), a[0]) },
+        I_MEMORIES => {
+            let b = crate::winstreams::new_buffer(s, a[0] & 0xFFFFFFFF);
+            if b == 0 { return give_object(s, a[1], 0); }
+            let at = crate::winstreams::bytes(b);
+            let m = memory_over(s, T_MEMORY, b, at, a[0] & 0xFFFFFFFF);
+            give_object(s, a[1], m)
+        }
+        I_MEMORY => {
+            if peek(o + Y_HOLDS) == 0 { return Ok(CLOSED); }
+            add_ref(s, peek(o + Y_HOLDS))?;
+            let m = memory_over(s, T_MEMORY_REFERENCE, peek(o + Y_HOLDS), peek(o + Y_AT), peek(o + Y_SIZE));
+            give_object(s, a[0], m)
+        }
+        I_MEMORY_REFERENCE => match slot { 6 => give32(s, a[0], peek(o + Y_SIZE)), 7 => Ok(listen(s, o + Y_LISTENERS, 0, a[0], a[1])?.1), _ => unlisten(s, o + Y_LISTENERS, a[0]) },
+        I_OBSERVABLE => if slot == 6 { Ok(listen(s, o + M_LISTENERS, 0, a[0], a[1])?.1) } else { unlisten(s, o + M_LISTENERS, a[0]) },
+        I_MAP | I_MAP_VIEW => map(s, o, i, slot, a),
+        I_PAIR => if slot == 6 { WindowsDuplicateString(s, peek(o + P_KEY), a[0]) } else { give_one(s, peek(o + KIND), peek(o + P_VALUE), a[0]) },
+        _ => Ok(E_NOTIMPL),
+    }
+}
+
+// Boxes. What one is of is a PropertyType, from 1 on.
+
+const B_COUNT: u64 = 0x58;
+/// A list's values, in the runtime's memory.
+const B_AT: u64 = 0x60;
+const B_VALUE: u64 = 0x68;
+const B_SIZE: u64 = 0x78;
+const SINGLE: u64 = 8;
+const DOUBLE: u64 = 9;
+const STRING: u64 = 12;
+const INSPECTABLE: u64 = 13;
+const GUID: u64 = 16;
+const POINT: u64 = 17;
+const RECT: u64 = 19;
+fn size_of(e: u64) -> u64 { match e { 1 | 11 => 1, 2 | 3 | 10 => 2, 4 | 5 | SINGLE => 4, GUID | RECT => 16, _ => 8 } }
+/// The PropertyType at a method's place among those of its kind: the methods have Guid before DateTime and TimeSpan.
+fn type_at(n: u64) -> u64 { match n { 14 => GUID, 15 => 14, 16 => 15, _ => n } }
+fn drop_one<S: Sys>(s: &S, e: u64, at: u64) -> Result<(), Fault> {
+    if e == STRING { WindowsDeleteString(s, peek(at))?; }
+    if e == INSPECTABLE { release(s, peek(at))?; }
+    Ok(())
+}
+/// The program's own copy of a value: another reference to a text or an object.
+fn give_copy<S: Sys>(s: &S, e: u64, from: u64, to: u64) -> Answer {
+    if e == STRING { return WindowsDuplicateString(s, peek(from), to); }
+    if e == INSPECTABLE { add_ref(s, peek(from))?; }
+    s.give(to, from, size_of(e))?;
+    Ok(S_OK)
+}
+/// A box of a number of up to 8 bytes, or 0 without memory.
+pub fn boxed<S: Sys>(s: &S, e: u64, v: u64) -> u64 { let o = made(s, T_VALUE, e, B_SIZE); if o != 0 { poke(o + B_VALUE, v); } o }
+fn create<S: Sys>(s: &S, slot: u64, a: &[u64]) -> Answer {
+    if slot >= 26 { return create_list(s, type_at(slot - 25), a[0] & 0xFFFFFFFF, a[1], a[2]); }
+    let e = type_at(slot - 6);
+    // Where the value is differs: real numbers have registers of their own, which an ARM64 program doesn't count with the
+    // others, and what has 16 bytes comes by its address, or to an ARM64 program's callee in registers.
+    let arm = s.arm();
+    let v = keep(16);
+    fill(v, 0, 16);
+    let mut to = a[1];
+    if e == 0 { to = a[0]; }
+    else if e == SINGLE || e == DOUBLE { poke(v, real(s, 1, 0)); if arm { to = a[0]; } }
+    else if e == GUID && arm { poke(v, a[0]); poke(v + 8, a[1]); to = a[2]; }
+    else if e == GUID || (e == RECT && !arm) { let g = guid(s, a[0])?; poke(v, g.0); poke(v + 8, g.1); }
+    else if e >= POINT && arm { let mut k = 0u64; while k < size_of(e) / 4 { poke32(v + 4 * k, real(s, 0, k)); k += 1; } to = a[0]; }
+    else { poke(v, a[0]); }
+    let (x, y) = (peek(v), peek(v + 8));
+    give_back(v);
+    if to == 0 { return Ok(E_POINTER); }
+    // An object is a value as it is.
+    if e == INSPECTABLE { add_ref(s, x)?; return give64(s, to, x); }
+    let o = made(s, if e == 0 { T_EMPTY } else { T_VALUE }, e, B_SIZE);
+    if o == 0 { return give_object(s, to, 0); }
+    poke(o + B_VALUE, match size_of(e) { 1 => x & 0xFF, 2 => x & 0xFFFF, 4 => x & 0xFFFFFFFF, _ => x });
+    poke(o + B_VALUE + 8, if size_of(e) == 16 { y } else { 0 });
+    if e == STRING { poke(o + B_VALUE, 0); let r = WindowsDuplicateString(s, x, o + B_VALUE)?; if r != S_OK { release(s, o)?; return Ok(r); } }
+    give_object(s, to, o)
+}
+fn create_list<S: Sys>(s: &S, e: u64, count: u64, from: u64, to: u64) -> Answer {
+    if to == 0 || (count != 0 && from == 0) { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let o = made(s, T_VALUES, e, B_SIZE);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let n = size_of(e);
+    let at = kept_copy(s, from, n * count)?;
+    let mut i = 0u64;
+    while i < count && (e == STRING || e == INSPECTABLE) {
+        let v = peek(at + 8 * i);
+        if e == STRING { let w = text(s, v)?; poke(at + 8 * i, new_string(s, w)); } else { add_ref(s, v)?; }
+        i += 1;
+    }
+    poke(o + B_AT, at);
+    poke(o + B_COUNT, count);
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+fn give_value<S: Sys>(s: &S, o: u64, to: u64) -> Answer { if to == 0 { return Ok(E_POINTER); } give_copy(s, peek(o + KIND), o + B_VALUE, to) }
+/// A list goes to the program in memory that it frees.
+fn give_values<S: Sys>(s: &S, o: u64, count: u64, to: u64) -> Answer {
+    if count == 0 || to == 0 { return Ok(E_POINTER); }
+    let (e, n) = (peek(o + KIND), peek(o + B_COUNT));
+    s.w32(count, 0)?;
+    s.w64(to, 0)?;
+    if n == 0 { return Ok(S_OK); }
+    let r = room(s, size_of(e) * n);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut i = 0u64;
+    while i < n { give_copy(s, e, peek(o + B_AT) + size_of(e) * i, r + size_of(e) * i)?; i += 1; }
+    s.w32(count, n)?;
+    s.w64(to, r)?;
+    Ok(S_OK)
+}
+/// IPropertyValue. A value of another type than was asked for is a mistake: the documentation has no conversions.
+fn value<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    let (t, e) = (peek(o + TYPE), peek(o + KIND));
+    match slot {
+        6 => give32(s, a[0], if t == T_VALUES { e + 1024 } else { e }),
+        7 => give_bool(s, a[0], t == T_VALUE && e >= 1 && e <= DOUBLE),
+        // The ones of a single value have none for an object.
+        8..=25 => { let n = slot - 7; if t != T_VALUE || e != type_at(if n > 12 { n + 1 } else { n }) { return Ok(TYPE_MISMATCH); } give_value(s, o, a[0]) }
+        26..=44 => { if t != T_VALUES || e != type_at(slot - 25) { return Ok(TYPE_MISMATCH); } give_values(s, o, a[0], a[1]) }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+
+// Uri. It keeps the text that it was made of and its usual form, and an entry of a query its name and value.
+
+const U_RAW: u64 = 0x58;
+const U_TEXT: u64 = 0x60;
+const U_SIZE: u64 = 0x68;
+/// URL_ESCAPE_AS_UTF8, which `unescaped` knows.
+const UTF8: u64 = 0x40000;
+
+fn mark(c: u64) -> bool { (lower(c) >= 97 && lower(c) <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 }
+/// A byte as `%` and its two digits.
+fn percent<S: Sys>(b: &mut Buffer<S>, c: u64) { b.unit(37); for d in [c >> 4, c & 15].iter() { b.unit(*d + if *d < 10 { 48 } else { 55 }); } }
+/// A text with `%` and the bytes of UTF-8 for what a URL can't have, or for all but letters, digits and four marks if it is a
+/// `component` of one.
+fn escaped<S: Sys>(s: &S, w: Wide, component: bool) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        let (n, bad) = (if c >> 10 == 0x36 && w.get(i + 1) >> 10 == 0x37 { 2 } else { 1 }, c >= 127 || if component { !mark(c) } else { unfit(c) });
+        if bad {
+            let (p, size, _) = crate::text::narrow(s, crate::text::UTF8, w.from(i).first(n), 63);
+            let mut k = 0u64;
+            while k < size { percent(&mut b, peek8(p + k)); k += 1; }
+        } else { b.unit(c); }
+        i += n;
+    }
+    b.done()
+}
+/// Among ASCII what a URL never has: blanks, quotes, brackets other than those of an address, and the like.
+fn unfit(c: u64) -> bool { c <= 32 || c == 34 || c == 60 || c == 62 || c == 92 || c == 94 || c == 96 || (c >= 123 && c <= 125) }
+/// The same for ASCII only: what a language's own letters are stay.
+fn tidy<S: Sys>(s: &S, w: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count { let c = w.get(i); if unfit(c) { percent(&mut b, c); } else { b.unit(c); } i += 1; }
+    b.done()
+}
+fn port<S: Sys>(s: &S, w: Wide) -> Option<u64> {
+    let _ = s;
+    let p = piece(w, 5).unwrap_or(NOTHING);
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < p.count { let c = p.get(i); if c < 48 || c > 57 { return None; } n = 10 * n + c - 48; if n > 65535 { return None; } i += 1; }
+    if p.count != 0 { return Some(n); }
+    let k = piece(w, 1).unwrap_or(NOTHING);
+    Some(if k.is(b"http") || k.is(b"ws") { 80 } else if k.is(b"https") || k.is(b"wss") { 443 } else if k.is(b"ftp") { 21 } else if k.is(b"telnet") { 23 } else if k.is(b"gopher") { 70 } else if k.is(b"nntp") { 119 } else { 0 })
+}
+/// A new Uri of a text, in which there must be a scheme: relative ones aren't supported by the Windows Runtime.
+fn new_uri<S: Sys>(s: &S, raw: Wide, w: Wide, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let u = canonical(s, w, 0);
+    let u = tidy(s, u);
+    let k = piece(u, 1).unwrap_or(NOTHING);
+    let server = k.is(b"http") || k.is(b"https") || k.is(b"ftp") || k.is(b"ws") || k.is(b"wss");
+    if k.count == 0 || port(s, u) == None || (server && piece(u, 2).unwrap_or(NOTHING).count == 0) { return Ok(E_INVALIDARG); }
+    let o = made(s, T_URI, 0, U_SIZE);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(o + U_RAW, new_string(s, raw));
+    poke(o + U_TEXT, new_string(s, u));
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+/// A host's domain with the part above it: the last two names, or three where the last is a country's and the one before it
+/// a general one, as in example.co.uk. An address has none, nor has a name alone.
+fn domain(host: Wide) -> Wide {
+    let last = host.after_last(46);
+    if last == 0 || host.find(58) < host.count || (host.get(last) >= 48 && host.get(last) <= 57) { return NOTHING; }
+    let second = host.first(last - 1).after_last(46);
+    let name = host.from(second).first(last - 1 - second);
+    let general = name.is(b"co") || name.is(b"com") || name.is(b"net") || name.is(b"org") || name.is(b"gov") || name.is(b"edu") || name.is(b"ac") || name.is(b"or") || name.is(b"ne") || name.is(b"go");
+    if host.count - last == 2 && general && second != 0 { return host.from(host.first(second - 1).after_last(46)); }
+    host.from(second)
+}
+/// The form for the network: a host in the letters that names have there, and the rest in ASCII.
+fn network_form<S: Sys>(s: &S, w: Wide) -> Result<Wide, Fault> {
+    let host = piece(w, 2).unwrap_or(NOTHING);
+    let mut plain = true;
+    let mut i = 0u64;
+    while i < host.count { if host.get(i) > 127 { plain = false; } i += 1; }
+    if plain { return Ok(escaped(s, w, false)); }
+    let r = room(s, 2 * host.count + 1024);
+    if r == 0 { return Ok(w); }
+    copy(r, host.at, 2 * host.count);
+    let n = IdnToAscii(s, 0, r, host.count, r + 2 * host.count, 512)?;
+    let mut b = Buffer::new(s);
+    let start = (host.at - w.at) / 2;
+    let before = escaped(s, w.first(start), false);
+    let after = escaped(s, w.from(start + host.count), false);
+    b.wide(before);
+    b.wide(if n == 0 { escaped(s, host, false) } else { Wide { at: r + 2 * host.count, count: n } });
+    b.wide(after);
+    let done = b.done();
+    free(s, r);
+    Ok(done)
+}
+/// IUriRuntimeClass's methods, those of its canonical forms from 23 on.
+fn uri<S: Sys>(s: &S, o: u64, slot: u64, a: &[u64]) -> Answer {
+    let w = text(s, peek(o + U_TEXT))?;
+    let host = piece(w, 2).unwrap_or(NOTHING);
+    // An address of IPv6 without its brackets.
+    let host = if host.get(0) == 91 { host.from(1).first(host.count - 2) } else { host };
+    let path = piece(w, 7).unwrap_or(NOTHING);
+    let query = piece(w, 6).unwrap_or(NOTHING);
+    let found = match slot {
+        6 => w,
+        // Without the name and the password.
+        7 => {
+            let (user, k) = (piece(w, 3).unwrap_or(NOTHING), piece(w, 1).unwrap_or(NOTHING));
+            if user.count == 0 && piece(w, 4).unwrap_or(NOTHING).count == 0 { w } else {
+                let mut b = Buffer::new(s);
+                b.wide(w.first(k.count + 3));
+                b.wide(w.from((piece(w, 2).unwrap_or(NOTHING).at - w.at) / 2));
+                b.done()
+            }
+        }
+        8 => domain(host),
+        9 => { let last = path.from(path.after_last(47)); let dot = last.after_last(46); if dot == 0 { NOTHING } else { last.from(dot - 1) } }
+        10 => piece(w, 8).unwrap_or(NOTHING),
+        11 => host,
+        12 => piece(w, 4).unwrap_or(NOTHING),
+        13 => path,
+        14 => if query.count == 0 { NOTHING } else { Wide { at: query.at - 2, count: query.count + 1 } },
+        15 => { let d = decoder(s, query); return give_object(s, a[0], d); }
+        16 => return WindowsDuplicateString(s, peek(o + U_RAW), a[0]),
+        17 => piece(w, 1).unwrap_or(NOTHING),
+        18 => piece(w, 3).unwrap_or(NOTHING),
+        19 => return give32(s, a[0], port(s, w).unwrap_or(0)),
+        // Whether something in it isn't as it should be: a `%` without its two digits.
+        20 => {
+            let mut bad = false;
+            let mut i = 0u64;
+            while i < w.count { if w.get(i) == 37 && !(digit(w.get(i + 1)) && digit(w.get(i + 2))) { bad = true; } i += 1; }
+            return give_bool(s, a[0], bad);
+        }
+        21 => {
+            if a[0] == 0 { return Ok(E_INVALIDARG); }
+            let other = of_type(s, a[0], T_URI)?;
+            let same = other != 0 && { let x = text(s, peek(other + U_TEXT))?; equal(w, x) };
+            return give_bool(s, a[1], same);
+        }
+        22 => { let more = text(s, a[0])?; let u = combined(s, w, more, 0); return new_uri(s, u, u, a[1]); }
+        23 => network_form(s, w)?,
+        24 => unescaped(s, w, UTF8),
+        _ => return Ok(E_NOTIMPL),
+    };
+    give_text(s, a[0], found)
+}
+fn digit(c: u64) -> bool { (c >= 48 && c <= 57) || (lower(c) >= 97 && lower(c) <= 102) }
+fn plain<S: Sys>(s: &S, w: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count { b.unit(if w.get(i) == 43 { 32 } else { w.get(i) }); i += 1; }
+    let r = b.done();
+    unescaped(s, r, UTF8)
+}
+/// A query's names and values, a list of them that also finds one by its name.
+fn decoder<S: Sys>(s: &S, query: Wide) -> u64 {
+    let q = if query.get(0) == 63 { query.from(1) } else { query };
+    let o = made(s, T_DECODER, E_ENTRY, V_SIZE);
+    if o == 0 { return 0; }
+    let (mut count, mut left) = (0u64, q);
+    while left.count != 0 { let n = left.find(38); if n != 0 { count += 1; } left = left.from(n + 1); }
+    room_for(o, count);
+    let mut i = 0u64;
+    left = q;
+    while left.count != 0 {
+        let one = left.first(left.find(38));
+        left = left.from(one.count + 1);
+        if one.count == 0 { continue; }
+        let e = made(s, T_ENTRY, 0, U_SIZE);
+        if e != 0 {
+            let (name, v) = (plain(s, one.first(one.find(61))), plain(s, one.from(one.find(61) + 1)));
+            poke(e + U_RAW, new_string(s, name));
+            poke(e + U_TEXT, new_string(s, v));
+        }
+        set_item(o, i, e);
+        i += 1;
+    }
+    o
+}
+fn first_value<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.w64(to, 0)?;
+    let w = text(s, name)?;
+    let mut i = 0u64;
+    while i < peek(o + V_COUNT) {
+        let e = peek(peek(o + V_ITEMS) + 8 * i);
+        if e != 0 && equal(text(s, peek(e + U_RAW))?, w) { return WindowsDuplicateString(s, peek(e + U_TEXT), to); }
+        i += 1;
+    }
+    Ok(E_INVALIDARG)
+}
+
+// Deferral: Complete calls the program's function, once. One of a dispatcher queue's end, kind 1, has the queue.
+
+const D_CALLS: u64 = 0x58;
+pub fn deferral<S: Sys>(s: &S, kind: u64, calls: u64) -> Result<u64, Fault> {
+    let d = made(s, T_DEFERRAL, kind, 0x60);
+    if d != 0 { add_ref(s, calls)?; poke(d + D_CALLS, calls); }
+    Ok(d)
+}
+fn complete<S: Sys>(s: &S, o: u64) -> Answer {
+    let f = peek(o + D_CALLS);
+    if f == 0 { return Ok(S_OK); }
+    poke(o + D_CALLS, 0);
+    if peek(o + KIND) == 0 { invoke(s, f, 3, &[])?; } else { crate::winqueue::went_on(s, f)?; }
+    release(s, f)?;
+    Ok(S_OK)
+}
+
+// MemoryBuffer and its references: the object that has the bytes, where they are, and how many.
+
+const Y_HOLDS: u64 = 0x58;
+const Y_AT: u64 = 0x60;
+const Y_SIZE: u64 = 0x68;
+const Y_LISTENERS: u64 = 0x70;
+/// Takes the caller's reference to the object that has the bytes.
+pub fn memory_over<S: Sys>(s: &S, t: u64, holds: u64, at: u64, size: u64) -> u64 {
+    let o = made(s, t, 0, 0x78);
+    if o != 0 { poke(o + Y_HOLDS, holds); poke(o + Y_AT, at); poke(o + Y_SIZE, size); }
+    o
+}
+/// Where a MemoryBuffer's or a reference's bytes are, and how many.
+pub fn memory(o: u64) -> (u64, u64) { (peek(o + Y_AT), peek(o + Y_SIZE)) }
+/// A reference says so before the memory goes.
+fn close_memory<S: Sys>(s: &S, o: u64) -> Answer {
+    let held = peek(o + Y_HOLDS);
+    if held == 0 { return Ok(S_OK); }
+    if peek(o + TYPE) == T_MEMORY_REFERENCE { raise(s, o + Y_LISTENERS, 0, o, 0)?; }
+    if peek(o + Y_HOLDS) == 0 { return Ok(S_OK); }
+    poke(o + Y_HOLDS, 0);
+    poke(o + Y_AT, 0);
+    poke(o + Y_SIZE, 0);
+    release(s, held)?;
+    Ok(S_OK)
+}
+
+// The maps. Their keys are texts; the values are objects, or texts in a StringMap. The entries are a list in the order in which they
+// came: the next, the key and the value. A view is a copy, so it stays as it is.
+
+const M_FIRST: u64 = 0x58;
+const M_COUNT: u64 = 0x60;
+const M_LISTENERS: u64 = 0x68;
+const M_SIZE: u64 = 0x70;
+/// A pair's key and value; of a change the key and which.
+const P_KEY: u64 = 0x58;
+const P_VALUE: u64 = 0x60;
+const N_KEY: u64 = 8;
+const N_VALUE: u64 = 16;
+// CollectionChange.
+const RESET: u64 = 0;
+const INSERTED: u64 = 1;
+const REMOVED: u64 = 2;
+const REPLACED: u64 = 3;
+
+pub fn new_map<S: Sys>(s: &S, t: u64, kind: u64) -> u64 { made(s, t, kind, M_SIZE) }
+fn drop_value<S: Sys>(s: &S, kind: u64, v: u64) -> Result<(), Fault> { if kind == 0 { release(s, v)?; } else { WindowsDeleteString(s, v)?; } Ok(()) }
+fn give_one<S: Sys>(s: &S, kind: u64, v: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if kind != 0 { return WindowsDuplicateString(s, v, to); }
+    add_ref(s, v)?;
+    give64(s, to, v)
+}
+/// Another reference to a value of the program's.
+fn hold<S: Sys>(s: &S, kind: u64, v: u64) -> Result<u64, Fault> { if kind == 0 { add_ref(s, v)?; Ok(v) } else { let w = text(s, v)?; Ok(new_string(s, w)) } }
+/// Where the pointer to a key's entry is; it points to none if the key isn't there.
+fn find<S: Sys>(s: &S, o: u64, key: Wide) -> Result<u64, Fault> {
+    let mut at = o + M_FIRST;
+    while peek(at) != 0 { if equal(text(s, peek(peek(at) + N_KEY))?, key) { return Ok(at); } at = peek(at); }
+    Ok(at)
+}
+/// The n-th entry, or 0. It is found anew for each: the reference to an object is the program's to count, and its other threads may
+/// change the map meanwhile.
+fn nth(o: u64, n: u64) -> u64 { let (mut e, mut i) = (peek(o + M_FIRST), 0u64); while e != 0 && i < n { e = peek(e); i += 1; } e }
+/// An entry's key and value for another that has them too.
+fn key_and_value<S: Sys>(s: &S, kind: u64, e: u64) -> Result<(u64, u64), Fault> {
+    let w = text(s, peek(e + N_KEY))?;
+    let key = new_string(s, w);
+    Ok((key, hold(s, kind, peek(e + N_VALUE))?))
+}
+fn append(o: u64, at: u64, key: u64, v: u64) {
+    let e = keep(24);
+    poke(e, 0);
+    poke(e + N_KEY, key);
+    poke(e + N_VALUE, v);
+    poke(at, e);
+    poke(o + M_COUNT, peek(o + M_COUNT) + 1);
+}
+fn clear<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
+    while peek(o + M_FIRST) != 0 { take_out(s, o, o + M_FIRST)?; }
+    Ok(())
+}
+fn take_out<S: Sys>(s: &S, o: u64, at: u64) -> Result<(), Fault> {
+    let e = peek(at);
+    let (key, v) = (peek(e + N_KEY), peek(e + N_VALUE));
+    poke(at, peek(e));
+    give_back(e);
+    poke(o + M_COUNT, peek(o + M_COUNT) - 1);
+    WindowsDeleteString(s, key)?;
+    drop_value(s, peek(o + KIND), v)
+}
+/// Tells who listens of a change.
+fn changed<S: Sys>(s: &S, o: u64, how: u64, key: Wide) -> Result<(), Fault> {
+    if peek(o + M_LISTENERS) == 0 { return Ok(()); }
+    let c = made(s, T_MAP_CHANGE, 0, 0x68);
+    if c == 0 { return Ok(()); }
+    poke(c + P_KEY, new_string(s, key));
+    poke(c + P_VALUE, how);
+    raise(s, o + M_LISTENERS, 0, part(o, if peek(o + TYPE) == T_STRING_MAP { 2 } else { 1 }), c)?;
+    release(s, c)?;
+    Ok(())
+}
+/// What a ValueSet takes: a box of anything but a list of objects, another set, or nothing.
+fn fits<S: Sys>(s: &S, v: u64) -> Result<bool, Fault> {
+    if v == 0 || of_type(s, v, T_VALUE_SET)? != 0 { return Ok(true); }
+    let r = room(s, 24);
+    if r == 0 { return Ok(false); }
+    put_guid(s, r, IIDS[(I_VALUE - 1) as usize])?;
+    s.w64(r + 16, 0)?;
+    let done = query_at(s, v, r, r + 16)?;
+    let p = s.r64(r + 16)?;
+    let mut kind = 0u64;
+    if !failed(done) && p != 0 { invoke(s, p, 6, &[r])?; kind = s.r32(r)?; release(s, p)?; }
+    free(s, r);
+    Ok(p != 0 && kind != INSPECTABLE + 1024)
+}
+fn map<S: Sys>(s: &S, o: u64, i: u64, slot: u64, a: &[u64]) -> Answer {
+    let kind = peek(o + KIND);
+    // The methods that a view has too are the first three.
+    match slot {
+        6 => {
+            if a[1] == 0 { return Ok(E_POINTER); }
+            s.w64(a[1], 0)?;
+            let w = text(s, a[0])?;
+            let e = peek(find(s, o, w)?);
+            if e == 0 { return Ok(E_BOUNDS); }
+            return give_one(s, kind, peek(e + N_VALUE), a[1]);
+        }
+        7 => return give32(s, a[0], peek(o + M_COUNT)),
+        8 => { let w = text(s, a[0])?; let there = peek(find(s, o, w)?) != 0; return give_bool(s, a[1], there); }
+        _ => {}
+    }
+    if i == I_MAP_VIEW {
+        // Split: a view that can't be parted gives neither.
+        if slot != 9 { return Ok(E_NOTIMPL); }
+        give64(s, a[0], 0)?;
+        return give64(s, a[1], 0);
+    }
+    match slot {
+        9 => {
+            let v = made(s, T_MAP_VIEW, kind, M_SIZE);
+            let (mut n, mut at) = (0u64, v + M_FIRST);
+            while v != 0 && nth(o, n) != 0 {
+                let (key, one) = key_and_value(s, kind, nth(o, n))?;
+                append(v, at, key, one);
+                at = peek(at);
+                n += 1;
+            }
+            give_object(s, a[0], v)
+        }
+        10 => {
+            if a[2] == 0 { return Ok(E_POINTER); }
+            let w = text(s, a[0])?;
+            if peek(o + TYPE) == T_VALUE_SET && !fits(s, a[1])? { return Ok(E_INVALIDARG); }
+            let v = hold(s, kind, a[1])?;
+            let at = find(s, o, w)?;
+            let there = peek(at) != 0;
+            if there { let old = peek(peek(at) + N_VALUE); poke(peek(at) + N_VALUE, v); drop_value(s, kind, old)?; } else { append(o, at, new_string(s, w), v); }
+            changed(s, o, if there { REPLACED } else { INSERTED }, w)?;
+            give_bool(s, a[2], there)
+        }
+        11 => {
+            let w = text(s, a[0])?;
+            let at = find(s, o, w)?;
+            if peek(at) == 0 { return Ok(E_BOUNDS); }
+            take_out(s, o, at)?;
+            changed(s, o, REMOVED, w)?;
+            Ok(S_OK)
+        }
+        12 => { clear(s, o)?; let none = ascii(s, b""); changed(s, o, RESET, none)?; Ok(S_OK) }
+        _ => Ok(E_NOTIMPL),
+    }
+}
+/// First of a map: an iterator over its pairs as they are now.
+pub fn pairs<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let kind = peek(o + KIND);
+    let l = list(s, E_PAIR + kind, peek(o + M_COUNT));
+    if l == 0 { return give_object(s, to, 0); }
+    let mut i = 0u64;
+    while i < peek(l + V_COUNT) && nth(o, i) != 0 {
+        let p = made(s, T_PAIR, kind, 0x68);
+        if p != 0 { let (key, one) = key_and_value(s, kind, nth(o, i))?; poke(p + P_KEY, key); poke(p + P_VALUE, one); }
+        set_item(l, i, p);
+        i += 1;
+    }
+    let r = iterator(s, l, to)?;
+    release(s, l)?;
+    Ok(r)
+}
