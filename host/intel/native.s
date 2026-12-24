@@ -6,9 +6,9 @@
 .intel_syntax noprefix
 .text
 
-// mast_native_invoke(function, registers, stack, size): registers[0..8] are the arguments of up to eight whole numbers, and
-// registers[8..16] those of up to eight real ones, as the Mac's convention for arm64 has them, which host/bridge.c knows. The seventh
-// and the eighth are on the stack here. Partial: a bridge needs more, see docs/rosetta.md.
+// mast_native_invoke(function, registers, stack, size): registers[0..6] are the arguments of up to six whole numbers, registers[8..16]
+// those in the vector registers, and `size` bytes, a multiple of 16, go on the stack. What it gave in rax, rdx, xmm0 and xmm1 goes to
+// registers[0..2] and registers[8..10].
 .globl _mast_native_invoke
 .p2align 4
 _mast_native_invoke:
@@ -24,8 +24,7 @@ _mast_native_invoke:
     mov rax, [rdx + rcx]
     mov [rsp + rcx], rax
     jmp 1b
-2:  push qword ptr [rbx + 56]
-    push qword ptr [rbx + 48]
+2:
 .irp n, 0, 1, 2, 3, 4, 5, 6, 7
     movsd xmm\n, qword ptr [rbx + 64 + 8 * \n]
 .endr
@@ -47,10 +46,41 @@ _mast_native_invoke:
     pop rbp
     ret
 
-// Native code that calls a function of the program's has no way in yet, see docs/rosetta.md.
+// The arguments as they are at a call of the Mac's convention, for mast_from_native and mast_from_face: registers[0..6] and [8..16] as
+// above, and in registers[16] where those on the stack are.
+.macro taken
+    push rbp
+    mov rbp, rsp
+    sub rsp, 144
+    mov [rsp], rdi
+    mov [rsp + 8], rsi
+    mov [rsp + 16], rdx
+    mov [rsp + 24], rcx
+    mov [rsp + 32], r8
+    mov [rsp + 40], r9
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    movsd qword ptr [rsp + 64 + 8 * \n], xmm\n
+.endr
+    lea rcx, [rbp + 16]
+    mov [rsp + 128], rcx
+    mov rsi, rsp
+.endm
+.macro given
+    mov rax, [rsp]
+    movsd xmm0, qword ptr [rsp + 64]
+    mov rsp, rbp
+    pop rbp
+    ret
+.endm
+
+// Native code calls a function of the program's by its door: r10 is the function, and everything else is as at the call.
 .globl _mast_guest_entry
+.p2align 4
 _mast_guest_entry:
-    ud2
+    taken
+    mov rdi, r10
+    call _mast_from_native
+    given
 
 // mast_on_stack(top, function, argument): calls function(argument) on another stack.
 .globl _mast_on_stack
@@ -125,36 +155,44 @@ Lfaces:
     .set number, number + 1
 .endr
 Lface:
-    push rbp
-    mov rbp, rsp
-    sub rsp, 144
-    mov [rsp], rdi
-    mov [rsp + 8], rsi
-    mov [rsp + 16], rdx
-    mov [rsp + 24], rcx
-    mov [rsp + 32], r8
-    mov [rsp + 40], r9
-    mov rcx, [rbp + 16]
-    mov [rsp + 48], rcx
-    mov rcx, [rbp + 24]
-    mov [rsp + 56], rcx
-.irp n, 0, 1, 2, 3, 4, 5, 6, 7
-    movsd qword ptr [rsp + 64 + 8 * \n], xmm\n
-.endr
-    lea rcx, [rbp + 32]
-    mov [rsp + 128], rcx
+    taken
     mov edi, eax
-    mov rsi, rsp
     call _mast_from_face
-    mov rax, [rsp]
-    movsd xmm0, qword ptr [rsp + 64]
-    mov rsp, rbp
-    pop rbp
-    ret
+    given
 
-// Only ARM64 programs have doors, see host/native.s. bridge.c asks whether an address is one of them.
+// The doors between native code and a 64-bit program, see host/native.s: either could jump to a function of the other's, which has another
+// convention, and nothing would tell. So what stands in the vtables of the objects that both know is a door. It sees by the return
+// address who calls: the program has what is below 8 GB and two places more, see places in host.c. mast_doors has two addresses for
+// each: where native code goes on, with the second in r10, and the second, where the program goes on. Only r10, r11 and the flags
+// change, which no call keeps in either convention.
+#define DOORS 32768
+.p2align 4
 .globl _mast_first_door
-.zerofill __DATA,__bss,_mast_first_door,0x40000,4
+_mast_first_door:
+.rept DOORS
+    call Ldoor
+    .byte 0xCC, 0xCC, 0xCC
+.endr
+Ldoor:
+    pop r11
+    lea r10, [rip + _mast_first_door + 5]
+    sub r11, r10
+    // 8 bytes for each door, and 16 in the table.
+    lea r10, [rip + _mast_doors]
+    lea r11, [r10 + r11 * 2]
+    mov r10, [rsp]
+    shr r10, 28
+    cmp r10, 0x20
+    jb 1f
+    sub r10, 0x1000
+    cmp r10, 0x1000
+    jb 1f
+    sub r10, 0x7FF60 - 0x1000
+    cmp r10, 0x10
+    jb 1f
+    mov r10, [r11 + 8]
+    jmp [r11]
+1:  jmp [r11 + 8]
 
 .section __DATA,__const
 .p2align 3

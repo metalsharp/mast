@@ -2,11 +2,13 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# bridges/build.sh OUT: builds Mast's own bridges, each into a folder of OUT, unsigned. host/build.sh signs them.
+# bridges/build.sh OUT: builds Mast's own bridges, each into a folder of OUT, unsigned. host/build.sh signs them. TARGET is what they
+# run on, if it isn't what the main build does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${1:?where the bridges go}
 work=build/bridges
+target=${TARGET:-arm64-apple-macos27.0}
 mkdir -p "$out" "$work"
 # The headers of what third_party/build.sh made. The bridges open the libraries themselves, from Libraries/Bundled.
 third=${MAST_THIRD_PARTY:-$PWD/build/third_party}
@@ -20,12 +22,12 @@ build() { # NAME LIBRARY FRAMEWORKS... : the C++ of bridges/NAME and of bridges/
     [ -e "$f" ] || continue
     o="$work/$name-$(basename "$f").o"
     if [ ! -e "$o" ] || [ -n "$(find include bridges/common "bridges/$name" $([[ $name != media ]] || echo bridges/audio) -newer "$o" \( -name '*.h*' -o -path "$f" -o -name format.cpp \) | head -1)" ]; then
-      clang++ -target arm64-apple-macos27.0 -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fvisibility=hidden -isystem "$third/native/include" $([[ " $strict " != *" $name "* ]] || echo -DMBI_STRICT) $([[ $f != *.mm ]] || echo -fobjc-arc) -c "$f" -o "$o"
+      clang++ -target "$target" -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fvisibility=hidden -isystem "$third/native/include" $([[ " $strict " != *" $name "* ]] || echo -DMBI_STRICT) $([[ $f != *.mm ]] || echo -fobjc-arc) -c "$f" -o "$o"
     fi
     objects+=("$o")
   done
   mkdir -p "$out/$name"
-  clang++ -target arm64-apple-macos27.0 -dynamiclib -Wl,-no_deduplicate "${objects[@]}" "${frameworks[@]}" -o "$out/$name/$library"
+  clang++ -target "$target" -dynamiclib -Wl,-no_deduplicate "${objects[@]}" "${frameworks[@]}" -o "$out/$name/$library"
   cp "bridges/$name/bridge.conf" LICENSE "$out/$name/"
 }
 build audio libmast-audio.dylib CoreAudio AudioToolbox CoreFoundation CoreMIDI

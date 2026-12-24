@@ -375,9 +375,15 @@ public:
         auto m = nw_connection_copy_protocol_metadata(c, nw_protocol_copy_tls_definition());
         if (!m) return;
         auto s = nw_tls_copy_sec_protocol_metadata(m);
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150500
         auto *protocol = sec_protocol_metadata_copy_negotiated_protocol(s);
         http2 = protocol && !strcmp(protocol, "h2");
         free(const_cast<char *>(protocol));
+#else
+        // The one before it, whose text is the connection's own.
+        auto *protocol = sec_protocol_metadata_get_negotiated_protocol(s);
+        http2 = protocol && !strcmp(protocol, "h2");
+#endif
         security.tls = sec_protocol_metadata_get_negotiated_tls_protocol_version(s);
         security.cipher = sec_protocol_metadata_get_negotiated_tls_ciphersuite(s);
         switch (security.cipher) {                              // those with AES-128

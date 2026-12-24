@@ -53,11 +53,14 @@ Lrun:
     call _mast_intel_ready
 1:  cmp qword ptr [rbx + THREAD_HOW], HOW_WHOLE
     je 3f
-    // A 32-bit function gives real numbers in st(0): its calls keep x87's registers too, if there is something in one.
+    // A 32-bit function gives real numbers in st(0): its calls keep x87's registers too, if there is something in one, and what the
+    // program did wrong until now.
     cmp qword ptr [rbx + CPU_NARROW], 0
     je 2f
-    cmp qword ptr [rbx + CPU_X87_TAGS], 0
-    je 2f
+    mov rax, [rbx + CPU_X87_STATUS]
+    and eax, 0xFF
+    or rax, [rbx + CPU_X87_TAGS]
+    jz 2f
     mov qword ptr [rbx + THREAD_HOW], HOW_WHOLE
 3:  mov rdi, rbx
     call _mast_intel_image

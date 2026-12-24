@@ -82,6 +82,9 @@ compile -o "$version/Helpers/mast" "$objects/mast.s" "$version/Libraries/libmast
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include -DMAST_APP_STUB host/app.m -o "$version/Helpers/mast-stub" \
   -framework AppKit -framework UniformTypeIdentifiers
 
+# Mast's own bridges. The others are engines that are built for arm64.
+TARGET=$target MAST_THIRD_PARTY=$third bash bridges/build.sh "$version/Bridges"
+
 # The fonts, SDL for Windows and Mono are the main build's; the Mac's libraries among them are for arm64.
 bash third_party/bundle.sh "$third" "$version"
 rm -rf "$version/Libraries/Bundled"
@@ -101,7 +104,7 @@ cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace LSMinimumSystemVersion -string 15.0 "$app/Contents/Info.plist"
 xattr -cr "$framework"
 sign() { codesign --force --timestamp=none --sign "${MAST_IDENTITY:--}" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
-for library in "$version"/Libraries/*.dylib; do sign "$library"; done
+for library in "$version"/Libraries/*.dylib "$version"/Bridges/*/*.dylib; do sign "$library"; done
 sign "$app"
 game=$version/Helpers/mast-host-game.app
 cp -R "$app" "$game"

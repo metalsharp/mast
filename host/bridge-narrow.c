@@ -578,12 +578,17 @@ uint64_t mast_native_narrow(uint64_t t, const Native *n) {
                 structure_widen(a->structure, from, copy, &inside, 0, NULL);
                 from = copy;
             }
+#if !defined(__x86_64__)
             // A large one goes by its address, and the function may write to it.
             if (size > 16) { void *copy = room_get(&room, size); memcpy(copy, from, size); v = (uint64_t)copy; from = &v; size = 8; }
+#endif
             break;
         case 'F': case 'D': from = (const void *)v; size = (a->kind == 'F' ? 4 : 8) * a->size; break;
         }
         if (a->where == 2) memcpy(out + a->at, from, size);
+#if defined(__x86_64__)
+        else if (a->where == 1) { if (size & 4) registers[8 + a->at + size / 8] = 0; memcpy(&registers[8 + a->at], from, size); }
+#endif
         else if (a->where == 1) { size_t each = a->kind == 'f' || a->kind == 'F' ? 4 : 8; for (size_t k = 0; k * each < size; k++) { registers[8 + a->at + k] = 0; memcpy(&registers[8 + a->at + k], (const char *)from + each * k, each); } }
         else { registers[a->at] = 0; if (a->where == 3) registers[a->at + 1] = 0; if (size < 4) size = 4; memcpy(&registers[a->at], from, size); }
     }
