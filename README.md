@@ -32,7 +32,7 @@ ___
 
 ## Docs
 
-Every page is short and has pictures. **Click a picture to see it at full size.**
+Every page is short and has pictures.
 
 ### Use Mast
 
