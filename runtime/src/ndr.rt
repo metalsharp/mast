@@ -954,16 +954,17 @@ fn serve<S: Sys>(s: &S, m: u64) -> Result<u64, Fault> {
     if p.handle == 0 && s.r8(p.handle_at)? == 0x32 { let at = stack + s.r16(p.handle_at + 2)?; if s.r8(p.handle_at + 1)? & 0x80 == 0 { put_handle(s, at, handle)?; } }
     for i in 0..p.count { let (marks, slot, t) = parameter(s, &n, &p, i)?; if marks & P_PIPE != 0 { n.fail(CANNOT); } if marks & P_IN != 0 && n.error == 0 { argument_in(s, &mut n, marks, slot, t)?; } }
     agree_late(s, &mut n)?;
-    let (mut handles, mut code) = (0u64, 0u64);
+    let (mut handles, mut code, mut reals) = (0u64, 0u64, 0u64);
     for i in 0..p.count {
         let (marks, slot, t) = parameter(s, &n, &p, i)?;
         if marks & P_RETURN != 0 { code = s.r8(t)?; }
+        else if marks & P_BASE != 0 && marks & P_SIMPLE_REF == 0 && slot - stack < 512 { let kind = s.r8(t)?; if kind == 0xA || kind == 0xC { reals |= 1 << ((slot - stack) / 8); } }
         if marks & (P_IN | P_OUT | P_RETURN) == P_OUT && n.error == 0 { argument_room(s, &mut n, marks, slot, t)?; }
         if marks & P_IN != 0 && marks & P_OUT != 0 && marks & P_BASE == 0 { let (at, is) = context_at(s, marks, slot, t)?; if is && n.error == 0 { handles = word(s, at)?; } }
     }
     let mut e = n.error;
     if e == 0 {
-        let v = dispatch(s, word(s, routines + w * number)?, stack, p.size, code)?;
+        let v = dispatch(s, word(s, routines + w * number)?, stack, p.size, code, reals)?;
         n.mode = PUT;
         give_back(n.data);
         n.data = 0;
@@ -1008,8 +1009,8 @@ fn context_at<S: Sys>(s: &S, marks: u64, slot: u64, f: u64) -> Result<(u64, bool
     Ok((at, at != 0 && s.r8(to)? == 0x30 && (marks & P_SIMPLE_REF != 0 || code == 0x11 || s.r8(f + 1)? & 0x80 != 0)))
 }
 /// Calls a server's procedure with its arguments, whose reals are in both kinds of registers. `code` is the type of its
-/// result, whose bits this gives.
-fn dispatch<S: Sys>(s: &S, routine: u64, stack: u64, size: u64, code: u64) -> Answer {
+/// result, whose bits this gives. In an ARM64 program the arguments whose bits `reals` has are counted by themselves.
+fn dispatch<S: Sys>(s: &S, routine: u64, stack: u64, size: u64, code: u64, reals: u64) -> Answer {
     let real = code == 0xA || code == 0xC;
     if s.narrow() {
         let count = least(size / 4, 240);
@@ -1020,16 +1021,25 @@ fn dispatch<S: Sys>(s: &S, routine: u64, stack: u64, size: u64, code: u64) -> An
         let v = crate::dispatch_api::take_real(s);
         return Ok(if code == 0xA { (f64::from_bits(v) as f32).to_bits() as u64 } else { v });
     }
-    let count = least(size / 8, 60);
+    let count = least(size / 8, 56);
     let mut all = [0u64; 64];
     let mut few = [0u64; 16];
-    for i in 0..count {
+    if s.arm() {
+        let (mut others, mut real_ones, mut behind) = (0u64, 0u64, 8u64);
+        for i in 0..count {
+            let v = s.r64(stack + 8 * i)?;
+            if reals >> i & 1 != 0 && real_ones < 8 { crate::arm::give_real(s, real_ones, v); real_ones += 1; }
+            else if reals >> i & 1 == 0 && others < 8 { all[others as usize] = v; others += 1; }
+            else { all[behind as usize] = v; behind += 1; }
+        }
+        for i in 0..16usize { few[i] = all[i]; }
+    } else { for i in 0..count {
         let v = s.r64(stack + 8 * i)?;
         all[i as usize] = v;
         if i < 16 { few[i as usize] = v; }
         if i < 4 { s.set_t(VECTORS + 16 * i, v); s.set_t(VECTORS + 16 * i + 8, 0); }
-    }
-    if count <= 16 { let v = s.call(routine, &few)?; return Ok(if real { s.t(VECTORS) } else { v }); }
+    } }
+    if count <= 8 || count <= 16 && !s.arm() { let v = s.call(routine, &few)?; return Ok(if real { s.t(VECTORS) } else { v }); }
     let rsp = s.t(RSP);
     s.set_t(RSP, rsp.wrapping_sub(0x200));
     let r = s.call(routine, &all);

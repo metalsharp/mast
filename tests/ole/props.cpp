@@ -11,7 +11,11 @@
 // The headers at hand lack these.
 extern "C" HRESULT WINAPI InitPropVariantFromUInt32Vector(const ULONG *from, ULONG count, PROPVARIANT *to);
 extern "C" ULONG WINAPI PropVariantGetElementCount(REFPROPVARIANT p);
+#ifdef __clang__     // llvm-mingw's headers have it, with pointers
+#define VariantCompare(a, b) VariantCompare(&(a), &(b))
+#else
 extern "C" int WINAPI VariantCompare(REFVARIANT a, REFVARIANT b);
+#endif
 
 static void values() {
     PROPVARIANT p, q; LONGLONG l = 0; ULONG u = 0; BSTR b = NULL; wchar_t t[64]; PWSTR a = NULL; GUID g;

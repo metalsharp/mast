@@ -12,7 +12,7 @@ cd "$root"
 tools=${ARM_TOOLS:-$root/build/lab/arm/llvm/bin}
 libs=${ARM_LIBS:-$root/build/lab/arm/lib}
 [ -x "$tools/aarch64-w64-mingw32-clang" ] || { echo "skipped: no compiler for ARM64 in $tools"; exit 0; }
-[ $# -gt 0 ] || set -- processes sockets printing framework services threads urls net gdiplus input media audio display
+[ $# -gt 0 ] || set -- processes sockets printing framework services threads urls net gdiplus input media audio display ole winrt
 names=$(mktemp -d)
 trap 'rm -rf "${names:?}"' EXIT
 make() { # NAME TOOL ARGUMENTS...
