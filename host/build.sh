@@ -119,7 +119,7 @@ cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "${identifier#*.}" "$app/Contents/Info.plist"
 cp "$MAST_PROFILE" "$app/Contents/embedded.provisionprofile"
 xattr -cr "$framework"
-sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$@" 2>&1 | grep -v 'replacing existing signature' || true; }
+sign() { codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
 sign "$version/Libraries/libmast.dylib"
 for library in "$version"/Libraries/Bundled/*.dylib "$version"/Libraries/Bundled/gstreamer-1.0/*.dylib; do sign "$library"; done
 # Apple's Metal Shader Converter keeps Apple's signature: its licence allows no change.
