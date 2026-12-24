@@ -70,7 +70,7 @@ An engine may run a function of the program's that nothing told Mast of. The mai
 the wrong places. So an engine has to say so first, with `object_from_program` or `call_program` of `mbi.h`: that is what the patches about
 private data and debug functions do.
 
-**DLSS and Apple's shader converter work here.** NVIDIA's NGX core is a Windows DLL for x86-64, and Apple signed Metal Shader Converter for both
+**DLSS and Apple's shader converter work here.** The engines' core for NVIDIA's NGX, which their CI signs, is a Windows DLL for x86-64, and Apple signed Metal Shader Converter for both
 processors. Both go into the package as they are, with their signatures. MetalVulkan's own converter from DXBC has an x86-64 part too.
 
 ### What macOS 15 hasn't got
@@ -153,7 +153,7 @@ On 24 December 2026, macOS 27.4, with gs changing by default, on the package wit
 The engines' own programs, in `mast-tests` of each: what `calls9` to `calls12` print through Mullion is what they print in the main build, but for
 one line about a monitor, and the main build's output is two days older than that program. Through every engine, 64-bit and 32-bit programs print the same.
 Direct3D 3 to 7 draw their frames in both widths, and the triangles of Direct3D 8 to 12, Vulkan and OpenGL have the right colours. Ray tracing and OpenCL's sums are right too. DLSS makes a better picture
-than enlarging, by both engines, with the bridges' own core. With NVIDIA's signed one `dlss11` and `dlss12` stop at a check of an unknown parameter's
+than enlarging, by both engines, with the bridges' own core. With the signed core `dlss11` and `dlss12` stop at a check of an unknown parameter's
 name, as they do in the main build.
 
 In cxx, the part with Microsoft's own redistributables was skipped, as they weren't there. With the shared gs these passed at the first stage: audio, gdiplus, net and services in
