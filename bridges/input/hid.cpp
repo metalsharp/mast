@@ -301,14 +301,25 @@ void reported(const std::shared_ptr<Device> &d, std::vector<uint8_t> r) {
     for (auto &[n, l] : listeners) l(*d, r.data(), r.size());
 }
 
-// A device of IOKit's.
+// A device of IOKit's. The manager's own object is only looked at: the manager has activated it when it tells of it, and IOKit ends the
+// process if anybody registers a callback after that. So this opens the device once more, for itself.
 class Real final : public Device {
 public:
-    IOHIDDeviceRef ref;
+    IOHIDDeviceRef seen;                // the manager's
+    IOHIDDeviceRef ref;                 // its own, or null if the device is gone already
     bool ids = false;                   // whether its reports have numbers
     std::vector<uint8_t> buffer;
-    explicit Real(IOHIDDeviceRef r) : ref(r) { CFRetain(ref); }
-    ~Real() override { CFRelease(ref); }
+    explicit Real(IOHIDDeviceRef r) : seen(r), ref(IOHIDDeviceCreate(kCFAllocatorDefault, IOHIDDeviceGetService(r))) { CFRetain(seen); }
+    ~Real() override { if (ref) CFRelease(ref); CFRelease(seen); }
+    // The device's own activation comes last. It has to be cancelled before it may go, and the reports' buffer is in use until then: the
+    // cancel handler keeps both.
+    void listen(const std::shared_ptr<Real> &me, IOHIDReportCallback f) {
+        IOHIDDeviceRegisterInputReportCallback(ref, buffer.data(), static_cast<CFIndex>(buffer.size()), f, this);
+        IOHIDDeviceSetDispatchQueue(ref, queue);
+        const auto kept = me;
+        IOHIDDeviceSetCancelHandler(ref, ^{ (void)kept; });
+        IOHIDDeviceActivate(ref);
+    }
     static constexpr IOHIDReportType types[] = { kIOHIDReportTypeInput, kIOHIDReportTypeOutput, kIOHIDReportTypeFeature };
     bool send(int type, const uint8_t *r, size_t n) override {
         if (!n) return false;
@@ -346,10 +357,11 @@ void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
     if (transport != "USB" && transport.compare(0, 9, "Bluetooth")) return;
     if (page == 1 && (usage == 1 || usage == 2 || usage == 6 || usage == 7)) return;
     if (pads::handles(r)) return;
-    { std::lock_guard g(lock); for (auto &d : all) if (auto *x = dynamic_cast<Real *>(d.get()); x && x->ref == r) return; }
+    { std::lock_guard g(lock); for (auto &d : all) if (auto *x = dynamic_cast<Real *>(d.get()); x && x->seen == r) return; }
     auto *descriptor = static_cast<CFDataRef>(IOHIDDeviceGetProperty(r, CFSTR(kIOHIDReportDescriptorKey)));
     if (!descriptor || CFGetTypeID(descriptor) != CFDataGetTypeID()) return;
     auto d = std::make_shared<Real>(r);
+    if (!d->ref) return;
     d->preparsed = parse(CFDataGetBytePtr(descriptor), static_cast<size_t>(CFDataGetLength(descriptor)));
     if (d->preparsed.empty()) return;
     d->vendor = static_cast<WORD>(number(r, CFSTR(kIOHIDVendorIDKey)));
@@ -362,11 +374,11 @@ void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
     d->path = path_of(*d, "", d->serial + "/" + std::to_string(number(r, CFSTR(kIOHIDLocationIDKey))));
     auto *p = d->info();
     for (WORD k = 0; k < p->items; k++) d->ids |= p->item()[k].id != 0;
-    if (IOHIDDeviceOpen(r, kIOHIDOptionsTypeNone) != kIOReturnSuccess) { say(MBI_LOG_WARNING, "the Mac doesn't let %s be opened", d->name.c_str()); return; }
+    if (IOHIDDeviceOpen(d->ref, kIOHIDOptionsTypeNone) != kIOReturnSuccess) { say(MBI_LOG_WARNING, "the Mac doesn't let %s be opened", d->name.c_str()); return; }
     if (p->page == 1 && (p->usage == 4 || p->usage == 5 || p->usage == 8)) d->source = std::make_shared<Stick>(*d);
     d->buffer.resize(std::max<size_t>(number(r, CFSTR(kIOHIDMaxInputReportSizeKey)), 1) + 1);
     add(d);
-    IOHIDDeviceRegisterInputReportCallback(r, d->buffer.data(), static_cast<CFIndex>(d->buffer.size()), [](void *context, IOReturn, void *, IOHIDReportType, uint32_t, uint8_t *data, CFIndex n) {
+    d->listen(d, [](void *context, IOReturn, void *, IOHIDReportType, uint32_t, uint8_t *data, CFIndex n) {
         auto *me = static_cast<Real *>(context);
         std::shared_ptr<Device> d;
         { std::lock_guard g(lock); for (auto &x : all) if (x.get() == me) d = x; }
@@ -375,12 +387,14 @@ void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
         if (!me->ids) v.push_back(0);
         v.insert(v.end(), data, data + n);
         reported(d, std::move(v));
-    }, d.get());
+    });
 }
 void vanished(void *, IOReturn, void *, IOHIDDeviceRef r) {
     std::shared_ptr<Device> d;
-    { std::lock_guard g(lock); for (auto &x : all) if (auto *y = dynamic_cast<Real *>(x.get()); y && y->ref == r) d = x; }
-    if (d) remove(d);
+    { std::lock_guard g(lock); for (auto &x : all) if (auto *y = dynamic_cast<Real *>(x.get()); y && y->seen == r) d = x; }
+    if (!d) return;
+    remove(d);
+    IOHIDDeviceCancel(static_cast<Real &>(*d).ref);
 }
 
 // A pad as a HID device: what Windows makes of Microsoft's controller, with a descriptor of Mast's own that has the same

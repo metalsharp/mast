@@ -53,7 +53,7 @@ struct AsyncResult { uint64_t result; DWORD error; };
 void call_result(uint64_t callback, uint64_t id, uint64_t context, DWORD status, uint64_t result, DWORD error) {
     AsyncResult r = { result, error };
     DWORD v[] = { static_cast<DWORD>(result), error };
-    if (host->narrow) call_status(callback, id, context, status, v, sizeof v); else call_status(callback, id, context, status, &r, sizeof r);
+    if (host->narrow) lend_status(callback, id, context, status, v, sizeof v, sizeof v); else lend_status(callback, id, context, status, &r, sizeof r, sizeof r);
 }
 static_assert(sizeof(AsyncResult) == 16 && sizeof(Buffers<char>) == 56);
 constexpr uint64_t INVALID_CALLBACK = ~0ull;
@@ -93,7 +93,7 @@ public:
         options = p->options;
     }
     bool pends() const { return async && callback && context; }
-    void tell(DWORD status, const void *info = nullptr, DWORD n = 0) { if (callback && context) call_status(callback, id, context, status, info, n); }
+    void tell(DWORD status, const void *info = nullptr, DWORD n = 0) { if (callback && context) lend_status(callback, id, context, status, info, n, n); }
     void tell_text(DWORD status, const std::string &t) {
         if (!callback || !context) return;
         if (wide) { auto w = as<WCHAR>(t); tell(status, w.c_str(), static_cast<DWORD>((w.size() + 1) * 2)); } else tell(status, t.c_str(), static_cast<DWORD>(t.size() + 1));

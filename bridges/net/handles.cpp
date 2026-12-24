@@ -62,6 +62,14 @@ void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status,
     uint64_t v[] = { id, context, status, reinterpret_cast<uint64_t>(info), n };
     host->call_program(callback, "vkZIpI", v);
 }
+void lend_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n, DWORD size) {
+    if (!callback || leaving) return;
+    if (!info) { call_status(callback, id, context, status, nullptr, n, size); return; }
+    constexpr DWORD BEHIND = 256;
+    std::vector<uint8_t> copy(size + BEHIND);
+    memcpy(copy.data(), info, size);
+    call_status(callback, id, context, status, copy.data(), n, size + BEHIND);
+}
 void *program_memory(size_t n) {
     static const mbi_addr f = program_function("kernel32.dll", "GlobalAlloc");
     uint64_t v[] = { 0x40, n };                                 // GPTR

@@ -73,7 +73,9 @@ void run(std::function<void()> what);
 void leave_program();
 // `n` is what the program is told of the size of `info`, which is so many bytes.
 void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n, DWORD size);
-inline void call_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n) { call_status(callback, id, context, status, info, n, n); }
+// The same with something of Mast's own, which the program gets a copy of, with room behind it: a program was seen to write 12 bytes behind
+// the four that it gets with REQUEST_SENT, and in the place of a variable of Mast's that is a return address.
+void lend_status(uint64_t callback, uint64_t id, uint64_t context, DWORD status, const void *info, DWORD n, DWORD size);
 
 // What a program has with pointers in it, where only its size says what it is: options, and what a callback is told.
 constexpr DWORD POINTER = 8;

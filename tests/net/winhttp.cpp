@@ -820,6 +820,7 @@ static void CALLBACK listener(HINTERNET h, DWORD_PTR context, DWORD status, void
     c->note(name);
     if (status == WINHTTP_CALLBACK_STATUS_REDIRECT) { if (n != wcslen((wchar_t *)info)) c->note("length"); }
     if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) { auto *r = (WINHTTP_ASYNC_RESULT *)info; c->error = r->dwError; c->function = r->dwResult; ReleaseSemaphore(c->step, 1, nullptr); }
+    if (status == WINHTTP_CALLBACK_STATUS_REQUEST_SENT || status == WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED) for (int i = 1; i < 16; i++) ((volatile DWORD *)info)[i] = status;
     if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) { SetEvent(c->closed); return; }
     if (status == WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE) c->count = *(DWORD *)info;
     if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE) c->count = n;

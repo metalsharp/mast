@@ -19,7 +19,7 @@ REGISTERS = [('rax', 'x8'), ('rcx', 'x0'), ('rdx', 'x1'), ('rbx', 'x19'), ('rsp'
              ('rdi', 'x22'), ('r8', 'x2'), ('r9', 'x3'), ('xmm0\u201315', 'v0\u201315'), ('flags', 'NZCV')]
 BRIDGES = [
     ('Direct3D 9 to 12', 'Mullion', 'shader bytecode compiled to AIR', 'Metal'),
-    ('Direct3D 3 to 8', 'VKD3D / DXVK / D7VK', 'turned into Vulkan, then as below', 'Metal'),
+    ('Direct3D 3 to 12', 'VKD3D / DXVK / D7VK', 'turned into Vulkan, then as below', 'Metal'),
     ('Vulkan', 'MetalVulkan', 'SPIR-V to Metal\u2019s shading language', 'Metal'),
     ('OpenGL', 'WineMetalGL', 'GLSL to SPIR-V to Metal\u2019s language', 'Metal'),
     ('OpenCL', 'MetalCL', 'OpenCL C to LLVM IR to AIR', 'Metal'),
@@ -133,7 +133,7 @@ def draw(c):
     stops.append(y)
     part(5, y, 'Bridge', 'native libraries behind mbi.h, which converts calls, COM objects and callbacks')
     top, row = y + 26, 29
-    columns = (LEFT + 11, LEFT + 246, LEFT + 366, LEFT + 672)
+    columns = (LEFT + 11, LEFT + 236, LEFT + 402, LEFT + 690)
     frame(LEFT, top, RIGHT - LEFT, row * (len(BRIDGES) + 1))
     for x, words in zip(columns, ('The program uses', 'Bridge', 'What happens', 'On the Mac')):
         text(x, top + 20, words, 13, None, 600)

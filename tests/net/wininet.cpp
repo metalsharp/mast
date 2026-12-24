@@ -763,6 +763,8 @@ static void CALLBACK listener(HINTERNET h, DWORD_PTR context, DWORD status, void
     EnterCriticalSection(&heard_lock);
     heard.push_back({ h, context, status, n, info ? std::string((char *)info, n) : "", GetCurrentThreadId() });
     LeaveCriticalSection(&heard_lock);
+    // Garry's Mod's was seen to write behind the four bytes that it gets. That must not reach anything of Mast's.
+    if (status == INTERNET_STATUS_REQUEST_SENT || status == INTERNET_STATUS_RESPONSE_RECEIVED) for (int i = 1; i < 16; i++) ((volatile DWORD *)info)[i] = status;
     if (status == INTERNET_STATUS_REQUEST_COMPLETE) { auto *r = (INTERNET_ASYNC_RESULT *)info; last_result = r->dwResult; last_error = r->dwError; SetEvent(completed); }
     if (status == INTERNET_STATUS_HANDLE_CLOSING && *(HINTERNET *)info == h && context == 42) SetEvent(closed_);
 }

@@ -99,7 +99,9 @@ public:
         options = p->options;
     }
     void tell(DWORD status, const void *info = nullptr, DWORD n = 0) { tell(status, info, n, n); }
-    void tell(DWORD status, const void *info, DWORD n, DWORD size) { if (mask & status) call_status(callback, id, context, status, info, n, size); }
+    void tell(DWORD status, const void *info, DWORD n, DWORD size) { if (mask & status) lend_status(callback, id, context, status, info, n, size); }
+    // With a buffer of the program's, which it gets as it gave it.
+    void tell_buffer(DWORD status, const void *info, DWORD n) { if (mask & status) call_status(callback, id, context, status, info, n, n); }
     void tell_handle(DWORD status, uint64_t h) { tell(status, &h, pointer_size()); }
     void tell_error(uint64_t function, DWORD error) {
         AsyncResult r = { function, error };
@@ -344,7 +346,7 @@ BOOL WinHttpSendRequest(HANDLE request, const WCHAR *headers, DWORD headers_n, c
     if (!data) n = 0;
     uint64_t all = std::max(n, total);
     if (!total || total == n) { std::lock_guard g(r->lock); if (find(r->headers, "Content-Length") || has_token(r->headers, "Transfer-Encoding", "chunked")) all = n ? all : Exchange::UNKNOWN; }
-    return perform(r, API_SEND, [=](Request &q) { return q.send(data, n, all); }, [=](Request &q) { q.tell(SENDREQUEST_COMPLETE, data, n); });
+    return perform(r, API_SEND, [=](Request &q) { return q.send(data, n, all); }, [=](Request &q) { q.tell_buffer(SENDREQUEST_COMPLETE, data, n); });
 }
 BOOL WinHttpWriteData(HANDLE request, const void *data, DWORD n, DWORD *put) {
     if (put) *put = 0;
@@ -381,7 +383,7 @@ DWORD read_data(uint64_t request, void *to, DWORD n, DWORD *got, bool fill) {
     if (!r->answered || r->pending) return WRONG_STATE;
     auto count = std::make_shared<DWORD>(0);
     bool async = r->async;
-    if (perform(r, API_READ, [=](Request &q) { DWORD x = q.current()->read(to, n, count.get(), fill); if (got && !async) *got = *count; return x; }, [=](Request &q) { q.tell(READ_COMPLETE, to, *count); })) return OK;
+    if (perform(r, API_READ, [=](Request &q) { DWORD x = q.current()->read(to, n, count.get(), fill); if (got && !async) *got = *count; return x; }, [=](Request &q) { q.tell_buffer(READ_COMPLETE, to, *count); })) return OK;
     return host->get_last_error();
 }
 BOOL WinHttpReadData(HANDLE request, void *to, DWORD n, DWORD *got) { return answer(read_data(request, to, n, got, true)); }

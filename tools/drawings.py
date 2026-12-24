@@ -334,12 +334,12 @@ def installer_app(p):
 def graphics(p):
     p.table(('Program uses', 'Mast takes', 'Its shaders become', 'On the Mac'), [
         ('Direct3D 9, 10, 11, 12', 'Mullion', 'AIR, Metal\u2019s own code', 'Metal'),
-        ('Direct3D 3 to 8', 'VKD3D / DXVK / D7VK', 'SPIR-V, then Metal\u2019s language', 'Metal'),
+        ('Direct3D 3 to 12', 'VKD3D / DXVK / D7VK', 'SPIR-V, then Metal\u2019s language', 'Metal'),
         ('Vulkan', 'MetalVulkan', 'Metal\u2019s language', 'Metal'), ('OpenGL', 'WineMetalGL', 'SPIR-V, then Metal\u2019s language', 'Metal'),
         ('OpenCL', 'MetalCL', 'LLVM\u2019s code, then AIR', 'Metal')], (24, 25, 33, 18), path=(1,), arrow=3)
     p.gap(18)
     p.cells([('If an engine can\u2019t start', 'the next one with the same DLL is tried'),
-             ('MAST_BRIDGES=DXVK', 'chooses VKD3D / DXVK / D7VK for Direct3D 9 to 12 too'),
+             ('MAST_BRIDGES=DXVK', 'chooses VKD3D / DXVK / D7VK. By itself it draws Direct3D 3 to 8'),
              ('D3DMetal', 'for Direct3D 11 and 12, with a person\u2019s own copy of Apple\u2019s toolkit')], False)
     p.gap(12)
     p.bar('GPU', 'All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.')
