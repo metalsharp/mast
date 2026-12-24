@@ -115,19 +115,20 @@ cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "late.exe: the output 
 echo "translation cache: $(grep -o '[0-9]* blocks from the translation cache for late.dll[a-z, ]*' "$out/said.txt"), loaded by LoadLibrary, the same output"
 
 # The limit: with 24 MB allowed, a new translation makes room by dropping other versions' files and then what was used
-# longest ago. What was used within the hour stays, and if that alone fills the cache nothing more is written.
+# longest ago. What was used since the translator started stays, as that is what the program itself needs, and if that alone
+# fills the cache nothing more is written. Notes have a version of their own, 0, and go by their age alone.
 rm -rf "$MAST_TRANSLATIONS" && mkdir -p "$MAST_TRANSLATIONS"
 MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/late.exe" > /dev/null
 version=$(ls "$MAST_TRANSLATIONS" | sed -nE 's/^[0-9a-f]{64}-v([0-9]+)$/\1/p' | head -1)
 rm -rf "$MAST_TRANSLATIONS" && mkdir -p "$MAST_TRANSLATIONS"
-plant() { # letter, version, MB, minutes ago
+plant() { # letter, version, MB, minutes from now
   local name; name=$(printf "$1%.0s" $(seq 64))-v$2
   dd if=/dev/zero of="$MAST_TRANSLATIONS/$name" bs=1048576 count="$3" 2> /dev/null
   echo 0 > "$MAST_TRANSLATIONS/$name-used"
-  touch -t "$(date -v-"$4"M +%Y%m%d%H%M.%S)" "$MAST_TRANSLATIONS/$name" "$MAST_TRANSLATIONS/$name-used"
+  touch -t "$(date -v"$4"M +%Y%m%d%H%M.%S)" "$MAST_TRANSLATIONS/$name" "$MAST_TRANSLATIONS/$name-used"
 }
 there() { ls "$MAST_TRANSLATIONS" | grep -c "^$1$1$1.*" || true; }
-plant a 1 8 5; plant b "$version" 8 300; plant c "$version" 8 200; plant d "$version" 8 10
+plant a 1 8 -5; plant b "$version" 8 -300; plant c "$version" 8 -200; plant d "$version" 8 -10
 echo half > "$MAST_TRANSLATIONS/$(printf 'e%.0s' $(seq 64))-v$version.1234"
 echo mine > "$MAST_TRANSLATIONS/another file"
 MAST_TRANSLATIONS_LIMIT=24 MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/late.exe" > "$out/cached.txt"
@@ -138,8 +139,31 @@ kept="$(there a) $(there b) $(there c) $(there d) $(there e)"
 size=$(du -sk "$MAST_TRANSLATIONS" | cut -f1)
 [ "$size" -le 24576 ] || { echo "the cache has $size KB, more than its limit"; exit 1; }
 rm -rf "$MAST_TRANSLATIONS" && mkdir -p "$MAST_TRANSLATIONS"
-plant d "$version" 23 10
+plant d "$version" 23 +10
 MAST_TRANSLATIONS_LIMIT=24 MAST_TRANSLATE_WAIT=1 "$mast" run "$out/moved/late.exe" > "$out/cached.txt"
 cmp -s "$out/cached.txt" "$out/interpreted.txt" || { echo "late.exe: the output with a full cache differs"; exit 1; }
 [ "$(there d)" = 2 ] && [ -z "$(ls "$MAST_TRANSLATIONS" | grep -E -- '-v[0-9]+$' | grep -v '^ddd')" ] || { echo "a full cache was written to, or lost what was just used"; ls -la "$MAST_TRANSLATIONS"; exit 1; }
 echo "translation cache: stays within its limit, and drops what was used longest ago"
+
+# What a program had to translate is kept when it ends, with no one waiting: the second start takes it. The program runs
+# 400 of the 2,000 functions of a DLL.
+rm -rf "$MAST_TRANSLATIONS" "$out/ends" && mkdir -p "$out/ends"
+python3 - "$out/ends" <<'EOF'
+import sys
+n = 2000
+with open(sys.argv[1] + "/many.c", "w") as f:
+    for i in range(n): f.write("__attribute__((noinline)) unsigned f%d(unsigned x) { for (int i = 0; i < 3; i++) x = x * %du + (x >> %d); return x ^ %du; }\n" % (i, 2 * i + 3, i % 13 + 1, i))
+    f.write("unsigned (*const all[])(unsigned) = {%s};\n" % ", ".join("f%d" % i for i in range(n)))
+    f.write("__declspec(dllexport) unsigned some(unsigned x) { for (int i = 0; i < %d; i += 5) x = all[i](x); return x; }\n" % n)
+with open(sys.argv[1] + "/main.c", "w") as f:
+    f.write("#include <stdio.h>\n__declspec(dllimport) unsigned some(unsigned x);\nint main(void) { printf(\"%u\\n\", some(7)); return 0; }\n")
+EOF
+x86_64-w64-mingw32-gcc -O1 -shared "$out/ends/many.c" -o "$out/ends/many.dll" -Wl,--out-implib,"$out/ends/libmany.a"
+x86_64-w64-mingw32-gcc -O1 "$out/ends/main.c" -o "$out/ends/ends.exe" -L"$out/ends" -lmany
+first=$("$mast" run "$out/ends/ends.exe")
+for i in $(seq 100); do ls "$MAST_TRANSLATIONS" 2> /dev/null | grep -qE -- '-v[0-9]+$' && break; sleep 0.1; done
+sleep 0.5
+second=$(MAST_TRANSLATIONS_SAY=1 "$mast" run "$out/ends/ends.exe" 2> "$out/said.txt")
+[ "$first" = "$second" ] || { echo "ends.exe: the output from the cache differs"; exit 1; }
+grep -q "blocks from the translation cache for many.dll" "$out/said.txt" || { echo "what ends.exe ran wasn't kept when it ended"; cat "$out/said.txt"; ls -la "$MAST_TRANSLATIONS"; exit 1; }
+echo "translation cache: $(grep -o '[0-9]* blocks from the translation cache for many.dll' "$out/said.txt"), kept when the program ended"

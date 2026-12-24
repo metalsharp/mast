@@ -904,23 +904,30 @@ const LESSON_ROOM: u64 = 32;
 const LESSON_NEXT: u64 = 40;
 const LESSON_LEFT: u64 = 48;
 const CHUNK: u64 = 64;
-/// Of the file: how many places for addresses are taken, how many have one, and where they are, 32 bits each from the
+/// Where the places begin.
+const LESSON_LIST: u64 = 56;
+/// Of the file: how many places for addresses are taken, how many have one, and where a bit for each two bytes of the image
+/// says that what starts there has been noted, whichever process did. After those are the places, 32 bits each from the
 /// image's base, or 0 if there is none yet.
 const LEARNED_COUNT: u64 = 8;
 const LEARNED_NOTED: u64 = 24;
 const LEARNED: u64 = 64;
+/// How many bytes the bits of an image of `extent` bytes take.
+fn learned_bits(extent: u64) -> u64 { (extent.wrapping_add(127) >> 7) << 3 }
 
 /// x86_learn(state, low, extent, at, size): from now on, the addresses of blocks that had to be translated here in the
 /// image of `extent` bytes at `low` are added to the file mapped at `at`, of `size` bytes, while it has room.
 pub fn learn(state: u64, low: u64, extent: u64, at: u64, size: u64) -> u64 {
     let r = translator();
-    if r == 0 || get(r.wrapping_add(OFF)) != 0 || size < LEARNED + 4 { return 0; }
+    let list = LEARNED.wrapping_add(learned_bits(extent));
+    if r == 0 || get(r.wrapping_add(OFF)) != 0 || size < list.wrapping_add(4) { return 0; }
     let l = host::memory(64);
     if failed(l) { return 0; }
     set(l.wrapping_add(LESSON_LOW), low);
     set(l.wrapping_add(LESSON_EXTENT), extent);
     set(l.wrapping_add(LESSON_AT), at);
-    set(l.wrapping_add(LESSON_ROOM), size.wrapping_sub(LEARNED) >> 2);
+    set(l.wrapping_add(LESSON_ROOM), size.wrapping_sub(list) >> 2);
+    set(l.wrapping_add(LESSON_LIST), at.wrapping_add(list));
     host::lock();
     set(l, get(r.wrapping_add(LESSONS)));
     set(r.wrapping_add(LESSONS), l);
@@ -934,6 +941,14 @@ fn note(r: u64, rip: u64) {
         let by = rip.wrapping_sub(get(l.wrapping_add(LESSON_LOW)));
         if by < get(l.wrapping_add(LESSON_EXTENT)) {
             let file = get(l.wrapping_add(LESSON_AT));
+            // Its bit, which another process may set at the same time. Then that one notes it.
+            let word = file.wrapping_add(LEARNED).wrapping_add((by >> 7) << 3);
+            let bit = 1u64 << (((by >> 1) & 63) as u32);
+            loop {
+                let was = get(word);
+                if was & bit != 0 { return; }
+                if unsafe { compare_exchange(word as usize as *mut u64, was, was | bit) } == was { break; }
+            }
             if get(l.wrapping_add(LESSON_LEFT)) == 0 {
                 let at = file.wrapping_add(LEARNED_COUNT) as usize as *mut u64;
                 let mut n = get(file.wrapping_add(LEARNED_COUNT));
@@ -947,7 +962,7 @@ fn note(r: u64, rip: u64) {
                 set(l.wrapping_add(LESSON_LEFT), CHUNK);
             }
             let n = get(l.wrapping_add(LESSON_NEXT));
-            put_word(file.wrapping_add(LEARNED).wrapping_add(n << 2), by);
+            put_word(get(l.wrapping_add(LESSON_LIST)).wrapping_add(n << 2), by);
             set(l.wrapping_add(LESSON_NEXT), n.wrapping_add(1));
             set(l.wrapping_add(LESSON_LEFT), get(l.wrapping_add(LESSON_LEFT)).wrapping_sub(1));
             more(file, LEARNED_NOTED);
@@ -1183,10 +1198,9 @@ const HEADER: u64 = 64;
 const MOST_RELOCATIONS: u64 = 1 << 23;
 /// A relocation that is a guest's address of eight bytes after a `bl` to an exit, not four `movz` and `movk`.
 const QUAD: u64 = 1 << 31;
-/// The most code, and how much there is at which only what is known to run is still added.
-const AHEAD_CODE: u64 = 256 << 20;
-const ENOUGH_CODE: u64 = 32 << 20;
-const MOST_AHEAD: u64 = 1 << 20;
+/// The most code.
+const AHEAD_CODE: u64 = 384 << 20;
+const MOST_AHEAD: u64 = 1 << 21;
 const SEEN: u64 = 1 << 22;
 /// Where the exits are in `ahead`'s memory: a word for each kind, then the table that `T` reads.
 const FAKE_BASE: u64 = 768;
@@ -1226,15 +1240,16 @@ fn want(seen: u64, work: u64, n: &mut u64, rip: u64, low: u64, high: u64) -> boo
     false
 }
 
-/// x86_ahead(state, what), where `what` has starts, count, first, low, high, out and size, as an exported function may
+/// x86_ahead(state, what), where `what` has starts, count, first, low, high, out, size and guess, as an exported function may
 /// have six arguments at most: translates the code of the image from `low` to before
 /// `high`, from the `count` addresses at `starts`, of which the
-/// program is known to run the `first` ones, and what direct jumps and calls reach from them in the image. It writes to `out`, which has room for `size` bytes, what `x86_load` takes, and gives how many bytes, or 0 if they
+/// program is known to run the `first` ones, and what direct jumps and calls reach from them in the image, up to `guess` bytes
+/// of code that isn't known to run. It writes to `out`, which has room for `size` bytes, what `x86_load` takes, and gives how many bytes, or 0 if they
 /// don't fit or nothing could be translated.
 pub fn ahead(state: u64, what: u64) -> u64 {
     let (starts, count, first) = (get(what), get(what.wrapping_add(8)), get(what.wrapping_add(16)));
     let (low, high) = (get(what.wrapping_add(24)), get(what.wrapping_add(32)));
-    let (out, size) = (get(what.wrapping_add(40)), get(what.wrapping_add(48)));
+    let (out, size, guess) = (get(what.wrapping_add(40)), get(what.wrapping_add(48)), get(what.wrapping_add(56)));
     let cpu = Cpu { at: state };
     let scratch = host::memory(AHEAD_CODE);
     let seen = host::memory(SEEN << 3);
@@ -1260,7 +1275,9 @@ pub fn ahead(state: u64, what: u64) -> u64 {
     let end = scratch.wrapping_add(AHEAD_CODE);
     let mut done = 0u64;
     let mut next = 0u64;
-    while next < n && at.wrapping_add(MOST_BLOCK) <= end && (next < sure || at.wrapping_sub(scratch) < ENOUGH_CODE) {
+    let mut guessed = scratch;
+    while next < n && at.wrapping_add(MOST_BLOCK) <= end && (next < sure || at.wrapping_sub(guessed) < guess) {
+        if next < sure { guessed = at; }
         let rip = get(work.wrapping_add(next << 3));
         let runs = if next < sure { 1u64 << 32 } else { 0 };
         next = next.wrapping_add(1);
@@ -1381,7 +1398,8 @@ fn in_order(table: u64, count: u64) -> bool {
 /// where a block's guest code starts and its size, with the top bit if the program is known to run it, how many words of code it has, where it is, in 16 bytes from the
 /// first, how many exits and places of guest addresses in the image follow its code, and half of the SHA-256 of all
 /// that. So who trusts the header and the table needn't read a block before it is wanted, see `take`. 0 if it
-/// doesn't fit.
+/// doesn't fit. Who keeps the file may pack the blocks: then the header's seventh word says in how many pieces, their list
+/// follows the order, and the sizes in the header are those with that, see `PIECE` and host/translations.c.
 fn write_out(bench: u64, blocks: u64, count: u64, moves: u64, moved: u64, low: u64, high: u64, out: u64, size: u64) -> u64 {
     let extent = high.wrapping_sub(low);
     if count == 0 || extent >> 32 != 0 { return 0; }
@@ -1478,7 +1496,19 @@ const SHELF_ROOM: u64 = 32;
 /// Where the blocks are, and how many bytes.
 const SHELF_BLOCKS: u64 = 40;
 const SHELF_BYTES: u64 = 48;
-const SHELF: u64 = 64;
+/// How many pieces they are packed in, or 0 if they aren't, and where the list of those is.
+const SHELF_PIECES: u64 = 56;
+const SHELF_LIST: u64 = 64;
+const SHELF: u64 = 80;
+/// A piece of the file has whole blocks, in the file's order, at most this many bytes. For each the list has where its first
+/// block is, in 16 bytes from the first of all, its size, where it is in the file, in 16 bytes too, and its size there, 32 bits
+/// each. The same size twice says that it isn't packed. Of the pieces that were unpacked last, so many are kept.
+const PIECE: u64 = 0x10000;
+const KEPT_PIECES: u64 = 8;
+/// The memory for checking: a block, the list of a batch, its jumps, which pieces are kept and which goes next, and those.
+const CHECKING_KEPT: u64 = (MOST_BLOCK << 2) + BATCH * 16 + SITES * 16;
+const CHECKING_PIECES: u64 = CHECKING_KEPT + 8 * KEPT_PIECES + 64;
+const CHECKING_SIZE: u64 = CHECKING_PIECES + KEPT_PIECES * PIECE;
 
 /// x86_load(state, at, size, low, blocks, bytes): keeps what `x86_ahead` wrote, for the image now at `low`: the header
 /// and the table, of `size` bytes at `at`, which the caller trusts, and the blocks, of `bytes` bytes at `blocks`, which
@@ -1495,9 +1525,11 @@ pub fn load_ahead(state: u64, at: u64, size: u64, low: u64, blocks: u64, bytes: 
     if narrow && get(at.wrapping_add(16)) != low { return 0; }
     let (count, extent) = (get(at.wrapping_add(24)), get(at.wrapping_add(56)));
     if count == 0 || count > MOST_AHEAD || extent >> 32 != 0 { return 0; }
-    if size != HEADER.wrapping_add(count << 5).wrapping_add(order_size(count)) || get(at.wrapping_add(32)) != size || get(at.wrapping_add(40)) != bytes { return 0; }
+    let pieces = get(at.wrapping_add(48));
+    let list = HEADER.wrapping_add(count << 5).wrapping_add(order_size(count));
+    if pieces > count || size != list.wrapping_add(pieces << 4) || get(at.wrapping_add(32)) != size || get(at.wrapping_add(40)) != bytes { return 0; }
     if get(r.wrapping_add(CHECKING)) == 0 {
-        let m = host::memory((MOST_BLOCK << 2) + BATCH * 16 + SITES * 16);
+        let m = host::memory(CHECKING_SIZE);
         if failed(m) { return 0; }
         set(r.wrapping_add(CHECKING), m);
     }
@@ -1510,6 +1542,8 @@ pub fn load_ahead(state: u64, at: u64, size: u64, low: u64, blocks: u64, bytes: 
     set(shelf.wrapping_add(SHELF_ROOM), SHELF.wrapping_add(size));
     set(shelf.wrapping_add(SHELF_BLOCKS), blocks);
     set(shelf.wrapping_add(SHELF_BYTES), bytes);
+    set(shelf.wrapping_add(SHELF_PIECES), pieces);
+    set(shelf.wrapping_add(SHELF_LIST), shelf.wrapping_add(SHELF).wrapping_add(list));
     let cpu = Cpu { at: state };
     let table = shelf.wrapping_add(SHELF + HEADER);
     host::lock();
@@ -1672,6 +1706,44 @@ fn straighten(r: u64, site: u64, target: u64) -> bool {
     true
 }
 
+/// Where the file's `bytes` bytes of a block at `offset` are, in memory: in the file, or in the piece that has them, unpacked.
+/// 0 if they aren't there. They may be anything still.
+fn bytes_of(r: u64, shelf: u64, offset: u64, bytes: u64) -> u64 {
+    let blocks = get(shelf.wrapping_add(SHELF_BLOCKS));
+    let room = get(shelf.wrapping_add(SHELF_BYTES));
+    let pieces = get(shelf.wrapping_add(SHELF_PIECES));
+    if pieces == 0 { return if offset.wrapping_add(bytes) > room { 0 } else { blocks.wrapping_add(offset) }; }
+    // The last piece that begins there or before.
+    let list = get(shelf.wrapping_add(SHELF_LIST));
+    let (mut low, mut high) = (0u64, pieces);
+    while low < high {
+        let middle = low.wrapping_add(high) >> 1;
+        if word_at(list.wrapping_add(middle << 4)) << 4 <= offset { low = middle.wrapping_add(1); } else { high = middle; }
+    }
+    if low == 0 { return 0; }
+    let it = list.wrapping_add(low.wrapping_sub(1) << 4);
+    let (within, size) = (offset.wrapping_sub(word_at(it) << 4), word_at(it.wrapping_add(4)));
+    let (place, packed) = (word_at(it.wrapping_add(8)) << 4, word_at(it.wrapping_add(12)));
+    if size > PIECE || packed > size || within.wrapping_add(bytes) > size || place.wrapping_add(packed) > room { return 0; }
+    let from = blocks.wrapping_add(place);
+    if packed == size { return from.wrapping_add(within); }
+    let checking = get(r.wrapping_add(CHECKING));
+    let kept = checking.wrapping_add(CHECKING_KEPT);
+    let mut k = 0u64;
+    while k < KEPT_PIECES {
+        if get(kept.wrapping_add(k << 3)) == from { return checking.wrapping_add(CHECKING_PIECES).wrapping_add(k.wrapping_mul(PIECE)).wrapping_add(within); }
+        k = k.wrapping_add(1);
+    }
+    let next = kept.wrapping_add(KEPT_PIECES << 3);
+    k = get(next) % KEPT_PIECES;
+    set(next, k.wrapping_add(1));
+    let to = checking.wrapping_add(CHECKING_PIECES).wrapping_add(k.wrapping_mul(PIECE));
+    set(kept.wrapping_add(k << 3), 0);
+    if host::unpack(to, size, from, packed) != size { return 0; }
+    set(kept.wrapping_add(k << 3), from);
+    to.wrapping_add(within)
+}
+
 /// The block `e` of the file, in the code cache: its branches to the exits, and the guest addresses in the image, which
 /// moved as much as the image did. 0 if it isn't what was written. The caller has made sure of the room, and made the
 /// cache writable. The jumps that could go straight to other blocks go to `sites`.
@@ -1682,13 +1754,14 @@ fn take(r: u64, shelf: u64, e: u64, rip: u64, sites: u64, jumps: &mut u64) -> u6
     let (fixed, relocated) = ((second >> 32) & 0xFFFF, second >> 48);
     let offset = (second & 0xFFFFFFFF) << 4;
     let bytes = length.wrapping_add(fixed << 2).wrapping_add(relocated << 2);
-    if length > MOST_BLOCK || bytes > MOST_BLOCK << 2 || offset.wrapping_add(bytes) > get(shelf.wrapping_add(SHELF_BYTES)) { return 0; }
+    if length > MOST_BLOCK || bytes > MOST_BLOCK << 2 { return 0; }
     // The file may change at any time, so what is checked is a copy, and that is what is used.
     let copy = get(r.wrapping_add(CHECKING));
-    host::copy(copy, get(shelf.wrapping_add(SHELF_BLOCKS)).wrapping_add(offset), bytes);
+    let from = bytes_of(r, shelf, offset, bytes);
+    if from != 0 { host::copy(copy, from, bytes); }
     let mut sum = [0u64; 2];
-    digest(copy, bytes, &mut sum as *mut [u64; 2] as usize as u64);
-    if sum[0] != get(e.wrapping_add(16)) || sum[1] != get(e.wrapping_add(24)) {
+    if from != 0 { digest(copy, bytes, &mut sum as *mut [u64; 2] as usize as u64); }
+    if from == 0 || sum[0] != get(e.wrapping_add(16)) || sum[1] != get(e.wrapping_add(24)) {
         // It isn't asked for again.
         set(e, first & 0xFFFFFFFFFFFF);
         return 0;

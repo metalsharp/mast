@@ -4,8 +4,8 @@
 #
 # run.sh [SAMPLE...]: runs the .NET samples that build.sh compiled, each in x86_64 and x86, on a clone of
 # build/mast.framework whose C:\Windows\Mono is the newest image that third_party/wine-mono/build.sh made. Every run's
-# output is in build/tests/dotnet/logs/. IMAGE names another image, CLONE the clone's place, FRAMEWORK the framework that
-# is cloned when there is no clone yet, LIMIT the seconds that a sample may take (60).
+# output is in build/tests/dotnet/logs/. IMAGE names another image, CLONE the clone's place, FRAMEWORK or MAST_FRAMEWORK the
+# framework that is cloned, LIMIT the seconds that a sample may take (60).
 # MONO=1 starts the image's own mono.exe with the sample instead of the sample itself.
 # MAST_TRACE='Name*' traces functions as ever.
 set -uo pipefail
@@ -16,9 +16,11 @@ image=${IMAGE:-$(ls -dt "$root"/build/third_party/mono/wine-mono-[0-9]*/ | head 
 image=${image%/}
 [ $# -gt 0 ] || set -- console proxies forms wpf speech fna fnamf monodx
 mkdir -p "$out/logs"
-# A clone of its own: another build may replace the framework while the samples run.
+# A clone of its own: another build may replace the framework while the samples run. One of another build is made again.
 clone=${CLONE:-$out/mast.framework}
-[ -d "$clone" ] || cp -cR "${FRAMEWORK:-$root/build/mast.framework}" "$clone"
+from=${FRAMEWORK:-${MAST_FRAMEWORK:-$root/build/mast.framework}}
+if [ -d "$clone" ] && ! diff -rq "$from/Versions/A/Helpers" "$clone/Versions/A/Helpers" > /dev/null || ! cmp -s "$from/Versions/A/_CodeSignature/CodeResources" "$clone/Versions/A/_CodeSignature/CodeResources"; then rm -rf "${clone:?}"; fi
+[ -d "$clone" ] || cp -cR "$from" "$clone"
 mkdir -p "$clone/Versions/A/Resources/system/Windows/Mono"
 rsync -a --delete "$image/" "$clone/Versions/A/Resources/system/Windows/Mono/"
 export MAST_CONTAINERS=$out/containers MAST_TRANSLATIONS=$out/translations MAST_BUNDLES=$out/bundles

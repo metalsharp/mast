@@ -489,6 +489,17 @@ _x86_host_global:
     add x0, x0, _x86_translator@PAGEOFF
     ret
 
+// x86_host_unpack(to, size, from, packed): what `x86_unpacker` points to, or 0 without one. The processor's own code needs no
+// library; who keeps translations in packed files sets this before the first is loaded.
+.globl _x86_host_unpack
+_x86_host_unpack:
+    adrp x9, _x86_unpacker@PAGE
+    ldr x9, [x9, _x86_unpacker@PAGEOFF]
+    cbz x9, 1f
+    br x9
+1:  mov x0, #0
+    ret
+
 // x86_host_split(on): takes or lets go the lock of operands that a locked instruction has across 16 bytes.
 .globl _x86_host_split
 _x86_host_split:
@@ -582,6 +593,8 @@ _x86_translator_lock: .quad 0x32AAABA7
 _x86_split_lock: .quad 0x32AAABA7
     .space 56
 _x86_alternate: .quad -1
+.globl _x86_unpacker
+_x86_unpacker: .quad 0
 
 .text
 .p2align 2

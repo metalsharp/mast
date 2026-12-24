@@ -28,7 +28,7 @@ for c in x86_64:64 i686:32; do
   printf 'choices 1\nlibrary %s\n' "$lib" > "$MAST_CHOICES"
   play "$one" "a b"
   says usual "arguments [a b]"; says usual "OPTION_A="; says usual "windows 10.0.26200 0 , 10.0.26200 , 6658000a, eight 1"; says usual "cores $all $(printf %x $(((1 << all) - 1)))"
-  says usual "winhttp.dll Mast's"; says usual "own.dll the game's"; says usual "winhttp.dll with its folder the game's"
+  says usual "winhttp.dll the game's"; says usual "own.dll the game's"; says usual "winhttp.dll with its folder the game's"
 
   printf 'choices 1\nlibrary %s\n\ngame\nvariable OPTION_A=for all\nvariable OPTION_B=2\nwindows 7\ncores 4\narguments -all\n\ngame %s/One\nvariable OPTION_A=one = "1"\nwithout OPTION_B\narguments -path "C:\\My Games" -x\nset DXVK_TEST=1\noverride winhttp=n,b\noverride version.dll=n\noverride own=d\noverride winmm=n,b\noverride kernel32=n\nscreen 1600x900\n' "$lib" "$lib" > "$MAST_CHOICES"
   play "$one" given

@@ -14,7 +14,9 @@ here=$(cd "$(dirname "$0")" && pwd) root=$(cd "$(dirname "$0")/../.." && pwd)
 cpu="${CPU:-$root/build}" out="$root/build/cpu-translator" count=${1:-10000} seed=${2:-1}
 rm -rf "$out" && mkdir -p "$out"
 for test in blocks changes atomics ahead store; do
-  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall "$here/$test.c" "$cpu/cpu.o" "$cpu/tables.s" "$here/../host.s" -o "$out/$test"
+  # Who packs files of translations is the host.
+  pack=(); [ $test != ahead ] || pack=("$root/host/translations.c" -lcompression)
+  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall "$here/$test.c" "$cpu/cpu.o" "$cpu/tables.s" "$here/../host.s" ${pack[@]+"${pack[@]}"} -o "$out/$test"
 done
 python3 "$here/blocks.py" "$count" "$seed" > "$out/blocks.txt"
 "$out/blocks" < "$out/blocks.txt"
