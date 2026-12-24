@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // host/intel/host.c: what the runtime needs of the host and host/ has in assembly for arm64: threads.s, launch.s, entry.s, shims.s,
-// keychain.s and a part of priority.c. Those say why each is as it is. An x86 process has x86's memory ordering and pages of 4 KB,
+// and a part of priority.c. Those say why each is as it is. An x86 process has x86's memory ordering and pages of 4 KB,
 // so nothing asks for them here.
 
-#include <Security/Security.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <crt_externs.h>
@@ -179,12 +178,6 @@ static void deliver(void *at) {
 }
 void mast_deliver(Delivery *d) { dispatch_async_f(d->queue, d, deliver); }
 
-uint64_t mast_keychain_names(const void **out) {
-    const void *names[] = { kSecClass, kSecClassGenericPassword, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecValueData, kCFBooleanTrue,
-                            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks };
-    memcpy(out, names, sizeof names);
-    return 0;
-}
 
 static uint64_t first_thread;
 uint64_t mast_set_first_thread(uint64_t t) { first_thread = t; return first_thread; }

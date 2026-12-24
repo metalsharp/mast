@@ -31,7 +31,10 @@ CHANGES = [
     ('runtime/src/process.rt', '    if s.arm() { return; }\n    let ticks = s.ticks();\n', '    if s.p(CLOCKS_READY) != 0 { return; }\n    let ticks = s.ticks();\n'),
     ('runtime/src/start.rt', '    if s.arm() {\n        vm::shared(s);\n', '    {\n        host::mast_arm_start();\n        vm::shared(s);\n'),
     ('runtime/src/start.rt', '        s.set_t(ARM, 1);\n        s.set_p(ARM_ENTRY, host::mast_arm_start());\n', '        give_up(s, b"this is an ARM64 program, which Mast\'s build for Rosetta 2 can\'t run: ", program, b"", INVALID_IMAGE_FORMAT);\n'),
-    # There is nothing to translate.
+    # There is nothing to translate, so nothing is kept, and no key is needed for it: this build has none of the Keychain's functions.
+    ('runtime/src/translations.rt', '    let off = host::getenv(words(s, b"MAST_INTERPRET"));\n    off == 0 || peek8(off) == 0\n', '    let _ = s;\n    false\n'),
+    ('runtime/imports', 'mast_keychain_names runtime::host::mast_keychain_names i>i\n', ''),
+    ('runtime/imports', 'SecItemCopyMatching runtime::host::SecItemCopyMatching ii>i\nSecItemAdd runtime::host::SecItemAdd ii>i\n', ''),
     ('runtime/src/start.rt', 'if !s.arm() && crate::translations::use_cached(s) {', 'if false {'),
     # The stubs find the thread's records in its TEB.
     ('runtime/src/process.rt', '    poke(t + TEB, teb);\n', '    poke(t + TEB, teb);\n    poke(teb + 0x18F8, t);\n'),

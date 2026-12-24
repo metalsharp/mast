@@ -112,11 +112,12 @@ mkdir -p "$app/Contents/Resources" && cp "$work/Mast.icns" "$app/Contents/Resour
 ln -s A "$framework/Versions/Current"
 for name in mast Headers Libraries Helpers Resources Bridges; do ln -s "Versions/Current/$name" "$framework/$name"; done
 
-# Under Rosetta memory that is made into code needs no entitlement, so an ad-hoc signature does for tests.
+# Everything gets an ad-hoc signature, which needs no certificate, no entitlement and nothing of the Keychain: under Rosetta memory that
+# is made into code needs no right of its own. MAST_SIGN_RELEASE names a certificate for a release. No other variable is looked at.
 cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace LSMinimumSystemVersion -string 15.0 "$app/Contents/Info.plist"
 xattr -cr "$framework"
-sign() { codesign --force --timestamp=none --sign "${MAST_IDENTITY:--}" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
+sign() { codesign --force --timestamp=none --sign "${MAST_SIGN_RELEASE:--}" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
 for library in "$version"/Libraries/*.dylib "$version"/Bridges/*/*.dylib; do sign "$library"; done
 sign "$app"
 game=$version/Helpers/mast-host-game.app
