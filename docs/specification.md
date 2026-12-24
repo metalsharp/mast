@@ -619,7 +619,7 @@ The small gaps of each part are on the pages of [M1](m1.md#what-later-milestones
 | Engines and bridges | C++, Objective-C++, each engine as its project has it |
 | Processor models, proofs, test runner | Lean |
 
-[Blood](blood.md) is public since 22 December 2026. The readers of compressed files and the text conversions are written in it, and it checks
+[Blood](blood.md) is public since 22 December 2026. The readers of compressed files, the text conversions and GDI's rows of pixels are written in it, and it checks
 models of where threads meet.
 
 ## Decisions
