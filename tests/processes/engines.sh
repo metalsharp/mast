@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 out=${OUT:-$PWD/build/tests/engines}
 rm -rf "${out:?}" && mkdir -p "$out/game" "$out/app/Engines"
 mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_CHOICES="$out/app/choices.conf"
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_LOGS=none MAST_CHOICES="$out/app/choices.conf"
 unset MAST_BRIDGES MTL_HUD_ENABLED
 bad=0
 engine() { # ID OVERRIDE LINES...

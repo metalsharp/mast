@@ -10,7 +10,7 @@ out=${OUT:-$PWD/build/tests/choices}
 rm -rf "${out:?}" && mkdir -p "$out/lib/common/Game/bin" "$out/lib/common/Game 2" "$out/lib/common/Steamworks Shared/x" "$out/app"
 x86_64-w64-mingw32-gcc -O2 -Wall -static tests/processes/choices.c -o "$out/start.exe" || exit 1
 for f in "Game/bin/game" "Game 2/two" "Steamworks Shared/x/setup"; do cp "$out/start.exe" "$out/lib/common/$f.exe"; done
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_CHOICES="$out/app/choices.conf"
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_LOGS=none MAST_CHOICES="$out/app/choices.conf"
 unset MAST_BRIDGES MTL_HUD_ENABLED
 mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 common=$(realpath "$out/lib/common")

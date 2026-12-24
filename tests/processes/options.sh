@@ -8,7 +8,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 out=${OUT:-$PWD/build/tests/options}
 rm -rf "${out:?}" && mkdir -p "$out/lib/One/bin" "$out/lib/Two" "$out/app" "$out/home"
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_CHOICES="$out/app/choices.conf"
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_LOGS=none MAST_CHOICES="$out/app/choices.conf"
 export MAST_FULL_SCREEN=window OPTIONS_TEST=1
 unset MAST_BRIDGES MTL_HUD_ENABLED
 mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}

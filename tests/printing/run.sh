@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mast=${MAST:-$PWD/build/mast.framework/Helpers/mast} out=${OUT:-$PWD/build/tests/printing}
 mkdir -p "$out"
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_CHOICES=none MAST_AUDIO=null
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_CHOICES=none MAST_LOGS=none MAST_AUDIO=null
 for bits in ${BITS:-64 32}; do
   compiler=$([ "$bits" = 64 ] && echo x86_64-w64-mingw32-g++ || echo i686-w64-mingw32-g++)
   d="$out/$bits"
