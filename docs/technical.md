@@ -47,6 +47,9 @@ git clone --recurse-submodules https://github.com/aaf2tbz/mast
 The tools, from Homebrew: `bash coreutils findutils gawk gmp gnu-sed grep elan-init llvm`, with Xcode's command-line tools
 and Rust. If Lean should not go to your home folder, set `ELAN_HOME` to another.
 
+After the first build, [`tools/dev`](agents.md) is the short way: it checks a change in seconds, makes a package for tests in minutes and runs
+the suites that the change is for.
+
 `build.sh` builds `build/mast.framework`, and `build.sh test` runs every test after it. Signing needs a certificate
 and a provisioning profile, named by `MAST_IDENTITY` and `MAST_PROFILE`: see `host/build.sh`. The parts one by one:
 
@@ -71,7 +74,7 @@ tests/processes/run.sh            # child processes, pipes, cmd.exe
 tests/sockets/run.sh              # Windows Sockets
 tests/stress/run.sh 3             # M3's exit test: Node.js, LuaJIT and PyPy, three rounds
 tests/gui/run.sh                  # windows, controls, dialogs, the shell, embedding, Mac apps for programs
-tests/launching/run.sh             # programs from the internet, their apps, and apps for games of launchers
+tests/launching/run.sh            # programs from the internet, their apps, and apps for games of launchers
 tests/cxx/run.sh                  # C++ of every Visual C++ runtime from 2005 on
 tests/sandbox/run.sh              # an app in the App Sandbox that runs a program
 tests/narrow/run.sh               # 32-bit programs: structures and functions against the compiler; both.sh, cxx.sh, crt.sh and patched.c run them
@@ -113,7 +116,7 @@ src/mast-rattle/arm64-model/litmus.sh               # and how its threads see ea
 | `api-layer/` | How Rattle code is compiled, and M0's test of it |
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
 | `src/` | Also the graphics engines, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
-| `tools/` | Scripts to set up, and `drawings.py`, which draws the pictures of these pages |
+| `tools/` | `dev`, the [command for builds and tests](agents.md), scripts to set up, and `drawings.py`, which draws the pictures of these pages |
 | `docs/` | The specification, what each milestone showed, and what was measured or looked up |
 | `assets/` | Pictures, each for light and for dark pages |
 | `build/` | All that is generated |
@@ -129,4 +132,4 @@ src/mast-rattle/arm64-model/litmus.sh               # and how its threads see ea
 
 ---
 
-[Docs](../README.md#docs) · Next: [Signature table](../signatures/README.md) →
+[Docs](../README.md#docs) · Next: [Building and testing by command](agents.md) →

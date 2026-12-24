@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# Copyright 2026 MetalSharp
+# SPDX-License-Identifier: AGPL-3.0-only
+"""tools/dev: builds, tests and tries Mast with short commands and short answers.
+
+  status                     what is built and from which sources, what runs, what is missing
+  check                      seconds: the runtime's rules, what rustc has against the code, the signature table
+  build quick                under two minutes, by rustc: a package for tests alone, in build/dev/quick
+  build host                 a minute or two: the last full build with host/ and bridges/ as they are now
+  build full | resume        Rattle's own build, most of an hour, as a job; resume goes on with a stopped one
+  test [NAME...]             suites side by side; --list, --all, --changed, --last-failed
+  run PROGRAM [ARGS...]      a program in a container of its own, without sound, questions or traces on the Mac
+  look PROGRAM [ARGS...]     the same, and pictures of its windows
+  compile FILE.c             a Windows program from C or C++: --bits 32, --arm64
+  crash [N]                  the last crashes of mast-host, with the calls that led there
+  fuzz MINUTES               damaged files, see tests/fuzz/forever.sh
+  jobs, log JOB, wait JOB, stop JOB     what runs in the background
+
+Commands that use a package take --with quick, main or the path of a mast.framework. Without it they take the newest that is built.
+--json before a command gives one JSON object instead of text. The exit code is 0 only if all went well. Nothing here signs in, sends,
+publishes or touches the user's own containers, apps, clipboard or settings."""
+import argparse, glob, hashlib, json, os, re, shutil, signal, subprocess, sys, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+BUILD, DEV = ROOT + '/build', ROOT + '/build/dev'
+QUICK, MAIN = DEV + '/quick/tree/build/mast.framework', BUILD + '/mast.framework'
+PARTS = 'runtime signatures api-layer tools cpu host include assets bridges readers resources tests docs third_party third_party_licensing.md LICENSE'.split()
+# What a test may not touch: the clipboard, apps, dialogs, sound, the user's settings of games, and the Mac's language.
+QUIET = dict(MAST_AUDIO='null', MAST_FULL_SCREEN='window', MAST_LOCALE='en-US', MAST_LANGUAGE='en', MAST_KEYBOARD='com.apple.keylayout.US',
+             MAST_CHOICES='none', MAST_LOGS='none')
+# Suites that aren't tests/NAME/run.sh, by name: the command, and what it sets.
+MORE = {
+    'translator': ('tests/translator/run.sh 1 16', {}), 'threads': ('tests/threads/run.sh 1', {}),
+    'both': ('tests/narrow/both.sh', {}), 'cxx32': ('tests/narrow/cxx.sh', {}), 'crt32': ('tests/narrow/crt.sh', {}),
+    'broker': ('tests/processes/broker.sh', {}), 'debug': ('tests/processes/debug.sh', {}), 'crash': ('tests/processes/crash.sh', {}),
+    'choices': ('tests/processes/choices.sh', {}), 'engines': ('tests/processes/engines.sh', {}), 'options': ('tests/processes/options.sh', {}),
+    'mods': ('tests/processes/mods.sh', {}), 'runtimes': ('tests/processes/runtimes.sh', {}), 'offline': ('tests/sockets/offline.sh', {}),
+    'confined': ('tests/sandbox/files.sh', {}), 'cards': ('tests/graphics/cards.sh', {}), 'm4': ('tests/exit/m4.sh', {}),
+}
+for name in 'audio input net gdiplus drawing media services'.split():
+    for bits in ('64', '32'): MORE[name + bits] = ('tests/%s/run.sh' % name, {'BITS': bits})
+# These want more than this command gives them: programs that were downloaded, a build of their own, or hours.
+APART = {'corpus': 'needs build/corpus', 'stress': 'needs build/downloads', 'exit': 'needs build/downloads', 'speed': 'measures: alone on a quiet Mac',
+         'dotnet': 'tests/dotnet/build.sh first', 'graphics': 'opens windows for six minutes', 'fuzz': 'tools/dev fuzz', 'conformance': 'the package in build/ alone'}
+# Suites that show windows at one place or measure what others change: one at a time.
+ALONE = {'display', 'ddraw', 'graphics', 'gui', 'm4', 'cards', 'net64', 'net32', 'printing'}
+# Which suites a changed file is for, by the start of its path; what isn't here gets the first row's.
+AFTER = [
+    ('', 'framework processes system'), ('host/sockets', 'sockets offline net64'), ('host/confine', 'confined offline sandbox'),
+    ('host/bridge', 'bridge audio64 audio32 input64'), ('host/ui', 'gui display'), ('host/draw', 'gui drawing64'), ('host/launch', 'launching gui'),
+    ('host/bundles', 'launching gui'), ('host/arm', 'arm'), ('cpu/', 'translator threads'), ('runtime/src/arm', 'arm'), ('runtime/src/hlsl', 'shaders'),
+    ('runtime/src/msi', 'msi setups'), ('runtime/src/crt', 'cxx crt32'), ('runtime/src/cxx', 'cxx cxx32'), ('runtime/src/gdi', 'gui gdiplus64'),
+    ('runtime/src/window', 'gui display'), ('runtime/src/module', 'framework setups mods runtimes'), ('runtime/src/nt', 'threads processes system'),
+    ('runtime/src/xml', 'ole'), ('runtime/src/ole', 'ole'), ('runtime/src/typelib', 'ole'), ('runtime/src/narrow', 'narrow both'),
+    ('runtime/src/shell', 'gui launching'), ('runtime/src/print', 'printing'), ('runtime/src/dbg', 'debug crash'), ('runtime/src/debug', 'debug'),
+    ('runtime/src/launch', 'launching framework'), ('runtime/src/translations', 'framework processes'), ('runtime/src/certs', 'both setups'),
+    ('readers/', 'readers models msi'), ('signatures/', 'framework narrow'), ('resources/', 'framework system'), ('docs/', ''), ('assets/', ''), ('README', ''),
+]
+as_json = False
+
+
+def tell(text, **facts):
+    """The answer: text for people, or the facts as one object."""
+    print(json.dumps(facts, ensure_ascii=False) if as_json else text)
+
+
+def fail(text, code=1, **facts): tell(text, ok=False, error=text, **facts); sys.exit(code)
+def output(*command, **more): return subprocess.run(command, capture_output=True, text=True, cwd=ROOT, **more).stdout
+def newest(*patterns): return max((os.path.getmtime(p) for x in patterns for p in glob.glob(ROOT + '/' + x, recursive=True) if os.path.isfile(p)), default=0)
+def when(t): return time.strftime('%d %b %H:%M', time.localtime(t)) if t else 'never'
+def free(): return int(output('sysctl', '-n', 'kern.memorystatus_level') or 100)
+def alive(pid):
+    try: os.kill(pid, 0); return True
+    except (OSError, TypeError): return False
+
+
+def packages():
+    return {n: p for n, p in (('quick', QUICK), ('main', MAIN)) if os.path.exists(p + '/Helpers/mast')}
+
+
+def package(which):
+    have = packages()
+    if which in have: return have[which]
+    if which:
+        p = os.path.realpath(which)
+        if os.path.exists(p + '/Helpers/mast'): return p
+        fail('no package at %s; built are: %s' % (which, ', '.join(have) or 'none'))
+    if not have: fail('no package is built yet: tools/dev build quick')
+    return max(have.values(), key=lambda p: os.path.getmtime(p + '/Versions/A/Libraries/libmast.dylib'))
+
+
+def signing(env):
+    """MAST_IDENTITY and MAST_PROFILE, from the environment or from build/signing.env, a shell file that stays out of the repository."""
+    if not env.get('MAST_IDENTITY') and os.path.exists(BUILD + '/signing.env'):
+        said = output('bash', '-c', '. "$1" >&2; printf "%s\\n%s" "$MAST_IDENTITY" "$MAST_PROFILE"', '-', BUILD + '/signing.env').split('\n', 1)
+        env['MAST_IDENTITY'], env['MAST_PROFILE'] = said if len(said) == 2 else ('', '')
+    if not env.get('MAST_IDENTITY') or not env.get('MAST_PROFILE'): fail('no certificate: set MAST_IDENTITY and MAST_PROFILE, or write them into build/signing.env')
+    env.setdefault('MAST_THIRD_PARTY', BUILD + '/third_party')
+    if os.path.isdir(BUILD + '/engines'): env.setdefault('MAST_MORE_BRIDGES', os.path.realpath(BUILD + '/engines'))
+    for p in sorted(glob.glob(BUILD + '/blood/*/blood')): env.setdefault('BLOOD', p)
+    return env
+
+
+# Jobs: what goes on after the command that started it has ended.
+
+def job_file(name): return '%s/jobs/%s.json' % (DEV, name)
+def jobs():
+    all = []
+    for p in sorted(glob.glob(DEV + '/jobs/*.json')):
+        j = json.load(open(p))
+        if j.get('code') is None and not alive(j.get('pid')): j['code'] = 'stopped'
+        all.append(j)
+    return all
+
+
+def start(kind, arguments):
+    if [j for j in jobs() if j.get('code') is None and j['kind'] == 'build']: fail('a build is running already: tools/dev jobs')
+    os.makedirs(DEV + '/jobs', exist_ok=True)
+    name = '%s-%s' % (arguments[0], time.strftime('%d%H%M%S')); log = '%s/jobs/%s.log' % (DEV, name)
+    j = dict(name=name, kind=kind, command=arguments, began=time.time(), log=log, code=None)
+    out = open(log, 'w')
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), 'job', name], stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
+    j['pid'] = p.pid; json.dump(j, open(job_file(name), 'w'))
+    tell('job %s started; tools/dev wait %s, or log, or stop' % (name, name), ok=True, job=name, log=log)
+
+
+def the_job(name):
+    for j in jobs()[::-1]:
+        if name in ('last', None) or j['name'] == name: return j
+    fail('no job %s' % name)
+
+
+def guarded(command, env, log):
+    """Runs a build that needs much memory, and stops all of it when under 8 % is free three times in a row: a Mac without memory restarts."""
+    with open(log, 'w') as out:
+        p = subprocess.Popen(command, cwd=env['PWD'], env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+        low = 0
+        while p.poll() is None:
+            low = low + 1 if free() < 8 else 0
+            if low == 3:
+                os.killpg(p.pid, signal.SIGTERM); time.sleep(2)
+                try: os.killpg(p.pid, signal.SIGKILL)
+                except OSError: pass
+                print('stopped: the memory ran out'); return 99
+            time.sleep(2)
+    return p.returncode
+
+
+# Building.
+
+def frozen(tree, own=()):
+    """A copy of the sources, so that edits during a build don't get into it by halves. Files cost nothing: they are clones."""
+    os.makedirs(tree + '/build', exist_ok=True)
+    if not os.path.lexists(tree + '/src'): os.symlink(ROOT + '/src', tree + '/src')
+    for part in PARTS:
+        if part not in own: subprocess.run(['rsync', '-a', '--delete', '%s/%s' % (ROOT, part), tree + '/'], check=True)
+
+
+def together(tree, env):
+    log = tree + '/build/package.log'
+    with open(log, 'w') as out: code = subprocess.run(['bash', 'host/build.sh'], cwd=tree, env=env, stdout=out, stderr=out).returncode
+    if code: print(''.join(l for l in open(log, errors='replace') if re.search(r'error|Undefined|referenced from', l))[:3000]); print('see ' + log)
+    return code
+
+
+def digest(*folders):
+    h = hashlib.sha256()
+    for p in sorted(p for f in folders for p in glob.glob(ROOT + '/' + f)): h.update(open(p, 'rb').read())
+    return h.hexdigest()
+
+
+def build_quick():
+    env = signing(dict(os.environ)); tree = DEV + '/quick/tree'; work = DEV + '/quick'
+    began = time.time(); frozen(tree)
+    for f in ('text.s',):
+        if not os.path.exists('%s/%s' % (BUILD, f)): fail('build/%s is missing: ./build.sh once' % f)
+        shutil.copy2('%s/%s' % (BUILD, f), tree + '/build/')
+    if not os.path.isdir(tree + '/build/bridges') and os.path.isdir(BUILD + '/bridges'): shutil.copytree(BUILD + '/bridges', tree + '/build/bridges', symlinks=True)
+    mark = work + '/cpu.made'; now = digest('cpu/src/*.rt', 'cpu/imports', 'cpu/exports', 'cpu/tables.py', 'tools/quick.py')
+    if not os.path.exists(mark) or open(mark).read() != now or not os.path.exists(tree + '/build/cpu.o'):
+        if subprocess.run([sys.executable, 'tools/quick.py', 'cpu', ROOT, work, tree + '/build/cpu.o'], cwd=ROOT, env=dict(env, OPT='3')).returncode: return 1
+        open(mark, 'w').write(now)
+    if subprocess.run([sys.executable, 'tools/signatures.py', 'build', output('xcrun', '-f', 'clang').strip()], cwd=tree, stdout=subprocess.DEVNULL).returncode: return 1
+    if subprocess.run([sys.executable, 'tools/quick.py', 'runtime', tree, work, tree + '/build/runtime.o'], cwd=ROOT, env=env).returncode: return 1
+    if together(tree, env): return 1
+    tell('quick package after %d s: %s' % (time.time() - began, QUICK), ok=True, seconds=round(time.time() - began), package=QUICK); return 0
+
+
+def pack():
+    """The package in build/ from the last full build's tree, with the sources that don't go through Rattle as they are now."""
+    tree = BUILD + '/tree'
+    if not os.path.exists(tree + '/build/runtime.o'): fail('no full build yet: tools/dev build full')
+    env = signing(dict(os.environ))
+    changed = [p for p in ('runtime/imports', 'runtime/exports') if open('%s/%s' % (ROOT, p)).read() != open('%s/%s' % (tree, p)).read()]
+    if changed: fail('%s changed since the last full build, so host/ no longer fits it: tools/dev build quick or full' % ' and '.join(changed))
+    for part in ('host', 'include', 'bridges', 'resources', 'readers', 'third_party', 'third_party_licensing.md', 'cpu/host.s'):
+        subprocess.run(['rsync', '-a', '--delete', '%s/%s' % (ROOT, part), tree + '/' + (os.path.dirname(part) + '/' if '/' in part else '')], check=True)
+    if together(tree, env): return 1
+    for n in ('mast.framework', 'Mast.app'):
+        subprocess.run(['rm', '-rf', '%s/%s' % (BUILD, n)]); subprocess.run(['cp', '-Rc', '%s/build/%s' % (tree, n), BUILD + '/'], check=True)
+    if subprocess.run(['codesign', '--verify', '--strict', '--deep', MAIN]).returncode: return 1
+    tell('package: ' + MAIN, ok=True, package=MAIN); return 0
+
+
+def build_full(resume):
+    """Rattle's build in build/next, then build/tree and the package. The CPU first, if its sources changed."""
+    env = dict(os.environ, PWD=ROOT, ELAN_HOME=os.environ.get('ELAN_HOME', BUILD + '/elan'), ANTT=ROOT + '/tools/gate.sh')
+    env['PATH'] = env['ELAN_HOME'] + '/bin:/opt/homebrew/bin:' + env['PATH']
+    env.setdefault('JOBS', '5'); env.setdefault('MIR_JOBS', '2'); signing(dict(env))
+    next, mark = BUILD + '/next', BUILD + '/cpu.made'; now = digest('cpu/src/*.rt', 'cpu/imports', 'cpu/exports', 'cpu/tables.py')
+    if not os.path.exists(mark) or open(mark).read() != now:
+        print('the CPU, ' + when(time.time()), flush=True)
+        if guarded(['bash', 'cpu/build.sh'], env, BUILD + '/logs/cpu-build.log'): print('failed: build/logs/cpu-build.log'); return 1
+        open(mark, 'w').write(now)
+    if not resume:
+        subprocess.run(['rm', '-rf', next + '.old']);
+        if os.path.isdir(next): os.rename(next, next + '.old')
+        frozen(next)
+        for f in ('tables.s', 'text.s'): shutil.copy2('%s/%s' % (BUILD, f), next + '/build/')
+        for f in ('cargo', 'elan', 'cpu.o', 'downloads'):
+            if os.path.exists('%s/%s' % (BUILD, f)): os.symlink('%s/%s' % (BUILD, f), '%s/build/%s' % (next, f))
+        for f in ('stage0-core', 'bridges'):
+            if os.path.isdir('%s/%s' % (BUILD, f)): subprocess.run(['cp', '-Rc', '%s/%s' % (BUILD, f), next + '/build/'])
+        subprocess.run(['rm', '-rf', next + '.old'])
+        if subprocess.run(['bash', 'runtime/check.sh'], cwd=next).returncode: return 1
+        if subprocess.run([sys.executable, 'tools/signatures.py', 'build', output('xcrun', '-f', 'clang').strip()], cwd=next, stdout=subprocess.DEVNULL).returncode: return 1
+    elif not os.path.isdir(next + '/build/runtime'): fail('nothing to go on with in build/next')
+    print('the runtime, %s: build/next/build/runtime.log' % when(time.time()), flush=True)
+    code = guarded(['caffeinate', '-i', 'bash', 'api-layer/build.sh', 'runtime'], dict(env, PWD=next, KEEP='1' if resume else ''), next + '/build/runtime.log')
+    if code or not os.path.exists(next + '/build/runtime.o'):
+        print(''.join(l for l in open(next + '/build/runtime.log', errors='replace') if re.match(r'skipped|error|not compiled', l) and ' core::' not in l)[:3000]); print('ended with %s' % code); return 1
+    tree = BUILD + '/tree'; subprocess.run(['rm', '-rf', tree + '.new']); os.makedirs(tree + '.new/build')
+    for a, b, left in ((next, tree + '.new', ('build',)), (next + '/build', tree + '.new/build', ('runtime', 'stage0-core'))):
+        for n in os.listdir(a):
+            if n not in left: subprocess.run(['cp', '-RPc', a + '/' + n, b + '/'], check=True)
+    subprocess.run(['rm', '-rf', tree]); os.rename(tree + '.new', tree); shutil.copy2(tree + '/build/runtime.o', BUILD + '/runtime.o')
+    print('the package, ' + when(time.time()), flush=True)
+    return pack()
+
+
+# Testing.
+
+def suites():
+    found = {os.path.basename(os.path.dirname(p)): ('tests/%s/run.sh' % os.path.basename(os.path.dirname(p)), {}) for p in glob.glob(ROOT + '/tests/*/run.sh')}
+    for n in 'audio input net gdiplus drawing media services'.split(): found.pop(n, None)
+    found.update(MORE); return dict(sorted(found.items()))
+
+
+def for_changes():
+    files = [l[3:].split(' -> ')[-1].strip('"') for l in output('git', 'status', '--porcelain').splitlines()]
+    files += output('git', 'diff', '--name-only', 'origin/main...HEAD').splitlines()
+    wanted, have = [], suites()
+    for f in dict.fromkeys(files):
+        part = f.split('/')
+        if part[0] == 'tests' and len(part) > 1:
+            wanted += [n for n, (c, _) in have.items() if c.split()[0] == f or c.startswith('tests/%s/run.sh' % part[1])]; continue
+        rows = [r for r in AFTER if r[0] and f.startswith(r[0])]
+        wanted += (max(rows, key=lambda r: len(r[0]))[1] if rows else AFTER[0][1] if part[0] in ('runtime', 'host', 'cpu', 'include') else '').split()
+    return list(dict.fromkeys(n for n in wanted if n not in APART)), files
+
+
+def test(a):
+    have = suites()
+    if a.list:
+        return tell('\n'.join('%-12s %s%s' % (n, c, '   (%s)' % APART[n] if n in APART else '') for n, (c, _) in have.items()), ok=True, suites=list(have), apart=APART)
+    last = DEV + '/last-failed.json'
+    names = list(a.names)
+    if a.all: names += [n for n in have if n not in APART]
+    if a.changed:
+        more, files = for_changes(); names += more
+        if not names: return tell('no suite is for what changed (%d files)' % len(files), ok=True, results=[])
+    if a.last_failed: names += json.load(open(last)) if os.path.exists(last) else []
+    if not names and a.last_failed: return tell('no suite failed the last time', ok=True, results=[])
+    if not names: fail('no suite named; tools/dev test --list shows them')
+    unknown = [n for n in names if n not in have and not os.path.exists(ROOT + '/tests/' + n)]
+    if unknown: fail('no suite %s; tools/dev test --list shows them' % ', '.join(unknown))
+    framework = package(a.package); names = list(dict.fromkeys(names)); logs = DEV + '/logs'; os.makedirs(logs, exist_ok=True)
+    kind = [n for n, p in packages().items() if p == framework]
+    if not as_json: print('%d suites with %s, built %s' % (len(names), kind[0] if kind else framework, when(os.path.getmtime(framework + '/Versions/A/Libraries/libmast.dylib'))), flush=True)
+    waiting = sorted(names, key=lambda n: n in ALONE, reverse=True); running, results = {}, []
+    began = time.time()
+    while waiting or running:
+        for n in list(waiting):
+            if len(running) >= a.jobs or free() < 20 and running: break
+            if n in ALONE and any(r in ALONE for r in running): continue
+            waiting.remove(n); command, more = have.get(n, ('tests/' + n, {})); log = '%s/%s.log' % (logs, n.replace('/', '-'))
+            env = dict(os.environ, **QUIET); env.update(more); env.pop('DEVELOPER_DIR', None)
+            env.update(MAST=framework + '/Helpers/mast', MAST_FRAMEWORK=framework, MAST_TRANSLATIONS='%s/translations/%s' % (DEV, n.replace('/', '-')))
+            running[n] = (subprocess.Popen(['bash'] + command.split(), cwd=ROOT, env=env, stdout=open(log, 'w'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True), time.time(), log)
+        for n, (p, t, log) in list(running.items()):
+            if p.poll() is None and time.time() - t < a.seconds: continue
+            late = p.poll() is None
+            if late: os.killpg(p.pid, signal.SIGKILL); p.wait()
+            del running[n]; lines = open(log, errors='replace').read().splitlines()
+            r = dict(name=n, ok=p.returncode == 0, code='too long' if late else p.returncode, seconds=round(time.time() - t), last=lines[-1][:160] if lines else '', log=log)
+            if not r['ok']: r['lines'] = [l[:300] for l in lines if re.search(r'FAIL|error:|wrong|[1-9][0-9]* failed|wanted ', l)][:a.lines] or lines[-a.lines:]
+            results.append(r)
+            if not as_json: print('%s %-12s %4d s  %s' % ('ok    ' if r['ok'] else 'FAILED', n, r['seconds'], r['last'] if r['ok'] else 'ended with %s, %s' % (r['code'], os.path.relpath(log, ROOT))), *('         ' + l for l in r.get('lines', [])), sep='\n', flush=True)
+        time.sleep(0.1)
+    bad = [r['name'] for r in results if not r['ok']]; json.dump(bad, open(last, 'w'))
+    tell('%d of %d suites passed in %d s%s' % (len(results) - len(bad), len(results), time.time() - began, '; failed: ' + ' '.join(bad) if bad else ''), ok=not bad, failed=bad, results=results)
+    sys.exit(1 if bad else 0)
+
+
+# Trying programs.
+
+def apart(name):
+    """What a program that is tried gets instead of the user's own."""
+    f = DEV + '/run'; env = dict(os.environ, **QUIET)
+    env.update(MAST_CONTAINERS=f + '/containers', MAST_TRANSLATIONS=f + '/translations', MAST_CACHES=f + '/caches', MAST_BUNDLES=f + '/apps', MAST_AGENTS=f + '/agents',
+               MAST_PASTEBOARD='framework.mast.dev', MAST_ALERT_ANSWER='no', MAST_ALERT_LOG=f + '/alerts.txt', MAST_OPEN_LOG=f + '/opened.txt', MAST_DOCK_LOG=f + '/dock.txt', MAST_TRAY_LOG=f + '/tray.txt', MAST_PRINT=f + '/printed')
+    os.makedirs(f, exist_ok=True)
+    if os.path.exists(f + '/alerts.txt'): os.remove(f + '/alerts.txt')
+    return env
+
+
+def run(a, pictures=False):
+    if not os.path.exists(a.program): fail('no file ' + a.program)
+    program = os.path.realpath(a.program); env = apart(program); log = DEV + '/run/output.txt'; options = []
+    if a.trace: env['MAST_TRACE'] = a.trace
+    if a.fresh: subprocess.run(['rm', '-rf', DEV + '/run/containers'])
+    if a.sandbox: options.append('--sandbox')
+    if a.no_network: options.append('--no-network')
+    for e in a.env: options += ['--env', e]
+    shots = []
+    if pictures:
+        folder = '%s/looks/%s' % (DEV, time.strftime('%d%H%M%S')); os.makedirs(folder); script = folder + '/script'
+        steps = open(a.script).read().rstrip() + '\n' if a.script else ''
+        open(script, 'w').write('wait %d\n%swindows %s/window\nquit\n' % (a.after * 1000, steps, folder))
+        env['MAST_INPUT_SCRIPT'] = script; env['MAST_ALLOWED'] = folder
+    began = time.time()
+    with open(log, 'w') as out:
+        p = subprocess.Popen([package(a.package) + '/Helpers/mast', 'run', *options, program, *a.arguments], env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+        try: code = p.wait(a.seconds)
+        except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); p.wait(); code = 'too long'
+    lines = open(log, errors='replace').read().splitlines()
+    alerts = open(DEV + '/run/alerts.txt', errors='replace').read() if os.path.exists(DEV + '/run/alerts.txt') else ''
+    if pictures: shots = sorted(glob.glob(folder + '/window*.png'))
+    text = '\n'.join(lines[-a.lines:]) + ('\n' if lines else '') + ('it asked: %s\n' % alerts.strip() if alerts else '') + ''.join(s + '\n' for s in shots)
+    if len(lines) > a.lines: text = '(%d lines before these are in %s)\n' % (len(lines) - a.lines, log) + text
+    good = bool(shots) if pictures else code == 0
+    tell(text + 'exit %s after %.1f s' % (code, time.time() - began), ok=good, code=code, output=lines[-a.lines:], log=log, asked=alerts, pictures=shots)
+    sys.exit(0 if good else 1)
+
+
+def compile(a):
+    machine = 'aarch64' if a.arm64 else {'64': 'x86_64', '32': 'i686'}[a.bits]; plus = os.path.splitext(a.file)[1] not in ('.c',)
+    tool = machine + '-w64-mingw32-' + (('clang' if a.arm64 else 'g') + '++' if plus else 'clang' if a.arm64 else 'gcc')
+    path = shutil.which(tool) or next(iter(glob.glob(BUILD + '/lab/arm/llvm/bin/' + tool)), None)
+    if not path: fail('no %s: brew install mingw-w64, or llvm-mingw for ARM64' % tool)
+    os.makedirs(DEV + '/programs', exist_ok=True)
+    out = a.out or '%s/programs/%s-%s.exe' % (DEV, os.path.splitext(os.path.basename(a.file))[0], machine)
+    r = subprocess.run([path, '-O1', '-Wall', a.file, '-o', out, *(['-static'] if plus else []), *('-l' + l for l in a.l)], capture_output=True, text=True)
+    if r.returncode: fail(r.stderr[-4000:])
+    tell((r.stderr + out).strip(), ok=True, program=out, warnings=r.stderr)
+
+
+def crash(a):
+    found = sorted(glob.glob(os.path.expanduser('~/Library/Logs/DiagnosticReports/mast*.ips')), key=os.path.getmtime)[::-1][:a.number]; all = []
+    for p in found:
+        try: d = json.loads(open(p).read().split('\n', 1)[1])
+        except (ValueError, IndexError): continue
+        t = next((t for t in d.get('threads', []) if t.get('triggered')), {}); images = d.get('usedImages', [])
+        calls = ['%s  %s + %s' % (images[f['imageIndex']].get('name'), f.get('symbol', hex(f.get('imageOffset', 0))), f.get('symbolLocation', '')) for f in t.get('frames', [])[:a.lines]]
+        all.append(dict(file=p, time=when(os.path.getmtime(p)), kind=d.get('exception', {}).get('signal'), calls=calls))
+    tell('\n\n'.join('%s  %s\n%s' % (c['time'], c['kind'], '\n'.join('  ' + x for x in c['calls'])) for c in all) or 'no crash of mast-host is on record', ok=True, crashes=all)
+
+
+def status(a):
+    have, facts, lines = packages(), {}, []
+    sources = newest('runtime/src/*.rt', 'runtime/imports', 'runtime/exports', 'cpu/src/*.rt', 'signatures/*.sig'); native = newest('host/*', 'bridges/**/*', 'resources/**/*', 'readers/**/*')
+    for n in ('quick', 'main'):
+        t = os.path.getmtime(have[n] + '/Versions/A/Libraries/libmast.dylib') if n in have else 0
+        older = [w for w, s in (('runtime/, cpu/ or signatures/', sources), ('host/, bridges/, readers/ or resources/', native)) if t and s > t]
+        facts[n] = dict(path=have.get(n), built=t, older_than=older); lines.append('%-6s %s%s' % (n, 'built ' + when(t) if t else 'not built', '; older than ' + ' and '.join(older) if older else ', up to date' if t else ''))
+    running = [j for j in jobs() if j.get('code') is None]; facts['jobs'] = running
+    lines += ['job    %s, %d min' % (j['name'], (time.time() - j['began']) / 60) for j in running]
+    missing = [n for n, p in (('Rattle\'s checker: tools/build-antt.sh', '/cargo/release/antt'), ('the tables: ./build.sh once', '/text.s'), ('a certificate: build/signing.env', '/signing.env'), ('the engines: tools/engines.sh, then build/engines', '/engines')) if not os.path.exists(BUILD + p)]
+    for t in ('rustc', 'x86_64-w64-mingw32-gcc', 'i686-w64-mingw32-gcc'):
+        if not shutil.which(t): missing.append(t)
+    lines += ['missing ' + m for m in missing]; facts['missing'] = missing
+    git = output('git', 'status', '--porcelain').splitlines(); facts.update(branch=output('git', 'branch', '--show-current').strip(), changed=[l[3:] for l in git], memory_free=free(), disk_free_gb=shutil.disk_usage(ROOT).free >> 30)
+    lines.append('git    %s, %d changed files' % (facts['branch'], len(git))); lines.append('Mac    %d %% of the memory free, %d GB of the disk' % (facts['memory_free'], facts['disk_free_gb']))
+    tell('\n'.join(lines), ok=True, **facts)
+
+
+def check(a):
+    bad = []; os.makedirs(DEV + '/check', exist_ok=True)
+    for name, command in (('rules', ['bash', 'runtime/check.sh']), ('the CPU\'s code', [sys.executable, 'tools/quick.py', 'cpu', ROOT, DEV + '/check', 'check']), ('the runtime\'s code', [sys.executable, 'tools/quick.py', 'runtime', ROOT, DEV + '/check', 'check']), ('provenance', [sys.executable, 'tools/signatures.py', 'provenance'])):
+        r = subprocess.run(command, cwd=ROOT, capture_output=True, text=True); lines = (r.stdout + r.stderr).strip().splitlines()
+        if r.returncode: bad.append(name)
+        if not as_json: print('%s %s  %s' % ('ok    ' if not r.returncode else 'FAILED', name, '\n         '.join(lines[-1:] if not r.returncode else lines[-12:])))
+    tell('all checks passed' if not bad else 'failed: ' + ' '.join(bad), ok=not bad, failed=bad); sys.exit(1 if bad else 0)
+
+
+def main():
+    global as_json
+    p = argparse.ArgumentParser(prog='tools/dev', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage='tools/dev [--json] COMMAND ...')
+    p.add_argument('--json', action='store_true'); c = p.add_subparsers(dest='command', required=True, metavar='COMMAND')
+    for n in ('status', 'check', 'jobs'): c.add_parser(n)
+    b = c.add_parser('build'); b.add_argument('what', choices=('quick', 'host', 'full', 'resume'))
+    t = c.add_parser('test'); t.add_argument('names', nargs='*'); t.add_argument('--with', dest='package'); t.add_argument('--jobs', type=int, default=4); t.add_argument('--seconds', type=int, default=900); t.add_argument('--lines', type=int, default=8)
+    for f in ('--list', '--all', '--changed', '--last-failed'): t.add_argument(f, action='store_true')
+    for n in ('run', 'look'):
+        r = c.add_parser(n); r.add_argument('--with', dest='package'); r.add_argument('--trace', metavar='FUNCTIONS', help="'*', or names with * at the end, with commas"); r.add_argument('--env', action='append', default=[], metavar='NAME=VALUE')
+        r.add_argument('--seconds', type=int, default=60); r.add_argument('--lines', type=int, default=40); r.add_argument('--sandbox', action='store_true'); r.add_argument('--no-network', action='store_true'); r.add_argument('--fresh', action='store_true', help='with a new container')
+        if n == 'look': r.add_argument('--after', type=float, default=2, metavar='SECONDS'); r.add_argument('--script', help='clicks and keys before the pictures, see docs/agents.md')
+        r.add_argument('program'); r.add_argument('arguments', nargs=argparse.REMAINDER)
+    k = c.add_parser('compile'); k.add_argument('file'); k.add_argument('--bits', choices=('64', '32'), default='64'); k.add_argument('--arm64', action='store_true'); k.add_argument('--out'); k.add_argument('-l', action='append', default=[], metavar='LIBRARY')
+    k = c.add_parser('crash'); k.add_argument('number', nargs='?', type=int, default=1); k.add_argument('--lines', type=int, default=16)
+    k = c.add_parser('fuzz'); k.add_argument('minutes', type=int); k.add_argument('--with', dest='package')
+    for n in ('log', 'wait', 'stop', 'job'): k = c.add_parser(n); k.add_argument('job', nargs='?', default='last'); k.add_argument('--lines', type=int, default=30); k.add_argument('--seconds', type=int, default=3600)
+    a = p.parse_args(); as_json = a.json; os.chdir(os.getcwd() if a.command in ('run', 'look', 'compile') else ROOT)
+    if a.command == 'status': status(a)
+    elif a.command == 'check': check(a)
+    elif a.command == 'test': test(a)
+    elif a.command in ('run', 'look'): run(a, a.command == 'look')
+    elif a.command == 'compile': compile(a)
+    elif a.command == 'crash': crash(a)
+    elif a.command == 'fuzz': sys.exit(subprocess.run(['bash', 'tests/fuzz/forever.sh', str(a.minutes)], env=dict(os.environ, MAST=package(a.package) + '/Helpers/mast')).returncode)
+    elif a.command == 'build':
+        if a.what == 'quick': sys.exit(build_quick())
+        if a.what == 'host': sys.exit(pack())
+        start('build', [a.what])
+    elif a.command == 'jobs':
+        all = jobs(); tell('\n'.join('%-18s %s' % (j['name'], 'runs, %d min' % ((time.time() - j['began']) / 60) if j.get('code') is None else 'ended with %s' % j['code']) for j in all) or 'no jobs', ok=True, jobs=all)
+    elif a.command == 'log': j = the_job(a.job); l = open(j['log'], errors='replace').read().splitlines()[-a.lines:]; tell('\n'.join(l), ok=True, lines=l)
+    elif a.command == 'stop':
+        j = the_job(a.job)
+        if j.get('code') is None:
+            for pid in reversed(family(j['pid'])):
+                try: os.kill(pid, signal.SIGTERM)
+                except OSError: pass
+        tell('stopped ' + j['name'], ok=True, job=j['name'])
+    elif a.command == 'wait':
+        end = time.time() + a.seconds
+        while the_job(a.job).get('code') is None and time.time() < end: time.sleep(2)
+        j = the_job(a.job); l = open(j['log'], errors='replace').read().splitlines()[-a.lines:]
+        tell('\n'.join(l + ['%s: %s' % (j['name'], 'still runs' if j.get('code') is None else 'ended with %s' % j['code'])]), ok=j.get('code') == 0, code=j.get('code'), lines=l); sys.exit(0 if j.get('code') == 0 else 1)
+    elif a.command == 'job':
+        # The background's own side: does the work and writes down how it ended.
+        while not os.path.exists(job_file(a.job)): time.sleep(0.1)
+        time.sleep(0.3); j = json.load(open(job_file(a.job)))
+        try: code = build_full(j['command'][0] == 'resume')
+        except SystemExit as e: code = e.code
+        except Exception as e: print('error: %r' % e); code = 1
+        j.update(code=code or 0, ended=time.time()); json.dump(j, open(job_file(a.job), 'w'))
+
+
+def family(pid):
+    """A process and all that it started, whatever group they are in."""
+    below = {}
+    for l in output('ps', '-axo', 'pid=,ppid=').splitlines(): c, q = map(int, l.split()); below.setdefault(q, []).append(c)
+    all, i = [pid], 0
+    while i < len(all): all += below.get(all[i], []); i += 1
+    return all
+
+
+if __name__ == '__main__': main()

@@ -39,8 +39,11 @@ if [ -d "$core" ] && [ -n "$(find "$core" -maxdepth 1 \( -name 'Crate_*' ! -name
   echo "note: $core has another build's results and is made anew" >&2
   rm -rf "$core"
 fi
-rm -rf "$WORK"
-if [ -d "$core" ]; then cp -R "$core" "$WORK"; else mkdir -p "$WORK"; fi
+# KEEP=1 goes on with a build that was stopped: what it has made is taken as it is.
+if [ -z "${KEEP:-}" ] || [ ! -d "$WORK" ]; then
+  rm -rf "$WORK"
+  if [ -d "$core" ]; then cp -R "$core" "$WORK"; else mkdir -p "$WORK"; fi
+fi
 status=0
 bash "$root/src/mast-rattle/rattle/reference/stage0/stage0.sh" --unproved "$crate/crates" "$root/build/$name.o" \
   2> "$WORK/messages" || status=$?
