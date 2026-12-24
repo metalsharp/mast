@@ -20,6 +20,8 @@
 #define I_BASE 0x938
 #define I_STEP 0x940
 #define I_IMAGE 0x960
+// The selector of fs, in a 32-bit program.
+#define I_FS 0x970
 
 // The registers past those of host/state.h.
 #define RBX 0x18
@@ -40,6 +42,12 @@
 
 // The page behind KUSER_SHARED_DATA has the ways into the runtime, for the stubs: of an export, and of a system service.
 #define ENTRIES 0x7FFE1000
+// The next page has code: a service's instruction, and where the stubs of a 32-bit program call into 64-bit code.
+#define NARROW_ENTRY 0x7FFE2010
+// The descriptor of 32-bit code in the process's table, its selector, and the first of those that threads have for fs.
+#define LDT_CODE 64
+#define CODE_32 (LDT_CODE << 3 | 7)
+#define LDT_THREADS 128
 
 // The Mac's call that sets the base of gs.
 #define SET_GS 0x3000003

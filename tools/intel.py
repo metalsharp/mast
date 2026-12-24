@@ -59,6 +59,19 @@ fn unlike<S: Sys>(s: &S, at: u64, kind: u64) {
 
 /// An access that a page refused, in the guest's code or in a function of the API that got its address.
 '''),
+    ('runtime/src/vm.rt', '/// Writes 8 bytes of an image that the program itself may not be able to write.\n', '''/// The same with 4 bytes.
+pub fn put32<S: Vm>(s: &S, at: u64, value: u64) {
+    let may = page(s.t(PAGES), at);
+    if may & WRITE != 0 { poke32(at, value); return; }
+    s.guard(at & !0xFFF, 4096, may | READ | WRITE);
+    poke32(at, value);
+    s.guard(at & !0xFFF, 4096, may);
+}
+/// Writes 8 bytes of an image that the program itself may not be able to write.
+'''),
+    ('runtime/src/module.rt', 'if word == 4 { poke32(i.base + slot, address); } else { vm::put', 'if word == 4 { vm::put32(s, i.base + slot, address); } else { vm::put'),
+    ('runtime/src/narrow_exception.rt', '    let flags = peek32(from);\n    if flags & 1 != 0 {\n        poke(t + RIP,', '    let flags = peek32(from);\n    poke(t + ARM_HOW, 2);\n    if flags & 1 != 0 {\n        poke(t + RIP,'),
+    ('signatures/guest32.s', '    mov ecx, eax\n    mov eax, 0x80000000\n    syscall\n', '    mov ecx, eax\n    mov eax, 0x80000000\n    .byte 0x9A\n    .long 0x7FFE2010\n    .word 0x2B\n'),
     # The end of a run: into the runtime as every other call, see `stub`.
     ('signatures/guest.s', 'MastCallbackReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    syscall\n', 'MastCallbackReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    lea r11, [rip + 7]\n    .byte 0xFF, 0x24, 0x25\n    .long 0x7FFE1000\n'),
     ('signatures/guest.s', 'MastConsolidateReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    syscall\n', 'MastConsolidateReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    lea r11, [rip + 7]\n    .byte 0xFF, 0x24, 0x25\n    .long 0x7FFE1000\n'),
@@ -89,6 +102,12 @@ def stub(f):
         return b'\x4c\x8b\xd1\xb8' + struct.pack('<I', number) + bytes.fromhex('ff14250810fe7f 90 7503 0f05 c3 cd2e c3')
     # mov r10, rcx; nop word ptr [rax + rax]; mov eax, N; lea r11, [the ret]; jmp [7FFE1000h]; syscall; ret
     return b'\x4c\x8b\xd1' + bytes.fromhex('660f1f440000') + b'\xb8' + struct.pack('<I', number) + bytes.fromhex('4c8d1d09000000 ff24250010fe7f 0f05 c3')
+
+
+def stub32(number, slots, cdecl, eax=False):
+    # As tools/narrow.py has it, with call 2B:7FFE2010h in the place of the syscall.
+    head = bytes.fromhex('8bc8' if eax else '8bff') + bytes.fromhex('55 8bec 5d b8') + struct.pack('<I', number) + bytes.fromhex('9a1020fe7f2b00')
+    return head + (b'\xc3' if cdecl or not slots else b'\xc2' + struct.pack('<H', 4 * slots))
 
 
 # Thunks. rbx is the thread, r12 the function, r13 the place of the fifth argument, and the arguments of Mast's own functions begin
@@ -155,7 +174,7 @@ def thunk(kinds):
 def signatures(tree, clang):
     sys.path.insert(0, tree + '/tools')
     import signatures as made
-    made.stub, made.thunk = stub, thunk
+    made.stub, made.thunk, made.narrow.stub = stub, thunk, stub32
     made.build(clang)
     path = tree + '/build/thunks.s'
     t = open(path).read()

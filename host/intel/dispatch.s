@@ -52,8 +52,14 @@ Lrun:
     mov rdi, rbx
     call _mast_intel_ready
 1:  cmp qword ptr [rbx + THREAD_HOW], HOW_WHOLE
-    jne 2f
-    mov rdi, rbx
+    je 3f
+    // A 32-bit function gives real numbers in st(0): its calls keep x87's registers too, if there is something in one.
+    cmp qword ptr [rbx + CPU_NARROW], 0
+    je 2f
+    cmp qword ptr [rbx + CPU_X87_TAGS], 0
+    je 2f
+    mov qword ptr [rbx + THREAD_HOW], HOW_WHOLE
+3:  mov rdi, rbx
     call _mast_intel_image
 2:  mov qword ptr [rbx + I_RUNS], 1
 
@@ -68,6 +74,8 @@ _mast_intel_enters:
     push rax
     push qword ptr [rbx + RSP]
     push qword ptr [rbx + CPU_FLAGS]
+    cmp qword ptr [rbx + CPU_NARROW], 0
+    jne Lenter_narrow
     mov eax, cs
     push rax
     push qword ptr [rbx + RIP]
@@ -103,6 +111,20 @@ Lwhole:
     fxrstor64 [rax]
 .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     vinsertf128 ymm\n, ymm\n, [rbx + CPU_UPPERS + 16 * \n], 1
+.endr
+    jmp Lgeneral
+// 32-bit code finds its TEB by fs, and the Mac's gs stays: none of it uses that.
+Lenter_narrow:
+    push CODE_32
+    push qword ptr [rbx + RIP]
+    mov eax, [rbx + I_FS]
+    mov fs, eax
+    cmp qword ptr [rbx + THREAD_HOW], HOW_WHOLE
+    je Lwhole
+    fldcw [rbx + CPU_X87_CONTROL]
+    ldmxcsr [rbx + CPU_MXCSR]
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    movups xmm\n, [rbx + XMM0 + 16 * \n]
 .endr
     jmp Lgeneral
 .globl _mast_intel_entered
@@ -183,6 +205,70 @@ Lstep:
     mov qword ptr [rbx + I_STEP], 0
     or qword ptr [rbx + CPU_FLAGS], 0x100
     jmp Lstepped
+// The stubs of a 32-bit program call this by a far call, by way of the page behind the entries: where it goes on and its selector are on
+// the stack, 4 bytes each, and the number is in eax. The halves of the registers above are nobody's, as are r8 to r15.
+.globl _mast_intel_narrow
+.p2align 4
+_mast_intel_narrow:
+    mov r11, [rip + _mast_intel_place]
+    mov r11, gs:[r11]
+    mov r11, [r11]
+    mov esp, esp
+    mov r10d, [rsp]
+    mov [r11 + RIP], r10
+    add esp, 8
+    mov [r11 + RSP], rsp
+    mov rsp, [r11 + I_HOST]
+    pushfq
+    pop r10
+    cld
+    mov [r11 + CPU_FLAGS], r10
+.irp r, a, b, c, d
+    mov e\r\()x, e\r\()x
+.endr
+    mov ebp, ebp
+    mov esi, esi
+    mov edi, edi
+    mov [r11 + RAX], rax
+    mov [r11 + RCX], rcx
+    mov [r11 + RDX], rdx
+    mov [r11 + RBX], rbx
+    mov [r11 + RBP], rbp
+    mov [r11 + RSI], rsi
+    mov [r11 + RDI], rdi
+    mov rbx, r11
+    mov r12, [rbx + I_IMAGE]
+    fxsave64 [r12]
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    movups [rbx + XMM0 + 16 * \n], xmm\n
+.endr
+    mov eax, [r12 + 24]
+    mov ecx, [rbx + CPU_MXCSR]
+    and eax, 0xE07F
+    and ecx, 0x1F80
+    or eax, ecx
+    mov [rbx + CPU_MXCSR], rax
+    mov qword ptr [rbx + THREAD_HOW], HOW_CALLED
+    movzx eax, word ptr [r12]
+    mov [rbx + CPU_X87_CONTROL], rax
+    movzx eax, word ptr [r12 + 2]
+    mov [rbx + CPU_X87_STATUS], rax
+    movzx eax, byte ptr [r12 + 4]
+    mov [rbx + CPU_X87_TAGS], rax
+    test eax, eax
+    jz 1f
+    mov rdi, rbx
+    mov rsi, r12
+    call _mast_intel_x87
+1:  fninit
+    ldmxcsr [rip + Lmxcsr]
+    cmp qword ptr [rbx + I_STEP], 0
+    je 2f
+    mov qword ptr [rbx + I_STEP], 0
+    or qword ptr [rbx + CPU_FLAGS], 0x100
+2:  mov eax, STOP_SYSCALL
+    jmp _mast_intel_left
+
 .globl _mast_intel_again
 _mast_intel_again:
     mov eax, STOP_SAFEPOINT

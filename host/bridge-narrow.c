@@ -52,10 +52,18 @@ static void *stays(size_t size, int code) {
 void narrow_stub(uint8_t *to, uint32_t number, const Types *types) {
     uint32_t value = number | NATIVE_BIT;
     uint16_t drop = types && !types->cdecl ? 4 * types->slots : 0;
+#if defined(__x86_64__)
+    // mov eax, number; call 2B:7FFE2010h; ret n: see host/intel/dispatch.s. A stub has room for 16 bytes.
+    to[0] = 0xB8;
+    memcpy(to + 1, &value, 4);
+    memcpy(to + 5, "\x9a\x10\x20\xfe\x7f\x2b\x00\xc2", 8);
+    memcpy(to + 13, &drop, 2);
+#else
     memcpy(to, "\x8b\xff\x55\x8b\xec\x5d\xb8", 7);
     memcpy(to + 7, &value, 4);
     memcpy(to + 11, "\x0f\x05\xc2", 3);
     memcpy(to + 14, &drop, 2);
+#endif
 }
 
 // Interfaces.

@@ -8,6 +8,8 @@
 // signals say what an instruction ran into, and one more, SIGEMT, has a thread stop that another wants to stand still.
 // tests/intel/facts.c has what Rosetta gives with each.
 
+#include <architecture/i386/table.h>
+#include <i386/user_ldt.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <dlfcn.h>
@@ -24,7 +26,7 @@
 
 #include "host/intel/intel.h"
 
-extern char mast_intel_enters[], mast_intel_entered[], mast_intel_native[], mast_intel_service[], mast_intel_entry[], mast_intel_again[], mast_intel_left[],
+extern char mast_intel_enters[], mast_intel_entered[], mast_intel_native[], mast_intel_narrow[], mast_intel_service[], mast_intel_entry[], mast_intel_again[], mast_intel_left[],
     mast_intel_end[];
 extern void mast_intel_on_signal(int number, siginfo_t *info, void *context);
 
@@ -34,9 +36,38 @@ extern void mast_intel_on_signal(int number, siginfo_t *info, void *context);
 #define FLAG_DOWN 0x400
 
 static pthread_key_t key;
+// Where gs has the value of that key.
+uint64_t mast_intel_place;
+
+// The descriptors of a 32-bit program: Rosetta takes one of flat code, and such of data as have a base and 4 KB, which is what a TEB
+// needs. Each thread has one.
+static pthread_mutex_t table = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t used[8192];
+static void describe(int index, uint64_t raw) {
+    union ldt_entry entry;
+    memcpy(&entry, &raw, 8);
+    if (i386_set_ldt(index, &entry, 1) != index) { static const char text[] = "mast: this macOS gives 32-bit code no segment\n"; write(2, text, sizeof text - 1); _exit(126); }
+}
+static uint64_t segment(uint64_t base) {
+    int i = LDT_THREADS;
+    pthread_mutex_lock(&table);
+    while (i < 8192 && used[i]) i++;
+    if (i < 8192) used[i] = 1;
+    pthread_mutex_unlock(&table);
+    if (i == 8192) return 0;
+    describe(i, 0x0040F30000000FFF | (base & 0xFFFFFF) << 16 | (base >> 24 & 0xFF) << 56);
+    return (uint64_t)i << 3 | 7;
+}
 
 // A thread's block has the address of its records, then the image for FXRSTOR, and behind a page its stack for signals.
 static void done_with(void *stack) {
+    uint64_t selector = ((uint64_t *)stack)[1];
+    if (selector) {
+        __asm__ volatile("movl %0, %%fs" : : "r"(0));
+        pthread_mutex_lock(&table);
+        used[selector >> 3] = 0;
+        pthread_mutex_unlock(&table);
+    }
     stack_t off = { .ss_flags = SS_DISABLE };
     sigaltstack(&off, NULL);
     munmap(stack, ALTERNATE + 4096);
@@ -52,6 +83,7 @@ void mast_intel_ready(uint64_t t) {
     stack_t s = { .ss_sp = (char *)p + 4096, .ss_size = ALTERNATE };
     sigaltstack(&s, NULL);
     F(t, I_IMAGE) = (uint64_t)p + 64;
+    if (F(t, CPU_FS)) p[1] = F(t, I_FS) = segment(F(t, CPU_FS));
     // The base of gs is that of the thread's own variables of libpthread, whose first word is the pthread_t.
     uint64_t self = (uint64_t)pthread_self(), base = 0;
     for (uint64_t at = self; at < self + 4096; at += 8) if (*(uint64_t *)at == self) { base = at; break; }
@@ -84,15 +116,8 @@ void mast_intel_image(uint64_t t) {
     memcpy(i->xmm, (char *)t + CPU_VECTORS, 256);
 }
 
-// All that the guest's thread had goes to its records.
-static void take(uint64_t t, ucontext_t *u) {
-    const __typeof__(u->uc_mcontext->__ss) *s = &u->uc_mcontext->__ss;
-    const uint64_t general[16] = { s->__rax, s->__rcx, s->__rdx, s->__rbx, s->__rsp, s->__rbp, s->__rsi, s->__rdi, s->__r8, s->__r9, s->__r10, s->__r11,
-                                   s->__r12, s->__r13, s->__r14, s->__r15 };
-    memcpy((void *)t, general, sizeof general);
-    F(t, CPU_RIP) = s->__rip;
-    F(t, CPU_FLAGS) = (s->__rflags & 0x244DD5) | 0x202;
-    const char *f = (const char *)&u->uc_mcontext->__fs.__fpu_fcw;
+// And from an image of FXSAVE to the records.
+void mast_intel_x87(uint64_t t, const char *f) {
     uint16_t status = *(const uint16_t *)(f + 2);
     F(t, CPU_X87_CONTROL) = *(const uint16_t *)f;
     F(t, CPU_X87_STATUS) = status;
@@ -102,6 +127,19 @@ static void take(uint64_t t, ucontext_t *u) {
         F(t, to) = *(const uint64_t *)(f + 32 + 16 * k);
         F(t, to + 8) = *(const uint16_t *)(f + 40 + 16 * k);
     }
+}
+
+// All that the guest's thread had goes to its records.
+static void take(uint64_t t, ucontext_t *u) {
+    const __typeof__(u->uc_mcontext->__ss) *s = &u->uc_mcontext->__ss;
+    const uint64_t general[16] = { s->__rax, s->__rcx, s->__rdx, s->__rbx, s->__rsp, s->__rbp, s->__rsi, s->__rdi, s->__r8, s->__r9, s->__r10, s->__r11,
+                                   s->__r12, s->__r13, s->__r14, s->__r15 };
+    if (!F(t, CPU_NARROW)) memcpy((void *)t, general, sizeof general);
+    else for (int i = 0; i < 8; i++) F(t, 8 * i) = (uint32_t)general[i];
+    F(t, CPU_RIP) = s->__rip;
+    F(t, CPU_FLAGS) = (s->__rflags & 0x244DD5) | 0x202;
+    const char *f = (const char *)&u->uc_mcontext->__fs.__fpu_fcw;
+    mast_intel_x87(t, f);
     // See dispatch.s for bits 7 to 12.
     F(t, CPU_MXCSR) = (*(const uint32_t *)(f + 24) & 0xE07F) | (F(t, CPU_MXCSR) & 0x1F80);
     memcpy((void *)(t + CPU_VECTORS), f + 160, 256);
@@ -141,7 +179,19 @@ static uint32_t meaning(uint64_t t, ucontext_t *u, int number) {
     case 0: return STOP_DIVIDE;
     case 1: return STOP_SINGLE_STEP;
     case 3: return STOP_BREAKPOINT;
-    case 6: return privileged((const uint8_t *)F(t, CPU_RIP)) ? STOP_PRIVILEGED : STOP_ILLEGAL;
+    case 6:
+        if (F(t, CPU_NARROW)) {
+            // What Rosetta has none of: INTO, and INT with a number that it gives a meaning of the Mac's, which it is past then.
+            const uint8_t *p = (const uint8_t *)F(t, CPU_RIP);
+            if (*p == 0xCE) {
+                F(t, CPU_RIP)++;
+                if (!(F(t, CPU_FLAGS) & 0x800)) return STOP_SAFEPOINT;
+                F(t, CPU_FAULT_AT) = 4;
+                return STOP_INTERRUPT;
+            }
+            if (((uint64_t)p & 0xFFF) > 1 && p[-2] == 0xCD && p[-1] == 0x80) { F(t, CPU_RIP) -= 2; F(t, CPU_FAULT_AT) = 0x80; return STOP_INTERRUPT; }
+        }
+        return privileged((const uint8_t *)F(t, CPU_RIP)) ? STOP_PRIVILEGED : STOP_ILLEGAL;
     case 13:
         if (error & 2) { F(t, CPU_FAULT_AT) = error >> 3; return STOP_INTERRUPT; }
         return privileged((const uint8_t *)F(t, CPU_RIP)) ? STOP_PRIVILEGED : STOP_PROTECTION;
@@ -183,7 +233,7 @@ int mast_intel_signal(int number, siginfo_t *info, void *context, uint64_t had) 
         // A step of the program's begins with the instruction behind IRETQ. What IRETQ itself refuses is an address that is none.
         if (number == SIGTRAP) return had != 0;
         stop = number == SIGEMT ? STOP_SAFEPOINT : STOP_PROTECTION;
-    } else if (pc >= (uint64_t)mast_intel_native && pc < (uint64_t)mast_intel_end) {
+    } else if ((pc >= (uint64_t)mast_intel_native && pc < (uint64_t)mast_intel_end) || (pc >= NARROW_ENTRY && pc < NARROW_ENTRY + 16)) {
         // On the way out: it stops anyhow.
         if (number == SIGEMT) return had != 0;
         if (number != SIGTRAP) { of_native_code(number, u); return had != 0; }
@@ -211,6 +261,12 @@ int mast_intel_signal(int number, siginfo_t *info, void *context, uint64_t had) 
 // Before the first thread runs the guest: the handlers, and the page that the stubs find the runtime's entries in.
 uint64_t mast_arm_start(void) {
     pthread_key_create(&key, done_with);
+    // The slots of the keys are words of what gs has the base of, which only a look at one tells.
+    pthread_setspecific(key, &key);
+    for (uint64_t at = 0; at < 8192 && !mast_intel_place; at += 8) { uint64_t word; __asm__ volatile("movq %%gs:(%1), %0" : "=r"(word) : "r"(at)); if (word == (uint64_t)&key) mast_intel_place = at; }
+    pthread_setspecific(key, NULL);
+    if (!mast_intel_place) abort();
+    describe(LDT_CODE, 0x00CFFB000000FFFF);
     struct sigaction act = { .sa_sigaction = mast_intel_on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART };
     sigfillset(&act.sa_mask);
     int wanted[] = { SIGILL, SIGTRAP, SIGFPE, SIGSEGV, SIGBUS, SIGEMT, SIGSYS };
@@ -221,7 +277,9 @@ uint64_t mast_arm_start(void) {
     page[0] = (uint64_t)mast_intel_entry;
     page[1] = (uint64_t)mast_intel_service;
     page[2] = (uint64_t)mast_intel_native;
+    page[3] = (uint64_t)mast_intel_narrow;
     memcpy(page + 512, "\x0f\x05\xc3", 3);
+    memcpy((char *)NARROW_ENTRY, "\xff\x24\x25\x18\x10\xfe\x7f", 7);    // jmp [7FFE1018h]
     mprotect(page, 4096, PROT_READ);
     mprotect(page + 512, 4096, PROT_READ | PROT_EXEC);
     return 0;
