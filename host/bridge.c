@@ -662,6 +662,9 @@ static void see_object(uint64_t object, const mbi_interface *of, Scope *scope) {
             if (stub) __atomic_store_n(slot, (void *)door((uint64_t)function, (uint64_t)function, stub), __ATOMIC_RELEASE);
         }
         table_put(&by_vtable, key, 1);
+        // An interface may be described more than once, by two bridges or by copies in one: see_newer looks for the one that came first.
+        const mbi_interface *first = interface_of(of->iid);
+        if (first && first != of) table_put(&by_vtable, pair(vtable, (uint64_t)first), 1);
     }
     os_unfair_lock_unlock(&tables);
     // Nothing tells later that the program calls a method of a newer interface, see see_newer: it is looked up now.
@@ -1020,6 +1023,23 @@ static uint64_t fetch(uint64_t t, uint64_t at) {
         if (number) return stub_of(t, number - 1);
     }
     Dl_info info;
+    if (!bridge_narrow) {
+        // Whose method it is, as far as the first argument says.
+        uint64_t object = FIELD(t, RCX), vtable = 0, method = 0;
+        int known = 0, slot = -1, its = object && !(object & 7) && (guests(object) ? (page_of(object) & PAGE_READ) != 0 : peeked(object, &vtable));
+        if (its) {
+            if (guests(object)) vtable = *(uint64_t *)object;
+            for (int i = 0; i < 256 && slot < 0; i++) {
+                uint64_t from = vtable + 8 * (uint64_t)i;
+                if (guests(from) ? !(page_of(from) & PAGE_READ) : !peeked(from, &method)) break;
+                if (guests(from)) method = *(uint64_t *)from;
+                if (method == at) slot = i;
+            }
+            for (size_t i = 0; i < interface_room; i++) if (interfaces[i] && table_find(&by_vtable, pair(vtable, (uint64_t)interfaces[i]))) known++;
+        }
+        bridge_say("the first argument is %#llx, %s, its table %#llx, %s, which is known for %d interfaces, and this is its method %d", (unsigned long long)object, guests(object) ? "the program's" : "a bridge's",
+            (unsigned long long)vtable, guests(vtable) ? "the program's" : "a bridge's", known, slot);
+    }
     if (dladdr((void *)at, &info) && info.dli_fname)
         bridge_say("the program calls a function that its bridge doesn't describe: at 0x%llx, by %s, of %s", (unsigned long long)(at - (uint64_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "none with a name", info.dli_fname);
     return 0;

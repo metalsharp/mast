@@ -115,7 +115,15 @@ static int write_texture(id<MTLTexture> from, const char *path) {
     [e endEncoding];
     [c commit];
     [c waitUntilCompleted];
-    // The formats of a layer: BGRA8, RGBA16Float, and those of 10 bits, whose picture has wrong colours.
+    // The formats of a layer: BGRA8, RGBA16Float, and those of 10 bits, whose upper 8 make a picture.
+    if (f == MTLPixelFormatBGR10A2Unorm || f == MTLPixelFormatRGB10A2Unorm)
+        for (size_t y = 0; y < h; y++) {
+            uint32_t *p = (uint32_t *)((char *)[to contents] + y * row);
+            for (size_t x = 0; x < w; x++) {
+                uint32_t v = p[x], low = v >> 2 & 0xFF, middle = v >> 12 & 0xFF, high = v >> 22 & 0xFF;
+                p[x] = f == MTLPixelFormatBGR10A2Unorm ? low | middle << 8 | high << 16 : high | middle << 8 | low << 16;
+            }
+        }
     CGBitmapInfo info = bytes == 8 ? kCGBitmapFloatComponents | kCGBitmapByteOrder16Little | kCGImageAlphaNoneSkipLast : kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
     CGColorSpaceRef space = CGColorSpaceCreateWithName(bytes == 8 ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
     CGDataProviderRef data = CGDataProviderCreateWithData(NULL, [to contents], row * h, NULL);

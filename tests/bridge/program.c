@@ -42,6 +42,7 @@ IMPORT int8_t Small(int32_t);
 IMPORT void Nothing(void);
 IMPORT int32_t MakeThing(int32_t, const GUID *, void **);
 IMPORT Thing *GiveThing(int32_t);
+IMPORT int32_t MakeNewer(int32_t, Thing **);
 IMPORT double CallTyped(Typed, int32_t);
 IMPORT int64_t CallPlain(Plain, void *, int64_t);
 IMPORT int64_t CallOnThread(Plain, void *);
@@ -57,7 +58,7 @@ IMPORT int32_t Facts(char *, uint32_t);
 IMPORT uint64_t CallBackThrough(Typed, uint32_t *);
 
 static const GUID IID_IThing = { 1, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
-static const GUID IID_Hidden = { 4, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
+static const GUID IID_Hidden = { 8, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_IOther = { 2, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_IGuest = { 3, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_None = { 9, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
@@ -156,6 +157,9 @@ int main(void) {
     int used = t->v->Use(t, &guest);
     CHECK(used == 302 && guest.count == 1, "%d %d", used, guest.count);
     CHECK(t->v->Release(t) == 0);
+    // A newer interface's method on an object that came as the older one, without asking: on Windows both are one object.
+    t = 0;
+    CHECK(MakeNewer(6, &t) == 0 && t && ((int32_t (**)(Thing *, int32_t))t->v)[8](t, 7) == 42 && t->v->Release(t) == 0);
     t = GiveThing(5);
     CHECK(t && t->v->Get(t) == 5 && t->v->Release(t) == 0);
 
