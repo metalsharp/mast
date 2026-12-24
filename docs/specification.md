@@ -55,7 +55,7 @@ Six things that every part keeps to.
 | **Only the program is translated** | Whatever Mast adds is arm64. x86 code is the program's own and that of the DLLs it brings | ● |
 | **No prefix** | Windows itself is signed, read-only data in the framework. A program's container has only what it wrote | ● |
 | **No step for the user** | Nothing that a Mac app wouldn't ask as well. Opening a file in Finder is enough | ● |
-| **No Wine, no Rosetta** | The core is written from public documentation. There is no x86 Mach-O code, and Rosetta is never called, looked for or needed | ● |
+| **No Wine, no Rosetta** | The core is written from public documentation. There is no x86 Mach-O code in the product, and Rosetta is never called, looked for or needed. [A second build](rosetta.md) runs under Rosetta 2, for Macs with macOS 15 and 26 and for working on Mast without a certificate; the product takes nothing from it | ● |
 | **Every request passes one place** | x86 code can't make a system call of macOS. Files, devices and processes go through Mast, which has the rules | ◐ |
 | **A proved translator** | Each block of x86 code is shown to do the same on arm64, against formal models of both processors | ◐ |
 
@@ -632,7 +632,7 @@ models of where threads meet.
 | --- | --- | --- |
 | Core licence | AGPL-3.0 only | Owner |
 | Lowest macOS | 27 | Owner |
-| Rosetta | Never, neither in the product nor in the build | Owner |
+| Rosetta | Never in the product, nor in how it is built. A separate build for macOS 15 and later may count on it, see [rosetta.md](rosetta.md) | Owner |
 | Language of the API layer | Rattle, and Blood where it helps most | Owner |
 | Containers of launchers | One for each launcher, shared by all that it installs | Owner |
 | Source of expected results | Public documentation; no Windows PC for now | Owner |

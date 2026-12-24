@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """intel.py: what the build for Rosetta 2 has that the main one hasn't, see docs/rosetta.md. host/build-intel.sh runs it.
 
+  intel.py check TREE               whether the sources still have what is changed
   intel.py sources TREE             changes a copy of the sources, in place
   intel.py signatures TREE CLANG    what tools/signatures.py makes, with thunks and stubs for guest code that runs as it is
 
@@ -21,7 +22,7 @@ CHANGES = [
     ('runtime/src/vm.rt', 'const LIBRARIES_END: u64 = 0x7FFEE0000000;', 'const LIBRARIES_END: u64 = 0x7FF6E0000000;'),
     # Memory has the protection that the program gave it.
     ('runtime/src/vm.rt', 'if !s.arm() || may & WRITE != 0 { poke(at, value); return; }', 'if may & WRITE != 0 { poke(at, value); return; }'),
-    ('runtime/src/mac.rt', '        if !self.arm() { return; }\n        // PROT_READ and PROT_WRITE. What may run is made to when it does.\n', '        // PROT_READ, PROT_WRITE and PROT_EXEC.\n'),
+    ('runtime/src/mac.rt', '        // Translated code looks at a table of its own first.\n        if !self.arm() { host::x86_plain(self.thread, at, size); return; }\n        // PROT_READ and PROT_WRITE. What may run is made to when it does.\n', '        // PROT_READ, PROT_WRITE and PROT_EXEC.\n'),
     ('runtime/src/mac.rt', 'else if value & WRITE != 0 { READ_WRITE } else { 1 };', 'else { 1 | if value & WRITE != 0 { 2 } else { 0 } | if value & vm::EXECUTE != 0 { 4 } else { 0 } };'),
     # A bridge writes its stubs without asking.
     ('runtime/src/bridge.rt', 'if s.arm() { 0x40 } else { 0x20 }', '0x40'),
@@ -91,6 +92,19 @@ pub fn put32<S: Vm>(s: &S, at: u64, value: u64) {
     ('signatures/guest.s', 'MastCallbackReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    syscall\n', 'MastCallbackReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    lea r11, [rip + 7]\n    .byte 0xFF, 0x24, 0x25\n    .long 0x7FFE1000\n'),
     ('signatures/guest.s', 'MastConsolidateReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    syscall\n', 'MastConsolidateReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    lea r11, [rip + 7]\n    .byte 0xFF, 0x24, 0x25\n    .long 0x7FFE1000\n'),
 ]
+
+
+def check(root):
+    """Whether each text that is replaced is there once, among the changes to the same file before it."""
+    texts, wrong = {}, 0
+    for path, old, new in CHANGES:
+        text = texts.setdefault(path, open(os.path.join(root, path)).read())
+        if text.count(old) != 1:
+            wrong += 1
+            print('%s has this %d times, and not once:\n%s' % (path, text.count(old), old))
+        texts[path] = text.replace(old, new, 1)
+    print('%d changes' % len(CHANGES))
+    return wrong
 
 
 def sources(tree):
@@ -200,7 +214,9 @@ def signatures(tree, clang):
     open(path, 'w').write(t.replace(head, '#include "host/intel/intel.h"\n#include "host/intel/thunk.h"\n\n.intel_syntax noprefix\n.text\n'))
 
 
-if len(sys.argv) == 3 and sys.argv[1] == 'sources':
+if len(sys.argv) == 3 and sys.argv[1] == 'check':
+    sys.exit(check(sys.argv[2]) != 0)
+elif len(sys.argv) == 3 and sys.argv[1] == 'sources':
     sources(sys.argv[2])
 elif len(sys.argv) == 4 and sys.argv[1] == 'signatures':
     signatures(sys.argv[2], sys.argv[3])
