@@ -13,6 +13,7 @@
 #define BOOL WindowsBOOL
 #include "net.hpp"
 #undef BOOL
+#include "../../host/microsoft-roots.h"
 
 namespace net {
 
@@ -56,6 +57,19 @@ static bool has_names(SecCertificateRef c) {
     return all.count != 0;
 }
 
+// Microsoft Root Certificate Authority 2010 and 2011. The older ones are signed with SHA-1 and MD5, and no server needs them.
+static NSArray *microsofts() {
+    static NSArray *all = [] {
+        NSMutableArray *a = [NSMutableArray array];
+        for (int i : { 1, 2 }) {
+            id c = CFBridgingRelease(SecCertificateCreateWithData(nullptr, (__bridge CFDataRef)[NSData dataWithBytes:microsoft_roots[i].at length:static_cast<NSUInteger>(microsoft_roots[i].size)]));
+            if (c) [a addObject:c];
+        }
+        return a;
+    }();
+    return all;
+}
+
 DWORD check_trust(void *given, const std::string &host, bool revocation, Certificate &out) {
     auto trust = static_cast<SecTrustRef>(given);
     NSMutableArray *policies = [NSMutableArray array];
@@ -64,6 +78,13 @@ DWORD check_trust(void *given, const std::string &host, bool revocation, Certifi
     SecTrustSetPolicies(trust, (__bridge CFArrayRef)policies);
     CFErrorRef error = nullptr;
     bool good = SecTrustEvaluateWithError(trust, &error);
+    // Microsoft's update servers end at a root of its own, which every Windows has and the Mac doesn't. All else is judged as before.
+    if (!good) {
+        if (error) { CFRelease(error); error = nullptr; }
+        SecTrustSetAnchorCertificates(trust, (__bridge CFArrayRef)microsofts());
+        SecTrustSetAnchorCertificatesOnly(trust, false);
+        good = SecTrustEvaluateWithError(trust, &error);
+    }
     long code = error ? CFErrorGetCode(error) : 0;
     if (error) CFRelease(error);
     NSArray *chain = CFBridgingRelease(SecTrustCopyCertificateChain(trust));

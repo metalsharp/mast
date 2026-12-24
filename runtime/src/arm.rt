@@ -236,22 +236,23 @@ fn own_frame<S: Sys>(s: &S, context: u64) -> Result<(u64, u64, u64), Fault> {
 }
 
 /// A register that a function kept, from its stack: 0 to 30 are x0 to x30, and from 32 on v0 to v31, of which `size` bytes.
-fn load<S: Sys>(s: &S, context: u64, register: u64, at: u64, size: u64) -> Result<(), Fault> {
+fn load<S: Sys>(s: &S, context: u64, places: u64, register: u64, at: u64, size: u64) -> Result<(), Fault> {
     let to = context + if register < 32 { C_X + 8 * register } else { C_V + 16 * (register & 31) };
     poke(to, s.r64(at)?);
     if size == 16 { poke(to + 8, s.r64(at + 8)?); }
+    crate::exception::note(places, register, at);
     Ok(())
 }
 /// Two of them that are next to each other, and the pairs after them that `save_next` codes stand for.
-fn load_pairs<S: Sys>(s: &S, context: u64, first: u64, at: u64, more: u64) -> Result<(), Fault> {
+fn load_pairs<S: Sys>(s: &S, context: u64, places: u64, first: u64, at: u64, more: u64) -> Result<(), Fault> {
     let mut i = 0u64;
-    while i < 2 + 2 * more { load(s, context, first + i, at + 8 * i, 8)?; i += 1; }
+    while i < 2 + 2 * more { load(s, context, places, first + i, at + 8 * i, 8)?; i += 1; }
     Ok(())
 }
 
 /// Undoes one frame, as RtlVirtualUnwind does, like `exception::unwind`: the handler's address or 0, its data, and the frame,
 /// which is the stack pointer that the function began with.
-pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64) -> Result<(u64, u64, u64), Fault> {
+pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64, places: u64) -> Result<(u64, u64, u64), Fault> {
     if pc == s.p(CALL_RETURN) || pc == s.p(CONSOLIDATE_RETURN) { return own_frame(s, context); }
     let word = peek32(entry + 4);
     // The place of a frame that waits in a call is the call. What it returns to may be the first instruction of the epilogue, where
@@ -288,11 +289,11 @@ pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context:
                     i += 1;
                 }
             }
-            undo(s, context, codes, size, from)?;
+            undo(s, context, places, codes, size, from)?;
             if head >> 20 & 1 != 0 && in_body && kind & 3 != 0 { handler = base + s.r32(codes + size)?; data = codes + size + 4; }
         }
         3 => return Err(Fault::Raise(BAD_STACK)),
-        flag => packed(s, context, word, offset, flag)?,
+        flag => packed(s, context, places, word, offset, flag)?,
     }
     poke(context + C_PC, peek(context + C_LR));
     poke32(context + C_FLAGS, peek32(context + C_FLAGS) | TO_CALL);
@@ -315,7 +316,7 @@ fn skip<S: Sys>(s: &S, codes: u64, size: u64, from: u64, n: u64) -> Answer {
     Ok(i)
 }
 
-fn undo<S: Sys>(s: &S, context: u64, codes: u64, size: u64, from: u64) -> Result<(), Fault> {
+fn undo<S: Sys>(s: &S, context: u64, places: u64, codes: u64, size: u64, from: u64) -> Result<(), Fault> {
     let mut i = from;
     let mut next = 0u64;
     while i < size {
@@ -333,19 +334,19 @@ fn undo<S: Sys>(s: &S, context: u64, codes: u64, size: u64, from: u64) -> Result
         let set_sp = |v: u64| poke(context + C_SP, v);
         match c {
             0x00..=0x1F => set_sp(sp + 16 * c),
-            0x20..=0x3F => { let n = 8 * (c & 31); load_pairs(s, context, 19, sp, pairs)?; set_sp(sp + n); }
-            0x40..=0x7F => load_pairs(s, context, 29, sp + 8 * (c & 63), 0)?,
-            0x80..=0xBF => { load_pairs(s, context, 29, sp, 0)?; set_sp(sp + 8 * (c & 63) + 8); }
+            0x20..=0x3F => { let n = 8 * (c & 31); load_pairs(s, context, places, 19, sp, pairs)?; set_sp(sp + n); }
+            0x40..=0x7F => load_pairs(s, context, places, 29, sp + 8 * (c & 63), 0)?,
+            0x80..=0xBF => { load_pairs(s, context, places, 29, sp, 0)?; set_sp(sp + 8 * (c & 63) + 8); }
             0xC0..=0xC7 => set_sp(sp + 16 * (wide & 0x7FF)),
-            0xC8..=0xCB => load_pairs(s, context, 19 + (wide >> 6 & 15), sp + z, pairs)?,
-            0xCC..=0xCF => { load_pairs(s, context, 19 + (wide >> 6 & 15), sp, pairs)?; set_sp(sp + down); }
-            0xD0..=0xD3 => load(s, context, 19 + (wide >> 6 & 15), sp + z, 8)?,
-            0xD4..=0xD5 => { load(s, context, 19 + (wide >> 5 & 15), sp, 8)?; set_sp(sp + 8 * (d & 31) + 8); }
-            0xD6..=0xD7 => { load(s, context, 19 + 2 * (wide >> 6 & 7), sp + z, 8)?; load(s, context, 30, sp + z + 8, 8)?; }
-            0xD8..=0xD9 => load_pairs(s, context, 32 + 8 + (wide >> 6 & 7), sp + z, pairs)?,
-            0xDA..=0xDB => { load_pairs(s, context, 32 + 8 + (wide >> 6 & 7), sp, pairs)?; set_sp(sp + down); }
-            0xDC..=0xDD => load(s, context, 32 + 8 + (wide >> 6 & 7), sp + z, 8)?,
-            0xDE => { load(s, context, 32 + 8 + (d >> 5), sp, 8)?; set_sp(sp + 8 * (d & 31) + 8); }
+            0xC8..=0xCB => load_pairs(s, context, places, 19 + (wide >> 6 & 15), sp + z, pairs)?,
+            0xCC..=0xCF => { load_pairs(s, context, places, 19 + (wide >> 6 & 15), sp, pairs)?; set_sp(sp + down); }
+            0xD0..=0xD3 => load(s, context, places, 19 + (wide >> 6 & 15), sp + z, 8)?,
+            0xD4..=0xD5 => { load(s, context, places, 19 + (wide >> 5 & 15), sp, 8)?; set_sp(sp + 8 * (d & 31) + 8); }
+            0xD6..=0xD7 => { load(s, context, places, 19 + 2 * (wide >> 6 & 7), sp + z, 8)?; load(s, context, places, 30, sp + z + 8, 8)?; }
+            0xD8..=0xD9 => load_pairs(s, context, places, 32 + 8 + (wide >> 6 & 7), sp + z, pairs)?,
+            0xDA..=0xDB => { load_pairs(s, context, places, 32 + 8 + (wide >> 6 & 7), sp, pairs)?; set_sp(sp + down); }
+            0xDC..=0xDD => load(s, context, places, 32 + 8 + (wide >> 6 & 7), sp + z, 8)?,
+            0xDE => { load(s, context, places, 32 + 8 + (d >> 5), sp, 8)?; set_sp(sp + 8 * (d & 31) + 8); }
             0xE0 => set_sp(sp + 16 * (d << 16 | s.r8(codes + i - 2)? << 8 | s.r8(codes + i - 1)?)),
             0xE1 => set_sp(peek(context + C_X + 8 * 29)),
             0xE2 => set_sp(peek(context + C_X + 8 * 29).wrapping_sub(8 * d)),
@@ -361,8 +362,8 @@ fn undo<S: Sys>(s: &S, context: u64, codes: u64, size: u64, from: u64) -> Result
                 let far = (e & 63) * if pair || before || class == 2 { 16 } else { 8 };
                 let at = if before { sp } else { sp + far };
                 let first = if class == 0 { r } else { 32 + r };
-                load(s, context, first, at, each)?;
-                if pair { load(s, context, first + 1, at + each, each)?; }
+                load(s, context, places, first, at, each)?;
+                if pair { load(s, context, places, first + 1, at + each, each)?; }
                 if before { set_sp(sp + far + 16); }
             }
             0xE9 => {
@@ -388,7 +389,7 @@ const SET: u64 = 6;
 const NOTHING: u64 = 7;
 
 /// The frame of a function whose entry says it all, in the form that Microsoft's page gives for it.
-fn packed<S: Sys>(s: &S, context: u64, word: u64, offset: u64, flag: u64) -> Result<(), Fault> {
+fn packed<S: Sys>(s: &S, context: u64, places: u64, word: u64, offset: u64, flag: u64) -> Result<(), Fault> {
     let field = |at: u64, width: u64| -> u64 { word >> at & ((1 << width) - 1) };
     let (whole, reals, generals, homes, cr, frame) = (field(2, 11), field(13, 3), field(16, 4), field(20, 1), field(21, 2), 16 * field(23, 9));
     if generals > 10 { return Err(Fault::Raise(BAD_STACK)); }
@@ -447,10 +448,10 @@ fn packed<S: Sys>(s: &S, context: u64, word: u64, offset: u64, flag: u64) -> Res
         let (kind, register, at, down) = (peek(e), peek(e + 8), peek(e + 16), peek(e + 24));
         let sp = peek(context + C_SP);
         match kind {
-            ONE => load(s, context, register, sp + at, 8)?,
-            TWO => load_pairs(s, context, register, sp + at, 0)?,
-            WITH_LR => { load(s, context, register, sp + at, 8)?; load(s, context, 30, sp + at + 8, 8)?; }
-            LINK => load_pairs(s, context, 29, sp, 0)?,
+            ONE => load(s, context, places, register, sp + at, 8)?,
+            TWO => load_pairs(s, context, places, register, sp + at, 0)?,
+            WITH_LR => { load(s, context, places, register, sp + at, 8)?; load(s, context, places, 30, sp + at + 8, 8)?; }
+            LINK => load_pairs(s, context, places, 29, sp, 0)?,
             SET => poke(context + C_SP, peek(context + C_X + 8 * 29)),
             _ => {}
         }
@@ -466,7 +467,7 @@ pub fn step<S: Sys>(s: &S, kind: u64, context: u64) -> Result<(u64, u64, u64, u6
     let at = pc - if to_call(context) { 4 } else { 0 };
     match exception::function_entry(s, at) {
         Some((entry, base)) => {
-            let (handler, data, frame) = unwind(s, kind, base, pc, entry, context)?;
+            let (handler, data, frame) = unwind(s, kind, base, pc, entry, context, 0)?;
             Ok((handler, data, frame, entry, base))
         }
         None => {

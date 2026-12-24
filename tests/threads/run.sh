@@ -25,6 +25,8 @@ for compiler in x86_64 i686; do
   echo "many threads, $compiler:"
   (cd "$out" && "$mast" run "many-$compiler.exe") || failed=$((failed + 1))
   $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/left.c -o "$out/left-$compiler.exe"
+  $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/jumped.c -o "$out/jumped-$compiler.exe"
+  "$mast" run "$out/jumped-$compiler.exe" || failed=$((failed + 1))
   echo "functions left without a return, $compiler:"
   (cd "$out" && MAST_DOCK_LOG="$out/dock" MAST_BUNDLES="$out/bundles" "$mast" run "left-$compiler.exe") || failed=$((failed + 1))
   bits=$([ $compiler = i686 ] && echo 32 || echo 64)

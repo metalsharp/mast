@@ -119,6 +119,14 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `AdjustWindowRect` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrect) | – | Waits | Waits |
 | `AdjustWindowRectEx` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrectex) | – | Waits | Waits |
 | `AdjustWindowRectExForDpi` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrectexfordpi) | – | Waits | Waits |
+| `ADsBuildEnumerator` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsbuildenumerator) | – | Waits | Waits |
+| `ADsBuildVarArrayInt` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsbuildvararrayint) | – | Waits | Waits |
+| `ADsBuildVarArrayStr` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsbuildvararraystr) | – | Waits | Waits |
+| `ADsEnumerateNext` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsenumeratenext) | – | Waits | Waits |
+| `ADsFreeEnumerator` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsfreeenumerator) | – | Waits | Waits |
+| `ADsGetLastError` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsgetlasterror) | – | Waits | Waits |
+| `ADsGetObject` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsgetobject) | – | Waits | Waits |
+| `ADsOpenObject` | activeds.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/adshlp/nf-adshlp-adsopenobject) | – | Waits | Waits |
 | `AdvancedDocumentPropertiesA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-advanceddocumentpropertiesa) | – | Waits | Waits |
 | `AdvancedDocumentPropertiesW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-advanceddocumentpropertiesw) | – | Waits | Waits |
 | `AdvInstallFile` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-advinstallfile) | – | Waits | Waits |

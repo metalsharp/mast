@@ -131,7 +131,7 @@ A program sees a whole `C:` and a whole registry. Both are put together from two
 | The C++ libraries `msvcp…`, `d3dx9` and its kin | Microsoft's, by the game's own redistributables, which [run through](m5.md#redistributables) |
 | `d3dcompiler_47` | [Mast's own compiler](m5.md#shaders-d3dcompiler_47dll) of HLSL |
 | .NET Framework | Mono with Windows Forms, WPF, FNA and System.Speech |
-| .NET 5 and later | The runtime that a program brings, which hasn't been tried. Fetching one that it lacks is Tier 4's: ○ |
+| .NET 5 and later | Microsoft's runtime, from its installer: .NET 10 with Windows Forms and WPF runs in both widths. One that a program lacks isn't fetched: ○ |
 | Fonts | The Mac's, and free ones as wide as Segoe UI, Calibri, Cambria and Consolas |
 
 ### What a program is told
@@ -339,7 +339,8 @@ through one interface, `Sys`, so tests can run it on a Mac that isn't there: wit
 | **Speech** | Speaks with the Mac's voices. Doesn't listen | ◐ |
 | **.NET Framework** | Mono, by a `mscoree.dll` of Mast's own | ● |
 | **WinRT** | Strings, and classes that a program brings. None of Windows' own | ◐ |
-| **WebView2** | | ○ |
+| **.NET 5 and later** | On Microsoft's runtime, once that is installed | ● |
+| **WebView2** | Its runtime installs and its engine starts. No program with a page in it was tried | ◐ |
 
 </details>
 
@@ -480,7 +481,7 @@ The answer to that is to run `mast-host` in the App Sandbox. It works: the 4 KB 
 | [Crash reports](m7.md#crash-reports) in `~/Library/Logs/Mast` | The exception, registers, calls, threads and DLLs, without the user's name | ● |
 | [`mast trace`](m7.md#traces) | The calls of each process in a file of its own | ● |
 | Record and replay | Each result that a program got is stored, so a failure happens again on any Mac | ○ |
-| Debug server, with x86's registers | | ○ |
+| Debug server, with x86's registers | [`mast debug`](m7.md#a-debugger-for-a-program), for the Mac's `lldb` | ● |
 
 ---
 
@@ -591,7 +592,7 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 
 | What | When |
 | --- | --- |
-| WinRT's own classes, WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
+| WinRT's own classes, programs with WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
 | Sandbox as the default | M7 |
 | Record and replay | M7 |
 | Compatibility table, updates, notarised release | M7 |

@@ -33,6 +33,15 @@ int main(int count, char **given) {
     const char *what = count > 1 ? given[1] : "";
     HKEY k = NULL, other = NULL;
     if (!strcmp(what, "first")) {
+        // Where a program registers itself for one user is there from the start.
+        CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Classes", 0, KEY_ALL_ACCESS, &k) && !RegCloseKey(k));
+        // What a program writes for all users goes where it says, and once it takes that back where it belongs.
+        CHECK(!RegCreateKeyA(HKEY_CURRENT_USER, "MastInstead", &other) && !RegOverridePredefKey(HKEY_CLASSES_ROOT, other) && !RegCloseKey(other));
+        CHECK(!RegCreateKeyA(HKEY_CLASSES_ROOT, "MastTest.Class\\CLSID", &k) && !RegCloseKey(k));
+        CHECK(!RegOpenKeyA(HKEY_CURRENT_USER, "MastInstead\\MastTest.Class\\CLSID", &k) && !RegCloseKey(k));
+        CHECK(RegOpenKeyA(HKEY_LOCAL_MACHINE, "Software\\Classes\\MastTest.Class", &k) == ERROR_FILE_NOT_FOUND);
+        CHECK(!RegOverridePredefKey(HKEY_CLASSES_ROOT, NULL) && RegOpenKeyA(HKEY_CLASSES_ROOT, "MastTest.Class", &k) == ERROR_FILE_NOT_FOUND);
+        CHECK(RegOverridePredefKey((HKEY)0x1234, NULL) == ERROR_INVALID_HANDLE);
         // A key that is open here, while a child changes what is in it.
         CHECK(!RegCreateKeyA(HKEY_CURRENT_USER, top, &k));
         CHECK(!put(k, "shared", "parent") && !put(k, "away", "x") && !put(k, "mine", "stays"));

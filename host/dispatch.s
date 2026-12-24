@@ -90,6 +90,7 @@ Lcall:
 Lexport:
     ldr x9, [x19, #CPU_NARROW]
     cbnz x9, Lnarrow
+    bl Labandoned
     adrp x9, _mast_export_limit@PAGE
     ldr x9, [x9, _mast_export_limit@PAGEOFF]
     cmp x22, x9
@@ -136,6 +137,7 @@ Lnarrow:
 
 // A function of a bridge's: the number has bit 30. mast_native lets the lock go while it runs.
 Lnative:
+    bl Labandoned
     mov x0, x19
     and w1, w22, #0x3FFFFFFF
     bl _mast_native
@@ -182,10 +184,36 @@ Lstopped:
     b.eq _mast_returned
     cmp x0, #STOP_ENOUGH
     b.eq _mast_returned
-    mov x1, x0
+    bl Labandoned
+    mov x1, x20
     mov x0, x19
     bl _mast_stopped
     b Lrun
+
+// 64-bit code, too, may leave a function that Mast called with nothing but a jump: .NET's vectored handler goes from an access
+// violation right to the `catch`. Such runs are over when a call or an exception comes from above where they began. One that
+// stayed would take the next callback's return for its own. The function that Mast calls has its return address where the run
+// began, so nothing that belongs to the run is above that.
+Labandoned:
+    ldr x9, [x19, #THREAD_FRAME]
+    ldr x12, [x19, #RSP]
+    ldr x10, [x9, #RECORD_RSP]
+    add x10, x10, #8
+    cmp x12, x10
+    b.hi 1f
+    ret
+1:  ldr x9, [x19, #CPU_NARROW]
+    ldr x10, [x19, #THREAD_ARM]
+    orr x9, x9, x10
+    cbnz x9, 2f
+    mov x24, x30
+    mov x13, #8
+    bl Lleft
+    mov x30, x24
+    ldr x13, [x19, #THREAD_FRAME]
+    cmp x9, x13
+    b.ne Lover
+2:  ret
 
 // Finds the innermost run that isn't over, if the guest goes on at the stack pointer x12: x9 is its record. Those that
 // began x13 or more below it on the same stack are, and what they called with them. Runs that began on the stacks of

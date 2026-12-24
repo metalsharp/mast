@@ -11,6 +11,7 @@
 #include <string.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <winternl.h>
 
 static HANDLE start(const wchar_t *rest, DWORD flags, STARTUPINFOW *si, BOOL inherit, void *env, const wchar_t *folder, PROCESS_INFORMATION *pi);
 
@@ -279,6 +280,12 @@ static void folders(void) {
     char b[MAX_PATH];
     DWORD code;
     CHECK(output(L"cwd", NULL, L"C:\\Windows", b, sizeof b, &code) && code == 0);
+    // A drive alone is its current folder.
+    char was[MAX_PATH], full[MAX_PATH];
+    GetCurrentDirectoryA(MAX_PATH, was);
+    CHECK(SetCurrentDirectoryA("C:\\Windows") && GetFullPathNameA("C:", MAX_PATH, full, NULL) == 10 && !strcmp(full, "C:\\Windows"));
+    CHECK(SetCurrentDirectoryA("C:\\") && GetFullPathNameA("C:", MAX_PATH, full, NULL) == 3 && !strcmp(full, "C:\\"));
+    SetCurrentDirectoryA(was);
     CHECK(!_stricmp(b, "C:\\Windows"));
     char mine[MAX_PATH];
     GetCurrentDirectoryA(sizeof mine, mine);
@@ -742,6 +749,15 @@ static void peers(void) {
     CHECK(K32GetModuleInformation(q, at, &about, sizeof about) && about.lpBaseOfDll == (void *)at && about.SizeOfImage && about.EntryPoint > (void *)at);
     WORD mz = 0; SIZE_T had = 0;
     CHECK(ReadProcessMemory(q, at, &mz, 2, &had) && mz == 0x5A4D);
+    // And its command line, by which an updater finds whether another of itself is at work.
+    PROCESS_BASIC_INFORMATION basic = { 0 };
+    char *params = NULL;
+    struct { USHORT size, room; wchar_t *at; } line = { 0 };
+    wchar_t said[200] = L"";
+    CHECK(!NtQueryInformationProcess(q, ProcessBasicInformation, &basic, sizeof basic, NULL) && basic.PebBaseAddress && basic.UniqueProcessId == id);
+    CHECK(ReadProcessMemory(q, (char *)basic.PebBaseAddress + 4 * sizeof(void *), &params, sizeof params, &had) && params);
+    CHECK(ReadProcessMemory(q, params + (sizeof(void *) == 8 ? 0x70 : 0x40), &line, sizeof line, &had) && line.at && line.size < sizeof said);
+    CHECK(ReadProcessMemory(q, line.at, said, line.size < sizeof said ? line.size : 0, &had) && wcsstr(said, L"child sleeper"));
     CloseHandle(q);
     // Its parent, the spawner, has ended.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);

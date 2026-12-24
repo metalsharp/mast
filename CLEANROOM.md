@@ -29,6 +29,9 @@ rules make that statement one that can be defended. They bind everyone who write
   architecture manuals.
 - What Mast's own test programs show of Windows from outside, if a Windows PC becomes available.
 - Published tables of system service numbers, as facts, with the table cited.
+- Microsoft's published metadata of the Windows Runtime, the `.winmd` files of its NuGet package Microsoft.Windows.SDK.Contracts:
+  the names, identifiers, order and types of interfaces and the values of enumerations alone, which are facts and no code. The owner allowed it
+  on 24 December 2026. The files are neither in the repository nor in the package.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

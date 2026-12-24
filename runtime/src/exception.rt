@@ -231,8 +231,11 @@ fn set_reg(context: u64, number: u64, value: u64) { poke(context + C_RAX + 8 * (
 
 /// Undoes one frame, as RtlVirtualUnwind does: the context becomes the caller's. It gives the handler's address
 /// or 0, its data, and the frame. `context` is memory of the runtime's.
-pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64) -> Result<(u64, u64, u64), Fault> {
-    if s.arm() { return arm::unwind(s, kind, base, pc, entry, context); }
+pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64) -> Result<(u64, u64, u64), Fault> { unwind_noting(s, kind, base, pc, entry, context, 0) }
+/// The same. In `places`, unless it is 0, are 64 words of the runtime's: for each register that the frame kept, where on the stack
+/// it was. 0 to 15 are rax to r15 and 16 to 31 xmm0 to xmm15; an ARM64 program's are those of `arm::load`.
+pub fn unwind_noting<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64, places: u64) -> Result<(u64, u64, u64), Fault> {
+    if s.arm() { return arm::unwind(s, kind, base, pc, entry, context, places); }
     let mut e = entry;
     let mut offset = pc - base - peek32(e);
     let mut chained = false;
@@ -241,7 +244,7 @@ pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context:
     // In an epilogue the rest of it is simply run.
     let info = base + peek32(e + 8);
     let first = s.span(info, 4, READ)?;
-    if offset >= peek8(first + 1) && epilogue(s, pc, context, peek8(first + 3) & 15)? { return Ok((0, 0, frame)); }
+    if offset >= peek8(first + 1) && epilogue(s, pc, context, peek8(first + 3) & 15, places)? { return Ok((0, 0, frame)); }
     loop {
         let at = base + peek32(e + 8);
         let i = s.span(at, 4, READ)?;
@@ -270,16 +273,17 @@ pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context:
                 let far = if k + 2 < count { next | (peek16(codes + 2 * k + 4) << 16) } else { next };
                 let sp = peek(context + C_RSP);
                 match what {
-                    0 => { set_reg(context, n, s.r64(sp)?); poke(context + C_RSP, sp + 8); }
+                    0 => { set_reg(context, n, s.r64(sp)?); note(places, n, sp); poke(context + C_RSP, sp + 8); }
                     1 => poke(context + C_RSP, sp + if n == 0 { 8 * next } else { far }),
                     2 => poke(context + C_RSP, sp + 8 * n + 8),
                     3 => poke(context + C_RSP, reg(context, fp & 15).wrapping_sub(16 * (fp >> 4))),
-                    4 => set_reg(context, n, s.r64(frame + 8 * next)?),
-                    5 => set_reg(context, n, s.r64(frame + far)?),
+                    4 => { set_reg(context, n, s.r64(frame + 8 * next)?); note(places, n, frame + 8 * next); }
+                    5 => { set_reg(context, n, s.r64(frame + far)?); note(places, n, frame + far); }
                     8 | 9 => {
                         let from = frame + if what == 8 { 16 * next } else { far };
                         poke(context + C_XMM + 16 * n, s.r64(from)?);
                         poke(context + C_XMM + 16 * n + 8, s.r64(from + 8)?);
+                        note(places, 16 + n, from);
                     }
                     10 => {
                         // A frame that the processor made for an interrupt.
@@ -312,13 +316,17 @@ pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context:
     }
 }
 
+/// Notes where a register was, see `unwind_noting`.
+pub fn note(places: u64, register: u64, at: u64) { if places != 0 { poke(places + 8 * register, at); } }
 fn slots(op: u64) -> u64 { match op & 15 { 1 => if op >> 4 == 0 { 2 } else { 3 }, 4 | 8 => 2, 5 | 9 => 3, _ => 1 } }
 
 /// If code at `pc` is what an epilogue may have, and nothing else before its `ret`, this runs it.
-fn epilogue<S: Sys>(s: &S, pc: u64, context: u64, fp: u64) -> Result<bool, Fault> {
+fn epilogue<S: Sys>(s: &S, pc: u64, context: u64, fp: u64, places: u64) -> Result<bool, Fault> {
     let byte = |at: u64| -> u64 { match s.r8(at) { Ok(v) => v, Err(_) => 0 } };
     let trial = scratch(s, 256);
     copy(trial, context, 256);
+    let noted = scratch(s, 128);
+    fill(noted, 0, 128);
     let mut at = pc;
     let mut sp = peek(context + C_RSP);
     // `add rsp, n`, or `lea rsp, [frame register + n]`.
@@ -335,6 +343,7 @@ fn epilogue<S: Sys>(s: &S, pc: u64, context: u64, fp: u64) -> Result<bool, Fault
         let (high, op, size) = if a & 0xF8 == 0x40 || a & 0xFE == 0x48 { ((a & 1) << 3, byte(at + 1), 2) } else { (0, a, 1) };
         if op & 0xF8 != 0x58 { break; }
         poke(trial + C_RAX + 8 * ((op & 7) | high), s.r64(sp)?);
+        note(noted, (op & 7) | high, sp);
         sp += 8;
         at += size;
     }
@@ -343,6 +352,7 @@ fn epilogue<S: Sys>(s: &S, pc: u64, context: u64, fp: u64) -> Result<bool, Fault
     let ends = a == 0xC3 || a == 0xC2 || (a == 0xF3 && b == 0xC3) || (a == 0xFF && b == 0x25) || (a == 0x48 && b == 0xFF && byte(at + 2) & 0x38 == 0x20);
     if !ends { return Ok(false); }
     copy(context, trial, 256);
+    for i in 0..16 { if peek(noted + 8 * i) != 0 { note(places, i, peek(noted + 8 * i)); } }
     poke(context + C_RIP, s.r64(sp)?);
     poke(context + C_RSP, sp + 8 + if a == 0xC2 { s.r16(at + 1)? } else { 0 });
     Ok(true)

@@ -484,7 +484,7 @@ RegLoadMUIStringW i32(handle,wstr,ptr,u32,ptr,u32,wstr) implemented
 RegLoadMUIStringA i32(handle,str,ptr,u32,ptr,u32,str) implemented
 RegGetKeySecurity i32(handle,u32,ptr,ptr) implemented
 RegSetKeySecurity i32(handle,u32,ptr) partial
-RegOverridePredefKey i32(handle,handle) stub 50 -
+RegOverridePredefKey i32(handle,handle) implemented
 RegReplaceKeyW i32(handle,wstr,wstr,wstr) stub 1314 -
 RegReplaceKeyA i32(handle,str,str,str) stub 1314 -
 RegRestoreKeyA i32(handle,str,u32) stub 1314 -

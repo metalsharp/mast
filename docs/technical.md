@@ -86,6 +86,7 @@ tests/setups/run.sh               # what redistributables need: INF files, the a
 tests/shaders/run.sh              # d3dcompiler_47.dll: reflection, disassembly, the compiler, and what Direct3D 9 and 11 draw with its shaders
 tests/ole/run.sh                  # COM, documents, XML; also tests/system, tests/display, tests/urls
 tests/dotnet/build.sh && tests/dotnet/run.sh   # .NET programs on Mono
+tests/dotnet10/run.sh          # .NET 10 on Microsoft's runtime, see m7.md
 tests/locale/run.sh               # the user's locale and languages, and the keyboard's layout
 tests/exit/m5.sh                  # M5's exit test, with a game of your own
 tests/exit/m4.sh                  # M4's exit test: Notepad++, PuTTY and 7-Zip through Mast.app
