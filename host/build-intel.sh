@@ -8,6 +8,8 @@
 #
 # rustc compiles the runtime here, as tools/quick.py does for tests: Rattle has no compiler for this processor on a Mac yet.
 # INPUTS is a build/ folder with third_party and blood, which this reads and leaves as they are. No certificate is needed, see `sign`.
+# The libraries of others are those that third_party/build.sh made for this target in build/intel/third_party; with the main build's,
+# which do as well for a first try, the package has no Libraries/Bundled. The engines are those of tools/engines-intel.sh.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -16,7 +18,8 @@ work=$root/build/intel
 framework=${1:-$work/mast.framework}
 version=$framework/Versions/A
 app=$version/Helpers/mast-host.app
-third=${MAST_THIRD_PARTY:-$inputs/third_party}
+third=$work/third_party; [ -f "$third/bundle.txt" ] || third=$inputs/third_party
+third=${MAST_THIRD_PARTY:-$third}
 target=x86_64-apple-macos15.0
 compile() { clang -target $target -Wunguarded-availability "$@"; }
 
@@ -29,7 +32,9 @@ arch -x86_64 /usr/bin/true 2> /dev/null || need "Rosetta 2, to run what it build
 command -v python3 > /dev/null || need "python3, which comes with the command-line tools"
 rustc --print target-libdir --target x86_64-apple-darwin 2> /dev/null | { read -r at && [ -d "$at" ]; } || need "Rust with this processor's library: rustup target add x86_64-apple-darwin"
 [ -x "$blood" ] || need "Blood, for readers/: tools/blood.sh"
-[ -f "$third/bundle.txt" ] || need "the libraries of others, in $third: third_party/build.sh"
+[ -f "$third/bundle.txt" ] || need "the libraries of others, in $third: TARGET=$target third_party/build.sh"
+[ -d "$third/mono" ] || [ ! -d "$inputs/third_party/mono" ] || ln -s "$inputs/third_party/mono" "$third/mono" # which is for Windows
+[ -d "$third/mono" ] || need "Mono, in $third/mono: third_party/wine-mono/build.sh"
 [ $missing = 0 ] || exit 1
 
 # A copy of the sources, with the changes of tools/intel.py.
@@ -93,12 +98,16 @@ compile -o "$version/Helpers/mast" "$objects/mast.s" "$version/Libraries/libmast
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include -DMAST_APP_STUB host/app.m -o "$version/Helpers/mast-stub" \
   -framework AppKit -framework UniformTypeIdentifiers
 
-# Mast's own bridges. The others are engines that are built for arm64.
+# Mast's own bridges, and the engines.
 TARGET=$target MAST_THIRD_PARTY=$third bash bridges/build.sh "$version/Bridges"
+[ ! -d "$work/bridges" ] || cp -R "$work/bridges/." "$version/Bridges/"
 
-# The fonts, SDL for Windows and Mono are the main build's; the Mac's libraries among them are for arm64.
+# The fonts, SDL for Windows, Mono and the Mac's libraries.
 bash third_party/bundle.sh "$third" "$version"
-rm -rf "$version/Libraries/Bundled"
+if [ "$(lipo -archs "$version/Libraries/Bundled/libSDL3.0.dylib")" != x86_64 ]; then
+  echo "host/build-intel.sh: without SDL, GnuTLS, FFmpeg and GStreamer, which $third has for arm64 only: TARGET=$target third_party/build.sh"
+  rm -rf "$version/Libraries/Bundled"
+fi
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist resources/features LICENSE "$version/Resources/"
@@ -130,7 +139,8 @@ cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace LSMinimumSystemVersion -string 15.0 "$app/Contents/Info.plist"
 xattr -cr "$framework"
 sign() { codesign --force --timestamp=none --sign "${MAST_SIGN_RELEASE:--}" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
-for library in "$version"/Libraries/*.dylib "$version"/Bridges/*/*.dylib; do sign "$library"; done
+# Apple's Metal Shader Converter keeps Apple's signature: its licence allows no change.
+find "$version/Libraries" "$version/Bridges" -name '*.dylib' ! -name libmetalirconverter.dylib -type f | while IFS= read -r library; do sign "$library"; done
 sign "$app"
 game=$version/Helpers/mast-host-game.app
 cp -R "$app" "$game"

@@ -14,20 +14,27 @@
 # compilers run at once, 3 if not set. LLVM_MINGW is the folder of llvm-mingw for the DLLs; without it, the newest one
 # in build/downloads and then the one on PATH are used. Needs meson, ninja, cmake, pkg-config and bison 3 or later.
 #
+# TARGET says for which processor and system the Mac's libraries are: arm64-apple-macos27.0 if not set, and
+# x86_64-apple-macos15.0 for the build for Rosetta 2 (docs/rosetta.md), whose results are in build/intel/third_party. That
+# one needs nasm as well.
+#
 # No library here needs one of Homebrew's: the compilers and pkg-config see the SDK and native/ only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 real=$PWD
 export JOBS=${JOBS:-3}
-export LC_ALL=C MACOSX_DEPLOYMENT_TARGET=27.0 SOURCE_DATE_EPOCH=1767225600 ZERO_AR_DATE=1
+TARGET=${TARGET:-arm64-apple-macos27.0}
+arch=${TARGET%%-*} minimum=${TARGET##*macos} made=build/third_party link=mast-third-party
+case $arch in arm64) ;; x86_64) made=build/intel/third_party link=mast-third-party-intel ;; *) echo "third_party/build.sh: no libraries for $TARGET" >&2; exit 1 ;; esac
+export LC_ALL=C MACOSX_DEPLOYMENT_TARGET=$minimum SOURCE_DATE_EPOCH=1767225600 ZERO_AR_DATE=1
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CPATH LIBRARY_PATH C_INCLUDE_PATH PKG_CONFIG_PATH DYLD_LIBRARY_PATH 2>/dev/null || true
 
 # The path of this folder may have spaces, which autoconf, make and FFmpeg can't take. They get a link without spaces,
 # in the folder for temporary files that only this user can write.
-root="$(getconf DARWIN_USER_TEMP_DIR)"; root="${root%/}/mast-third-party"
+root="$(getconf DARWIN_USER_TEMP_DIR)"; root="${root%/}/$link"
 if [ -L "$root" ]; then rm "$root"; fi
 ln -s "$real" "$root"
-out=$root/build/third_party
+out=$root/$made
 native=$out/native
 prefix=/opt/mast            # what the packages are told; nothing is ever put there
 mkdir -p "$native/lib/pkgconfig" "$native/include" "$native/bin" "$out/tools" build/logs
@@ -43,10 +50,12 @@ if [ ! -e "$out/tools/.ready" ]; then
     if [ -x "$d" ] && [ "$("$d" --version | sed -n '1s/.* \([0-9]*\)\..*/\1/p')" -ge 3 ]; then b=$d; break; fi
   done
   tool bison "$b"
+  # A function that the oldest system lacks is an error where the source calls it without asking. arm64's is the newest.
+  careful=; if [ $arch = x86_64 ]; then tool nasm "$(command -v nasm || echo none)"; careful='-Werror=unguarded-availability-new '; fi
   # The compilers. No path of this machine may be left in what they make.
   for t in clang clang++; do
-    printf '#!/bin/bash\nexec /usr/bin/%s -arch arm64 -mmacosx-version-min=27.0 "-ffile-prefix-map=%s/=" "-ffile-prefix-map=%s/=" "$@"\n' \
-      $t "$root" "$real" > "$out/tools/$t"
+    printf '#!/bin/bash\nexec /usr/bin/%s -arch %s -mmacosx-version-min=%s %s"-ffile-prefix-map=%s/=" "-ffile-prefix-map=%s/=" "$@"\n' \
+      $t $arch $minimum "$careful" "$root" "$real" > "$out/tools/$t"
     chmod +x "$out/tools/$t"
   done
   for t in cc gcc; do ln -sfn clang "$out/tools/$t"; done
@@ -303,6 +312,24 @@ build_fonts() {
 all="libusb sdl3 sdl2 dav1d ffmpeg gmp nettle libtasn1 gnutls libffi pcre2 proxy-libintl glib libogg libvorbis libtheora opus
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav sdl3-windows sdl2-windows fonts"
 
+# For another target the recipes are the same but for this. They are changed here and not written with variables, so
+# that the text of arm64's, which `stamp` looks at, and with it what was built, stays.
+if [ $arch != arm64 ]; then
+  change() { eval "$(declare -f "$1" | sed "$2")"; } # FUNCTION SED
+  # The packages must not go by the processor of the Mac that builds.
+  change autotools "s/--enable-shared/--enable-shared --host=$arch-apple-darwin24 --build=$(uname -m | sed s/arm64/aarch64/)-apple-darwin24/"
+  change cmaked "s/OSX_ARCHITECTURES=arm64/OSX_ARCHITECTURES=$arch -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_PROCESSOR=$arch/; s/27\.0/$minimum/"
+  change mesonic 's/--wrap-mode=nodownload/--wrap-mode=nodownload --cross-file "$out\/tools\/target.ini"/'
+  change build_ffmpeg "s/--disable-arm-crc --disable-eor3/--arch=$arch --target-os=darwin/"
+  # Its parts for newer processors are taken when it runs, by what the processor says that it has.
+  change build_nettle 's/--enable-arm64-crypto --enable-arm64-sha2/--enable-fat/'
+  # What the C library got after macOS 15.0: configure and Meson find it by linking, which says nothing about the system it will run on.
+  newer='aio_readv aio_writev dup3 fchflagsat fdclosedir fdscandir getumask pipe2 scandirat strchrnul'
+  for f in $newer; do export ac_cv_func_$f=no gl_cv_onwards_func_$f='future OS version'; done
+  printf '%s\n' '[binaries]' "c = 'clang'" "cpp = 'clang++'" "objc = 'clang'" "objcpp = 'clang++'" "ar = 'ar'" "strip = 'strip'" "nasm = 'nasm'" "pkg-config = 'pkg-config'" \
+    '[properties]' 'needs_exe_wrapper = false' $(printf 'has_function_%s=false ' $newer) '[host_machine]' "system = 'darwin'" "subsystem = 'macos'" "kernel = 'xnu'" "cpu_family = '$arch'" "cpu = '$arch'" "endian = 'little'" > "$out/tools/target.ini"
+fi
+
 common=$(declare -f finish autotools mesonic cmaked gst dll; echo "$flags $links")
 done=" "
 stamp() { # NAME: what the package is made of: its source, its recipe, and the same of what it needs
@@ -319,7 +346,7 @@ build() { # NAME
   needs=needs_$id
   for n in ${!needs}; do build "$n"; done
   done="$done$name "
-  work=$out/$name-build log=$root/build/logs/third-party-$name.log want=$(stamp "$name")
+  work=$out/$name-build log=$root/build/logs/${link#mast-}-$name.log want=$(stamp "$name")
   if [ -f "$work/.done" ] && [ "$(cat "$work/.done")" = "$want" ]; then return; fi
   breathe
   echo "$(date +%H:%M:%S) $name"
@@ -335,7 +362,7 @@ build() { # NAME
   ( set -e; cd "$work"; "build_$id"; if [ -d stage ]; then finish "$PWD/stage"; fi ) > "$log" 2>&1 < /dev/null
   n=$?
   set -e
-  if [ $n != 0 ]; then echo "$name failed, see build/logs/third-party-$name.log:" >&2; tail -25 "$log" >&2; exit 1; fi
+  if [ $n != 0 ]; then echo "$name failed, see build/logs/${link#mast-}-$name.log:" >&2; tail -25 "$log" >&2; exit 1; fi
   echo "$want" > "$work/.done"
 }
 if [ $# -gt 0 ]; then for p in "$@"; do build "$p"; done; else for p in $all; do build $p; done; fi

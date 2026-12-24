@@ -1654,6 +1654,9 @@ static mbi_addr host_object_for_program(void *object, const mbi_interface *of) {
 }
 static void *host_object_from_program(mbi_addr object, const mbi_interface *of) {
     if (bridge_narrow) return (void *)narrow_object_in((uint32_t)object, of, CALLERS_SCOPE());
+#if defined(__x86_64__)
+    if (!of) of = &unknown; // without doors native code would run the program's own functions, and wrongly
+#endif
     see_guest_object(object, of, CALLERS_SCOPE());
     return (void *)object;
 }
