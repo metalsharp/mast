@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // calls.exe: how long a call of the API takes, and a call and return of the guest's own, and a loop of arithmetic,
-// in nanoseconds each. For the budgets of docs/m3.md.
+// in nanoseconds each. For the budgets of docs/speed.md.
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>

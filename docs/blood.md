@@ -13,10 +13,10 @@ models of where threads meet.
 | **Not there yet** | Readers of compound files, RTF, XML and installer tables |
 | **Where it doesn't go** | The translator and the processor's semantics stay in Rattle; its cryptography isn't used |
 
-<picture>
+<a href="../assets/docs/blood-places-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/blood-places-dark.svg">
   <img src="../assets/docs/blood-places-light.svg" width="100%" alt="Where Blood is in Mast. There: readers of cabinets, text conversions and comparing, and models of where threads meet, which stand beside the runtime. Not there yet: readers of compound files, RTF, XML and installer tables. Readers and text meet Rattle through a few functions in C. Rattle keeps the translator, the processor's meaning, the proofs and the API. Blood's cryptography and TLS aren't used, as its own authors call them unaudited.">
-</picture>
+</picture></a>
 
 **On this page:** [In the package](#in-the-package) · [Models](#models) · [Rules](#rules-for-it) · [Limits](#limits) · [How to run the tests](#how-to-run-the-tests)
 
@@ -91,4 +91,4 @@ tests/models/run.sh
 
 ---
 
-← [32-bit programs](m5-32bit.md) · [Docs](../README.md#docs)
+← [The build for Rosetta 2](rosetta.md) · [Docs](../README.md#docs) · Next: [Signature table](../signatures/README.md) →

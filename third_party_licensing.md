@@ -6,10 +6,10 @@ What Mast contains, builds from or loads that others wrote, with its licence. Ma
 API, host, tools, tests, and the bridges in `bridges/`) is © 2026 MetalSharp, under AGPL-3.0-only: [LICENSE](LICENSE). None of Mast's own code comes from the
 projects below; [CLEANROOM.md](CLEANROOM.md) has the rules.
 
-<picture>
+<a href="assets/docs/licensing-map-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/docs/licensing-map-dark.svg">
   <img src="assets/docs/licensing-map-light.svg" width="100%" alt="What is in mast.framework and its licence. libmast.dylib and the helpers: Mast's own code with Rattle's library in it, AGPL-3.0 and Apache-2.0. Mast's own bridges: AGPL-3.0. The engines Mullion, DXVK, MetalVulkan, WineMetalGL and MetalCL: LGPL, Zlib and Apache-2.0. Bundled libraries such as FFmpeg, GStreamer, GnuTLS, SDL and libusb: LGPL, Zlib and BSD. Mono: MIT, Ms-PL, Zlib and others. Fonts: OFL, Apache-2.0 and Bitstream Vera. Resources/Licenses has the full texts. Apple's D3DMetal and any program or font of Microsoft's are not in it. Every engine and library is a file of its own that can be replaced.">
-</picture>
+</picture></a>
 
 The full texts are in the framework too, in `Resources/Licenses`, put there by [third_party/licences.sh](third_party/licences.sh), and
 each engine's in `Bridges/<engine>/LICENSE`. Two longer lists belong to this page:

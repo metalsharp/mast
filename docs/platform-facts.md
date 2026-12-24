@@ -11,19 +11,19 @@ What M0 had to confirm, on 20 December 2026. "Here" is an M6 with macOS 27.4.
 
 ## What the Mac gives
 
-<picture>
+<a href="../assets/docs/facts-mac-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/facts-mac-dark.svg">
   <img src="../assets/docs/facts-mac-light.svg" width="100%" alt="Four things that an entitled process gets: pages of 4 KB instead of 16, the lowest 4 GB for the program, x86's memory order on each thread, and x86's flags PF and AF from the processor. All come from the entitlement com.apple.developer.cross-architecture-support, which only a provisioning profile gives. Below, which chips also treat NaNs as x86 does: M1 and M2 no, M3 and M4 yes, M5 by its architecture level, M6 yes.">
-</picture>
+</picture></a>
 
 ## Service numbers
 
 A program's `syscall` has a number in `eax`. Mast has to tell the numbers of Windows from its own.
 
-<picture>
+<a href="../assets/docs/facts-numbers-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/facts-numbers-dark.svg">
   <img src="../assets/docs/facts-numbers-light.svg" width="100%" alt="The 32 bits of a service number. Windows 11 uses bits 0 to 11 for the index and bits 12 and 13 for the table, and the rest is always 0. Mast's own numbers have the top bit set and the number of the exported function below it. Table 0 has 489 services and table 1 has 1,485, and none has its top bit set.">
-</picture>
+</picture></a>
 
 ## All the findings
 
@@ -55,4 +55,4 @@ From the files where the program is on this Mac: what its import table names, or
 
 ---
 
-[Docs](../README.md#docs) · Next: [Differences from Windows](deviations.md) →
+← [Signature table](../signatures/README.md) · [Docs](../README.md#docs) · Next: [Differences from Windows](deviations.md) →

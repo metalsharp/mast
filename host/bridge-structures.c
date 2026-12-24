@@ -3,7 +3,7 @@
 
 // host/bridge-structures.c: the structures that bridges describe, see mbi_structure in include/mbi.h: their layouts in
 // 32-bit and 64-bit programs, and the conversion from one to the other. "near" is the 32-bit layout, the program's, and
-// "far" the 64-bit one, the bridge's. docs/m5-32bit.md has the design.
+// "far" the 64-bit one, the bridge's. docs/specification.md has the design.
 
 #include <ctype.h>
 #include <stdio.h>

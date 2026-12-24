@@ -5,7 +5,7 @@
 # tests/stress/run.sh [rounds]: M3's exit test, the threaded stress corpus. Node.js with worker_threads, LuaJIT's
 # trace compiler and PyPy's threads and JIT each run their script under Mast `rounds` times (3 by default), with
 # the code cache on disk cleared before the first round, so the first is a cold start and the rest are warm. Each
-# answer is checked against the one worked out on the Mac. The times go to docs/m3.md's budgets.
+# answer is checked against the one worked out on the Mac. The times go to docs/specification.md, section 18.
 #
 # The programs aren't in the repository: build/downloads has them as they were downloaded (Node.js 26.15.1 and
 # PyPy 3.12 v8.1.1, both win-x64), and build/luajit-build has LuaJIT 2.1 built for Windows x64 with mingw-w64:

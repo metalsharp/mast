@@ -7,6 +7,11 @@ and needs macOS 27. This one is an x86-64 process that Rosetta 2 runs, and the p
 translator. Console programs, windows, sound, media, sockets, 32-bit programs, Direct3D 3 to 12, Vulkan, OpenGL and OpenCL pass Mast's
 tests in it. No game was tried yet.
 
+<a href="../assets/docs/rosetta-two-light.svg"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/rosetta-two-dark.svg">
+  <img src="../assets/docs/rosetta-two-light.svg" width="100%" alt="The two builds of Mast beside each other: the main one, which is arm64, translates x86 code itself and needs macOS 27 and a certificate; and the one for Rosetta 2, which is x86-64, runs the program's code as it is, and needs macOS 15 and no certificate.">
+</picture></a>
+
 | At a glance | |
 | --- | --- |
 | **State** | Second stage, 24 December 2026: with the graphics engines and the libraries of others |
@@ -41,7 +46,7 @@ The script looks for all that it needs before it begins, and says what is missin
 
 Every binary gets an ad-hoc signature. `MAST_SIGN_RELEASE` names a certificate for a release, and no other variable is looked at. Memory that
 becomes code needs no entitlement under Rosetta, and the main build's one use of the Keychain, the key of its
-[translation cache](m3.md), isn't in this build, which translates nothing. `tests/intel/plain.sh` checks both.
+[translation cache](translator.md), isn't in this build, which translates nothing. `tests/intel/plain.sh` checks both.
 
 The Mac may still ask the person, as for any app: at a program's first notification, its first use of the microphone, and its first look
 into folders that macOS protects.
@@ -238,4 +243,4 @@ So about 400 lines and two weeks, with the risk in the last two rows.
 
 ---
 
-← [Technical guide](technical.md) · [Docs](../README.md#docs) · Next: [Games and programs](games.md) →
+← [Building and testing by command](agents.md) · [Docs](../README.md#docs) · Next: [Blood](blood.md) →

@@ -5,10 +5,10 @@
 **What was started with Mast, and how far it came.** As of 24 December 2026, on one Mac: an M6 with 16 GB and macOS 27.4. The games were started
 through Steam. Nothing here is a promise for another Mac or a later version of a game.
 
-<picture>
+<a href="../assets/docs/games-state-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/games-state-dark.svg">
   <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far eighteen games came. Played: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM, Dead Cells, Rain World, Nidhogg 2. Start: CONTROL Resonant, BeamNG.drive, PEAK, Ori, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste. Don't start: Portal with RTX, God of War Ragnarök.">
-</picture>
+</picture></a>
 
 | Sign | Means |
 | --- | --- |
@@ -53,18 +53,16 @@ Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that ki
 
 | Program | | What was seen |
 | --- | :-: | --- |
-| Notepad++, PuTTY, 7-Zip | ● | Open, edit and save from Finder: [M4](m4.md) |
-| Node.js, LuaJIT, PyPy | ● | Eight threads and more under stress, for three rounds: [M3](m3.md) |
-| Clang, zstd | ● | The same results as the Mac's own: [M2](m2.md) |
-| Setups of Visual C++ 2008 to 2022, DirectX, XNA and PhysX | ● | Run through, silently: [M5](m5.md#redistributables) |
+| Notepad++, PuTTY, 7-Zip | ● | Open, edit and save from Finder |
+| Node.js, LuaJIT, PyPy | ● | Eight threads and more under stress, for three rounds |
+| Clang, zstd | ● | The same results as the Mac's own |
+| Setups of Visual C++ 2008 to 2022, DirectX, XNA and PhysX | ● | Run through, silently: [Installers](installers.md#what-games-bring-along) |
 | dgVoodoo 2.87.6 | ◐ | Its control panel works. No game has been tried with its DLLs |
 
 ## When a game doesn't start
 
-1. `mast check game.exe` lists what it needs and Mast lacks.
-2. If it stopped with an exception, a [report](m7.md#crash-reports) is in `~/Library/Logs/Mast`.
-3. `mast trace FOLDER game.exe` shows the last calls that it made.
+[When something doesn't work](trouble.md) has what to try, step by step.
 
 ---
 
-← [Starting programs](launching.md) · [Docs](../README.md#docs) · Next: [Signature table](../signatures/README.md) →
+← [Where a program's files are](containers.md) · [Docs](../README.md#docs) · Next: [When something doesn't work](trouble.md) →

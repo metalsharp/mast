@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # tests/speed/budgets.sh: measures the specification's performance budgets that M3 fixes, on this Mac, and prints
-# them for docs/m3.md. `host/build.sh` comes first; needs x86_64-w64-mingw32-gcc. Each figure is the best of three
+# them for docs/speed.md. `host/build.sh` comes first; needs x86_64-w64-mingw32-gcc. Each figure is the best of three
 # runs, as the machine may be busy.
 set -uo pipefail
 cd "$(dirname "$0")/../.."

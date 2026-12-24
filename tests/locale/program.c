@@ -3,7 +3,7 @@
 
 // tests/locale/program.c PART: the user's locale, its languages and the keyboard's layout, which run.sh says by
 // MAST_LOCALE, MAST_LANGUAGE and MAST_KEYBOARD. What is expected is what Windows has, from its documentation or as is
-// commonly known; where the Mac's Unicode data differs from it, nothing is asked here and docs/m5.md says so.
+// commonly known; where the Mac's Unicode data differs from it, nothing is asked here and docs/specification.md says so.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <commctrl.h>

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // host/bridge-narrow.c: the crossings between a 32-bit program and a bridge, whose code and objects are 64-bit ones.
-// docs/m5-32bit.md has the design, and host/bridge.c what both kinds of programs share.
+// docs/specification.md has the design, and host/bridge.c what both kinds of programs share.
 //
 // The program's code may leave a function of its own that is called here by an exception or longjmp, and then nothing
 // after that call runs. So no lock is held over one, and nothing is kept that has to be let go of afterwards.

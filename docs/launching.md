@@ -2,13 +2,12 @@
 
 # Starting programs
 
-How a Windows program becomes something you double-click on a Mac: from Downloads, from a launcher such as Steam, or
-with a mod loader beside it.
+**Double-click a Windows program, and it runs.** It then has an app of its own, like any other on your Mac.
 
-<picture>
+<a href="../assets/docs/launching-app-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/launching-app-dark.svg">
   <img src="../assets/docs/launching-app-light.svg" width="100%" alt="From a downloaded program to a Mac app. Open: a double click asks once who signed it, takes the container of its folder or its launcher, and runs it with the DLLs of mods beside it. App: in Applications, Mast, with its own name and icon; a game of a launcher starts through the launcher. Later: when the program is deleted its app goes and saved games stay, an app that is deleted stays away, a new download brings it back, and an app follows a program that is moved.">
-</picture>
+</picture></a>
 
 ## A program from the internet
 
@@ -28,7 +27,7 @@ own installer detection looks for.
 
 Every game that a launcher installs gets an app that starts the game through the launcher, so it is signed in.
 
-| Launcher | Where Mast reads what is installed | What the app does |
+| Launcher | How Mast knows what is installed | What the app does |
 | --- | --- | --- |
 | Steam | `libraryfolders.vdf` and `appmanifest_*.acf`, in all libraries, also on other disks | `steam.exe -silent -applaunch ID` |
 | Epic Games | The files in `Data\Manifests` | Opens the launcher's own link for the game |
@@ -46,33 +45,12 @@ The icon is the one of the game's program, or the launcher's picture where that 
 | You delete the app | It stays away, also when you start the program again |
 | You download the program again, or install the game again | It gets an app again |
 
-A file is told from a new download by its number on the disk and the time it was made. The container's file
-`.mast.bundles` has the list.
-
-Nothing of Mast runs in between. launchd watches the folders concerned and starts Mast.app without a window for a
-moment when one changes. Its job is `~/Library/LaunchAgents/framework.mast.apps.plist`; it is there only while an app
-needs it, and is listed in System Settings under Login Items.
+Nothing of Mast runs in between. macOS watches the folders and starts Mast.app for a moment, without a window, when one changes. That is why
+**Mast is listed in System Settings under Login Items**.
 
 ## Where files go
 
-A program's `C:` drive is a folder on the Mac, its **container**. To see it, choose **Show Files in Finder** in the menu with
-the program's name, at the top left of the screen. All containers are here; in the Finder, Go › Go to Folder… (⇧⌘G) takes the path:
-
-```
-~/Library/Application Support/Mast/Containers
-```
-
-| What | Where in the container |
-| --- | --- |
-| Steam | `Program Files (x86)/Steam`; its games are in `steamapps/common` there, unless you gave Steam another library |
-| Most programs | `Program Files` or `Program Files (x86)` |
-| Saved games and settings | `Users/User`, mostly in `Documents`, `Saved Games` and `AppData` |
-
-A container's name is a long number made from the program's company and product. `mast containers` lists them with the
-programs' names, and `mast containers path ID` says where one is. The program's own folder is its `D:` drive.
-
-**A new version of Mast** changes nothing there. Replace Mast.app, or `mast.framework`, and start the program again: Steam stays
-installed and signed in, with its games. Deleting a container deletes all that is in it, games and saved games too.
+Each program has a folder of its own, with a `C:` drive in it: [Where a program's files are](containers.md).
 
 ## Mac shortcuts
 
@@ -94,7 +72,7 @@ With Shift they select, as on the Mac. `keys windows` among a game's options tur
 
 ## Options of a game, and which engine draws it
 
-Until Mast's app has a page for it, a text file does it: `~/Library/Application Support/Mast/choices.conf`.
+Mast's app has pages for this. A text file does the same: `~/Library/Application Support/Mast/choices.conf`.
 
 ```text
 choices 1
@@ -147,4 +125,4 @@ mast inspect program.exe     says who signed a program, among other things
 
 ---
 
-← [Building and testing by command](agents.md) · [Docs](../README.md#docs) · Next: [Games and programs](games.md) →
+[Docs](../README.md#docs) · Next: [Where a program's files are](containers.md) →

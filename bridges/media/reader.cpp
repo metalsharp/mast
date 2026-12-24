@@ -385,7 +385,7 @@ public:
     }
 };
 HRESULT make_read_write(const GUID &iid, mbi::any out) { return answer(static_cast<IMFReadWriteClassFactory *>(new ReadWrite), iid, out); }
-// Nothing writes media files here, see docs/m5.md.
+// Nothing writes media files here, see docs/specification.md.
 static HRESULT MFCreateSinkWriterFromURL(mbi::wide, IUnknown *, IMFAttributes *, mbi::any out) { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 static HRESULT MFCreateSinkWriterFromMediaSink(IUnknown *, IMFAttributes *, mbi::any out) { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 extern const std::vector<mbi_export> reader_exports = { MBI_EXPORT(MFCreateSinkWriterFromURL, MFCreateSinkWriterFromURL), MBI_EXPORT(MFCreateSinkWriterFromMediaSink, MFCreateSinkWriterFromMediaSink), MBI_EXPORT(MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromMediaSource), MBI_EXPORT(MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromByteStream), MBI_EXPORT(MFCreateSourceReaderFromURL, MFCreateSourceReaderFromURL) };

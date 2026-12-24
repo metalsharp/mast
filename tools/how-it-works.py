@@ -2,7 +2,7 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 """Draws README.md's picture of how Mast works: assets/how-it-works-light.svg and -dark.svg. What it says is from
-docs/m1.md to docs/m5.md, cpu/src/translate.rt, host/dispatch.s and include/mbi.h: change it when they do."""
+docs/specification.md, cpu/src/translate.rt, host/dispatch.s and include/mbi.h: change it when they do."""
 import os
 from html import escape
 

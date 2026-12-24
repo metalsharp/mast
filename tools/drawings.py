@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """drawings.py: draws the pictures of docs/ into assets/docs, each for GitHub's light and dark pages.
 
-A picture says what its page says, so it changes with the page. What is built, partly there or not there in `spec_state`
-is from docs/specification.md. README.md's own picture is tools/how-it-works.py's."""
+A picture says what its page says, so it changes with the page: `grep -rl NAME docs` finds the page. What is built, partly there or
+not there in `spec_state` is from docs/specification.md. README.md's own picture is tools/how-it-works.py's."""
 import os
 import sys
 
@@ -35,15 +35,15 @@ def spec_state(p):
             ('Translator', 'turns x86 code into arm64 code', [
                 ('While it runs', 2, 'blocks, chained'), ('Ahead of time', 2, 'saved, up to 1 GB'),
                 ('AVX2, AES', 2, 'translated; no AVX-512'), ('Proof', 1, 'register arithmetic')]),
-            ('Windows API', '10,746 functions in 145 DLLs', [
+            ('Windows API', '10,827 functions', [
                 ('System, windows', 2, 'tiers 0 and 1'), ('Games', 2, 'tier 2'),
-                ('Installers, launchers', 1, 'tier 3, with printing'), ('Modern desktop', 1, 'tier 4; .NET Framework')]),
+                ('Installers, launchers', 1, 'tier 3'), ('Modern desktop', 1, 'tier 4: .NET, WinRT')]),
             ('Bridges', 'lead to the Mac\u2019s own frameworks', [
                 ('Graphics', 2, 'six engines, on Metal'), ('Sound, controllers', 2, 'no real pad tried yet'),
                 ('Video', 1, 'plays; no capture'), ('Network, services', 2, 'HTTP, BITS, tasks, WMI')]),
             ('Around it', 'what makes it a product', [
                 ('Mac apps', 2, 'for programs and games'), ('Sandbox', 1, 'by a switch'),
-                ('Record, replay', 0, 'planned for M7'), ('Notarised release', 0, 'planned for M7')])]:
+                ('Record, replay', 1, 'up to the first engine'), ('Notarised release', 0, 'before the first alpha')])]:
         p.heading(title, words)
         p.cells([(name, w) for name, _, w in items], False, state=[s for _, s, _ in items])
         p.gap(22)
@@ -91,25 +91,6 @@ def layers(p):
     p.table(('Other drives', 'What they are'), [
         ('D:', 'the folder that the program is in'), ('E:', 'the folder that it was started in'),
         ('F: to Y:', 'what the user picked in a Mac file panel, one letter for each')], (18, 82), mono=(0,))
-
-
-@picture('The milestones and where Mast is')
-def spec_milestones(p):
-    items = [('M0', 2, 'Foundations', 'Rattle makes arm64 code'), ('M1', 2, 'First program', 'loader, containers'), ('M2', 2, 'Translator', 'x86-64 to arm64'),
-             ('M3', 2, 'Threads', 'waits, processes, speed'), ('M4', 2, 'Windows', 'GUI programs, Finder'), ('M5', 1, 'Games', 'graphics, sound, 32-bit, launchers'),
-             ('M6', 1, 'Breadth', 'ARM64, printing, debugging'), ('M7', 1, 'First alpha', 'sandbox, replay, notarised')]
-    p.legend([(2, 'complete and confirmed'), (1, 'in progress')])
-    p.gap(20)
-    each = (p.right - p.left) / len(items)
-    for i, (name, state, title, words) in enumerate(items):
-        x = p.left + 14 + each * i
-        if i:
-            p.line([(x - each + 13, p.y), (x - 13, p.y)], 'path' if state else 'line', thick=1.5, dash=not state)
-        p.mark(x, p.y, state, 10)
-        p.text(x - 11, p.y + 36, name, 16, bold=True)
-        p.text(x - 11, p.y + 57, title, 13, bold=True)
-        p.texts(x - 11, p.y + 77, words, each - 10, 13)
-    p.y += 136
 
 
 # docs/technical.md
@@ -176,7 +157,7 @@ def facts_mac(p):
 @picture('A file dialog of the Mac\u2019s for a program that expects Windows\u2019')
 def deviations_dialog(p):
     lanes = [('On Windows', ['Show', 'the user looks', 'choice changes', 'OK', 'Show returns'], (2, 3)),
-             ('In Mast', ['Show', 'the Mac\u2019s own panel', 'the user is done', 'events, in order', 'Show returns'], (3,))]
+             ('In Mast', ['Show', 'a Mac panel', 'the user is done', 'events, in order', 'Show returns'], (3,))]
     each = (p.right - p.left - 130) / 5
     for title, steps, told in lanes:
         p.text(p.left, p.y + 25, title, 14, bold=True)
@@ -191,10 +172,8 @@ def deviations_dialog(p):
     p.y += 32
 
 
-# docs/m0.md
-
 @picture('What the arm64 model was compared with')
-def m0_model(p):
+def proof_model(p):
     p.bar('The arm64 model', '906 instructions, written in Lean by hand from public knowledge of the architecture')
     top = p.y
     p.gap(36)
@@ -210,7 +189,7 @@ def m0_model(p):
 
 
 @picture('How Rattle code reads a program\u2019s memory')
-def m0_handler(p):
+def api_handler(p):
     p.cells([('Assembly', 'calls with C\u2019s convention, on a thread that Rattle never made'),
              ('Rattle function', 'asks for memory through GuestMemory, and has no other way to it'),
              ('Handler', 'checks the range, then reads'), ('Memory', 'of the program')])
@@ -221,10 +200,8 @@ def m0_handler(p):
     p.bar('Another handler', 'takes its place in a test, and fails after as many accesses as the test says')
 
 
-# docs/m1.md
-
 @picture('How a Windows program gets into memory')
-def m1_loader(p):
+def loader(p):
     p.heading('The file', 'hello.exe, a PE image: every size and place in it is checked before it is used')
     top = p.y
     p.cells([('Headers', 'machine, entry point, preferred address'), ('.text', 'x86 code'), ('.rdata', 'constants, imports'), ('.data', 'variables'),
@@ -232,7 +209,7 @@ def m1_loader(p):
     p.gap(26)
     p.arrow((p.left + 70, p.y - 23), (p.left + 70, p.y - 3))
     p.cells([('Copy', 'each section goes to its place'), ('Relocate', 'addresses change if the place is taken'),
-             ('Import', 'by name, number or forwarder; API sets lead to DLLs'), ('Prepare', 'process and thread blocks, TLS, callbacks'), ('Enter', 'the interpreter, or the translator since M2')])
+             ('Import', 'by name, number or forwarder; API sets lead to DLLs'), ('Prepare', 'process and thread blocks, TLS, callbacks'), ('Enter', 'the translator takes over')])
     p.gap(24)
     p.heading('An import', 'has one of two targets')
     p.cells([('The program\u2019s own DLL', 'x86 code that runs as the program\u2019s does'),
@@ -240,7 +217,7 @@ def m1_loader(p):
 
 
 @picture('How a function is compared with its page')
-def m1_conformance(p):
+def conformance(p):
     p.cells([('Microsoft\u2019s page', 'what each flag, result and error should be'), ('Expected fields', 'written down from the page'),
              ('Runner, in Lean', 'compares field by field'), ('Result', 'same, or listed as a deviation with its reason')])
     x = p.left + (p.right - p.left) * 0.625
@@ -250,10 +227,8 @@ def m1_conformance(p):
     p.bar('Test program', 'C, built for Windows, calls the function under Mast and writes what it got')
 
 
-# docs/m2.md
-
 @picture('What happens to a block of x86 code')
-def m2_block(p):
+def translator_block(p):
     first = p.cells([('Look up', 'the address in the table of blocks'), ('Decode', 'to the jump that ends the block'),
                      ('Emit', 'a template for each instruction'), ('Chain', 'to the blocks around it'), ('Run', 'with x86\u2019s registers in arm64\u2019s')])
     p.back(first, 'the next jump whose target isn\u2019t chained yet')
@@ -266,8 +241,8 @@ def m2_block(p):
 
 
 @picture('What the simulation theorem says')
-def m2_proof(p):
-    mid, w = WIDTH / 2, 330
+def proof_theorem(p):
+    mid, w = WIDTH / 2, 270
     a, b = p.left, p.right - w
     top = p.y
     for y, name, words, last in ((top, 'x86 state', 'registers and flags', 'x86 state after'), (top + 150, 'arm64 state', 'the same, in their homes', 'arm64 state after')):
@@ -278,8 +253,9 @@ def m2_proof(p):
         p.text(b + 14, y + 25, last, 15, bold=True)
         p.text(b + 14, y + 46, words, 13, 'soft')
         p.arrow((a + w + 8, y + 36), (b - 8, y + 36))
-    p.text(mid, top + 26, 'the instructions, by the x86 model', 13, anchor='middle')
-    p.text(mid, top + 176, 'their templates, by the arm64 model', 13, anchor='middle')
+    for y, what, model in ((top, 'the instructions', 'x86'), (top + 150, 'their templates', 'arm64')):
+        p.text(mid, y + 26, what, 13, anchor='middle')
+        p.text(mid, y + 55, 'by the %s model' % model, 13, 'soft', anchor='middle')
     for x, words in ((a + 60, 'related: given'), (b + 60, 'related: proved')):
         p.arrow((x, top + 64), (x, top + 146), both=True)
         p.text(x + 14, top + 110, words, 14, 'path')
@@ -288,21 +264,16 @@ def m2_proof(p):
              ('Tested only', 'memory and its checks, constants, 8 and 16 bits, adc, sbb, inc, dec, shifts, multiplication, SSE, x87, jumps, chaining and the cache.')], False, state=(2, 0))
 
 
-# docs/m3.md
-
 @picture('A call from translated code into the API')
-def m3_call(p):
+def call(p):
     places = p.cells([('Translated code', 'reaches the syscall of a stub'), ('_mast_direct', 'saves the registers, takes the lock'),
                       ('Thunk', 'turns registers and stack into arguments'), ('Function', 'does the work, in Rattle'),
                       ('_mast_returned', 'looks at the stop flag')])
     p.back(places, 'lock given back, registers filled, on after the syscall')
-    p.gap(18)
-    p.bars([('TlsGetValue, nanoseconds a call', [('M2, through the run loop', 593, 593), ('Called directly', 130, 130), ('With loads forwarded', 97, 97)])], 'ns', 600)
-    p.y -= 8
 
 
 @picture('How a thread waits and is woken')
-def m3_wait(p):
+def wait(p):
     half = (p.right - p.left - 60) / 2
     top = p.y
     p.cells([('The thread that waits', 'puts itself into the list of each object, up to 64, for any or all of them, lets the lock go and sleeps on one address of its own')], x=p.left, room=half)
@@ -319,7 +290,7 @@ def m3_wait(p):
 
 
 @picture('The code cache and its four generations')
-def m3_cache(p):
+def code_cache(p):
     room = p.right - p.left
     each = room / 4
     for i, (title, words, share) in enumerate((('Oldest', 'goes next', 1), ('Third', 'full', 1), ('Second', 'full', 1), ('Newest', 'being filled', 0.45))):
@@ -334,10 +305,8 @@ def m3_cache(p):
              ('Drop', 'the oldest generation\u2019s blocks and the jumps into them'), ('Go on', 'what is needed again is translated again')])
 
 
-# docs/m4.md
-
 @picture('How a window works', True)
-def m4_window(p):
+def window(p):
     p.part('Input', 'the Mac tells the main thread of a key or a click')
     p.cells([('AppKit event', 'on the process\u2019s main thread'), ('Message', 'WM_KEYDOWN, WM_LBUTTONDOWN and the others, in Windows\u2019 order'),
              ('Queue', 'of the thread that made the window')])
@@ -355,16 +324,14 @@ def m4_window(p):
 
 
 @picture('From an installer to a Mac app')
-def m4_app(p):
+def installer_app(p):
     p.cells([('Setup.exe', 'opened from Finder by Mast.app, in a new container'), ('Shortcut', 'in the Start menu or on the desktop'),
-             ('Mac app', 'in ~/Applications/Mast, with the program\u2019s icon'), ('Started', 'in the same container'),
+             ('Mac app', 'in Applications, Mast, with the program\u2019s icon'), ('Started', 'in the same container'),
              ('Trash', 'asks whether to uninstall')])
 
 
-# docs/m5.md
-
 @picture('Which engine draws what')
-def m5_graphics(p):
+def graphics(p):
     p.table(('Program uses', 'Mast takes', 'Its shaders become', 'On the Mac'), [
         ('Direct3D 9, 10, 11, 12', 'Mullion', 'AIR, Metal\u2019s own code', 'Metal'),
         ('Direct3D 8', 'DXVK, then MetalVulkan', 'SPIR-V, then Metal\u2019s language', 'Metal'),
@@ -380,7 +347,7 @@ def m5_graphics(p):
 
 
 @picture('Sound, video and controllers')
-def m5_engines(p):
+def sound_video_controllers(p):
     p.heading('Sound', 'one engine plays everything')
     p.cells([('Programs use', 'WASAPI, XAudio2, DirectSound, wave and MIDI functions'), ('Audio engine', 'a period of 10 ms, heard 32 ms after it is written'), ('Core Audio', 'the Mac\u2019s output')])
     p.gap(20)
@@ -389,12 +356,12 @@ def m5_engines(p):
              ('Picture and sound', 'to a window or texture, and to the audio engine')])
     p.gap(20)
     p.heading('Controllers', 'up to four pads')
-    p.cells([('Pads', 'Game Controller, and SDL 3 for those that it leaves out'), ('Other devices', 'IOKit, with their own descriptors'),
+    p.cells([('Pads', 'Game Controller, and SDL 3 for those that it leaves out'), ('Wheels, sticks', 'and other devices, by IOKit'),
              ('Programs use', 'XInput, DirectInput, raw input, hid.dll')], (2,))
 
 
 @picture('One window, two processes')
-def m5_windows(p):
+def shared_window(p):
     half = (p.right - p.left - 200) / 2
     top = p.y
     a = p.cells([('Process A', 'has the Mac\u2019s window')], x=p.left, room=half, stroke='path')[0]
@@ -412,7 +379,7 @@ def m5_windows(p):
 
 
 @picture('How Mast compiles a shader')
-def m5_compiler(p):
+def shader_compiler(p):
     p.cells([('Text', 'HLSL, with its macros and includes'), ('Tree', 'names, types and functions'),
              ('Walk', 'through the entry point, with functions put in place'), ('Clean', 'leaves out and joins, gives registers'), ('Write', 'the bytecode and its parts')])
     p.gap(14)
@@ -423,7 +390,7 @@ def m5_compiler(p):
 
 
 @picture('Steam\u2019s start in seconds')
-def m5_steam(p):
+def steam_start(p):
     p.bars([(title, [(name, *values[i]) for name, values in (
         ('Saved code in order of use', ((12, 13), (27, 28))), ('A code cache of 256 MB', ((12, 13), (18, 21))),
         ('Translator optimized', ((6, 8), (10, 11))), ('Windows API optimized too', ((6, 7), (8, 10))))])
@@ -434,7 +401,7 @@ def m5_steam(p):
 
 
 @picture('From a setup to an installed program')
-def m5_installer(p):
+def installer(p):
     p.table(('Kind of setup', 'Who runs it', 'What Mast adds'), [
         ('.msi', 'msiexec.exe, Mast\u2019s own', 'tables, dialogs, custom actions, cabinets, services, rollback'),
         ('.exe with .msi inside', 'the setup itself, then msiexec', 'the signatures of Microsoft\u2019s packages are checked'),
@@ -443,8 +410,6 @@ def m5_installer(p):
     p.gap(16)
     p.cells([('Steam starts a game', ''), ('Runs its redistributables', ''), ('All end with 0', ''), ('The game starts', '')])
 
-
-# docs/m5-32bit.md
 
 @picture('Where things lie in a 32-bit process')
 def narrow_space(p):
@@ -604,10 +569,8 @@ def games_state(p):
     p.y += 26 * ((len(games) + 3) // 4)
 
 
-# docs/m6.md
-
 @picture('A program that debugs another')
-def m6_debug(p):
+def debug(p):
     p.cells([('Something happens', 'a breakpoint, an exception, a new thread or DLL'), ('All threads stop', 'at a safe place'),
              ('The event', 'goes through the debugger\u2019s door, a socket'), ('The debugger', 'reads memory and registers, writes, steps')])
     p.gap(26)
@@ -615,10 +578,8 @@ def m6_debug(p):
              ('Without', 'the Mac\u2019s own debugging, so no entitlement is needed.')])
 
 
-# docs/m7.md
-
 @picture('What the sandbox lets a program reach')
-def m7_sandbox(p):
+def sandbox(p):
     p.table(('A program wants', 'By default', 'With --sandbox'), [
         ('Its container and its own folder', 'read and write', 'read and write'),
         ('Folders that the user picked', 'read and write', 'those picked before it started'),
@@ -646,6 +607,65 @@ def licensing_map(p):
     p.gap(16)
     p.cells([('Not in it', 'Apple\u2019s D3DMetal, and any program or font of Microsoft\u2019s'),
              ('Can be replaced', 'every engine and library is a file of its own')], False)
+
+
+# The pages of their own subjects
+
+@picture('What to do when a program fails', True)
+def trouble(p):
+    p.part('Look', 'before it runs')
+    p.cells([('mast check', 'lists what the program needs and Mast lacks'), ('Its answer', 'expected to run, with gaps, or blocked')], ratio=(3, 2))
+    p.gap(28)
+    p.part('Read', 'after it stopped')
+    p.cells([('Crash report', 'in ~/Library/Logs/Mast, made by itself'), ('It says', 'where it stopped, the calls that led there, what was missing')], ratio=(3, 2))
+    p.gap(28)
+    p.part('Watch', 'while it runs')
+    p.cells([('mast trace', 'every call to Windows, in a file'), ('mast debug', 'the Mac\u2019s lldb on the program'), ('mast record', 'the same run, again and again')], False)
+    p.gap(28)
+    p.part('Try', 'something else')
+    p.cells([('Another engine', 'DXVK in place of Mullion'), ('Game options', 'arguments, DLL overrides, variables')], False)
+
+
+@picture('How VoiceOver learns what is in a window')
+def voiceover(p):
+    p.cells([('VoiceOver asks', 'the Mac\u2019s own way, with nothing to turn on'), ('The window\u2019s thread', 'is asked in the program'), ('The answer', 'names, roles, values, places and actions')])
+    p.gap(22)
+    p.heading('Who answers', 'the first that knows')
+    p.cells([('UI Automation', 'of the program, as Windows Forms and WPF have it'), ('IAccessible', 'which older programs give'),
+             ('Mast\u2019s controls', 'buttons, lists, trees, menus, fields')])
+    p.gap(18)
+    p.bar('Changes', 'the focus, values, selections and menus are told as they change')
+
+
+@picture('Translated code beside native code')
+def speed(p):
+    p.bars([('Time for the same work, native code = 1', [(name, value, value) for name, value in (
+        ('Integers', 0.90), ('Doubles', 0.99), ('Branches', 0.99), ('Locked addition', 0.99), ('Following pointers', 1.11), ('Floats in vectors', 1.56),
+        ('Writing memory', 1.59), ('Reading memory', 1.90), ('A call and its return', 3.00))])], '\u00d7', 3.2)
+    p.y -= 6
+    p.texts(p.left, p.y + 6, 'Shorter is faster. One C file, compiled for x86-64 and run in Mast, and compiled for arm64 and run by itself. On an M6.', p.right - p.left, 13)
+    p.y += 32
+
+
+@picture('What runs which kind of program')
+def runtimes(p):
+    p.table(('The program is', 'What runs it', 'Where that comes from'), [
+        ('x86, 64-bit or 32-bit', 'Mast\u2019s translator', 'part of Mast'),
+        ('ARM64', 'the processor itself', 'nothing is translated'),
+        ('.NET Framework', 'Mono', 'part of Mast'),
+        ('.NET 5 or later', 'Microsoft\u2019s runtime', 'the program brings it, or its installer does'),
+        ('Visual C++', 'Mast\u2019s C runtime, or an installed one', 'part of Mast, or the game\u2019s setup'),
+        ('A page of WebView2', 'Microsoft\u2019s Edge engine', 'its own installer')], (27, 35, 38), path=(1,))
+
+
+@picture('Two builds of Mast')
+def rosetta_two(p):
+    p.table(('', 'The main build', 'The build for Rosetta 2'), [
+        ('Runs on', 'macOS 27 and later', 'macOS 15 and later'),
+        ('x86 code', 'Mast translates it', 'Rosetta 2 runs it'),
+        ('Windows functions', 'arm64 code', 'the same sources, as x86-64 code'),
+        ('To build it', 'a certificate and an entitlement', 'no certificate, no Keychain'),
+        ('For', 'everyone', 'older systems, and working on Mast')], (22, 39, 39), path=(1,))
 
 
 if __name__ == '__main__':

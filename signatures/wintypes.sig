@@ -1,5 +1,5 @@
 # wintypes.dll: the Windows Runtime's own classes, which RoGetActivationFactory finds here when the program has none of its own of that
-# name. Which ones there are is in docs/m7.md, and how they are made in runtime/src/winclasses.rt.
+# name. Which ones there are is in docs/specification.md, and how they are made in runtime/src/winclasses.rt.
 dll wintypes.dll 0x190C00000
 
 module winclasses

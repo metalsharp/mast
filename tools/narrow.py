@@ -1,6 +1,6 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
-"""narrow.py: what 32-bit programs need of the signature table, for signatures.py. docs/m5-32bit.md has the design, and
+"""narrow.py: what 32-bit programs need of the signature table, for signatures.py. docs/specification.md, section 8, has the design, and
 signatures/README.md the formats of `structures`, `narrow` and `messages`.
 
 `host/narrow.h` and `runtime/src/narrow.rt` have the same numbers as KINDS."""

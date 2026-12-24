@@ -25,42 +25,50 @@ ___
 
 ## How it works
 
-<picture>
+<a href="assets/how-it-works-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
   <img src="assets/how-it-works-light.svg" width="100%" alt="How a Windows program runs in Mast, in five steps. Load: mast-host maps, relocates and binds the program and its DLLs and starts its first thread. Translate: x86 code becomes arm64 code block by block, with x86's registers kept in arm64's. Call: a call of Windows goes through a stub DLL and a thunk to Mast's own function, and its result comes back in rax. Answer: files, the registry, threads, windows and processes are built on what macOS has. Bridge: native libraries pass graphics to Metal, sound to Core Audio, controllers to Game Controller, text to Core Text and network to Network.">
-</picture>
+</picture></a>
 
 ## Docs
 
-| Using and building Mast | |
-| --- | --- |
-| [Technical guide](docs/technical.md) | Commands, what is where in this repository, building and testing |
-| [By command](docs/agents.md) | `tools/dev`, one command for builds, tests and trying programs, made for coding agents |
-| [The build for Rosetta 2](docs/rosetta.md) | A second build for macOS 15 and later, without a certificate: how to make it, what works in it |
-| [Games and programs](docs/games.md) | What was tried with Mast, and how far it came |
-| [Starting programs](docs/launching.md) | Double-clicking an `.exe`, apps for games of launchers, ReShade and other mods |
-| [Signature table](signatures/README.md) | How each Windows function is described, and how much of it is there |
-| [Platform facts](docs/platform-facts.md) | What was measured or looked up about macOS and Windows |
-| [Differences from Windows](docs/deviations.md) | Where Mast's windows differ from Microsoft's pages, and why |
+Every page is short and has pictures. **Click a picture to see it at full size.**
 
-| Progress | |
-| --- | --- |
-| [M0](docs/m0.md) | The arm64 model checked against Apple silicon, and the first Windows function in Rattle |
-| [M1](docs/m1.md) | The loader, the interpreter, files and the registry |
-| [M2](docs/m2.md) | The translator from x86-64 to arm64 |
-| [M3](docs/m3.md) | Threads, child processes, the translation cache and speed |
-| [M4](docs/m4.md) | Windows, controls, dialogs, the shell and C++ runtimes |
-| [M5](docs/m5.md) | In progress: graphics, sound, controllers, launchers and media |
-| [32-bit programs](docs/m5-32bit.md) | How 32-bit x86 programs run, part of M5 |
-| [M6](docs/m6.md) | Debugging by programs, printing, ARM64 programs |
-| [M7](docs/m7.md) | Crash reports, traces, the sandbox, fuzzing |
-| [Blood](docs/blood.md) | What is written in the Blood language, and what it checks |
+### Use Mast
 
-| Rules and origins | |
-| --- | --- |
-| [Clean-room rules](CLEANROOM.md) | What Mast's code may and may not come from |
-| [Provenance](PROVENANCE.md) | The source of each Windows function in Mast |
-| [Third-party licensing](third_party_licensing.md) | What others wrote that Mast contains, and its licences |
+- **[Start a program](docs/launching.md)**: double-click it, games from Steam, mods, choosing options for a game
+- **[Mast's app](app/README.md)**: your games in one window
+- **[Where a program's files are](docs/containers.md)**: saved games, Steam's folder, drives
+- **[Games that were tried](docs/games.md)**: what works, and how well
+- **[When something doesn't work](docs/trouble.md)**: what to try, and where the reports are
+- **[What a program may do](docs/safety.md)**: files, network and the sandbox
+- **[VoiceOver](docs/voiceover.md)**: Windows programs with the Mac's screen reader
+
+### How it works
+
+- **[Graphics](docs/graphics.md)**: Direct3D, Vulkan and OpenGL on Metal, and DLSS
+- **[Sound, video and controllers](docs/sound-and-controllers.md)**
+- **[Windows and the desktop](docs/windows.md)**: how a Windows program becomes a Mac app
+- **[Installers and launchers](docs/installers.md)**: setups, Steam and the others
+- **[Kinds of programs](docs/programs.md)**: 64-bit, 32-bit, ARM and .NET
+- **[The translator](docs/translator.md)**: from x86 code to arm64
+- **[Speed](docs/speed.md)**: beside native code
+- **[Full Mast Specification](docs/specification.md)**: all of it in detail, section by section
+
+### Work on Mast
+
+- **[Building Mast](docs/technical.md)**: what you need, the commands, and what is where
+- **[Building and testing by command](docs/agents.md)**: `tools/dev`, the quick way
+- **[The build for Rosetta 2](docs/rosetta.md)**: for macOS 15 and later, without a certificate
+- **[Blood](docs/blood.md)**: the parts that are written in it
+- **[Signature table](signatures/README.md)**: how each Windows function is described
+- **[Platform facts](docs/platform-facts.md)** and **[differences from Windows](docs/deviations.md)**
+
+### Rules and origins
+
+- **[Clean-room rules](CLEANROOM.md)**: what Mast's code may and may not come from
+- **[Provenance](PROVENANCE.md)**: where each Windows function comes from
+- **[Third-party licensing](third_party_licensing.md)**: the work of others in Mast
 
 ## License
 

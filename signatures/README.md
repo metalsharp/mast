@@ -4,10 +4,10 @@
 
 **One row for each function that Mast's DLLs export, and all that is made from it.**
 
-<picture>
+<a href="../assets/docs/signatures-row-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/signatures-row-dark.svg">
   <img src="../assets/docs/signatures-row-light.svg" width="100%" alt="One row of the table has a name, a result, arguments and a status, such as CreateFileW, handle, (wstr,u32,u32,ptr,...), implemented. tools/signatures.py build stops if the row and its function in runtime/src have different arguments. It makes five things from the row: a stub, which is an export in the DLL's PE image with a number; a thunk, one for all functions of the same shape; a wrapper in runtime/src/api.rt; an entry in the database for mast check; and the row in the provenance table. 32-bit programs use the same rows, and what differs is in structures, narrow and messages.">
-</picture>
+</picture></a>
 
 One file for each DLL. `tools/signatures.py build` makes from them the stub images under
 `build/resources/system/Windows/System32`, the thunks in `build/thunks.s`, the API's wrappers in
@@ -16,7 +16,7 @@ stops when a row and its function in `runtime/src` don't have the same arguments
 
 | On 23 December 2026 | Functions |
 | --- | --- |
-| In the table | 10,746, over 145 DLLs |
+| In the table | 10,827, in nearly 150 DLLs |
 | `conformant` | 14 |
 | `implemented` | 6,755 |
 | `partial` | 1,910 |
@@ -57,7 +57,7 @@ Statuses:
 
 ## 32-bit programs
 
-`docs/m5-32bit.md` has the design. A 32-bit program calls the same functions as a 64-bit one, and what differs is in three
+The [specification](../docs/specification.md#8-32-bit-programs) has the design. A 32-bit program calls the same functions as a 64-bit one, and what differs is in three
 files that `tools/narrow.py` reads: `structures`, `narrow` and `messages`. `narrow-com` (COM, OLE, RPC) and `narrow-crt` (the C and
 C++ runtimes) have the format of `narrow`. `guest32.s` has the functions that must be x86 code. `tests/narrow/run.sh` compares
 all of it with what a compiler makes of the headers, for both kinds of processes.
@@ -141,4 +141,4 @@ A message without a line carries numbers.
 
 ---
 
-← [Technical guide](../docs/technical.md) · [Docs](../README.md#docs) · [Provenance](../PROVENANCE.md) →
+← [Blood](../docs/blood.md) · [Docs](../README.md#docs) · Next: [Platform facts](../docs/platform-facts.md) →

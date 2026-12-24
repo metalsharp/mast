@@ -13,10 +13,10 @@ rules make that statement one that can be defended. They bind everyone who write
 | **What is kept** | A row in [PROVENANCE.md](PROVENANCE.md) for every function, attestations, and scans |
 | **Still to come** | The review by a person and the scan, when the project is finished |
 
-<picture>
+<a href="assets/docs/cleanroom-fence-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/docs/cleanroom-fence-dark.svg">
   <img src="assets/docs/cleanroom-fence-light.svg" width="100%" alt="Two groups with a fence between them. The core group writes the loader, the translator, the runtime and the Windows API, and has not worked on Wine or ReactOS. The bridge group ports the graphics engines, whose code faces Wine, and writes no core API code. Only mbi.h, which is Mast's own, crosses the fence. Below: what may be used, such as Microsoft's public pages and standards, and what may not, such as Wine, ReactOS, Microsoft's source and the text of the SDK's headers.">
-</picture>
+</picture></a>
 
 **On this page:** [Sources](#sources) · [How the work is done](#how-the-work-is-done) · [What was seen by accident](#what-was-seen-by-accident) · [The attestation](#the-attestation)
 
@@ -85,4 +85,4 @@ Each core API author adds a signed file to `attestations/` with this text:
 
 ---
 
-[Docs](README.md#docs) · Next: [Provenance](PROVENANCE.md) →
+← [Differences from Windows](docs/deviations.md) · [Docs](README.md#docs) · Next: [Provenance](PROVENANCE.md) →

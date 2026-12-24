@@ -5,10 +5,10 @@
 **Where each Windows function in Mast's core comes from.** One row for each Windows function in the core. "Review" is that of a person against the pages, and "scan" the
 comparison with Wine and ReactOS, as [CLEANROOM.md](CLEANROOM.md) asks.
 
-<picture>
+<a href="assets/docs/provenance-row-light.svg"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/docs/provenance-row-dark.svg">
   <img src="assets/docs/provenance-row-light.svg" width="100%" alt="What a row says. The public page that the function was written from, or the pages around it if it has none: done for every function. The function, written by a language model in Rattle: done for every function. Tests that compare fields with the page: done for some. The review by a person against the page, and the scan that compares it with Wine and ReactOS: both wait until the project is finished, as the owner decided.">
-</picture>
+</picture></a>
 
 > [!IMPORTANT]
 > **Neither the review nor the scan is done.** The owner decided on 20 December 2026 that the review and the scan happen when the project is
@@ -88,7 +88,7 @@ What programs rely on and no page tells. All of it is part of the review.
   exit tests. They are part of the review.
 - The ordinals of oleaut32.dll's exports in `signatures/oleaut32.sig` are an interoperability
   fact too: 7-Zip imports them by number. Microsoft Learn doesn't give them, so they were written by a language model,
-  and are checked by what 7-Zip does with them: its command line in M2's corpus and its File Manager in M4's exit
+  and are checked by what 7-Zip does with them: its command line in the corpus and its File Manager in the exit
   test. They are part of the review.
 - The ordinals of msi.dll come from a published table of its exports. The layouts of a package's and a cabinet's signature have
   no page; they were written by a language model and are confirmed by Microsoft's own signatures, which Mast finds valid.
