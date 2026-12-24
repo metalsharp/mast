@@ -73,6 +73,17 @@ pub fn put32<S: Vm>(s: &S, at: u64, value: u64) {
     ('runtime/src/narrow_exception.rt', '    let flags = peek32(from);\n    if flags & 1 != 0 {\n        poke(t + RIP,', '    let flags = peek32(from);\n    poke(t + ARM_HOW, 2);\n    if flags & 1 != 0 {\n        poke(t + RIP,'),
     ('signatures/guest32.s', '    mov ecx, eax\n    mov eax, 0x80000000\n    syscall\n', '    mov ecx, eax\n    mov eax, 0x80000000\n    .byte 0x9A\n    .long 0x7FFE2010\n    .word 0x2B\n'),
     # The end of a run: into the runtime as every other call, see `stub`.
+    # The array of a thread's blocks is also in the Mac's slots, if the thread runs with those.
+    ('runtime/src/module.rt', 'else { poke(peek(t + TEB) + 0x58, at); } }', 'else { crate::host::mast_intel_array(t, at); } }'),
+    ('runtime/src/host.rt', 'pub fn mast_arm_apart(a: u64, b: u64) -> u64 { 0 }', 'pub fn mast_arm_apart(a: u64, b: u64) -> u64 { 0 }\npub fn mast_intel_array(a: u64, b: u64) -> u64 { 0 }'),
+    ('runtime/imports', 'mast_arm_apart runtime::host::mast_arm_apart ii>i', 'mast_arm_apart runtime::host::mast_arm_apart ii>i\nmast_intel_array runtime::host::mast_intel_array ii>i'),
+    # What is past the first words of the TEB is found by its address, not by gs, for the same reason.
+    ('signatures/guest.s', '    mov dword ptr gs:[0x68], 0\n    mov rax, gs:[rax * 8 + 0x1480]', '    mov dword ptr gs:[0x68], 0\n    mov rdx, gs:[0x30]\n    mov rax, [rdx + rax * 8 + 0x1480]'),
+    ('signatures/guest.s', '    jae 1f\n    mov rax, gs:[rax * 8 + 0x1480]', '    jae 1f\n    mov rdx, gs:[0x30]\n    mov rax, [rdx + rax * 8 + 0x1480]'),
+    ('signatures/guest.s', '    mov gs:[rax * 8 + 0x1480], rdx', '    mov r8, gs:[0x30]\n    mov [r8 + rax * 8 + 0x1480], rdx'),
+    ('signatures/guest.s', '    mov rdx, gs:[0x1780]\n    test rdx, rdx\n    jz 9f\n    mov dword', '    mov rdx, gs:[0x30]\n    mov rdx, [rdx + 0x1780]\n    test rdx, rdx\n    jz 9f\n    mov dword'),
+    ('signatures/guest.s', '    mov rdx, gs:[0x1780]\n    test rdx, rdx\n    jz 9f\n    mov rax', '    mov rdx, gs:[0x30]\n    mov rdx, [rdx + 0x1780]\n    test rdx, rdx\n    jz 9f\n    mov rax'),
+    ('signatures/guest.s', '    mov r8, gs:[0x1780]', '    mov r8, gs:[0x30]\n    mov r8, [r8 + 0x1780]'),
     ('signatures/guest.s', 'MastCallbackReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    syscall\n', 'MastCallbackReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    lea r11, [rip + 7]\n    .byte 0xFF, 0x24, 0x25\n    .long 0x7FFE1000\n'),
     ('signatures/guest.s', 'MastConsolidateReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    syscall\n', 'MastConsolidateReturn:\n    mov r10, rax\n    mov eax, 0x80000000\n    lea r11, [rip + 7]\n    .byte 0xFF, 0x24, 0x25\n    .long 0x7FFE1000\n'),
 ]
@@ -86,7 +97,7 @@ def sources(tree):
             sys.exit('tools/intel.py: %s has this %d times, and not once:\n%s' % (path, t.count(old), old))
         texts[path] = t.replace(old, new)
     path = 'runtime/imports'
-    rows = [line.split(' ', 1) for line in open(tree + '/' + path).read().splitlines()]
+    rows = [line.split(' ', 1) for line in (texts.get(path) or open(tree + '/' + path).read()).splitlines()]
     texts[path] = ''.join('%s %s\n' % (SYMBOLS.get(name, name), rest) for name, rest in rows)
     for path, t in texts.items():
         open(tree + '/' + path, 'w').write(t)

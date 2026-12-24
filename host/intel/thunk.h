@@ -24,6 +24,56 @@
     jne \bad
 .endm
 
+// The words of the TEB that programs read by gs itself: 08h to 17h (the stack), 20h to 2Fh (the fiber), 30h (its address), 40h to 4Fh
+// (the numbers), 58h to 67h (the blocks of thread variables, and the PEB) and 68h (the last error). The rest of the TEB they find
+// by its address. The words at 0 and 18h stay the Mac's: other threads look there, for pthread_kill.
+//
+// \block has the place of these records, and rcx the TEB. They change rax and xmm0.
+.macro words_in block
+    // Until all are there, a signal finds the Mac's in W_OWN and puts the TEB's in again.
+    mov eax, WORDS_ON_THE_WAY
+    xchg [\block + W_STATE], rax
+.irp n, 0x08, 0x20, 0x40, 0x58
+    movups xmm0, [rcx + \n]
+    movups [\block + W_GIVEN + \n], xmm0
+    movups gs:[\n], xmm0
+.endr
+    mov eax, [rcx + 0x68]
+    mov [\block + W_GIVEN + 0x68], rax
+    mov gs:[0x68], rax
+    mov qword ptr [\block + W_STATE], WORDS_IN
+.endm
+.macro words_own block
+.irp n, 0x08, 0x20, 0x40, 0x58
+    movups xmm0, gs:[\n]
+    movups [\block + W_OWN + \n], xmm0
+.endr
+    mov rax, gs:[0x68]
+    mov [\block + W_OWN + 0x68], rax
+.endm
+// What the program wrote by gs goes to the TEB. What it wrote there by the TEB's address stays.
+.macro words_out block
+.irp n, 0x08, 0x10, 0x20, 0x28, 0x68
+    mov rax, gs:[\n]
+    cmp rax, [\block + W_GIVEN + \n]
+    je 7f
+    .if \n == 0x68
+    mov [rcx + \n], eax
+    .else
+    mov [rcx + \n], rax
+    .endif
+7:
+.endr
+.endm
+.macro words_back block
+.irp n, 0x08, 0x20, 0x40, 0x58
+    movups xmm0, [\block + W_OWN + \n]
+    movups gs:[\n], xmm0
+.endr
+    mov rax, [\block + W_OWN + 0x68]
+    mov gs:[0x68], rax
+.endm
+
 // There are so many bytes from the fifth argument on, less than a page.
 .macro stack_arguments size
     mov r13, [rbx + RSP]

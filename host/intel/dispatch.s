@@ -82,9 +82,12 @@ _mast_intel_enters:
     mov eax, cs
     push rax
     push qword ptr [rbx + RIP]
+    cmp dword ptr [rip + _mast_intel_shares], 0
+    jne Lwords_in
     mov rdi, [rbx + CPU_GS]
     mov eax, SET_GS
     syscall
+Lentering:
     cmp qword ptr [rbx + THREAD_HOW], HOW_WHOLE
     je Lwhole
     fldcw [rbx + CPU_X87_CONTROL]
@@ -116,6 +119,15 @@ Lwhole:
     vinsertf128 ymm\n, ymm\n, [rbx + CPU_UPPERS + 16 * \n], 1
 .endr
     jmp Lgeneral
+Lwords_in:
+    mov rdx, [rbx + I_IMAGE]
+    mov rcx, [rbx + CPU_GS]
+    words_own rdx
+    mov qword ptr [rdx + W_STATE], WORDS_ON_THE_WAY
+    // From here on a signal knows that the words aren't the Mac's.
+    mov gs:[TEB_SELF], rcx
+    words_in rdx
+    jmp Lentering
 // 32-bit code finds its TEB by fs, and the Mac's gs stays: none of it uses that.
 Lenter_narrow:
     push CODE_32
@@ -198,9 +210,21 @@ _mast_intel_entry:
     cmp qword ptr [rbx + I_STEP], 0
     jne Lstep
 Lstepped:
+    cmp dword ptr [rip + _mast_intel_shares], 0
+    jne Lwords_back
     mov rdi, [rbx + I_BASE]
     mov eax, SET_GS
     syscall
+    mov eax, STOP_SYSCALL
+    jmp _mast_intel_left
+Lwords_back:
+    mov rdx, [rbx + I_IMAGE]
+    mov rcx, gs:[TEB_SELF]
+    words_out rdx
+    mov qword ptr [rdx + W_STATE], WORDS_LEAVING
+    words_back rdx
+    mov qword ptr gs:[TEB_SELF], 0
+    mov qword ptr [rdx + W_STATE], 0
     mov eax, STOP_SYSCALL
     jmp _mast_intel_left
 Lstep:
@@ -286,7 +310,13 @@ _mast_intel_end:
     // 2: it runs no guest code while it waits for the lock, see host/dispatch.s.
     mov qword ptr [rbx + THREAD_IN_GUEST], 2
     call _mast_runtime_lock
-    mov qword ptr [rbx + THREAD_IN_GUEST], 0
+    // Another thread may have written there just before this one left, see mast_intel_array.
+    cmp dword ptr [rip + _mast_intel_shares], 0
+    je 1f
+    mov rax, [rbx + I_IMAGE]
+    mov rax, [rax + W_OWN + 0x58]
+    mov gs:[0x58], rax
+1:  mov qword ptr [rbx + THREAD_IN_GUEST], 0
     cmp r12d, STOP_SYSCALL
     jne Lstopped
     // The number: an export of Mast's if its top bit is set, else a service of NT.
@@ -606,6 +636,8 @@ _mast_intel_on_signal:
     jmp _mast_intel_signal
 1:  mov r12, [rbx + TEB_THREAD]
     mov r13d, edi
+    cmp dword ptr [rip + _mast_intel_shares], 0
+    jne 3f
     push rsi
     push rdx
     mov rdi, [r12 + I_BASE]
@@ -625,6 +657,34 @@ _mast_intel_on_signal:
     pop r12
     pop rbx
     ret
+    // The same for a program that has the Mac's gs. rbx is the TEB.
+3:  push r14
+    push r15
+    mov r14, [r12 + I_IMAGE]
+    mov r15, [r14 + W_STATE]
+    mov rcx, rbx
+    cmp r15, WORDS_IN
+    jne 4f
+    words_out r14
+4:  mov qword ptr [r14 + W_STATE], WORDS_LEAVING
+    words_back r14
+    mov qword ptr gs:[TEB_SELF], 0
+    mov qword ptr [r14 + W_STATE], 0
+    mov edi, r13d
+    mov rcx, r12
+    call _mast_intel_signal
+    test eax, eax
+    jz 5f
+    // On the way out the Mac's words are what was to come next.
+    cmp r15, WORDS_LEAVING
+    je 6f
+    mov rcx, rbx
+    mov gs:[TEB_SELF], rcx
+    words_in r14
+6:  mov [r14 + W_STATE], r15
+5:  pop r15
+    pop r14
+    jmp 2b
 
 .section __TEXT,__const
 .p2align 2

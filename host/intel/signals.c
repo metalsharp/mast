@@ -283,9 +283,25 @@ uint64_t x86_mode(uint64_t narrow) {
     return narrow;
 }
 
+// Whether a 64-bit program runs with the Mac's gs, whose first words are the TEB's while it does. That saves two calls of the kernel for
+// each call of the API, but a program that reads other places of the TEB by gs itself finds the Mac's there.
+int mast_intel_shares;
+
+// A thread's array of blocks of thread variables. The thread may be running the program, or be on its way: the runtime's lock is held.
+uint64_t mast_intel_array(uint64_t t, uint64_t array) {
+    __atomic_store_n((uint64_t *)(F(t, THREAD_TEB) + 0x58), array, __ATOMIC_SEQ_CST);
+    if (!mast_intel_shares || !F(t, I_READY)) return 0;
+    uint64_t *state = (uint64_t *)(F(t, I_IMAGE) + W_STATE), now;
+    while ((now = __atomic_load_n(state, __ATOMIC_SEQ_CST)) == WORDS_ON_THE_WAY || now == WORDS_LEAVING) sched_yield();
+    if (now == WORDS_IN) __atomic_store_n((uint64_t *)(F(t, I_BASE) + 0x58), array, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
 // Before the first thread runs the guest: the handlers, and the page that the stubs find the runtime's entries in.
 uint64_t mast_arm_start(void) {
     pthread_key_create(&key, done_with);
+    const char *shares = getenv("MAST_INTEL_GS");
+    mast_intel_shares = shares && !strcmp(shares, "shared");
     // The slots of the keys are words of what gs has the base of, which only a look at one tells.
     pthread_setspecific(key, &key);
     for (uint64_t at = 0; at < 8192 && !mast_intel_place; at += 8) { uint64_t word; __asm__ volatile("movq %%gs:(%1), %0" : "=r"(word) : "r"(at)); if (word == (uint64_t)&key) mast_intel_place = at; }
