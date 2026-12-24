@@ -302,10 +302,10 @@ int main(void) {
         bad |= one[CPU_RIP / 8] != two[CPU_RIP / 8];
         bad |= memcmp((uint8_t *)one + VECTORS, (uint8_t *)two + VECTORS, 0x100) != 0;
         bad |= memcmp((uint8_t *)one + CPU_UPPERS, (uint8_t *)two + CPU_UPPERS, 0x100) != 0;
-        // Where only a jump saw the flags, a fault soon after it may show others in CF, PF, AF and SF, which nothing would have read.
+        // Flags that nothing reads before they are made again may be others if something faults meanwhile.
         uint64_t other_flags = one[CPU_FLAGS / 8] ^ two[CPU_FLAGS / 8];
-        int faulted = stop1 == STOP_ACCESS || stop1 == STOP_FLOAT || stop1 == STOP_PROTECTION || stop1 == STOP_X87;
-        if (faulted && other_flags != 0 && (other_flags & ~0x95ull) == 0) { other_flags = 0; loose++; }
+        int faulted = stop1 == STOP_ACCESS || stop1 == STOP_DIVIDE || stop1 == STOP_FLOAT || stop1 == STOP_PROTECTION || stop1 == STOP_X87;
+        if (faulted && other_flags != 0 && (other_flags & ~0x8D5ull) == 0) { other_flags = 0; loose++; }
         bad |= other_flags != 0;
         bad |= one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8];
         // All of x87 but C1, and but what empty registers had.
@@ -339,7 +339,7 @@ int main(void) {
     if (ahead) printf("blocks: %ld blocks translated ahead%s and loaded\n", loaded, moved ? " at another base" : "");
     printf("blocks: %ld runs alike, %ld differ\n", alike, differ);
     if (endless) printf("blocks: %ld never ended\n", endless);
-    if (loose) printf("blocks: %ld of them faulted soon after a jump that alone saw the flags\n", loose);
+    if (loose) printf("blocks: %ld of them faulted before flags that nothing had read were made again\n", loose);
     // With MAST_JIT_STATS: what the translator left to the interpreter, as "count op sub", for the test to name.
     const uint64_t *counts = (const uint64_t *)x86_counts();
     if (counts && getenv("MAST_JIT_STATS"))

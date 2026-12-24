@@ -52,5 +52,30 @@ int main(int argc, char **argv) {
     for (long i = 0; i < rounds; i++) want += 1000 + (uint64_t)i;
     double ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
     printf("changes: %ld rounds, sum %llu (%llu wanted), stop %llu, %.1f ms\n", rounds, state[8], want, stop, ms);
-    return state[8] == want && stop == STOP_BREAKPOINT ? 0 : 1;
+    int wrong = !(state[8] == want && stop == STOP_BREAKPOINT);
+
+    // A function that writes the instruction after its call, as programs that unpack themselves have: the return has to find
+    // the new one, though what follows a call is in the block of the call. Called by its address and through a register.
+    // MADE: mov [rbx + 1], esi; ret. What rbx points to is in the caller.
+    static const uint8_t writes[] = {0x89, 0x73, 0x01, 0xC3};
+    for (int through = 0; through < 2; through++) {
+        // again: call MADE, or call rdx and three bytes of nop; mov eax, imm32; add r8, rax; inc esi; cmp esi, edi; jne again; int3
+        uint8_t caller[] = {0xE8, 0xFB, 0x0F, 0, 0, 0xB8, 0, 0, 0, 0, 0x49, 0x01, 0xC0, 0xFF, 0xC6, 0x39, 0xFE, 0x75, 0xED, 0xCC};
+        if (through) memcpy(caller, (uint8_t[]){0x0F, 0x1F, 0x00, 0xFF, 0xD2}, 5);
+        part[(CODE >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE | PAGE_EXECUTE;
+        x86_forget(state, CODE, 0x2000);
+        memcpy((void *)MADE, writes, sizeof writes);
+        memcpy((void *)CODE, caller, sizeof caller);
+        state[2] = MADE;
+        state[3] = CODE + 5;
+        state[4] = DATA + 0xF00;
+        state[6] = state[8] = 0;
+        state[7] = (uint64_t)rounds;
+        state[CPU_RIP / 8] = CODE;
+        stop = x86_run(state, 0);
+        want = (uint64_t)rounds * (uint64_t)(rounds - 1) / 2;
+        printf("changes: after a call%s, sum %llu (%llu wanted), stop %llu\n", through ? " through a register" : "", state[8], want, stop);
+        wrong |= !(state[8] == want && stop == STOP_BREAKPOINT);
+    }
+    return wrong;
 }
