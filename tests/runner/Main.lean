@@ -39,8 +39,10 @@ def run (root : FilePath) (program : String) : IO (Array Field × Option String)
   let place := out / "containers" / program
   if ← place.pathExists then IO.FS.removeDirAll place
   IO.FS.createDirAll place
+  -- MAST names the package to test, as for the suites in bash.
+  let mast := (← IO.getEnv "MAST").getD (root / "build" / "mast.framework" / "Helpers" / "mast").toString
   let result ← IO.Process.output {
-    cmd := (root / "build" / "mast.framework" / "Helpers" / "mast").toString
+    cmd := mast
     args := #["run", (out / s!"{program}.exe").toString]
     env := #[("MAST_CONTAINERS", some place.toString)] }
   let lines := ((result.stdout.replace "\r\n" "\n").splitOn "\n").filter (· != "")
