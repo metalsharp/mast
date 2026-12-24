@@ -20,6 +20,10 @@ if [ $# = 0 ]; then
   for c in x86_64 i686; do
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/pseudo.c -o "$out/pseudo-$c.exe"
     (cd "$out" && "$mast" run "pseudo-$c.exe") || failed=$((failed + 1))
+    # The end of a process whose thread owned a critical section.
+    $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/orphan.c -o "$out/orphan-$c.exe"
+    code=0; said=$(cd "$out" && perl -e 'alarm 30; exec @ARGV' "$mast" run "orphan-$c.exe" | tr -d '\r' | tr '\n' ' ') || code=$?
+    [ "$code $said" = "23 ends held " ] && echo "orphan, $c: passed" || { echo "orphan, $c: FAILED: $code $said"; failed=$((failed + 1)); }
     # What an installer puts into the registry's environment, two starts.
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/variables.c -o "$out/variables-$c.exe" -lgdi32
     for how in set ""; do (cd "$out" && MAST_CONTAINERS="$out/variables-$c" "$mast" run "variables-$c.exe" $how) || failed=$((failed + 1)); done

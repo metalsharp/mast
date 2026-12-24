@@ -380,7 +380,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `LsaLookupNames` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsalookupnames) | – | Waits | Waits |
 | `LsaLookupNames2` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsalookupnames2) | – | Waits | Waits |
 | `LsaLookupSids` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsalookupsids) | – | Waits | Waits |
-| `LsaNtStatusToWinError` | advapi32.dll | partial | `runtime/src/advapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsantstatustowinerror) | 1 fields | Waits | Waits |
+| `LsaNtStatusToWinError` | advapi32.dll | partial | `runtime/src/advapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsantstatustowinerror) | 4 fields | Waits | Waits |
 | `LsaOpenPolicy` | advapi32.dll | partial | `runtime/src/advapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsaopenpolicy) | – | Waits | Waits |
 | `LsaOpenTrustedDomainByName` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsaopentrusteddomainbyname) | – | Waits | Waits |
 | `LsaQueryCAPs` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsaquerycaps) | – | Waits | Waits |

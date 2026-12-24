@@ -1,0 +1,749 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! debugserver.exe PORT PROGRAM ARGUMENTS: what `mast debug` starts in the program's container. It debugs the program with
+//! Windows' own functions, see `debug`, and serves GDB's remote protocol on this Mac's own address, by its manual's appendix
+//! "GDB Remote Serial Protocol", so that lldb and gdb have the program with x86's registers. One that connects finds the program
+//! stopped before its first instruction. If it goes, the program runs on.
+
+use crate::bridge::mac_path;
+use crate::debug::{ContinueDebugEvent, DebugActiveProcessStop, DebugBreakProcess, WaitForDebugEvent};
+use crate::effects::*;
+use crate::k_base as base;
+use crate::msi_main::{command_line, word};
+use crate::own::{Buffer, SCRATCH, Wide, ascii, copy, give_back, keep, keep_wide, size_of_text};
+use crate::shellapi::guest_alloc;
+use crate::state::*;
+use crate::text;
+use crate::thread_api as threads;
+use crate::tools::{end, print, tell};
+use crate::winsock as net;
+
+// The program's own memory for what Windows' functions take and give.
+const M_EVENT: u64 = 0;
+const M_CONTEXT: u64 = 0x100;
+const M_START: u64 = 0x600;
+const M_INFO: u64 = 0x680;
+const M_SMALL: u64 = 0x700;
+const M_IN: u64 = 0x1000;
+const M_OUT: u64 = 0x9000;
+const M_SIZE: u64 = 0x21000;
+/// The longest packet either way, as qSupported tells it. What comes is escaped at most once a byte.
+const LONGEST: u64 = 0x4000;
+const IN_ROOM: u64 = M_OUT - M_IN;
+
+// What the server knows, in memory of its own.
+const D_MEMORY: u64 = 0;
+const D_SOCKET: u64 = 8;
+const D_PROCESS: u64 = 16;
+const D_NUMBER: u64 = 24;
+/// The thread that the client asks about, 0 for the one that stopped.
+const D_CHOSEN: u64 = 32;
+/// The thread that stopped, why (see `STOP_…`), and the signal.
+const D_THREAD: u64 = 40;
+const D_WHY: u64 = 48;
+const D_SIGNAL: u64 = 56;
+/// Whether an event waits for ContinueDebugEvent.
+const D_WAITS: u64 = 64;
+const D_NARROW: u64 = 72;
+// Lists: threads, modules and the breakpoints that are written into code.
+const D_THREADS: u64 = 80;
+const D_MODULES: u64 = 88;
+const D_BREAKS: u64 = 96;
+const D_HAVE: u64 = 104;
+/// The client needs no `+`, is lldb, and knows `swbreak`.
+const D_SILENT: u64 = 112;
+const D_LLDB: u64 = 120;
+const D_SWBREAK: u64 = 128;
+/// The process's end was told, and its code.
+const D_OVER: u64 = 136;
+const D_CODE: u64 = 144;
+/// The client asked for a stop.
+const D_ASKED: u64 = 152;
+/// How far from the address that it asks for the program's image is.
+const D_SLIDE: u64 = 160;
+/// The processor that the program is for, as its file says.
+const D_MACHINE: u64 = 168;
+const D_ROOM: u64 = 176;
+
+const STOP_BREAK: u64 = 0;
+/// At a breakpoint of the client's.
+const STOP_OWN_BREAK: u64 = 1;
+const STOP_STEP: u64 = 2;
+const STOP_FAULT: u64 = 3;
+
+// A thread: its number, handle, TEB, and whether it is held for another's step. A module: its base and its path. A breakpoint: its
+// place and the byte that was there. The first word of each is the next one.
+const N_A: u64 = 8;
+const N_B: u64 = 16;
+const N_C: u64 = 24;
+const N_HELD: u64 = 32;
+const N_SIZE: u64 = 40;
+
+const CONTINUE: u64 = 0x10002;
+const NOT_HANDLED: u64 = 0x80010001;
+const SIGINT: u64 = 2;
+const SIGILL: u64 = 4;
+const SIGTRAP: u64 = 5;
+const SIGFPE: u64 = 8;
+const SIGSEGV: u64 = 11;
+
+fn add(d: u64, list: u64, a: u64, b: u64, c: u64) -> u64 {
+    let n = keep(N_SIZE);
+    poke(n, peek(d + list));
+    poke(n + N_A, a);
+    poke(n + N_B, b);
+    poke(n + N_C, c);
+    poke(n + N_HELD, 0);
+    poke(d + list, n);
+    n
+}
+fn find(d: u64, list: u64, a: u64) -> u64 { let mut n = peek(d + list); while n != 0 && peek(n + N_A) != a { n = peek(n); } n }
+fn take_out(d: u64, list: u64, a: u64) {
+    let mut at = d + list;
+    while peek(at) != 0 && peek(peek(at) + N_A) != a { at = peek(at); }
+    let n = peek(at);
+    if n != 0 { poke(at, peek(n)); give_back(n); }
+}
+fn small(d: u64) -> bool { peek(d + D_NARROW) != 0 }
+
+// Registers, in the order in which the client gets them.
+
+/// A register: its name, where the context has it, how many bytes of it, and how many the client gets. Place 0 is the TEB's
+/// address, and place 1 is nothing's.
+struct Register { name: &'static [u8], at: u64, has: u64, size: u64 }
+const NAMES: [&[u8]; 24] = [b"rax", b"rbx", b"rcx", b"rdx", b"rsi", b"rdi", b"rbp", b"rsp", b"r8", b"r9", b"r10", b"r11", b"r12", b"r13", b"r14", b"r15",
+    b"rip", b"eflags", b"cs", b"ss", b"ds", b"es", b"fs", b"gs"];
+const PLACES: [u64; 24] = [0x78, 0x90, 0x80, 0x88, 0xA8, 0xB0, 0xA0, 0x98, 0xB8, 0xC0, 0xC8, 0xD0, 0xD8, 0xE0, 0xE8, 0xF0, 0xF8, 0x44, 0x38, 0x42, 0x3A, 0x3C, 0x3E, 0x40];
+const NAMES32: [&[u8]; 16] = [b"eax", b"ecx", b"edx", b"ebx", b"esp", b"ebp", b"esi", b"edi", b"eip", b"eflags", b"cs", b"ss", b"ds", b"es", b"fs", b"gs"];
+const PLACES32: [u64; 16] = [0xB0, 0xAC, 0xA8, 0xA4, 0xC4, 0xB4, 0xA0, 0x9C, 0xB8, 0xC0, 0xBC, 0xC8, 0x98, 0x94, 0x90, 0x8C];
+const STACK: [&[u8]; 8] = [b"st0", b"st1", b"st2", b"st3", b"st4", b"st5", b"st6", b"st7"];
+const CONTROL: [&[u8]; 8] = [b"fctrl", b"fstat", b"ftag", b"fiseg", b"fioff", b"foseg", b"fooff", b"fop"];
+const VECTORS: [&[u8]; 16] = [b"xmm0", b"xmm1", b"xmm2", b"xmm3", b"xmm4", b"xmm5", b"xmm6", b"xmm7", b"xmm8", b"xmm9", b"xmm10", b"xmm11", b"xmm12", b"xmm13", b"xmm14", b"xmm15"];
+/// Of CONTROL: places in the area of FXSAVE, and their sizes.
+const SAVED: [(u64, u64); 8] = [(0, 2), (2, 2), (4, 1), (12, 2), (8, 4), (20, 2), (16, 4), (6, 2)];
+/// The area of FXSAVE in CONTEXT and in WOW64_CONTEXT, whose x87 registers are in FloatSave too.
+const AREA: u64 = 0x100;
+const AREA32: u64 = 0xCC;
+const FLOAT_SAVE: u64 = 0x1C;
+
+fn count(narrow: bool) -> u64 { if narrow { 43 } else { 59 } }
+fn register(narrow: bool, n: u64) -> Register {
+    let (plain, vectors, word) = if narrow { (16u64, 8u64, 4u64) } else { (24, 16, 8) };
+    if n < plain {
+        if narrow { return Register { name: NAMES32[n as usize], at: PLACES32[n as usize], has: 4, size: 4 }; }
+        let (has, size) = if n < 17 { (8, 8) } else if n == 17 { (4, 4) } else { (2, 4) };
+        return Register { name: NAMES[n as usize], at: PLACES[n as usize], has, size };
+    }
+    let area = if narrow { AREA32 } else { AREA };
+    let k = n - plain;
+    if k < 8 { return Register { name: STACK[k as usize], at: if narrow { FLOAT_SAVE + 28 + 10 * k } else { area + 32 + 16 * k }, has: 10, size: 10 }; }
+    if k < 16 { let (at, has) = SAVED[(k - 8) as usize]; return Register { name: CONTROL[(k - 8) as usize], at: area + at, has, size: 4 }; }
+    let k = k - 16;
+    if k < vectors { return Register { name: VECTORS[k as usize], at: area + 160 + 16 * k, has: 16, size: 16 }; }
+    if k == vectors { return Register { name: b"mxcsr", at: if narrow { area + 24 } else { 0x34 }, has: 4, size: 4 }; }
+    let first = k == vectors + 1;
+    Register { name: if first { b"fs_base" } else { b"gs_base" }, at: if first == narrow { 0 } else { 1 }, has: 0, size: word }
+}
+/// The description of the registers, which the client asks for as target.xml.
+fn description<S: Sys>(s: &S, narrow: bool, b: &mut Buffer<S>) {
+    b.text(b"<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\"><architecture>");
+    b.text(if narrow { b"i386" } else { b"i386:x86-64" });
+    b.text(b"</architecture><osabi>Windows</osabi><feature name=\"org.gnu.gdb.i386.core\">");
+    let _ = s;
+    let plain = if narrow { 32 } else { 40 };
+    for n in 0..count(narrow) {
+        let r = register(narrow, n);
+        if n == plain { b.text(b"</feature><feature name=\"org.gnu.gdb.i386.sse\">"); }
+        if n == count(narrow) - 2 { b.text(b"</feature><feature name=\"org.gnu.gdb.i386.segments\">"); }
+        b.text(b"<reg name=\"");
+        b.text(r.name);
+        b.text(b"\" bitsize=\"");
+        b.number(8 * r.size, false);
+        b.text(b"\" regnum=\"");
+        b.number(n, false);
+        b.text(b"\" type=\"");
+        let counter = if narrow { 8 } else { 16 };
+        let stack = if narrow { n == 4 || n == 5 } else { n == 6 || n == 7 };
+        b.text(if n == counter { b"code_ptr" } else if stack { b"data_ptr" } else if r.size == 10 { b"i387_ext" } else if r.size == 16 { b"uint128" } else if r.size == 8 { b"int64" } else { b"int32" });
+        b.text(b"\"/>");
+    }
+    b.text(b"</feature></target>");
+}
+
+// Threads and memory of the program.
+
+fn context<S: Sys>(s: &S, d: u64, handle: u64) -> Result<bool, Fault> {
+    let c = peek(d + D_MEMORY) + M_CONTEXT;
+    if small(d) { poke32(c, 0x1003F); return Ok(threads::Wow64GetThreadContext(s, handle, c)? != 0); }
+    poke32(c + 0x30, 0x10000F);
+    Ok(threads::GetThreadContext(s, handle, c)? != 0)
+}
+fn put_context<S: Sys>(s: &S, d: u64, handle: u64) -> Result<bool, Fault> {
+    let c = peek(d + D_MEMORY) + M_CONTEXT;
+    Ok(if small(d) { threads::Wow64SetThreadContext(s, handle, c)? } else { threads::SetThreadContext(s, handle, c)? } != 0)
+}
+/// The thread that the client asks about, whose context is there then. 0 if there is none.
+fn asked<S: Sys>(s: &S, d: u64) -> Result<u64, Fault> {
+    let number = if peek(d + D_CHOSEN) != 0 { peek(d + D_CHOSEN) } else { peek(d + D_THREAD) };
+    let t = find(d, D_THREADS, number);
+    Ok(if t != 0 && context(s, d, peek(t + N_B))? { t } else { 0 })
+}
+fn give_register<S: Sys>(d: u64, t: u64, n: u64, b: &mut Buffer<S>) {
+    let r = register(small(d), n);
+    let c = peek(d + D_MEMORY) + M_CONTEXT;
+    for i in 0..r.size {
+        let v = if r.at == 0 { peek(t + N_C) >> (8 * i) as u32 & 0xFF } else if i < r.has { peek8(c + r.at + i) } else { 0 };
+        b.hex(v, 2, false);
+    }
+}
+/// Takes a register's bytes, which are written in digits from `at` on, and gives where the next begin.
+fn take_register(d: u64, n: u64, at: u64, last: u64) -> u64 {
+    let r = register(small(d), n);
+    let c = peek(d + D_MEMORY) + M_CONTEXT;
+    let mut i = 0u64;
+    while i < r.size && at + 2 * i + 1 < last { if i < r.has { if let Some(v) = byte(at + 2 * i) { poke8(c + r.at + i, v); } } i += 1; }
+    at + 2 * r.size
+}
+/// Reads as much as there is, into the place for what goes out.
+fn read<S: Sys>(s: &S, d: u64, at: u64, size: u64) -> Result<u64, Fault> {
+    let m = peek(d + D_MEMORY);
+    let mut done = 0u64;
+    // A page that isn't there ends it, and what is before that one is told.
+    while done < size {
+        let n = least(size - done, 4096 - (at + done) % 4096);
+        poke(m + M_SMALL, 0);
+        if base::ReadProcessMemory(s, peek(d + D_PROCESS), at + done, m + M_OUT + done, n, m + M_SMALL)? == 0 { break; }
+        done += n;
+    }
+    Ok(done)
+}
+fn write<S: Sys>(s: &S, d: u64, at: u64, from: u64, size: u64) -> Result<bool, Fault> {
+    let m = peek(d + D_MEMORY);
+    let good = base::WriteProcessMemory(s, peek(d + D_PROCESS), at, from, size, m + M_SMALL)? != 0;
+    base::FlushInstructionCache(s, peek(d + D_PROCESS), at, size)?;
+    Ok(good)
+}
+fn put_break<S: Sys>(s: &S, d: u64, at: u64) -> Result<bool, Fault> {
+    if find(d, D_BREAKS, at) != 0 { return Ok(true); }
+    if read(s, d, at, 1)? != 1 { return Ok(false); }
+    let m = peek(d + D_MEMORY);
+    let old = peek8(m + M_OUT);
+    poke8(m + M_SMALL + 16, 0xCC);
+    if !write(s, d, at, m + M_SMALL + 16, 1)? { return Ok(false); }
+    add(d, D_BREAKS, at, old, 0);
+    Ok(true)
+}
+fn drop_break<S: Sys>(s: &S, d: u64, at: u64) -> Result<(), Fault> {
+    let n = find(d, D_BREAKS, at);
+    if n == 0 { return Ok(()); }
+    let m = peek(d + D_MEMORY);
+    poke8(m + M_SMALL + 16, peek(n + N_B));
+    write(s, d, at, m + M_SMALL + 16, 1)?;
+    take_out(d, D_BREAKS, at);
+    Ok(())
+}
+
+// Events.
+
+/// The path of the file that an event names, on the Mac.
+fn path_of<S: Sys>(s: &S, d: u64, file: u64) -> Result<Wide, Fault> {
+    let to = peek(d + D_MEMORY) + M_OUT;
+    let n = if file == 0 { 0 } else { crate::k_files::GetFinalPathNameByHandleW(s, file, to, 2048, 0)? };
+    if file != 0 { crate::k_files::CloseHandle(s, file)?; }
+    if n == 0 || n > 2047 { return Ok(ascii(s, b"")); }
+    // Without the `\\?\` before it.
+    let own = Wide { at: to + 8, count: n - 4 };
+    let kept = keep_wide(own);
+    let there = mac_path(s, kept.at, to, 4096);
+    if there == 0 { return Ok(kept); }
+    let (w, _) = text::widen(s, text::UTF8, to, size_of_text(to));
+    give_back(kept.at);
+    Ok(keep_wide(w))
+}
+/// The address that a program's file asks for, or 0.
+fn wanted_place<S: Sys>(s: &S, d: u64, file: u64) -> Result<u64, Fault> {
+    let m = peek(d + D_MEMORY) + M_OUT;
+    if file == 0 { return Ok(0); }
+    poke32(m, 0);
+    if crate::k_files::ReadFile(s, file, m + 16, 0x1000, m, 0)? == 0 || peek32(m) < 0x200 { return Ok(0); }
+    let h = m + 16 + peek32(m + 16 + 0x3C);
+    if h + 64 > m + 16 + peek32(m) { return Ok(0); }
+    poke(d + D_MACHINE, peek16(h + 4));
+    Ok(if peek16(h + 24) == 0x20B { peek(h + 48) } else { peek32(h + 52) })
+}
+/// Takes an event. True if the client is to hear of a stop, or the program is over.
+fn happened<S: Sys>(s: &S, d: u64) -> Result<bool, Fault> {
+    let m = peek(d + D_MEMORY);
+    let (e, u) = (m + M_EVENT, m + M_EVENT + 16);
+    let (kind, thread) = (peek32(e), peek32(e + 8));
+    match kind {
+        3 => {
+            poke(d + D_PROCESS, peek(u + 8));
+            poke(d + D_NUMBER, peek32(e + 4));
+            add(d, D_THREADS, thread, peek(u + 16), peek(u + 40));
+            let place = wanted_place(s, d, peek(u))?;
+            if place != 0 { poke(d + D_SLIDE, peek(u + 24).wrapping_sub(place)); }
+            let path = path_of(s, d, peek(u))?;
+            add(d, D_MODULES, peek(u + 24), path.at, path.count);
+            base::IsWow64Process(s, peek(d + D_PROCESS), m + M_SMALL)?;
+            poke(d + D_NARROW, peek32(m + M_SMALL));
+        }
+        2 => { add(d, D_THREADS, thread, peek(u), peek(u + 8)); }
+        4 => take_out(d, D_THREADS, thread),
+        5 => { poke(d + D_OVER, 1); poke(d + D_CODE, peek32(u)); return Ok(true); }
+        6 => { let path = path_of(s, d, peek(u))?; add(d, D_MODULES, peek(u + 8), path.at, path.count); }
+        7 => { let n = find(d, D_MODULES, peek(u)); if n != 0 { let at = peek(n + N_B); take_out(d, D_MODULES, peek(u)); give_back(at); } }
+        8 => if peek(d + D_SOCKET) != 0 {
+            let (at, n, wide) = (peek(u), least(peek16(u + 10), 2048), peek16(u + 8) != 0);
+            let got = read(s, d, at, n)?;
+            let (from, size, _) = if wide { text::narrow(s, text::UTF8, Wide { at: m + M_OUT, count: got / 2 }, 63) } else { (m + M_OUT, got, false) };
+            let mut b = Buffer::new(s);
+            b.byte(79);
+            let mut i = 0u64;
+            while i < size && peek8(from + i) != 0 { b.hex(peek8(from + i), 2, false); i += 1; }
+            if b.size > 1 { send(s, d, &mut b)?; }
+        },
+        1 => return fell(s, d, thread, u),
+        _ => {}
+    }
+    Ok(false)
+}
+/// An exception: which of them stop the program for the client. What programs raise and take themselves, such as those of C++, is theirs
+/// the first time.
+fn fell<S: Sys>(s: &S, d: u64, thread: u64, u: u64) -> Result<bool, Fault> {
+    let (code, at, first) = (peek32(u), peek(u + 16), peek32(u + 152) != 0);
+    let (why, signal) = match code {
+        0x80000003 | 0x4000001F => (STOP_BREAK, if peek(d + D_ASKED) != 0 { SIGINT } else { SIGTRAP }),
+        0x80000004 | 0x4000001E => (STOP_STEP, SIGTRAP),
+        0xC000001D | 0xC0000096 => (STOP_FAULT, SIGILL),
+        0xC000008C..=0xC0000095 => (STOP_FAULT, SIGFPE),
+        0xC0000005 | 0xC00000FD | 0x80000002 | 0xC0000006 => (STOP_FAULT, SIGSEGV),
+        _ => { if first { poke(d + D_WAITS, 2); return Ok(false); } (STOP_FAULT, SIGSEGV) }
+    };
+    poke(d + D_WHY, why);
+    poke(d + D_SIGNAL, signal);
+    if why == STOP_BREAK && find(d, D_BREAKS, at) != 0 {
+        poke(d + D_WHY, STOP_OWN_BREAK);
+        poke(d + D_SIGNAL, SIGTRAP);
+        // The thread is after the byte, and the client wants it at the instruction that it asked for.
+        let t = find(d, D_THREADS, thread);
+        if t != 0 && context(s, d, peek(t + N_B))? {
+            let c = peek(d + D_MEMORY) + M_CONTEXT;
+            if small(d) { poke32(c + 0xB8, at); } else { poke(c + 0xF8, at); }
+            put_context(s, d, peek(t + N_B))?;
+        }
+    }
+    Ok(true)
+}
+/// Lets the program go on until something stops it.
+fn go_on<S: Sys>(s: &S, d: u64, status: u64) -> Result<(), Fault> {
+    let m = peek(d + D_MEMORY);
+    let mut status = status;
+    let start = s.t(SCRATCH);
+    loop {
+        s.set_t(SCRATCH, start);
+        if peek(d + D_WAITS) != 0 {
+            poke(d + D_WAITS, 0);
+            ContinueDebugEvent(s, peek(d + D_NUMBER), peek32(m + M_EVENT + 8), status)?;
+        }
+        status = CONTINUE;
+        if WaitForDebugEvent(s, m + M_EVENT, 20)? == 0 {
+            if peek(d + D_SOCKET) != 0 && ready(s, d)? {
+                let n = net::recv(s, peek(d + D_SOCKET), m + M_SMALL, 1, 0)?;
+                if n == 0 || n > 1 { poke(d + D_SOCKET, 0); break; }
+                if peek8(m + M_SMALL) == 3 { poke(d + D_ASKED, 1); DebugBreakProcess(s, peek(d + D_PROCESS))?; }
+            }
+            continue;
+        }
+        poke(d + D_WAITS, 1);
+        if happened(s, d)? { break; }
+        if peek(d + D_WAITS) == 2 { status = NOT_HANDLED; }
+    }
+    poke(d + D_ASKED, 0);
+    poke(d + D_THREAD, peek32(m + M_EVENT + 8));
+    poke(d + D_CHOSEN, 0);
+    let mut t = peek(d + D_THREADS);
+    while t != 0 { if peek(t + N_HELD) != 0 { poke(t + N_HELD, 0); base::ResumeThread(s, peek(t + N_B))?; } t = peek(t); }
+    Ok(())
+}
+/// Lets one thread do one instruction. With `alone` the others stand still for that.
+fn prepare_step<S: Sys>(s: &S, d: u64, number: u64, alone: bool) -> Result<(), Fault> {
+    let t = find(d, D_THREADS, number);
+    if t == 0 || !context(s, d, peek(t + N_B))? { return Ok(()); }
+    let flags = peek(d + D_MEMORY) + M_CONTEXT + if small(d) { 0xC0 } else { 0x44 };
+    poke32(flags, peek32(flags) | 0x100);
+    put_context(s, d, peek(t + N_B))?;
+    if !alone { return Ok(()); }
+    let mut o = peek(d + D_THREADS);
+    while o != 0 { if o != t { base::SuspendThread(s, peek(o + N_B))?; poke(o + N_HELD, 1); } o = peek(o); }
+    Ok(())
+}
+
+// Packets.
+
+fn ready<S: Sys>(s: &S, d: u64) -> Result<bool, Fault> {
+    let set = peek(d + D_MEMORY) + M_SMALL + 32;
+    poke32(set, 1);
+    poke(set + 8, peek(d + D_SOCKET));
+    poke(set + 16, 0);
+    let n = net::select(s, 0, set, 0, 0, set + 16)?;
+    Ok(n == 1)
+}
+fn send_all<S: Sys>(s: &S, d: u64, at: u64, size: u64) -> Result<bool, Fault> {
+    let m = peek(d + D_MEMORY) + M_OUT;
+    let mut done = 0u64;
+    while done < size {
+        let n = least(size - done, 0x10000);
+        copy(m, at + done, n);
+        let sent = net::send(s, peek(d + D_SOCKET), m, n, 0)? & 0xFFFFFFFF;
+        if sent == 0 || sent > n { return Ok(false); }
+        done += sent;
+    }
+    Ok(true)
+}
+/// Sends one packet: `$`, what is in it, `#` and the sum of its bytes.
+fn send<S: Sys>(s: &S, d: u64, b: &mut Buffer<S>) -> Result<(), Fault> {
+    let mut whole = Buffer::new(s);
+    whole.byte(36);
+    whole.bytes(b.at, b.size);
+    let mut sum = 0u64;
+    for i in 0..b.size { sum += peek8(b.at + i); }
+    whole.byte(35);
+    whole.hex(sum & 0xFF, 2, false);
+    if !send_all(s, d, whole.at, whole.size)? { poke(d + D_SOCKET, 0); }
+    Ok(())
+}
+/// The next packet, in scratch space with a zero after it and without its escapes. None if the client is gone.
+fn receive<S: Sys>(s: &S, d: u64) -> Result<Option<(u64, u64)>, Fault> {
+    let from = peek(d + D_MEMORY) + M_IN;
+    loop {
+        let have = peek(d + D_HAVE);
+        let mut start = 0u64;
+        while start < have && peek8(from + start) != 36 { start += 1; }
+        let mut stop = start;
+        while stop < have && peek8(from + stop) != 35 { stop += 1; }
+        if stop + 2 < have {
+            let mut b = Buffer::new(s);
+            let (mut i, mut sum) = (start + 1, 0u64);
+            while i < stop {
+                let c = peek8(from + i);
+                sum += c;
+                if c == 125 && i + 1 < stop { i += 1; sum += peek8(from + i); b.byte(peek8(from + i) ^ 32); } else { b.byte(c); }
+                i += 1;
+            }
+            let good = byte(from + stop + 1) == Some(sum & 0xFF);
+            let used = stop + 3;
+            crate::own::copy(from, from + used, have - used);
+            poke(d + D_HAVE, have - used);
+            if peek(d + D_SILENT) == 0 {
+                let mut a = Buffer::new(s);
+                a.byte(if good { 43 } else { 45 });
+                if !send_all(s, d, a.at, 1)? { return Ok(None); }
+                if !good { continue; }
+            }
+            let at = b.ended();
+            return Ok(Some((at, b.size)));
+        }
+        if have == IN_ROOM { return Ok(None); }
+        let n = net::recv(s, peek(d + D_SOCKET), from + have, IN_ROOM - have, 0)? & 0xFFFFFFFF;
+        if n == 0 || n > IN_ROOM { return Ok(None); }
+        poke(d + D_HAVE, have + n);
+    }
+}
+fn digit(c: u64) -> Option<u64> { if c >= 48 && c <= 57 { Some(c - 48) } else { let c = c | 32; if c >= 97 && c <= 102 { Some(c - 87) } else { None } } }
+fn byte(at: u64) -> Option<u64> { let (a, b) = (digit(peek8(at)), digit(peek8(at + 1))); match (a, b) { (Some(a), Some(b)) => Some(a << 4 | b), _ => None } }
+/// A number in hexadecimal digits, and where it ends.
+fn number(at: u64) -> (u64, u64) { let (mut v, mut p) = (0u64, at); loop { let Some(k) = digit(peek8(p)) else { return (v, p); }; v = v << 4 | k; p += 1; } }
+/// Whether the packet begins so.
+fn is(at: u64, t: &[u8]) -> bool { let mut i = 0usize; while i < t.len() { if peek8(at + i as u64) != t[i] as u64 { return false; } i += 1; } true }
+fn hexed<S: Sys>(b: &mut Buffer<S>, t: &[u8]) { for i in 0..t.len() { b.hex(t[i] as u64, 2, false); } }
+fn plain<S: Sys>(b: &mut Buffer<S>, v: u64) { if v >= 16 { plain(b, v >> 4); } b.hex(v & 15, 1, false); }
+
+/// A part of a longer text: `at` is where the packet has its beginning and length.
+fn part<S: Sys>(b: &mut Buffer<S>, whole: &Buffer<S>, at: u64) {
+    let (from, p) = number(at);
+    let (n, _) = number(p + 1);
+    let from = least(from, whole.size);
+    let n = least(least(n, whole.size - from), LONGEST / 2 - 8);
+    b.byte(if from + n == whole.size { 108 } else { 109 });
+    for i in 0..n {
+        let c = peek8(whole.at + from + i);
+        if c == 35 || c == 36 || c == 42 || c == 125 { b.byte(125); b.byte(c ^ 32); } else { b.byte(c); }
+    }
+}
+/// Where the second colon of a packet such as `qXfer:features:read:target.xml:0,fff` that is before the numbers is, and what follows.
+fn after_last_colon(at: u64) -> u64 { let (mut p, mut last) = (at, at); while peek8(p) != 0 { if peek8(p) == 58 { last = p + 1; } p += 1; } last }
+
+fn path_text<S: Sys>(s: &S, n: u64, b: &mut Buffer<S>, escaped: bool) {
+    let (at, size, _) = text::narrow(s, text::UTF8, Wide { at: peek(n + N_B), count: peek(n + N_C) }, 63);
+    for i in 0..size {
+        let c = peek8(at + i);
+        if escaped && c == 38 { b.text(b"&amp;"); } else if escaped && c == 60 { b.text(b"&lt;"); } else if escaped && c == 34 { b.text(b"&quot;"); } else { b.byte(c); }
+    }
+}
+fn libraries<S: Sys>(s: &S, d: u64, b: &mut Buffer<S>) {
+    b.text(b"<library-list>");
+    let mut n = peek(d + D_MODULES);
+    while n != 0 {
+        if peek(n + N_C) != 0 {
+            b.text(b"<library name=\"");
+            path_text(s, n, b, true);
+            // gdb wants where the first section is, and lldb where the image is.
+            b.text(if peek(d + D_LLDB) != 0 { b"\"><section address=\"0x" } else { b"\"><segment address=\"0x" });
+            plain(b, peek(n + N_A) + if peek(d + D_LLDB) != 0 { 0 } else { 0x1000 });
+            b.text(b"\"/></library>");
+        }
+        n = peek(n);
+    }
+    b.text(b"</library-list>");
+}
+fn stop<S: Sys>(d: u64, b: &mut Buffer<S>, thread: u64) {
+    let own = thread == peek(d + D_THREAD);
+    b.byte(84);
+    b.hex(if own { peek(d + D_SIGNAL) } else { 0 }, 2, false);
+    b.text(b"thread:");
+    plain(b, thread);
+    b.byte(59);
+    if !own { return; }
+    let why = peek(d + D_WHY);
+    if peek(d + D_LLDB) != 0 {
+        b.text(b"reason:");
+        b.text(if why == STOP_STEP { b"trace" } else if why == STOP_OWN_BREAK { b"breakpoint" } else if why == STOP_FAULT { b"exception" } else { b"signal" });
+        b.byte(59);
+    } else if why == STOP_OWN_BREAK && peek(d + D_SWBREAK) != 0 { b.text(b"swbreak:;"); }
+}
+/// What the client is told once the program stopped or ended.
+fn say_stop<S: Sys>(s: &S, d: u64) -> Result<(), Fault> {
+    let mut b = Buffer::new(s);
+    if peek(d + D_OVER) != 0 { b.byte(87); b.hex(peek(d + D_CODE) & 0xFF, 2, false); } else { stop(d, &mut b, peek(d + D_THREAD)); }
+    if peek(d + D_SOCKET) != 0 { send(s, d, &mut b)?; }
+    Ok(())
+}
+/// The memory around an address, as lldb asks for it.
+fn region<S: Sys>(s: &S, d: u64, at: u64, b: &mut Buffer<S>) -> Result<(), Fault> {
+    let to = peek(d + D_MEMORY) + M_SMALL + 64;
+    if base::VirtualQueryEx(s, peek(d + D_PROCESS), at, to, 48)? == 0 { b.text(b"E01"); return Ok(()); }
+    b.text(b"start:");
+    plain(b, peek(to));
+    b.text(b";size:");
+    plain(b, peek(to + 24));
+    b.byte(59);
+    if peek32(to + 32) != 0x1000 { return Ok(()); }
+    let p = peek32(to + 36) & 0xFF;
+    b.text(b"permissions:");
+    if p != 1 && p != 0x10 { b.byte(114); }
+    if p & 0xCC != 0 { b.byte(119); }
+    if p & 0xF0 != 0 { b.byte(120); }
+    b.byte(59);
+    Ok(())
+}
+
+/// What a packet does then.
+#[derive(Clone, Copy)]
+enum Next { Answer, Silence, Go(u64), Leave, Kill }
+
+fn question<S: Sys>(s: &S, d: u64, at: u64, b: &mut Buffer<S>) -> Result<(), Fault> {
+    let narrow = small(d);
+    let triple: &[u8] = if narrow { b"i386-pc-windows-msvc" } else { b"x86_64-pc-windows-msvc" };
+    if is(at, b"qSupported") {
+        let mut p = at;
+        while peek8(p) != 0 { if is(p, b"swbreak+") { poke(d + D_SWBREAK, 1); } p += 1; }
+        b.text(b"PacketSize=4000;QStartNoAckMode+;qXfer:features:read+;qXfer:libraries:read+;qXfer:exec-file:read+;vContSupported+;swbreak+");
+    }
+    else if is(at, b"qXfer:features:read:target.xml:") { let mut w = Buffer::new(s); description(s, narrow, &mut w); part(b, &w, after_last_colon(at)); }
+    else if is(at, b"qXfer:libraries:read:") { let mut w = Buffer::new(s); libraries(s, d, &mut w); part(b, &w, after_last_colon(at)); }
+    else if is(at, b"qXfer:exec-file:read:") {
+        let mut w = Buffer::new(s);
+        let mut n = peek(d + D_MODULES);
+        while n != 0 && peek(n) != 0 { n = peek(n); }
+        if n != 0 { path_text(s, n, &mut w, false); }
+        part(b, &w, after_last_colon(at));
+    }
+    else if is(at, b"qHostInfo") {
+        poke(d + D_LLDB, 1);
+        b.text(b"triple:"); hexed(b, triple); b.text(if narrow { b";ptrsize:4;endian:little;" } else { b";ptrsize:8;endian:little;" });
+    }
+    else if is(at, b"qProcessInfo") {
+        b.text(b"pid:"); plain(b, peek(d + D_NUMBER)); b.text(b";triple:"); hexed(b, triple);
+        b.text(if narrow { b";ostype:windows;vendor:pc;endian:little;ptrsize:4;" } else { b";ostype:windows;vendor:pc;endian:little;ptrsize:8;" });
+    }
+    else if is(at, b"qMemoryRegionInfo:") { region(s, d, number(at + 18).0, b)?; }
+    else if is(at, b"qfThreadInfo") { let mut t = peek(d + D_THREADS); let mut c = 109u64; while t != 0 { b.byte(c); plain(b, peek(t + N_A)); c = 44; t = peek(t); } }
+    else if is(at, b"qsThreadInfo") { b.byte(108); }
+    else if is(at, b"qThreadStopInfo") { stop(d, b, number(at + 15).0); }
+    else if is(at, b"qThreadExtraInfo,") { hexed(b, b"Windows thread"); }
+    else if is(at, b"qC") { b.text(b"QC"); plain(b, peek(d + D_THREAD)); }
+    // The program was started by this server, so a client that quits ends it, unless it lets go first.
+    else if is(at, b"qAttached") { b.byte(48); }
+    else if is(at, b"qOffsets") { for name in [b"Text=" as &[u8], b";Data=", b";Bss="].iter() { b.text(name); plain(b, peek(d + D_SLIDE)); } }
+    else if is(at, b"qSymbol::") { b.text(b"OK"); }
+    Ok(())
+}
+/// vCont: an action for a thread, or without one for all that have none.
+fn actions<S: Sys>(s: &S, d: u64, at: u64) -> Result<Next, Fault> {
+    let (mut p, mut step, mut others, mut status) = (at, 0u64, false, CONTINUE);
+    while peek8(p) == 59 {
+        let what = peek8(p + 1);
+        p += 2;
+        if what == 67 || what == 83 { let (_, q) = number(p); p = q; status = NOT_HANDLED; }
+        let mut thread = 0u64;
+        if peek8(p) == 58 { if peek8(p + 1) == 45 { p += 3; } else { let (v, q) = number(p + 1); thread = v; p = q; } }
+        if what == 115 || what == 83 { if step == 0 { step = if thread != 0 { thread } else { peek(d + D_THREAD) }; } } else if thread == 0 { others = true; }
+        while peek8(p) != 0 && peek8(p) != 59 { p += 1; }
+    }
+    if step != 0 { prepare_step(s, d, step, !others)?; }
+    Ok(Next::Go(status))
+}
+fn act<S: Sys>(s: &S, d: u64, at: u64, size: u64, b: &mut Buffer<S>) -> Result<Next, Fault> {
+    let m = peek(d + D_MEMORY);
+    let rest = at + 1;
+    match peek8(at) {
+        63 => stop(d, b, peek(d + D_THREAD)),
+        // H: g is for what is asked about a thread, and c for what goes on, which vCont has now.
+        72 => {
+            if peek8(rest) == 103 { let v = if peek8(rest + 1) == 45 { 0 } else { number(rest + 1).0 }; if v != 0 && find(d, D_THREADS, v) == 0 { b.text(b"E01"); return Ok(Next::Answer); } poke(d + D_CHOSEN, v); }
+            b.text(b"OK");
+        }
+        84 => b.text(if find(d, D_THREADS, number(rest).0) != 0 { b"OK" } else { b"E01" }),
+        103 => { let t = asked(s, d)?; if t == 0 { b.text(b"E01"); } else { for n in 0..count(small(d)) { give_register(d, t, n, b); } } }
+        71 => {
+            let t = asked(s, d)?;
+            let mut p = rest;
+            if t != 0 { for n in 0..count(small(d)) { if p < at + size { p = take_register(d, n, p, at + size); } } }
+            b.text(if t != 0 && put_context(s, d, peek(t + N_B))? { b"OK" } else { b"E01" });
+        }
+        112 => { let (n, _) = number(rest); let t = if n < count(small(d)) { asked(s, d)? } else { 0 }; if t == 0 { b.text(b"E01"); } else { give_register(d, t, n, b); } }
+        80 => {
+            let (n, p) = number(rest);
+            let t = if n < count(small(d)) && peek8(p) == 61 { asked(s, d)? } else { 0 };
+            if t != 0 { take_register(d, n, p + 1, at + size); }
+            b.text(if t != 0 && put_context(s, d, peek(t + N_B))? { b"OK" } else { b"E01" });
+        }
+        109 => {
+            let (from, p) = number(rest);
+            let n = least(number(p + 1).0, LONGEST / 2 - 8);
+            let got = read(s, d, from, n)?;
+            if got == 0 && n != 0 { b.text(b"E14"); }
+            for i in 0..got { b.hex(peek8(m + M_OUT + i), 2, false); }
+        }
+        77 => {
+            let (to, p) = number(rest);
+            let (n, p) = number(p + 1);
+            let mut i = 0u64;
+            while i < n && i < LONGEST && p + 2 * i + 2 < at + size { poke8(m + M_OUT + i, byte(p + 1 + 2 * i).unwrap_or(0)); i += 1; }
+            b.text(if i == n && (n == 0 || write(s, d, to, m + M_OUT, n)?) { b"OK" } else { b"E14" });
+        }
+        90 | 122 => {
+            // Only breakpoints that are written into code; for others the client hears that there are none.
+            if peek8(rest) != 48 { return Ok(Next::Answer); }
+            let (to, _) = number(rest + 2);
+            if peek8(at) == 122 { drop_break(s, d, to)?; b.text(b"OK"); } else { b.text(if put_break(s, d, to)? { b"OK" } else { b"E14" }); }
+        }
+        99 => return Ok(Next::Go(CONTINUE)),
+        67 => return Ok(Next::Go(NOT_HANDLED)),
+        115 | 83 => { prepare_step(s, d, if peek(d + D_CHOSEN) != 0 { peek(d + D_CHOSEN) } else { peek(d + D_THREAD) }, false)?; return Ok(Next::Go(if peek8(at) == 83 { NOT_HANDLED } else { CONTINUE })); }
+        118 => {
+            if is(at, b"vCont?") { b.text(b"vCont;c;C;s;S"); }
+            else if is(at, b"vCont;") { return actions(s, d, at + 5); }
+            else if is(at, b"vKill") { b.text(b"OK"); return Ok(Next::Kill); }
+        }
+        68 => { b.text(b"OK"); return Ok(Next::Leave); }
+        107 => return Ok(Next::Kill),
+        81 => if is(at, b"QStartNoAckMode") { b.text(b"OK"); send(s, d, b)?; poke(d + D_SILENT, 1); return Ok(Next::Silence); },
+        113 => question(s, d, at, b)?,
+        _ => {}
+    }
+    Ok(Next::Answer)
+}
+/// Serves until the program ends or the client goes.
+fn serve<S: Sys>(s: &S, d: u64) -> Result<(), Fault> {
+    let start = s.t(SCRATCH);
+    while peek(d + D_SOCKET) != 0 && peek(d + D_OVER) == 0 {
+        s.set_t(SCRATCH, start);
+        let Some((at, size)) = receive(s, d)? else { break; };
+        let mut b = Buffer::new(s);
+        match act(s, d, at, size, &mut b)? {
+            Next::Answer => send(s, d, &mut b)?,
+            Next::Silence => {}
+            Next::Go(status) => { go_on(s, d, status)?; say_stop(s, d)?; }
+            Next::Leave => { send(s, d, &mut b)?; break; }
+            Next::Kill => { send(s, d, &mut b)?; base::TerminateProcess(s, peek(d + D_PROCESS), 1)?; poke(d + D_CODE, 1); poke(d + D_OVER, 1); }
+        }
+    }
+    // Whoever goes without a word leaves the program running, as one who said so.
+    while peek(d + D_OVER) == 0 && peek(d + D_BREAKS) != 0 { drop_break(s, d, peek(peek(d + D_BREAKS) + N_A))?; }
+    Ok(())
+}
+
+/// debugserver.exe's start.
+pub fn DebugServerStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let (port, rest) = word(s, keep_wide(command_line(s)));
+    let mut rest = rest;
+    while rest.count != 0 && rest.get(0) <= 32 { rest = rest.from(1); }
+    let port = text::number(port, 10).0;
+    if rest.count == 0 || port > 65535 { return end(s, 2, b"debugserver PORT PROGRAM [ARGUMENTS]\n", 1); }
+    let d = keep(D_ROOM);
+    crate::own::fill(d, 0, D_ROOM);
+    let m = guest_alloc(s, M_SIZE);
+    if m == 0 { return end(s, 2, b"debugserver: there is no memory\n", 1); }
+    poke(d + D_MEMORY, m);
+    // The door for the client comes first: without one the program needn't start. Only this Mac reaches the address.
+    net::WSAStartup(s, 0x202, m + M_OUT)?;
+    let door = net::socket(s, 2, 1, 6)?;
+    let to = m + M_SMALL;
+    poke16(to, 2);
+    poke8(to + 2, port >> 8);
+    poke8(to + 3, port & 0xFF);
+    poke32(to + 4, 0x0100007F);
+    poke32(to + 16, 1);
+    net::setsockopt(s, door, 0xFFFF, 4, to + 16, 4)?;
+    if net::bind(s, door, to, 16)? != 0 || net::listen(s, door, 1)? != 0 { return end(s, 2, b"mast debug: another program has that port. --port takes another one\n", 1); }
+    poke32(to + 16, 16);
+    net::getsockname(s, door, to, to + 16)?;
+    let port = peek8(to + 2) << 8 | peek8(to + 3);
+
+    let line = crate::k_memory::guest_wide(s, rest)?;
+    poke32(m + M_START, 104);
+    if crate::child::CreateProcessW(s, 0, line, 0, 0, 0, 2, 0, 0, m + M_START, m + M_INFO)? == 0 {
+        let mut b = Buffer::new(s);
+        b.ascii(b"mast debug: the program can't be started: error ");
+        b.number(crate::rtl::last_error(s), true);
+        b.unit(10);
+        print(s, 2, b.done());
+        return crate::process::exit(s, 1);
+    }
+    go_on(s, d, CONTINUE)?;
+    if peek(d + D_MACHINE) == 0xAA64 && peek(d + D_OVER) == 0 {
+        base::TerminateProcess(s, peek(d + D_PROCESS), 1)?;
+        return end(s, 2, b"mast debug: this program is for ARM64, and the server has the registers of x86 alone\n", 1);
+    }
+    // A 32-bit program stops at its start a second time, for debuggers of its own width.
+    if small(d) && peek(d + D_OVER) == 0 { go_on(s, d, CONTINUE)?; }
+    if peek(d + D_OVER) == 0 {
+        let mut b = Buffer::new(s);
+        b.ascii(b"mast debug: the program waits at its start. In another window of Terminal:\n  lldb -o 'gdb-remote ");
+        b.number(port, true);
+        b.ascii(b"' \"");
+        let mut n = peek(d + D_MODULES);
+        while peek(n) != 0 { n = peek(n); }
+        b.wide(Wide { at: peek(n + N_B), count: peek(n + N_C) });
+        b.ascii(b"\"\n");
+        print(s, 2, b.done());
+        let client = net::accept(s, door, 0, 0)?;
+        poke32(to, 1);
+        net::setsockopt(s, client, 6, 1, to, 4)?;
+        poke(d + D_SOCKET, client);
+        serve(s, d)?;
+        if peek(d + D_SOCKET) != 0 { net::closesocket(s, client)?; }
+    }
+    if peek(d + D_OVER) == 0 {
+        tell(s, 2, b"mast debug: the debugger is gone, and the program goes on\n");
+        ContinueDebugEvent(s, peek(d + D_NUMBER), peek32(m + M_EVENT + 8), CONTINUE)?;
+        DebugActiveProcessStop(s, peek(d + D_NUMBER))?;
+        base::WaitForSingleObject(s, peek(m + M_INFO), 0xFFFFFFFF)?;
+        base::GetExitCodeProcess(s, peek(m + M_INFO), to)?;
+        poke(d + D_CODE, peek32(to));
+    }
+    crate::process::exit(s, peek(d + D_CODE))
+}

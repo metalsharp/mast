@@ -158,6 +158,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DebugConnect` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnect) | – | Waits | Waits |
 | `DebugConnectWide` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnectwide) | – | Waits | Waits |
 | `DebugCreate` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugcreate) | – | Waits | Waits |
+| `DebugServerStart` | debugserver.exe | implemented | `runtime/src/debugserver.rt` | [Microsoft Learn](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Remote-Protocol.html) | – | Waits | Waits |
 | `DebugSetMute` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
 | `DebugSetProcessKillOnExit` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/debug.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugsetprocesskillonexit) | – | Waits | Waits |
 | `DecryptFileA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-decryptfilea) | – | Waits | Waits |

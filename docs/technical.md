@@ -16,7 +16,7 @@ How to run, build and test Mast, and what is where in this repository. [How it w
 ## The command
 
 ```sh
-build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, check, trace, apps, containers, doctor, version, help
+build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, check, trace, debug, apps, containers, doctor, version, help
 ```
 
 | Command | What it does |
@@ -25,6 +25,7 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, che
 | `mast inspect` | Says what a program is, without running it |
 | `mast check` | Lists each Windows function that a program imports and how much of it Mast has. It ends with 0, 1 or 2 |
 | `mast trace` | Runs a program, and each of its processes writes its calls to Windows into a file |
+| `mast debug` | Starts a program for the Mac's `lldb`: see [A debugger for a program](m7.md#a-debugger-for-a-program) |
 | `mast apps` | Lists the Mac's apps of Windows programs, adds one, or brings them up to date: see [Starting programs](launching.md) |
 | `mast containers` | Lists the containers, gives the path of one, or deletes it |
 | `mast doctor` | Looks whether this Mac has what Mast needs |

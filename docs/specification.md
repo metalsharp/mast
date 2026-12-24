@@ -425,8 +425,8 @@ crashed, function missing.
 
 ### The command
 
-`mast run`, `inspect`, `check`, `trace`, `apps`, `containers`, `doctor` and `version`: see the [technical guide](technical.md#the-command). No user needs it.
-Planned: `record`, `replay` and `debug`.
+`mast run`, `inspect`, `check`, `trace`, `debug`, `apps`, `containers`, `doctor` and `version`: see the [technical guide](technical.md#the-command). No user needs it.
+Planned: `record` and `replay`.
 
 ### What macOS asks for
 
@@ -593,7 +593,7 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 | --- | --- |
 | WinRT's own classes, WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
 | Sandbox as the default | M7 |
-| Record and replay, debug server | M7 |
+| Record and replay | M7 |
 | Compatibility table, updates, notarised release | M7 |
 | Dark mode, sleep and wake, alternate data streams, composition by programs | No milestone yet |
 | Macs or builds without the entitlement | After the alpha |
