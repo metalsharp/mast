@@ -57,6 +57,7 @@ IMPORT int32_t Facts(char *, uint32_t);
 IMPORT uint64_t CallBackThrough(Typed, uint32_t *);
 
 static const GUID IID_IThing = { 1, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
+static const GUID IID_Hidden = { 4, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_IOther = { 2, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_IGuest = { 3, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_None = { 9, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
@@ -138,6 +139,13 @@ int main(void) {
     CHECK(o->v->Twice(o, 1.5) == 75);
     CHECK(o->v->QueryInterface(o, &IID_IThing, (void **)&same) == 0 && same == t);
     CHECK(t->v->QueryInterface(t, &IID_None, (void **)&same) == E_NOINTERFACE && !same);
+    // One that the bridge doesn't describe has IUnknown's methods.
+    Other *hidden = 0;
+    CHECK(t->v->QueryInterface(t, &IID_Hidden, (void **)&hidden) == 0 && hidden && (void *)hidden != (void *)t);
+    CHECK(hidden->v->AddRef(hidden) == 5 && hidden->v->Release(hidden) == 4);
+    same = 0;
+    CHECK(hidden->v->QueryInterface(hidden, &IID_IThing, (void **)&same) == 0 && same == t && t->v->Release(t) == 4);
+    CHECK(hidden->v->Release(hidden) == 3);
     CHECK(t->v->Release(t) == 2 && o->v->Release(o) == 1);
     CHECK(t->v->Clone(t, &clone) == 0 && clone->v->Get(clone) == 26);
     CHECK(clone->v->Release(clone) == 0);

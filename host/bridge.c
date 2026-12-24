@@ -533,6 +533,14 @@ static const mbi_interface *interface_of(const uint8_t *iid) {
         if (!memcmp(interfaces[i]->iid, iid, 16)) return interfaces[i];
     return NULL;
 }
+// An interface that no bridge describes, as a private one of an engine's, has IUnknown's methods first all the same. A layer
+// between a program and an engine, as NVIDIA's Streamline, passes such a question on and holds the object that comes back.
+static const mbi_function unknown_methods[] = { { "QueryInterface", "ipqQ", 0 }, { "AddRef", "Ip", 0 }, { "Release", "Ip", 0 } };
+static const mbi_interface unknown = { { 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 }, "IUnknown", unknown_methods, 3 };
+static const mbi_interface *asked_for(const uint8_t *iid) {
+    const mbi_interface *of = interface_of(iid);
+    return of ? of : &unknown;
+}
 const mbi_interface *bridge_interface(const uint8_t *iid) {
     bridge_lock();
     const mbi_interface *of = interface_of(iid);
@@ -845,8 +853,8 @@ static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Na
             }
             else if ((kind == 'o' || kind == 'Q') && v && count < 4) {
                 gives[count] = v;
-                iid[count++] = (kind == 'o' ? (uint64_t)types->a[i].ref : (uint64_t)(last ? interface_of((const uint8_t *)last) : NULL));
-                if (kind == 'Q' && last && !iid[count - 1] && bridge_level >= MBI_LOG_INFO) {
+                iid[count++] = (kind == 'o' ? (uint64_t)types->a[i].ref : (uint64_t)(last ? asked_for((const uint8_t *)last) : NULL));
+                if (kind == 'Q' && last && iid[count - 1] == (uint64_t)&unknown && bridge_level >= MBI_LOG_INFO && memcmp((const void *)last, unknown.iid, 16)) {
                     const uint32_t *g = (const uint32_t *)last;
                     bridge_say("%s of %s was asked for an interface that the bridge doesn't describe: %08x-%04x-%04x-%08x%08x",
                         n->name, n->module, g[0], g[1] & 0xFFFF, g[1] >> 16, __builtin_bswap32(g[2]), __builtin_bswap32(g[3]));
@@ -1107,7 +1115,7 @@ static void see_given(const Types *types, const uint64_t *values, uint64_t resul
         char kind = types->a[i].kind;
         if (kind == 'q') last = values[i];
         else if ((kind == 'o' || (kind == '{' && types->a[i].ref && types->a[i].way != 'i')) && values[i]) see_guest_object(*(uint64_t *)values[i], types->a[i].ref, types->scope);
-        else if (kind == 'Q' && values[i] && last) see_guest_object(*(uint64_t *)values[i], interface_of((const uint8_t *)last), types->scope);
+        else if (kind == 'Q' && values[i] && last) see_guest_object(*(uint64_t *)values[i], asked_for((const uint8_t *)last), types->scope);
     }
 }
 static void from_native(uint64_t function, uint64_t *registers) {

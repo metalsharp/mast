@@ -42,7 +42,7 @@ static int8_t small(int32_t a) { return (int8_t)a; }
 static void nothing(void) {}
 
 // Objects: IThing : IUnknown, with methods of several types, and IOther, which it also answers for.
-typedef struct Thing { const void *const *vtable; const void *const *other; int32_t count, value; } Thing;
+typedef struct Thing { const void *const *vtable; const void *const *other; const void *const *hidden; int32_t count, value; } Thing;
 extern const mbi_interface thing_interface, other_interface, guest_interface;
 static int32_t thing_query(Thing *t, const uint8_t *iid, void **out);
 static uint32_t thing_add(Thing *t) { return (uint32_t)__atomic_add_fetch(&t->count, 1, __ATOMIC_SEQ_CST); }
@@ -60,13 +60,21 @@ static int32_t other_query(void *o, const uint8_t *iid, void **out) { return thi
 static uint32_t other_add(void *o) { return thing_add(other_of(o)); }
 static uint32_t other_release(void *o) { return thing_release(other_of(o)); }
 static double other_twice(void *o, double by) { return other_of(o)->value * 2 * by; }
+// An interface of the bridge's own, that it describes nowhere.
+static Thing *hidden_of(void *at) { return (Thing *)((char *)at - offsetof(Thing, hidden)); }
+static int32_t hidden_query(void *o, const uint8_t *iid, void **out) { return thing_query(hidden_of(o), iid, out); }
+static uint32_t hidden_add(void *o) { return thing_add(hidden_of(o)); }
+static uint32_t hidden_release(void *o) { return thing_release(hidden_of(o)); }
+static const void *const hidden_table[] = { hidden_query, hidden_add, hidden_release };
+static const uint8_t hidden_iid[16] = { 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71 };
 static const void *const thing_table[] = { thing_query, thing_add, thing_release, thing_set, thing_get, thing_clone, thing_describe, thing_use };
 static const void *const other_table[] = { other_query, other_add, other_release, other_twice };
-static Thing *thing_new(int32_t value) { Thing *t = malloc(sizeof *t); *t = (Thing){ thing_table, other_table, 1, value }; return t; }
+static Thing *thing_new(int32_t value) { Thing *t = malloc(sizeof *t); *t = (Thing){ thing_table, other_table, hidden_table, 1, value }; return t; }
 static int32_t thing_clone(Thing *t, Thing **out) { *out = thing_new(t->value + 1); return 0; }
 static int32_t thing_query(Thing *t, const uint8_t *iid, void **out) {
     if (!memcmp(iid, thing_interface.iid, 16)) *out = t;
     else if (!memcmp(iid, other_interface.iid, 16)) *out = &t->other;
+    else if (!memcmp(iid, hidden_iid, 16)) *out = &t->hidden;
     else { *out = NULL; return (int32_t)0x80004002; }
     thing_add(t);
     return 0;
