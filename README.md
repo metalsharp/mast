@@ -36,6 +36,7 @@ ___
 | --- | --- |
 | [Technical guide](docs/technical.md) | Commands, what is where in this repository, building and testing |
 | [By command](docs/agents.md) | `tools/dev`, one command for builds, tests and trying programs, made for coding agents |
+| [Games and programs](docs/games.md) | What was tried with Mast, and how far it came |
 | [Starting programs](docs/launching.md) | Double-clicking an `.exe`, apps for games of launchers, ReShade and other mods |
 | [Signature table](signatures/README.md) | How each Windows function is described, and how much of it is there |
 | [Platform facts](docs/platform-facts.md) | What was measured or looked up about macOS and Windows |
@@ -51,7 +52,7 @@ ___
 | [M5](docs/m5.md) | In progress: graphics, sound, controllers, launchers and media |
 | [32-bit programs](docs/m5-32bit.md) | How 32-bit x86 programs run, part of M5 |
 | [M6](docs/m6.md) | Debugging by programs, printing, ARM64 programs |
-| [M7](docs/m7.md) | Crash reports, traces, programs without a network |
+| [M7](docs/m7.md) | Crash reports, traces, the sandbox, fuzzing |
 | [Blood](docs/blood.md) | What is written in the Blood language, and what it checks |
 
 | Rules and origins | |

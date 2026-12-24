@@ -5,6 +5,11 @@
 How a Windows program becomes something you double-click on a Mac: from Downloads, from a launcher such as Steam, or
 with a mod loader beside it.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/launching-app-dark.svg">
+  <img src="../assets/docs/launching-app-light.svg" width="100%" alt="From a downloaded program to a Mac app. Open: a double click asks once who signed it, takes the container of its folder or its launcher, and runs it with the DLLs of mods beside it. App: in Applications, Mast, with its own name and icon; a game of a launcher starts through the launcher. Later: when the program is deleted its app goes and saved games stay, an app that is deleted stays away, a new download brings it back, and an app follows a program that is moved.">
+</picture>
+
 ## A program from the internet
 
 Double-click the `.exe` where it lies. Mast.app opens it.
@@ -79,4 +84,4 @@ mast inspect program.exe     says who signed a program, among other things
 
 ---
 
-[Docs](../README.md#docs) · [Technical guide](technical.md) · [Blood](blood.md)
+← [Building and testing by command](agents.md) · [Docs](../README.md#docs) · Next: [Games and programs](games.md) →

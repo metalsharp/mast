@@ -117,7 +117,7 @@ src/mast-rattle/arm64-model/litmus.sh               # and how its threads see ea
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
 | `src/` | Also the graphics engines, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
 | `tools/` | `dev`, the [command for builds and tests](agents.md), scripts to set up, and `drawings.py`, which draws the pictures of these pages |
-| `docs/` | The specification, what each milestone showed, and what was measured or looked up |
+| `docs/` | [The specification](specification.md), what each milestone showed, [the games that were tried](games.md), and what was measured or looked up |
 | `assets/` | Pictures, each for light and for dark pages |
 | `build/` | All that is generated |
 
@@ -127,7 +127,7 @@ src/mast-rattle/arm64-model/litmus.sh               # and how its threads see ea
 | --- | --- |
 | [The specification](specification.md) | What Mast is to be, and where each part of it stands |
 | [M0](m0.md) · [M1](m1.md) · [M2](m2.md) · [M3](m3.md) · [M4](m4.md) | Complete |
-| [M5](m5.md) and [its 32-bit programs](m5-32bit.md) | In progress |
+| [M5](m5.md) and [its 32-bit programs](m5-32bit.md) · [M6](m6.md) · [M7](m7.md) | In progress |
 | [Differences](deviations.md) · [Platform facts](platform-facts.md) | Where windows differ, and what was measured or looked up about the Mac |
 
 ---

@@ -42,7 +42,7 @@ def spec_state(p):
                 ('Graphics', 2, 'six engines, on Metal'), ('Sound, controllers', 2, 'no real pad tried yet'),
                 ('Video', 1, 'plays; no capture'), ('Network, services', 2, 'HTTP, BITS, tasks, WMI')]),
             ('Around it', 'what makes it a product', [
-                ('Mac apps', 2, 'for installed programs'), ('Policy', 1, 'files, and the network'),
+                ('Mac apps', 2, 'for programs and games'), ('Sandbox', 1, 'by a switch'),
                 ('Record, replay', 0, 'planned for M7'), ('Notarised release', 0, 'planned for M7')])]:
         p.heading(title, words)
         p.cells([(name, w) for name, _, w in items], False, state=[s for _, s, _ in items])
@@ -555,6 +555,80 @@ def provenance_row(p):
              ('Tests', 'fields compared with the page'), ('Review', 'a person reads it against the page'), ('Scan', 'compared with Wine and ReactOS by a tool')], state=(2, 2, 1, 0, 0))
     p.gap(14)
     p.legend([(2, 'done for every function'), (1, 'done for some'), (0, 'waits until the project is finished, as the owner decided')])
+
+
+# docs/agents.md
+
+@picture('The way of a change through tools/dev')
+def agents_change(p):
+    p.cells([('Edit', 'runtime/, cpu/, host/, bridges/'), ('check', '12 s: rules, types, the signature table'),
+             ('build quick', '1 to 3 min: a package for tests'), ('test --changed', 'the suites for what differs')])
+    p.gap(26)
+    p.cells([('build full', '50 min, as a job: Rattle, which is stricter'), ('test --all --with main', 'every suite, 7 min'),
+             ('Done', 'nothing is published by any of this')])
+
+
+# docs/launching.md
+
+@picture('From a downloaded program to a Mac app, and its end', True)
+def launching_app(p):
+    p.bar('game.exe', 'downloaded, or installed by Steam or another launcher', mono=True)
+    p.gap(28)
+    p.part('Open', 'a double click in Finder')
+    p.cells([('The question', 'once for each download: who signed it, and where it came from'),
+             ('The container', 'of its own folder, or its launcher\u2019s'), ('It runs', 'with the DLLs of mods beside it')])
+    p.gap(28)
+    p.part('App', 'in ~/Applications/Mast')
+    p.cells([('Name and icon', 'the program\u2019s own, or the launcher\u2019s picture'),
+             ('A game of a launcher', 'starts through it, so it is signed in')], False)
+    p.gap(28)
+    p.part('Later', 'launchd tells Mast when a folder changes')
+    p.cells([('Program deleted', 'the app goes, saved games stay'), ('App deleted', 'it stays away'),
+             ('Downloaded again', 'the app is back'), ('Moved', 'the app follows')], False)
+
+
+# docs/games.md
+
+@picture('How far the games came')
+def games_state(p):
+    p.legend([(2, 'played'), (1, 'starts, its menu or more'), (0, 'doesn\u2019t start')])
+    p.gap(8)
+    games = [('Counter-Strike 2', 2), ('Subnautica 2', 2), ('Deadlock', 2), ('Geometry Dash', 2), ('DOOM', 2), ('Dead Cells', 2), ('Rain World', 2), ('Nidhogg 2', 2),
+             ('CONTROL Resonant', 1), ('BeamNG.drive', 1), ('PEAK', 1), ('Ori', 1), ('Portal 2', 1), ('Mirror\u2019s Edge', 1), ('Phantom Blade Zero', 1), ('Celeste', 1),
+             ('Portal with RTX', 0), ('God of War Ragnar\u00f6k', 0)]
+    each = (p.right - p.left) / 4
+    for i, (name, state) in enumerate(games):
+        x, y = p.left + each * (i % 4), p.y + 26 * (i // 4)
+        p.mark(x + 6, y + 9, state)
+        p.text(x + 20, y + 14, name, 14)
+    p.y += 26 * ((len(games) + 3) // 4)
+
+
+# docs/m6.md
+
+@picture('A program that debugs another')
+def m6_debug(p):
+    p.cells([('Something happens', 'a breakpoint, an exception, a new thread or DLL'), ('All threads stop', 'at a safe place'),
+             ('The event', 'goes through the debugger\u2019s door, a socket'), ('The debugger', 'reads memory and registers, writes, steps')])
+    p.gap(26)
+    p.notes([('Then', 'ContinueDebugEvent lets the threads go on, with the exception handled or passed to the program.'),
+             ('Without', 'the Mac\u2019s own debugging, so no entitlement is needed.')])
+
+
+# docs/m7.md
+
+@picture('What the sandbox lets a program reach')
+def m7_sandbox(p):
+    p.table(('A program wants', 'By default', 'With --sandbox'), [
+        ('Its container and its own folder', 'read and write', 'read and write'),
+        ('Folders that the user picked', 'read and write', 'those picked before it started'),
+        ('Other files of the user\u2019s', 'Mast says no', 'Mast and macOS say no'),
+        ('The Keychain, other apps, Apple events', 'Mast has no way to them', 'macOS says no'),
+        ('The network', 'yes; no with --no-network', 'the same'),
+        ('Windows, sound, controllers, Metal', 'yes', 'yes')], (36, 30, 34), path=(2,))
+    p.gap(16)
+    p.cells([('Who enforces it', 'Mast itself by default. In the sandbox the Mac\u2019s kernel does too, also when a program breaks out of Mast'),
+             ('For how long', 'from before the program\u2019s first instruction to its end, and for all that it starts')], False)
 
 
 # third_party_licensing.md

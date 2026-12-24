@@ -2,7 +2,7 @@
 
 # Mast.framework specification
 
-**What Mast is, how each part works, and how far each one is.** As of 22 December 2026.
+**What Mast is, how each part works, and how far each one is.** As of 24 December 2026.
 
 Mast is a clean-room Windows runtime for Apple silicon Macs. It loads Windows programs as they are, translates their x86 code to
 arm64, and answers their calls of Windows with arm64 code of its own. It comes as `mast.framework`, with `libmast.dylib` inside.
@@ -12,7 +12,8 @@ runtime to install by hand, and no settings page that has to be visited.
 
 | At a glance | |
 | --- | --- |
-| **Milestone** | M0 to M4 complete, [M5 in progress](m5.md) |
+| **Milestone** | M0 to M4 complete; [M5](m5.md), [M6](m6.md) and [M7](m7.md) in progress |
+| **Games** | [Those that were tried](games.md), with how far each came |
 | **Runs on** | Apple silicon, macOS 27 or later. Tried on an M6 only |
 | **Runs** | 64-bit and 32-bit x86 programs, and ARM64 programs with some gaps |
 | **Windows API** | 10,746 functions in 145 DLLs; 8,679 of them answer, 2,067 only fail as documented |
@@ -21,7 +22,7 @@ runtime to install by hand, and no settings page that has to be visited.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/spec-state-dark.svg">
-  <img src="../assets/docs/spec-state-light.svg" width="100%" alt="Where each part of Mast stands. Loader: programs of 64 and 32 bits, containers and processes are built; ARM64 programs are partly there. Translator: translation while a program runs and ahead of time is built; AVX and AES are not there; the proof covers register arithmetic. Windows API, 10,698 functions in 143 DLLs: system, windows and games are built; installers and launchers are partly there, without printing; the modern desktop is partly there, with .NET Framework. Bridges: graphics with six engines, sound, controllers, network and services are built, though no real controller has been tried; video plays but there is no capture. Around it: Mac apps for installed programs are built; the policy covers files but not yet the network; record and replay and a notarised release are planned for M7.">
+  <img src="../assets/docs/spec-state-light.svg" width="100%" alt="Where each part of Mast stands. Loader: programs of 64 and 32 bits, containers and processes are built; ARM64 programs are partly there. Translator: translation while a program runs and ahead of time is built; AVX2 and AES are translated, AVX-512 is not; the proof covers register arithmetic. Windows API, 10,746 functions in 145 DLLs: system, windows and games are built; installers and launchers are partly there, with printing; the modern desktop is partly there, with .NET Framework. Bridges: graphics with six engines, sound, controllers, network and services are built, though no real controller has been tried; video plays but there is no capture. Around it: Mac apps for programs and games are built; the sandbox is there by a switch; record and replay and a notarised release are planned for M7.">
 </picture>
 
 Throughout this page: **●** built · **◐** partly there · **○** not there yet. "Built" means that it works in its tests. What each
@@ -120,7 +121,7 @@ A program sees a whole `C:` and a whole registry. Both are put together from two
 | **Registry** | A log of records with a size and a checksum. A torn one is skipped, and those after it still count | ● |
 | **Updates** | A new framework has a new system layer. Containers stay as they are, so nothing is migrated | ● |
 | **Mac apps** | Shortcuts become bundles in `~/Applications/Mast`, with icon, document types and link schemes. In the Trash, one asks whether to uninstall | ● |
-| **Compatibility table** | Signed exceptions for single programs, each tied to the gap that needs it | ○ |
+| **Exceptions for single programs** | A signed table, each entry tied to the gap that needs it | ○ |
 
 ### What comes with Mast, so that nobody installs it
 
@@ -362,7 +363,7 @@ the bridge says what types its functions have, and Mast makes the calls, for 64-
 | Direct3D 3 to 7, DirectDraw | D7VK on MetalVulkan; Mast's own DirectDraw for plain pictures | ◐ | Test programs, no game yet |
 | Vulkan, OpenGL, OpenCL | MetalVulkan, WineMetalGL, MetalCL | ● | |
 | Direct3D 11 and 12, optional | D3DMetal | ● | Only with the user's own copy of Game Porting Toolkit 4, for 64-bit programs |
-| DLSS Super Resolution | MetalFX | ◐ | Runs in Subnautica 2 with every Direct3D 12 engine. Deadlock doesn't offer it yet |
+| DLSS Super Resolution | MetalFX | ◐ | Runs in Subnautica 2 with every Direct3D 12 engine, and in BeamNG.drive; CONTROL Resonant offers it. Deadlock doesn't |
 | Sound | Mast's audio engine on Core Audio | ● | 32 ms from the program to the output |
 | Controllers | Game Controller, SDL 3, IOKit | ◐ | Tested with described and virtual devices, no real one |
 | Video, drawing, network, services | Mast's own bridges | ● | |
@@ -403,7 +404,8 @@ Mast.app                     beside it: what Finder opens .exe and .msi files wi
 | `~/Library/Caches/Mast` | Translated code, at most 1 GB, and shaders | Yes: made again |
 | `~/Applications/Mast` | Mac apps of installed programs | Yes |
 
-No daemon and no login item is installed.
+No daemon is installed. While an app was made for a program that a person started or a launcher installed, launchd has a job, `framework.mast.apps`, which
+starts Mast.app for a moment when that program's folder changes; macOS lists it under Login Items. See [Starting programs](launching.md#when-apps-go-and-stay-away).
 
 ### For other apps: the C API
 
@@ -413,7 +415,8 @@ no entitlement for it.
 | Functions | For |
 | --- | --- |
 | `mast_launch`, `mast_wait`, `mast_wait_async`, `mast_terminate`, `mast_process_stdio`, `mast_release` | Running a program |
-| `mast_inspect`, `mast_check`, `mast_report_free` | Looking at one before |
+| `mast_inspect`, `mast_check`, `mast_report_free`, `mast_signer`, `mast_program_icon` | Looking at one before |
+| `mast_app_add`, `mast_apps_update` | [Mac apps](launching.md) for programs and games |
 | `mast_container_for`, `_open`, `_list`, `_id`, `_name`, `_path`, `_grant`, `_delete`, `_free`, `_list_free` | Containers |
 | `mast_capabilities`, `mast_version`, `mast_strerror` | What this Mac and this Mast can do |
 
@@ -422,8 +425,8 @@ crashed, function missing.
 
 ### The command
 
-`mast run`, `inspect`, `check`, `containers`, `doctor` and `version`: see the [technical guide](technical.md#the-command). No user needs it.
-`mast trace` writes the calls into files. Planned: `record`, `replay` and `debug`.
+`mast run`, `inspect`, `check`, `trace`, `apps`, `containers`, `doctor` and `version`: see the [technical guide](technical.md#the-command). No user needs it.
+Planned: `record`, `replay` and `debug`.
 
 ### What macOS asks for
 
@@ -521,9 +524,9 @@ What isn't proved is a debt, and a release has to say so. [M2](m2.md#the-simulat
 
 | Tests | What they are |
 | --- | --- |
-| 37 suites | Every part, in 64 and 32 bits where both apply. They need about five minutes |
+| 58 suites | Every part, in 64 and 32 bits where both apply. They need about seven minutes, side by side: [`tools/dev test`](agents.md#tests) |
 | Conformance | 2,076 fields of 582 exports, compared with what Microsoft's pages say; one [deviates](deviations.md) on purpose |
-| Damage | 120,000 broken images, 12,000 broken programs, 4,000 broken registries: no crash of Mast |
+| Damage | 120,000 broken images, 12,000 broken programs, 4,000 broken registries, and 120,000 of each kind of file that programs open: no crash of Mast. [It goes on by itself](m7.md#fuzzing) |
 | Failing disks | 30 changes to files and registry, each made to fail at every step |
 | Real programs | Those of each milestone's exit test |
 
@@ -554,9 +557,10 @@ There is no Windows PC in the project, by the owner's decision, so nothing was c
 | Area | State | Open |
 | --- | --- | --- |
 | **Exit test** | Passes by script: Nidhogg 2 from its start into a match, its picture and sound checked. Steam's installer runs to Finish | The owner hasn't confirmed it. No real controller, no person at the sound |
-| **Steam** | Installs, updates, signs in, shows the library, starts Nidhogg 2 | Most other games, to be tried again since their redistributables run |
+| **Steam** | Installs, updates, signs in, shows the library, starts games | |
+| **Games** | [Eighteen tried](games.md): eight were played, eight more start, two don't | Deadlock's DLSS, God of War Ragnarök, Portal with RTX |
 | **Launchers** | Ubisoft Connect, Battle.net and Epic reach their login. Rockstar's signs in and shows its main window | Games from them |
-| **Graphics** | Direct3D 8 to 12, Vulkan, OpenGL, OpenCL | Deadlock doesn't offer DLSS |
+| **Graphics** | Direct3D 3 to 12, Vulkan, OpenGL, OpenCL | Ray tracing in Vulkan |
 | **32-bit programs** | Steam, all setups, Portal 2 and Mirror's Edge | |
 | **Video** | Test clips | A game that plays one |
 
