@@ -72,7 +72,7 @@ for part in dispatch native; do compile -I . -x assembler-with-cpp -c "host/inte
 compile -I . -x assembler-with-cpp -c build/thunks.s -o "$objects/thunks.o"
 compile -c build/text.s -o "$objects/text.o"
 for part in host signals; do compile -Wall -Werror -O2 -I . -c "host/intel/$part.c" -o "$objects/intel-$part.o"; done
-for part in ui input tray dock panel bundles launchers locale print bridge-ui remote frame; do
+for part in ui input tray voice dock panel bundles launchers locale print bridge-ui remote frame; do
   compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c "host/$part.m" -o "$objects/$part.o"
 done
 for part in draw priority secure signer translations tls changes readers sockets confine share tape events logs bridge bridge-narrow bridge-structures; do

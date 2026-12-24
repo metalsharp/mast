@@ -1,0 +1,1297 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What VoiceOver and the Mac's other assistive programs hear of the program's windows, and what a person does with them there.
+//! `host/voice.m` has the Mac's side.
+//!
+//! Nothing here runs until macOS asks about a window. Then the window's own thread, as it looks for messages, writes a description
+//! of all that is in the window, a list of records, which the host keeps and answers from. No record holds anything of the program's:
+//! what a person wants of an element says its key, and the same walk goes to the element with that key and does it there.
+//!
+//! What a window says of itself comes first from the program: a provider of UI Automation, or an IAccessible, that its procedure
+//! gives as its answer to WM_GETOBJECT. Windows of the standard classes say it from what they hold, with their items. Then come the
+//! windows inside of it.
+//!
+//! Roles and states are those of Active Accessibility's reference, the names and numbers of UI Automation's properties, patterns and
+//! control types those of its documentation. How methods lie in the interfaces of UI Automation the documentation doesn't say; the order
+//! here is the one that Windows Forms and WPF of .NET 10 answer to.
+
+use crate::comobj::*;
+use crate::common::*;
+use crate::effects::*;
+use crate::own::{SCRATCH, Wide, copy, give_back, keep, scratch};
+use crate::region::Rect;
+use crate::state::*;
+use crate::window::{self, W_FLAGS, W_H, W_MENU, W_PROC, W_STATE, W_STYLE, W_THREAD, W_W, handle, record};
+
+const UI_VOICE: u64 = 63;
+// What the host hears: a description, that a window is gone, that something changed in one, and a text to say at once.
+const TREE: u64 = 1;
+const GONE: u64 = 2;
+const CHANGED: u64 = 3;
+const SAY: u64 = 4;
+// What it asks: a description, to do something, and that nobody listens any more.
+const ACT: u64 = 2;
+const OFF: u64 = 3;
+
+/// The message that has a window's thread do it, one of Mast's own: wParam is the builder.
+pub const VOICE_MESSAGE: u64 = 0x7FFF0003;
+const WM_GETOBJECT: u64 = 0x3D;
+
+/// An item inside of a standard control, as the control's own module tells of it, in its client area's coordinates.
+#[derive(Clone, Copy)]
+pub struct Item { pub id: u64, pub role: u64, pub text: Wide, pub r: Rect, pub state: u64, pub level: u64 }
+
+pub const MENUBAR: u64 = 2;
+pub const WINDOW: u64 = 9;
+pub const CLIENT: u64 = 10;
+pub const MENUPOPUP: u64 = 11;
+pub const MENUITEM: u64 = 12;
+pub const DOCUMENT: u64 = 15;
+pub const DIALOG: u64 = 18;
+pub const GROUPING: u64 = 20;
+pub const SEPARATOR: u64 = 21;
+pub const COLUMNHEADER: u64 = 25;
+pub const LINK: u64 = 30;
+pub const LIST: u64 = 33;
+pub const LISTITEM: u64 = 34;
+pub const OUTLINEITEM: u64 = 36;
+pub const PAGETAB: u64 = 37;
+pub const GRAPHIC: u64 = 40;
+pub const STATICTEXT: u64 = 41;
+pub const TEXT: u64 = 42;
+pub const PUSHBUTTON: u64 = 43;
+pub const CHECKBUTTON: u64 = 44;
+pub const RADIOBUTTON: u64 = 45;
+pub const COMBOBOX: u64 = 46;
+pub const SPINBUTTON: u64 = 52;
+pub const BUTTONDROPDOWN: u64 = 56;
+
+pub const UNAVAILABLE: u64 = 1;
+pub const SELECTED: u64 = 2;
+pub const FOCUSED: u64 = 4;
+pub const CHECKED: u64 = 0x10;
+pub const MIXED: u64 = 0x20;
+pub const READONLY: u64 = 0x40;
+pub const EXPANDED: u64 = 0x200;
+pub const COLLAPSED: u64 = 0x400;
+pub const INVISIBLE: u64 = 0x8000;
+pub const OFFSCREEN: u64 = 0x10000;
+pub const FOCUSABLE: u64 = 0x100000;
+pub const SELECTABLE: u64 = 0x200000;
+pub const PROTECTED: u64 = 0x20000000;
+pub const HASPOPUP: u64 = 0x40000000;
+// The host's own: it has a number; its text has a selection; that text has lines; it goes up and down; the program says that it is
+// nothing by itself, only what is in it; its lines are known.
+const NUMBER: u64 = 1 << 32;
+const EDITABLE: u64 = 1 << 33;
+const LINES: u64 = 1 << 34;
+const UPRIGHT: u64 = 1 << 35;
+const NOTHING: u64 = 1 << 36;
+
+// What can be done with an element, as bits, 1 << number.
+const PRESS: u64 = 1;
+const FOCUS_IT: u64 = 2;
+const SET_VALUE: u64 = 3;
+const PICK: u64 = 4;
+const INCREMENT: u64 = 5;
+const DECREMENT: u64 = 6;
+const SET_NUMBER: u64 = 7;
+const SELECT_RANGE: u64 = 8;
+const EXPAND: u64 = 9;
+const COLLAPSE: u64 = 10;
+const SHOW_MENU: u64 = 11;
+const SCROLL_TO: u64 = 12;
+const REPLACE: u64 = 13;
+const EDITS: u64 = 1 << SET_VALUE | 1 << REPLACE;
+
+// A record. Texts are an offset in units and a count, offset << 32 | count, in the units after the records.
+const R_KEY: u64 = 0;
+/// The number of the record that it is in, from 1.
+const R_PARENT: u64 = 8;
+const R_ROLE: u64 = 16;
+const R_STATE: u64 = 24;
+const R_ACTIONS: u64 = 32;
+const R_X: u64 = 40;
+const R_Y: u64 = 48;
+const R_W: u64 = 56;
+const R_H: u64 = 64;
+/// Its number, the least, the most and a step, as doubles.
+const R_AT: u64 = 72;
+const R_LOW: u64 = 80;
+const R_HIGH: u64 = 88;
+const R_STEP: u64 = 96;
+const R_SEL: u64 = 104;
+const R_SEL_COUNT: u64 = 112;
+/// From 1, or 0: how deep it is, which one of its kind, and of how many.
+const R_LEVEL: u64 = 120;
+const R_INDEX: u64 = 128;
+const R_OF: u64 = 136;
+const R_NAME: u64 = 144;
+const R_VALUE: u64 = 152;
+const R_HELP: u64 = 160;
+/// What the program calls its kind.
+const R_KIND: u64 = 168;
+/// Where its lines start, two units each, low first.
+const R_LINE_STARTS: u64 = 176;
+/// How far the first line is from its top, in the low half, and a line's height.
+const R_LINE_PLACE: u64 = 184;
+const R_SIZE: u64 = 192;
+
+// A description on its way: its records and texts.
+const V_LIST: u64 = 0;
+const V_ROOM: u64 = 8;
+const V_COUNT: u64 = 16;
+const V_TEXT: u64 = 24;
+const V_TEXT_ROOM: u64 = 32;
+const V_UNITS: u64 = 40;
+/// When it ends whatever is left, in ticks.
+const V_UNTIL: u64 = 48;
+/// To do something: the key of the element, what, and with what, a block of the host's: two numbers, a count and so many units.
+const V_SEEK: u64 = 56;
+const V_ACTION: u64 = 64;
+const V_MORE: u64 = 72;
+const V_FOUND: u64 = 80;
+/// The record that new ones are in, and the one with the focus, from 1.
+const V_PARENT: u64 = 88;
+const V_FOCUS: u64 = 96;
+/// The windows that are in it already.
+const V_SEEN: u64 = 104;
+const V_SEEN_COUNT: u64 = 112;
+/// Room of the guest's for what methods give.
+const V_GUEST: u64 = 120;
+const V_REQUEST: u64 = 128;
+/// It is a part of another's, for the windows of another thread.
+const V_PART: u64 = 136;
+const V_CUT: u64 = 144;
+const V_SIZE: u64 = 152;
+
+const MOST: u64 = 4000;
+const MOST_WINDOWS: u64 = 2000;
+/// Of a long list, so many around what shows.
+const ITEMS: u64 = 500;
+const BEFORE: u64 = 100;
+const GUEST_ROOM: u64 = 256;
+
+// Asked.
+
+/// EV_VOICE, on a thread of the host's: a: what, and the request's number above 8 bits.
+pub fn event<S: Sys>(s: &S, h: u64, a: u64, key: u64, action: u64, more: u64) {
+    let (what, request) = (a & 0xFF, a >> 8);
+    if what == OFF { s.set_p(VOICE, 0); return; }
+    s.set_p(VOICE, 1);
+    let w = record(s, h);
+    let there = w != 0 && !crate::foreign::is(w) && peek(w + W_FLAGS) & (window::F_DESTROYED | window::F_MUTE) == 0 && window::top_level(s, w)
+        && peek(w + W_THREAD) != 0 && crate::user::thread_alive(s, peek(w + W_THREAD));
+    if !there {
+        if more != 0 { give_back(more); }
+        s.ui(UI_VOICE, GONE, h, 0, 0, request, 0);
+        return;
+    }
+    let v = make(s, request);
+    if what == ACT { poke(v + V_SEEK, key); poke(v + V_ACTION, action); poke(v + V_MORE, more); }
+    let m = keep(window::SM_SIZE);
+    poke(m + window::SM_WINDOW, w);
+    poke(m + window::SM_MESSAGE, VOICE_MESSAGE);
+    poke(m + window::SM_W, v);
+    poke(m + window::SM_UNICODE, 1);
+    // Nobody waits here.
+    poke(m + window::SM_ABANDONED, 1);
+    window::put_sent(s, m);
+}
+fn make<S: Sys>(_s: &S, request: u64) -> u64 { let v = keep(V_SIZE); poke(v + V_REQUEST, request); v }
+fn drop_it<S: Sys>(s: &S, v: u64) {
+    free(s, peek(v + V_GUEST));
+    for f in [V_LIST, V_TEXT, V_MORE, V_SEEN] { let at = peek(v + f); if at != 0 { give_back(at); } }
+    give_back(v);
+}
+/// The window's thread got the message `m`. The window may be gone.
+pub fn serve<S: Sys>(s: &S, m: u64, w: u64) {
+    let v = peek(m + window::SM_W);
+    let (mark, room, error) = (s.t(SCRATCH), window::room_mark(s), crate::rtl::last_error(s));
+    let h = handle(w);
+    let there = peek(w + W_FLAGS) & (window::F_DESTROYED | window::F_MUTE) == 0;
+    // What takes long is what the program does when it is asked. After a second and a half the rest isn't told; a part's thread isn't
+    // waited for as long, see `of_other`.
+    poke(v + V_UNTIL, s.ticks() + if peek(v + V_PART) != 0 { 1500000 } else { 15000000 });
+    if there {
+        poke(v + V_GUEST, crate::comobj::room(s, GUEST_ROOM));
+        // What a program's own provider got wrong ends what it tells of, and nothing else.
+        if peek(v + V_GUEST) != 0 { let _ = window_tree(s, v, h, h); }
+    }
+    if peek(v + V_PART) != 0 {
+        // One that the caller waited for too long.
+        if peek(m + window::SM_ABANDONED) != 0 { drop_it(s, v); }
+    } else {
+        if !there { s.ui(UI_VOICE, GONE, h, 0, 0, peek(v + V_REQUEST), 0); }
+        else if peek(v + V_SEEK) != 0 { s.ui(UI_VOICE, CHANGED, h, 0, 0, 0, 0); }
+        else { finish(s, v, h); }
+        drop_it(s, v);
+    }
+    crate::rtl::set_last_error(s, error);
+    window::room_back(s, room);
+    s.set_t(SCRATCH, mark);
+}
+/// One block for the host: how many records, how many units, where the window's surface begins on the screen, the record with the
+/// focus from 1, and whether something is missing; from 64 the records, then the units.
+fn finish<S: Sys>(s: &S, v: u64, h: u64) {
+    let w = record(s, h);
+    if w == 0 { s.ui(UI_VOICE, GONE, h, 0, 0, peek(v + V_REQUEST), 0); return; }
+    group(v);
+    let (n, units) = (peek(v + V_COUNT), peek(v + V_UNITS));
+    let size = 64 + R_SIZE * n + 2 * units;
+    let b = keep(size);
+    poke(b, n);
+    poke(b + 8, units);
+    poke(b + 16, peek(w + window::W_X));
+    poke(b + 24, (peek(w + window::W_Y) as i64 + window::title_of(s, w)) as u64);
+    poke(b + 32, peek(v + V_FOCUS));
+    poke(b + 40, peek(v + V_CUT));
+    copy(b + 64, peek(v + V_LIST), R_SIZE * n);
+    copy(b + 64 + R_SIZE * n, peek(v + V_TEXT), 2 * units);
+    s.ui(UI_VOICE, TREE, h, b, size, peek(v + V_REQUEST), window::builtin_of(w));
+    give_back(b);
+}
+/// A group box is a window beside those that lie in it. A person hears them as in it.
+fn group(v: u64) {
+    let n = peek(v + V_COUNT);
+    for g in 0..n {
+        let b = at(v, g);
+        if peek(b + R_ROLE) != GROUPING || peek(b + R_KEY) >> 63 != 0 { continue; }
+        let box_ = rect(b);
+        for k in 0..n {
+            let e = at(v, k);
+            if k == g || peek(e + R_PARENT) != peek(b + R_PARENT) || peek(e + R_KEY) >> 63 != 0 { continue; }
+            let r = rect(e);
+            let inside = r.l >= box_.l && r.t >= box_.t && r.r <= box_.r && r.b <= box_.b;
+            // Of two that lie on each other neither is in the other.
+            let less = r.width() < box_.width() || r.height() < box_.height();
+            if inside && less { poke(e + R_PARENT, g + 1); }
+        }
+    }
+}
+fn rect(e: u64) -> Rect { let (x, y) = (peek(e + R_X) as i64, peek(e + R_Y) as i64); Rect::new(x, y, x + peek(e + R_W) as i64, y + peek(e + R_H) as i64) }
+
+// Told.
+
+/// Something in a window changed. The host asks again if it wants to know.
+fn changed<S: Sys>(s: &S, w: u64) {
+    let top = if w == 0 { 0 } else { window::top_of(s, w) };
+    s.ui(UI_VOICE, CHANGED, handle(top), if top == 0 { 0 } else { window::builtin_of(top) }, 0, 0, 0);
+}
+/// A window is to be drawn again, which each standard control asks for with whatever changes in it.
+pub fn drawn<S: Sys>(s: &S, w: u64) { if window::builtin_of(w) != 0 { changed(s, w); } }
+/// A WinEvent, the program's or Mast's own.
+pub fn told<S: Sys>(s: &S, h: u64) { let w = record(s, h); if w != 0 && !crate::foreign::is(w) { changed(s, w); } }
+/// An event of UI Automation's. Which window it is in only the provider knows.
+pub fn raised<S: Sys>(s: &S) { if s.p(VOICE) != 0 { changed(s, 0); } }
+/// A text of the program's for the person at once.
+pub fn say<S: Sys>(s: &S, text: Wide) { if s.p(VOICE) != 0 && text.count != 0 { s.ui(UI_VOICE, SAY, 0, text.at, least(text.count, 2000), 0, 0); } }
+/// What a provider's name says now.
+pub fn say_name<S: Sys>(s: &S, provider: u64) -> Result<(), Fault> {
+    if s.p(VOICE) == 0 { return Ok(()); }
+    let p = query(s, provider, crate::uia::IPROVIDER)?;
+    if p == 0 { return Ok(()); }
+    let g = crate::comobj::room(s, GUEST_ROOM);
+    if g != 0 { let t = property_text(s, g, p, U_NAME)?; say(s, t); free(s, g); }
+    release(s, p)?;
+    Ok(())
+}
+
+// The list.
+
+fn at(v: u64, i: u64) -> u64 { peek(v + V_LIST) + R_SIZE * i }
+/// Whether the walk ends: it found what it looked for, or there is too much, or no time.
+fn over<S: Sys>(s: &S, v: u64) -> bool {
+    if peek(v + V_FOUND) != 0 { return true; }
+    if peek(v + V_COUNT) < MOST && s.ticks() < peek(v + V_UNTIL) { return false; }
+    poke(v + V_CUT, 1);
+    true
+}
+fn mix(a: u64, b: u64) -> u64 {
+    let x = (a ^ b.wrapping_mul(0x9E3779B97F4A7C15)).wrapping_mul(0xBF58476D1CE4E5B9);
+    (x ^ x >> 29) | 1 << 63
+}
+/// A new record: its number.
+fn put(v: u64, key: u64, role: u64, state: u64, r: Rect) -> u64 {
+    let (n, room) = (peek(v + V_COUNT), peek(v + V_ROOM));
+    if n == room {
+        let more = if room == 0 { 64 } else { 2 * room };
+        let list = keep(R_SIZE * more);
+        let old = peek(v + V_LIST);
+        if old != 0 { copy(list, old, R_SIZE * n); give_back(old); }
+        poke(v + V_LIST, list);
+        poke(v + V_ROOM, more);
+    }
+    let e = at(v, n);
+    poke(e + R_KEY, key);
+    poke(e + R_PARENT, peek(v + V_PARENT));
+    poke(e + R_ROLE, role);
+    poke(e + R_STATE, state);
+    place(e, r);
+    poke(v + V_COUNT, n + 1);
+    if state & FOCUSED != 0 { poke(v + V_FOCUS, n + 1); }
+    n
+}
+fn place(e: u64, r: Rect) { poke(e + R_X, r.l as u64); poke(e + R_Y, r.t as u64); poke(e + R_W, r.width() as u64); poke(e + R_H, r.height() as u64); }
+fn wanted(v: u64, key: u64) -> bool { peek(v + V_SEEK) == key && peek(v + V_FOUND) == 0 }
+/// So many units more: where they go, and that place as a text.
+fn units(v: u64, count: u64) -> (u64, u64) {
+    let (n, room) = (peek(v + V_UNITS), peek(v + V_TEXT_ROOM));
+    if n + count > room {
+        let mut more = if room == 0 { 2048 } else { 2 * room };
+        while n + count > more { more *= 2; }
+        let list = keep(2 * more);
+        let old = peek(v + V_TEXT);
+        if old != 0 { copy(list, old, 2 * n); give_back(old); }
+        poke(v + V_TEXT, list);
+        poke(v + V_TEXT_ROOM, more);
+    }
+    poke(v + V_UNITS, n + count);
+    (peek(v + V_TEXT) + 2 * n, n << 32 | count)
+}
+fn text(v: u64, i: u64, field: u64, t: Wide) {
+    if t.count == 0 || peek(v + V_SEEK) != 0 { return; }
+    let count = least(t.count, if field == R_VALUE { 200000 } else { 4000 });
+    let (to, name) = units(v, count);
+    copy(to, t.at, 2 * count);
+    poke(at(v, i) + field, name);
+}
+fn flag(v: u64, i: u64, bits: u64) { let e = at(v, i); poke(e + R_STATE, peek(e + R_STATE) | bits); }
+fn can(v: u64, i: u64, bits: u64) { let e = at(v, i); poke(e + R_ACTIONS, peek(e + R_ACTIONS) | bits); }
+fn real(v: i64) -> u64 { let u = v as u64; if v < 0 { (-(minus(u) as f64)).to_bits() } else { (u as f64).to_bits() } }
+fn range(v: u64, i: u64, low: u64, high: u64, now: u64, step: u64) {
+    let e = at(v, i);
+    poke(e + R_AT, now);
+    poke(e + R_LOW, low);
+    poke(e + R_HIGH, high);
+    poke(e + R_STEP, step);
+    flag(v, i, NUMBER);
+}
+fn selection(v: u64, i: u64, a: u64, b: u64) { let e = at(v, i); poke(e + R_SEL, a); poke(e + R_SEL_COUNT, b - a); flag(v, i, EDITABLE); }
+
+// Windows.
+
+fn seen(v: u64, h: u64) -> bool {
+    let list = peek(v + V_SEEN);
+    for i in 0..peek(v + V_SEEN_COUNT) { if peek(list + 8 * i) == h { return true; } }
+    false
+}
+fn see(v: u64, h: u64) {
+    if peek(v + V_SEEN) == 0 { poke(v + V_SEEN, keep(8 * MOST_WINDOWS)); }
+    let n = peek(v + V_SEEN_COUNT);
+    if n < MOST_WINDOWS { poke(peek(v + V_SEEN) + 8 * n, h); poke(v + V_SEEN_COUNT, n + 1); }
+}
+/// A window and what is in it. The static text before `label` names it, where one does.
+fn window_tree<S: Sys>(s: &S, v: u64, h: u64, label: u64) -> Result<(), Fault> {
+    let w = record(s, h);
+    if w == 0 || over(s, v) || seen(v, h) || peek(v + V_SEEN_COUNT) >= MOST_WINDOWS { return Ok(()); }
+    if crate::foreign::is(w) || peek(w + W_FLAGS) & (window::F_DESTROYED | window::F_MUTE) != 0 { return Ok(()); }
+    if !window::top_level(s, w) && peek(w + W_STYLE) & window::WS_VISIBLE == 0 { return Ok(()); }
+    see(v, h);
+    if peek(w + W_THREAD) != s.thread() { return of_other(s, v, w); }
+    let (parent, mark, room) = (peek(v + V_PARENT), s.t(SCRATCH), window::room_mark(s));
+    let r = one_window(s, v, w, h, label);
+    poke(v + V_PARENT, parent);
+    window::room_back(s, room);
+    s.set_t(SCRATCH, mark);
+    r
+}
+fn one_window<S: Sys>(s: &S, v: u64, w: u64, h: u64, label: u64) -> Result<(), Fault> {
+    let kind = window::builtin_of(w);
+    // Windows that only hold others, and those that say nothing.
+    if kind == B_COMBOEX { return windows_in(s, v, h, label); }
+    if kind == B_REBAR || kind == B_PAGER { return windows_in(s, v, h, 0); }
+    if kind == window::B_SCROLLBAR || kind == B_NATIVEFONT || kind == B_ANIMATE { return Ok(()); }
+    let own = window::builtin_proc(s, peek(w + W_PROC));
+    let plain = own != 0 && own != window::B_DIALOG && peek(w + window::W_SUBCLASS) == 0;
+    let (role, state, name) = crate::oleacc::spoken(s, w, label)?;
+    if record(s, h) != w { return Ok(()); }
+    if kind == window::B_STATIC && plain && name.count == 0 { return Ok(()); }
+    let (x, y) = window::window_origin(s, w);
+    let role = if window::top_level(s, w) && role == CLIENT { WINDOW } else { role };
+    let i = put(v, h, role, state, Rect::new(x, y, x + peek(w + W_W) as i64, y + peek(w + W_H) as i64));
+    text(v, i, R_NAME, name);
+    poke(v + V_PARENT, i + 1);
+    standard(s, v, w, i, kind)?;
+    let mut told = false;
+    if !plain {
+        told = match programs(s, v, w, i) { Ok(b) => b, Err(_) => false };
+        if over(s, v) || record(s, h) != w { return Ok(()); }
+    }
+    if peek(w + W_STYLE) & window::WS_DISABLED != 0 { poke(at(v, i) + R_ACTIONS, 0); }
+    if wanted(v, h) { return act_window(s, v, w, kind); }
+    if !told { items(s, v, w, kind)?; if over(s, v) || record(s, h) != w { return Ok(()); } }
+    windows_in(s, v, h, 0)
+}
+fn windows_in<S: Sys>(s: &S, v: u64, h: u64, label: u64) -> Result<(), Fault> {
+    let w = record(s, h);
+    if w == 0 { return Ok(()); }
+    // Their handles, as the program may end some meanwhile.
+    let list = window::children_list(w);
+    let mut n = 0u64;
+    while peek(list + 8 * n) != 0 { poke(list + 8 * n, handle(peek(list + 8 * n))); n += 1; }
+    let mut r = Ok(());
+    let mut i = 0u64;
+    while i < n && r.is_ok() && !over(s, v) { let c = peek(list + 8 * i); r = window_tree(s, v, c, if label != 0 { label } else { c }); i += 1; }
+    give_back(list);
+    r
+}
+/// A window of another thread in one of this: that thread tells of it, if it does so soon.
+fn of_other<S: Sys>(s: &S, v: u64, w: u64) -> Result<(), Fault> {
+    let p = make(s, 0);
+    poke(p + V_PART, 1);
+    poke(p + V_SEEK, peek(v + V_SEEK));
+    poke(p + V_ACTION, peek(v + V_ACTION));
+    let more = peek(v + V_MORE);
+    if more != 0 { let size = 24 + 2 * peek(more + 16); let c = keep(size); copy(c, more, size); poke(p + V_MORE, c); }
+    // Any other answer than 1 is that nobody had it, or that who has it lets go of it.
+    if window::send_voice(s, w, p, 200)? != 1 { poke(v + V_CUT, 1); return Ok(()); }
+    if peek(p + V_FOUND) != 0 { poke(v + V_FOUND, 1); }
+    let (first, n, parent) = (peek(v + V_COUNT), peek(p + V_COUNT), peek(v + V_PARENT));
+    let (to, name) = units(v, peek(p + V_UNITS));
+    copy(to, peek(p + V_TEXT), 2 * peek(p + V_UNITS));
+    for i in 0..n {
+        let from = at(p, i);
+        let k = put(v, 0, 0, 0, Rect::new(0, 0, 0, 0));
+        let e = at(v, k);
+        copy(e, from, R_SIZE);
+        poke(e + R_PARENT, if peek(from + R_PARENT) == 0 { parent } else { peek(from + R_PARENT) + first });
+        for f in [R_NAME, R_VALUE, R_HELP, R_KIND, R_LINE_STARTS] { let t = peek(e + f); if t != 0 { poke(e + f, t + (name >> 32 << 32)); } }
+    }
+    if peek(p + V_FOCUS) != 0 { poke(v + V_FOCUS, first + peek(p + V_FOCUS)); }
+    if peek(p + V_CUT) != 0 { poke(v + V_CUT, 1); }
+    drop_it(s, p);
+    Ok(())
+}
+
+// What the standard classes hold.
+
+fn is_edit(kind: u64) -> bool { kind == window::B_EDIT || is_rich(kind) }
+fn is_rich(kind: u64) -> bool { kind >= crate::rich::B_RICH10 }
+/// An edit control's text, its selection and its lines.
+fn edit_text<S: Sys>(s: &S, v: u64, i: u64, w: u64) {
+    if peek(w + W_STATE) == 0 { return; }
+    let kind = window::builtin_of(w);
+    let lined = peek(w + W_STYLE) & 4 != 0;
+    if lined { flag(v, i, LINES); }
+    can(v, i, 1 << FOCUS_IT | 1 << SELECT_RANGE | if peek(w + W_STYLE) & 0x800 != 0 { 0 } else { EDITS });
+    if is_rich(kind) {
+        let e = peek(w + W_STATE);
+        if peek(w + W_STYLE) & 0x20 != 0 { flag(v, i, PROTECTED); return; }
+        text(v, i, R_VALUE, Wide { at: peek(e + crate::richdoc::R_TEXT), count: crate::richdoc::len(e) });
+        let (a, b) = crate::richdoc::sel(e);
+        selection(v, i, a, b);
+        return;
+    }
+    text(v, i, R_HELP, crate::edit::spoken_cue(w));
+    if crate::edit::spoken_secret(w) { flag(v, i, PROTECTED); return; }
+    text(v, i, R_VALUE, crate::edit::spoken_text(w));
+    let (a, b) = crate::edit::spoken_selection(w);
+    selection(v, i, a, b);
+    if !lined || peek(v + V_SEEK) != 0 { return; }
+    let n = least(crate::edit::spoken_lines(w), 5000);
+    let (to, name) = units(v, 2 * n);
+    for k in 0..n { poke32(to + 4 * k, crate::edit::spoken_line(w, k)); }
+    let (top, height) = crate::edit::spoken_place(s, w);
+    let e = at(v, i);
+    poke(e + R_LINE_STARTS, name);
+    poke(e + R_LINE_PLACE, (top as u64 & 0xFFFFFFFF) | (height as u64) << 32);
+}
+fn standard<S: Sys>(s: &S, v: u64, w: u64, i: u64, kind: u64) -> Result<(), Fault> {
+    let (h, style) = (handle(w), peek(w + W_STYLE));
+    if is_edit(kind) { edit_text(s, v, i, w); return Ok(()); }
+    match kind {
+        window::B_BUTTON => if style & 15 != 7 { can(v, i, 1 << PRESS | 1 << FOCUS_IT); },
+        window::B_LISTBOX | window::B_COMBOLBOX | B_LIST | B_TREE | B_TAB => can(v, i, 1 << FOCUS_IT),
+        window::B_COMBOBOX => {
+            let (edit, list, open) = crate::combo::spoken(w);
+            flag(v, i, if open { EXPANDED } else { COLLAPSED });
+            can(v, i, 1 << PRESS | 1 << EXPAND | 1 << COLLAPSE | 1 << FOCUS_IT);
+            if edit != 0 {
+                edit_text(s, v, i, edit);
+                see(v, handle(edit));
+                if s.p(FOCUS) == edit { flag(v, i, FOCUSED); poke(v + V_FOCUS, i + 1); }
+            } else { let t = crate::oleacc::text_of(s, h)?; text(v, i, R_VALUE, t); }
+            // One that drops down is a window by itself.
+            if list != 0 && style & 3 != 1 { see(v, handle(list)); }
+        }
+        B_PROGRESS => { let (a, b, n) = crate::progress::spoken(w); range(v, i, real(a), real(b), real(n), real(0)); }
+        B_TRACKBAR => {
+            let (a, b, n, step) = crate::trackbar::spoken(w);
+            range(v, i, real(a), real(b), real(n), real(step));
+            can(v, i, 1 << INCREMENT | 1 << DECREMENT | 1 << SET_NUMBER | 1 << FOCUS_IT);
+            if style & 2 != 0 { flag(v, i, UPRIGHT); }
+        }
+        B_UPDOWN => {
+            let (a, b, n) = crate::updown::spoken(s, w);
+            range(v, i, real(if a < b { a } else { b }), real(if a < b { b } else { a }), real(n), real(1));
+            can(v, i, 1 << INCREMENT | 1 << DECREMENT);
+        }
+        B_HOTKEY => { text(v, i, R_VALUE, crate::hotkey::spoken(s, w)); can(v, i, 1 << FOCUS_IT); }
+        B_DATETIME => { text(v, i, R_VALUE, crate::datetime::spoken(s, w)); can(v, i, 1 << FOCUS_IT); }
+        B_IPADDRESS => { let t = crate::oleacc::text_of(s, h)?; text(v, i, R_VALUE, t); }
+        B_LINK => {
+            poke(at(v, i) + R_ROLE, STATICTEXT);
+            poke(at(v, i) + R_NAME, 0);
+            text(v, i, R_NAME, crate::link::spoken_text(w));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+/// One item. Whether it is the one that something is wanted of.
+fn item<S: Sys>(s: &S, v: u64, w: u64, part: u64, it: Item, to: (i64, i64), actions: u64) -> bool {
+    if it.role == 0 || it.state & INVISIBLE != 0 { return false; }
+    let off = peek(w + W_STYLE) & window::WS_DISABLED != 0 || it.state & UNAVAILABLE != 0;
+    let mut state = it.state;
+    if off { state |= UNAVAILABLE; }
+    if state & FOCUSED != 0 && part != P_MENU && s.p(FOCUS) != w { state &= !FOCUSED; }
+    let key = mix(mix(handle(w), part), it.id);
+    let i = put(v, key, it.role, state, it.r.moved(to.0, to.1));
+    text(v, i, R_NAME, it.text);
+    if !off { can(v, i, actions); }
+    wanted(v, key) && !off
+}
+/// An item of a menu: its name without the mark of its key, and the keys that do the same, after a tab, as what more there is to say.
+fn menu_item<S: Sys>(s: &S, v: u64, w: u64, it: Item, to: (i64, i64), actions: u64) -> bool {
+    let tab = it.text.find(9);
+    let name = crate::oleacc::without_key(s, it.text.first(tab)).0;
+    let hit = item(s, v, w, P_MENU, Item { id: it.id, role: it.role, text: name, r: it.r, state: it.state, level: 0 }, to, if it.role == SEPARATOR { 0 } else { actions });
+    if it.role != 0 { text(v, peek(v + V_COUNT) - 1, R_HELP, it.text.from(tab + 1)); }
+    hit
+}
+/// Which one of how many, from 0, and how deep.
+fn counted(v: u64, index: u64, of: u64, level: u64) {
+    let e = at(v, peek(v + V_COUNT) - 1);
+    poke(e + R_INDEX, index + 1);
+    poke(e + R_OF, of);
+    poke(e + R_LEVEL, level);
+}
+const P_ITEM: u64 = 1;
+const P_MENU: u64 = 2;
+const P_BAR: u64 = 3;
+/// The items of a long list that are told of: those that show, and some before and after.
+fn shown(count: u64, top: u64) -> (u64, u64) {
+    if count <= ITEMS { return (0, count); }
+    let a = if top > BEFORE { top - BEFORE } else { 0 };
+    (a, least(count, a + ITEMS))
+}
+fn items<S: Sys>(s: &S, v: u64, w: u64, kind: u64) -> Result<(), Fault> {
+    let (to, h, action) = (window::client_origin(s, w), handle(w), peek(v + V_ACTION));
+    if peek(w + W_MENU) != 0 && window::top_level(s, w) && peek(w + W_STYLE) & window::WS_CHILD == 0 { bar(s, v, w); }
+    if peek(w + W_STATE) == 0 { return Ok(()); }
+    let mark = s.t(SCRATCH);
+    let pick = 1 << PRESS | 1 << PICK;
+    match kind {
+        window::B_LISTBOX | window::B_COMBOLBOX => {
+            let (n, top) = crate::listbox::spoken_count(w);
+            let (a, b) = shown(n, top);
+            for i in a..b {
+                if over(s, v) { break; }
+                if item(s, v, w, P_ITEM, crate::listbox::spoken(s, w, i), to, pick) { poke(v + V_FOUND, 1); return crate::listbox::spoken_pick(s, w, i); }
+                counted(v, i, n, 0);
+                s.set_t(SCRATCH, mark);
+            }
+        }
+        B_TAB => {
+            let n = crate::tab::spoken_count(w);
+            for i in 0..n {
+                if over(s, v) { break; }
+                if item(s, v, w, P_ITEM, crate::tab::spoken(s, w, i), to, pick) { poke(v + V_FOUND, 1); return crate::tab::spoken_pick(s, w, i); }
+                counted(v, i, n, 0);
+                s.set_t(SCRATCH, mark);
+            }
+        }
+        B_TREE => {
+            let (n, top) = crate::treeview::spoken_count(w);
+            let (a, b) = shown(n, top);
+            for i in a..b {
+                if over(s, v) || record(s, h) != w || i >= crate::treeview::spoken_count(w).0 { break; }
+                let it = crate::treeview::spoken(s, w, i);
+                let more = if it.state & EXPANDED != 0 { 1 << COLLAPSE } else if it.state & COLLAPSED != 0 { 1 << EXPAND } else { 0 };
+                if item(s, v, w, P_ITEM, it, to, pick | more) {
+                    poke(v + V_FOUND, 1);
+                    crate::treeview::spoken_act(s, w, it.id, if action == EXPAND { 2 } else if action == COLLAPSE { 1 } else { 0 });
+                    return Ok(());
+                }
+                if it.role != 0 { counted(v, i, n, it.level + 1); }
+                s.set_t(SCRATCH, mark);
+            }
+        }
+        B_LIST => {
+            let (n, top) = crate::listview::spoken_count(s, w);
+            let (a, b) = shown(n, top);
+            for i in a..b {
+                // One whose texts the program gives as they are asked for may be gone after any.
+                if over(s, v) || record(s, h) != w || i >= crate::listview::spoken_count(s, w).0 { break; }
+                if item(s, v, w, P_ITEM, crate::listview::spoken(s, w, i), to, pick) {
+                    poke(v + V_FOUND, 1);
+                    return crate::listview::spoken_act(s, w, i, action == PRESS);
+                }
+                counted(v, i, n, 0);
+                s.set_t(SCRATCH, mark);
+            }
+        }
+        B_HEADER => for i in 0..crate::header::spoken_count(w) { let _ = item(s, v, w, P_ITEM, crate::header::spoken(s, w, i), to, 0); },
+        B_TOOLBAR => {
+            for i in 0..crate::toolbar::spoken_count(w) {
+                if over(s, v) { break; }
+                let it = crate::toolbar::spoken(s, w, i);
+                // Two buttons may have the same command.
+                let it = Item { id: i, role: it.role, text: it.text, r: it.r, state: it.state, level: 0 };
+                if item(s, v, w, P_ITEM, it, to, if it.role == SEPARATOR { 0 } else { 1 << PRESS }) { poke(v + V_FOUND, 1); return crate::toolbar::spoken_press(s, w, i); }
+                s.set_t(SCRATCH, mark);
+            }
+        }
+        B_STATUS => for i in 0..crate::statusbar::spoken_count(w) { let _ = item(s, v, w, P_ITEM, crate::statusbar::spoken(w, i), to, 0); },
+        B_LINK => for i in 0..crate::link::spoken_count(w) {
+            if item(s, v, w, P_ITEM, crate::link::spoken(w, i), to, 1 << PRESS) { poke(v + V_FOUND, 1); crate::link::spoken_press(s, w, i); return Ok(()); }
+        },
+        window::B_MENU => {
+            let menu = peek(w + W_STATE);
+            let n = crate::menu::spoken_count(s, menu);
+            for i in 0..n {
+                let it = crate::menu::spoken(s, menu, i);
+                if menu_item(s, v, w, it, (to.0 + 1, to.1 + 1), pick) { poke(v + V_FOUND, 1); return crate::menu::spoken_choose(s, w, i); }
+                counted(v, i, n, 0);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+/// The menu bar. An item of it opens as with a click on it, which the window's procedure gets in its own time.
+fn bar<S: Sys>(s: &S, v: u64, w: u64) {
+    let menu = peek(w + W_MENU);
+    let n = crate::menu::spoken_count(s, menu);
+    if n == 0 { return; }
+    let (x, y) = window::window_origin(s, w);
+    let i = put(v, mix(handle(w), P_BAR), MENUBAR, 0, crate::defproc::frame(s, w).menu.moved(x, y));
+    let parent = peek(v + V_PARENT);
+    poke(v + V_PARENT, i + 1);
+    for k in 0..n {
+        let it = crate::menu::spoken(s, menu, k);
+        if menu_item(s, v, w, it, (x, y), 1 << PRESS) {
+            poke(v + V_FOUND, 1);
+            let (px, py) = (x + (it.r.l + it.r.r) / 2, y + (it.r.t + it.r.b) / 2);
+            window::post(s, w, 0xA1, 5, px as u64 & 0xFFFF | (py as u64 & 0xFFFF) << 16);
+            break;
+        }
+    }
+    poke(v + V_PARENT, parent);
+}
+
+// Doing something with a standard control.
+
+/// The text that came with what is wanted, in the guest's memory.
+fn given<S: Sys>(s: &S, v: u64) -> u64 {
+    let more = peek(v + V_MORE);
+    let t = if more == 0 { Wide { at: 0, count: 0 } } else { Wide { at: more + 24, count: peek(more + 16) } };
+    window::room_text(s, t, false)
+}
+fn number(v: u64, i: u64) -> u64 { let more = peek(v + V_MORE); if more == 0 { 0 } else { peek(more + 8 * i) } }
+fn act_window<S: Sys>(s: &S, v: u64, w: u64, kind: u64) -> Result<(), Fault> {
+    poke(v + V_FOUND, 1);
+    let (h, action) = (handle(w), peek(v + V_ACTION));
+    if action == SHOW_MENU { window::post(s, w, 0x7B, h, 0xFFFFFFFFFFFFFFFF); return Ok(()); }
+    if peek(w + W_STYLE) & window::WS_DISABLED != 0 { return Ok(()); }
+    if action == FOCUS_IT { let _ = window::set_focus(s, w)?; return Ok(()); }
+    let field = if kind == window::B_COMBOBOX { crate::combo::spoken(w).0 } else if is_edit(kind) { w } else { 0 };
+    if kind == window::B_BUTTON && action == PRESS { window::post(s, w, 0xF5, 0, 0); return Ok(()); }
+    if kind == window::B_COMBOBOX && (action == PRESS || action == EXPAND || action == COLLAPSE) {
+        let open = crate::combo::spoken(w).2;
+        let _ = window::set_focus(s, w)?;
+        if record(s, h) == w { crate::combo::spoken_open(s, w, if action == PRESS { !open } else { action == EXPAND })?; }
+        return Ok(());
+    }
+    if kind == B_UPDOWN && (action == INCREMENT || action == DECREMENT) { return crate::updown::spoken_step(s, w, action == INCREMENT); }
+    if kind == B_TRACKBAR {
+        let (_, _, n, step) = crate::trackbar::spoken(w);
+        let to = if action == INCREMENT { n + step } else if action == DECREMENT { n - step } else if action == SET_NUMBER { whole_of(number(v, 0)) } else { n };
+        if to != n { crate::trackbar::spoken_set(s, w, to); }
+        return Ok(());
+    }
+    if field == 0 { return Ok(()); }
+    let f = handle(field);
+    if (action == SET_VALUE || action == REPLACE) && peek(field + W_STYLE) & 0x800 == 0 {
+        // EM_SETSEL and EM_REPLACESEL, as a person who selects all and types: the program hears of it, and it can be undone.
+        let at = given(s, v);
+        if action == SET_VALUE { let _ = window::send(s, field, 0xB1, 0, 0xFFFFFFFFFFFFFFFF)?; }
+        if record(s, f) == field { let _ = window::send(s, field, 0xC2, 1, at)?; }
+    }
+    if action == SELECT_RANGE {
+        let (a, n) = (number(v, 0), number(v, 1));
+        let _ = window::send(s, field, 0xB1, a, a + n)?;
+        if record(s, f) == field { let _ = window::send(s, field, 0xB7, 0, 0)?; }
+    }
+    Ok(())
+}
+
+// What the program says of a window itself: whether it told of what is in it.
+fn programs<S: Sys>(s: &S, v: u64, w: u64, i: u64) -> Result<bool, Fault> {
+    let h = handle(w);
+    let n = window::send(s, w, WM_GETOBJECT, 0, signed32(crate::uia::ROOT_OBJECT))?;
+    let p = crate::oleacc::taken(s, n, true);
+    if p != 0 {
+        let before = peek(v + V_COUNT);
+        let r = uia_window(s, v, h, p, i);
+        release(s, p)?;
+        r?;
+        return Ok(peek(v + V_COUNT) != before);
+    }
+    if record(s, h) != w { return Ok(false); }
+    let n = window::send(s, w, WM_GETOBJECT, 0, signed32(crate::winevents::CLIENT))?;
+    let o = crate::oleacc::taken(s, n, false);
+    if o == 0 { return Ok(false); }
+    let p = query(s, o, crate::oleacc::IACCESSIBLE)?;
+    release(s, o)?;
+    if p == 0 { return Ok(false); }
+    // One of Mast's own, which a program without any gives, says what is known here already.
+    if class_of(s, p)? != NO_CLASS { release(s, p)?; return Ok(false); }
+    let before = peek(v + V_COUNT);
+    acc_fill(s, v, p, 0, i, true)?;
+    if wanted(v, h) && acc_act(s, v, p, 0)? { poke(v + V_FOUND, 1); }
+    if !over(s, v) { acc_children(s, v, h, p, h, 0)?; }
+    release(s, p)?;
+    Ok(peek(v + V_COUNT) != before)
+}
+/// A string that a method gave, let go of.
+fn string<S: Sys>(s: &S, b: u64) -> Result<Wide, Fault> {
+    if b == 0 { return Ok(Wide { at: 0, count: 0 }); }
+    let n = least(s.r32(b - 4)? / 2, 200000);
+    let to = scratch(s, 2 * n + 2);
+    if n != 0 { copy(to, s.span(b, 2 * n, READ)?, 2 * n); }
+    crate::ole::SysFreeString(s, b)?;
+    Ok(Wide { at: to, count: n })
+}
+
+// IAccessible. A child is its number in the object, or 0 for the object itself.
+
+const VT_I4: u64 = 3;
+const VT_BSTR: u64 = 8;
+const VT_DISPATCH: u64 = 9;
+const VT_BOOL: u64 = 11;
+/// Calls a method whose first argument is a VARIANT with the child, by value, before up to two others.
+fn acc_call<S: Sys>(s: &S, g: u64, o: u64, method: u64, child: u64, more: &[u64]) -> Answer {
+    let (a, b) = (if more.len() > 0 { more[0] } else { 0 }, if more.len() > 1 { more[1] } else { 0 });
+    if s.narrow() {
+        return if more.len() == 0 { invoke(s, o, method, &[VT_I4, 0, child, 0]) } else if more.len() == 1 { invoke(s, o, method, &[VT_I4, 0, child, 0, a]) }
+            else { invoke(s, o, method, &[VT_I4, 0, child, 0, a, b]) };
+    }
+    let at = g + 64;
+    s.clear(at, 24)?;
+    s.w16(at, VT_I4)?;
+    s.w32(at + 8, child)?;
+    if more.len() == 0 { invoke(s, o, method, &[at]) } else if more.len() == 1 { invoke(s, o, method, &[at, a]) } else { invoke(s, o, method, &[at, a, b]) }
+}
+fn acc_text<S: Sys>(s: &S, g: u64, o: u64, method: u64, child: u64) -> Result<Wide, Fault> {
+    s.w64(g, 0)?;
+    let r = acc_call(s, g, o, method, child, &[g])?;
+    let b = word(s, g)?;
+    if failed(r) { return Ok(Wide { at: 0, count: 0 }); }
+    string(s, b)
+}
+/// The number that a method gives as a VARIANT, or `other`.
+fn acc_number<S: Sys>(s: &S, g: u64, o: u64, method: u64, child: u64, other: u64) -> Answer {
+    s.clear(g, 24)?;
+    let r = acc_call(s, g, o, method, child, &[g])?;
+    let (kind, n) = (s.r16(g)?, s.r32(g + 8)?);
+    if !failed(r) && kind == VT_I4 { return Ok(n); }
+    if !failed(r) && kind != 0 { crate::variant::VariantClear(s, g)?; }
+    Ok(other)
+}
+/// Fills a record with what an object says. For one that is a window as well, only what it does say.
+fn acc_fill<S: Sys>(s: &S, v: u64, o: u64, child: u64, i: u64, overlay: bool) -> Result<(), Fault> {
+    let g = peek(v + V_GUEST);
+    let mark = s.t(SCRATCH);
+    let role = acc_number(s, g, o, 13, child, 0)?;
+    let state = acc_number(s, g, o, 14, child, 0)?;
+    let e = at(v, i);
+    if role != 0 && !(overlay && (role == CLIENT || role == WINDOW)) { poke(e + R_ROLE, role); }
+    let was = peek(e + R_STATE);
+    let of_window = FOCUSED | FOCUSABLE | UNAVAILABLE | INVISIBLE | OFFSCREEN;
+    poke(e + R_STATE, if overlay { was | state & 0x7FFFFFFF & !of_window } else { state & 0x7FFFFFFF });
+    if !overlay {
+        if state & FOCUSED != 0 && s.p(FOCUS) != 0 { poke(v + V_FOCUS, i + 1); }
+        // Left, top, width and height.
+        s.clear(g, 16)?;
+        let r = if s.narrow() { invoke(s, o, 22, &[g, g + 4, g + 8, g + 12, VT_I4, 0, child, 0])? } else {
+            s.clear(g + 64, 24)?;
+            s.w16(g + 64, VT_I4)?;
+            s.w32(g + 72, child)?;
+            invoke(s, o, 22, &[g, g + 4, g + 8, g + 12, g + 64])?
+        };
+        if !failed(r) {
+            let (x, y) = (signed32(s.r32(g)?) as i64, signed32(s.r32(g + 4)?) as i64);
+            place(at(v, i), Rect::new(x, y, x + signed32(s.r32(g + 8)?) as i64, y + signed32(s.r32(g + 12)?) as i64));
+        }
+    }
+    if peek(v + V_SEEK) == 0 {
+        let name = acc_text(s, g, o, 10, child)?;
+        if name.count != 0 { text(v, i, R_NAME, name); }
+        // Whoever gave a window of a standard class a value there says no more than the control does.
+        if !(overlay && peek(at(v, i) + R_STATE) & (EDITABLE | NUMBER) != 0) && state & PROTECTED == 0 { let t = acc_text(s, g, o, 11, child)?; if t.count != 0 { text(v, i, R_VALUE, t); } }
+        let t = acc_text(s, g, o, 12, child)?;
+        if t.count != 0 { text(v, i, R_HELP, t); } else { let t = acc_text(s, g, o, 15, child)?; if t.count != 0 { text(v, i, R_HELP, t); } }
+        let t = acc_text(s, g, o, 20, child)?;
+        if t.count != 0 { can(v, i, 1 << PRESS); }
+    }
+    let mut more = 0u64;
+    if state & FOCUSABLE != 0 { more |= 1 << FOCUS_IT; }
+    if state & SELECTABLE != 0 { more |= 1 << PICK; }
+    if role == TEXT && state & READONLY == 0 && !overlay { more |= 1 << SET_VALUE; }
+    can(v, i, more);
+    if state & UNAVAILABLE != 0 { poke(at(v, i) + R_ACTIONS, 0); }
+    s.set_t(SCRATCH, mark);
+    Ok(())
+}
+/// Does what is wanted, if the object can.
+fn acc_act<S: Sys>(s: &S, v: u64, o: u64, child: u64) -> Result<bool, Fault> {
+    let g = peek(v + V_GUEST);
+    match peek(v + V_ACTION) {
+        PRESS => Ok(!failed(acc_call(s, g, o, 25, child, &[])?)),
+        // accSelect's flags come before the child: SELFLAG_TAKEFOCUS 1 and SELFLAG_TAKESELECTION 2.
+        FOCUS_IT | PICK => {
+            let how = if peek(v + V_ACTION) == PICK { 3 } else { 1 };
+            let r = if s.narrow() { invoke(s, o, 21, &[how, VT_I4, 0, child, 0])? } else {
+                s.clear(g + 64, 24)?;
+                s.w16(g + 64, VT_I4)?;
+                s.w32(g + 72, child)?;
+                invoke(s, o, 21, &[how, g + 64])?
+            };
+            Ok(!failed(r))
+        }
+        SET_VALUE => {
+            let more = peek(v + V_MORE);
+            if more == 0 { return Ok(false); }
+            let n = peek(more + 16);
+            let b = crate::ole::SysAllocStringLen(s, 0, n)?;
+            if b == 0 { return Ok(false); }
+            copy(s.span(b, 2 * n, WRITE)?, more + 24, 2 * n);
+            let r = acc_call(s, g, o, 27, child, &[b])?;
+            crate::ole::SysFreeString(s, b)?;
+            Ok(!failed(r))
+        }
+        _ => Ok(false),
+    }
+}
+fn acc_children<S: Sys>(s: &S, v: u64, h: u64, o: u64, key: u64, depth: u64) -> Result<(), Fault> {
+    if depth > 40 || over(s, v) { return Ok(()); }
+    let g = peek(v + V_GUEST);
+    s.clear(g, 8)?;
+    let r = invoke(s, o, 8, &[g])?;
+    let n = if failed(r) { 0 } else { s.r32(g)? };
+    if n == 0 || n >> 31 != 0 { return Ok(()); }
+    if n > 1000 { poke(v + V_CUT, 1); }
+    let n = least(n, 1000);
+    // Which of the simple children has the focus.
+    s.clear(g, 24)?;
+    let r = invoke(s, o, 18, &[g])?;
+    let (kind, id) = (s.r16(g)?, s.r32(g + 8)?);
+    let focus = if !failed(r) && kind == VT_I4 { id } else { 0 };
+    if !failed(r) && kind != VT_I4 && kind != 0 { crate::variant::VariantClear(s, g)?; }
+    let each = variant_size(s);
+    let list = crate::comobj::room(s, each * n);
+    if list == 0 { return Ok(()); }
+    let r = crate::oleacc::AccessibleChildren(s, o, 0, n, list, g)?;
+    let got = if failed(r) { 0 } else { least(s.r32(g)?, n) };
+    let mut result = Ok(());
+    for k in 0..got {
+        let at = list + each * k;
+        let kind = s.r16(at)?;
+        // What came is let go of in any case.
+        if result.is_ok() && !over(s, v) {
+            if kind == VT_I4 { result = acc_simple(s, v, o, s.r32(at + 8)?, key, focus); }
+            else if kind == VT_DISPATCH || kind == 13 { let p = query(s, word(s, at + 8)?, crate::oleacc::IACCESSIBLE)?; if p != 0 { result = acc_object(s, v, h, p, mix(key, 0x10000 + k), depth); release(s, p)?; } }
+        }
+        crate::variant::VariantClear(s, at)?;
+    }
+    free(s, list);
+    result
+}
+/// A child that has no object: its number says which.
+fn acc_simple<S: Sys>(s: &S, v: u64, o: u64, child: u64, key: u64, focus: u64) -> Result<(), Fault> {
+    let key = mix(key, child);
+    let i = put(v, key, 0, 0, Rect::new(0, 0, 0, 0));
+    acc_fill(s, v, o, child, i, false)?;
+    if focus == child && s.p(FOCUS) != 0 { flag(v, i, FOCUSED); poke(v + V_FOCUS, i + 1); }
+    if peek(at(v, i) + R_STATE) & (INVISIBLE | OFFSCREEN) == INVISIBLE { flag(v, i, NOTHING); }
+    if wanted(v, key) { poke(v + V_FOUND, 1); acc_act(s, v, o, child)?; }
+    Ok(())
+}
+fn acc_object<S: Sys>(s: &S, v: u64, h: u64, o: u64, key: u64, depth: u64) -> Result<(), Fault> {
+    if class_of(s, o)? != NO_CLASS {
+        // A standard object: another window.
+        let other = crate::oleacc::window_of(s, o)?;
+        return if other == 0 || other == h { Ok(()) } else { window_tree(s, v, other, other) };
+    }
+    let i = put(v, key, 0, 0, Rect::new(0, 0, 0, 0));
+    acc_fill(s, v, o, 0, i, false)?;
+    // What doesn't show, and isn't only scrolled away, isn't there, with all that is in it.
+    if peek(at(v, i) + R_STATE) & (INVISIBLE | OFFSCREEN) == INVISIBLE { flag(v, i, NOTHING); return Ok(()); }
+    if wanted(v, key) { poke(v + V_FOUND, 1); acc_act(s, v, o, 0)?; return Ok(()); }
+    let parent = peek(v + V_PARENT);
+    poke(v + V_PARENT, i + 1);
+    let r = acc_children(s, v, h, o, key, depth + 1);
+    poke(v + V_PARENT, parent);
+    r
+}
+
+// UI Automation's providers.
+
+const FRAGMENT: (u64, u64) = (0x439C8359F7063DA8, 0x877D9A29C5BB9792);
+const INVOKE: (u64, u64) = (0x47A2E18E54FCB24B, 0xA29975E7CBECD3B4);
+const TOGGLE: (u64, u64) = (0x433CC4F456D00BD0, 0x92087EA5521A36A8);
+const VALUE: (u64, u64) = (0x42016FB3C7935180, 0x4AF6DB3AF77D74B1);
+const RANGE_VALUE: (u64, u64) = (0x469133E636DC7AEF, 0x333D4B27E72BE1AF);
+const SELECTION_ITEM: (u64, u64) = (0x452DB2D42ACAD808, 0xB267D11AFF9107A4);
+const EXPAND_COLLAPSE: (u64, u64) = (0x4A98CAB0D847D3A5, 0x24AD595CB4EC328C);
+const TEXT_PROVIDER: (u64, u64) = (0x436763F33589C92C, 0xF27CB753A6ADBB99);
+const SCROLL_ITEM: (u64, u64) = (0x4B264BF12360C714, 0xEB276131219B65BA);
+
+const U_BOUNDS_WINDOW: u64 = 30020;
+const U_TYPE: u64 = 30003;
+const U_TYPE_NAME: u64 = 30004;
+const U_NAME: u64 = 30005;
+const U_FOCUS: u64 = 30008;
+const U_FOCUSABLE: u64 = 30009;
+const U_ENABLED: u64 = 30010;
+const U_HELP: u64 = 30013;
+const U_CONTROL: u64 = 30016;
+const U_SECRET: u64 = 30019;
+const U_OFFSCREEN: u64 = 30022;
+const U_INDEX: u64 = 30152;
+const U_OF: u64 = 30153;
+const U_LEVEL: u64 = 30154;
+
+/// The roles for the control types from 50000 on.
+const TYPES: [u64; 41] = [43, 20, 44, 46, 42, 30, 40, 34, 33, 11, 2, 12, 48, 45, 3, 51, 52, 23, 60, 37, 41, 22, 13, 35, 36, 10, 20, 39, 33, 34, 15, 62, 9, 16, 20, 25, 33, 1, 21, 33, 22];
+/// The patterns that a control type may have, as bits: invoke 1, toggle 2, value 4, range 8, selection item 16, expand 32, text 64,
+/// scroll item 128. Not all are asked for of all, as each is a call.
+fn patterns(kind: u64) -> u64 {
+    match kind {
+        50000 => 1 | 2 | 32, 50002 => 2, 50003 => 4 | 32, 50004 | 50030 => 4 | 64, 50005 => 1, 50006 => 1, 50007 | 50029 => 1 | 2 | 4 | 16 | 32 | 128,
+        50011 => 1 | 2 | 32, 50012 | 50015 => 4 | 8, 50013 => 16, 50014 => 0, 50016 => 4 | 8, 50019 => 16, 50024 => 1 | 2 | 16 | 32 | 128, 50025 => 127,
+        50026 => 32, 50031 => 1 | 32, 50035 => 1, 50008 | 50009 | 50010 | 50017 | 50018 | 50020 | 50021 | 50023 | 50027 | 50028 | 50032 | 50033 => 0,
+        _ => 0,
+    }
+}
+fn property<S: Sys>(s: &S, g: u64, p: u64, which: u64) -> Result<(u64, u64), Fault> {
+    s.clear(g, 24)?;
+    if failed(invoke(s, p, 5, &[which, g])?) { return Ok((0, 0)); }
+    let kind = s.r16(g)?;
+    if kind == VT_BSTR { return Ok((kind, word(s, g + 8)?)); }
+    if kind == VT_I4 { return Ok((kind, s.r32(g + 8)?)); }
+    if kind == VT_BOOL { return Ok((kind, if s.r16(g + 8)? != 0 { 1 } else { 0 })); }
+    // One of the reserved values, or something else than documented.
+    if kind != 0 { crate::variant::VariantClear(s, g)?; }
+    Ok((0, 0))
+}
+fn property_text<S: Sys>(s: &S, g: u64, p: u64, which: u64) -> Result<Wide, Fault> {
+    let (kind, b) = property(s, g, p, which)?;
+    if kind == VT_BSTR { string(s, b) } else { Ok(Wide { at: 0, count: 0 }) }
+}
+fn property_number<S: Sys>(s: &S, g: u64, p: u64, which: u64, kind: u64, other: u64) -> Answer {
+    let (k, n) = property(s, g, p, which)?;
+    if k == VT_BSTR { string(s, n)?; }
+    Ok(if k == kind { n } else { other })
+}
+/// The interface that a provider has for a pattern, or 0.
+fn pattern<S: Sys>(s: &S, g: u64, p: u64, id: u64, iid: (u64, u64)) -> Answer {
+    s.w64(g, 0)?;
+    if failed(invoke(s, p, 4, &[id, g])?) { return Ok(0); }
+    let o = word(s, g)?;
+    if o == 0 { return Ok(0); }
+    let q = query(s, o, iid)?;
+    release(s, o)?;
+    Ok(q)
+}
+/// A number of 32 bits that a method gives.
+fn ask<S: Sys>(s: &S, g: u64, o: u64, method: u64) -> Answer { s.w64(g, 0)?; if failed(invoke(s, o, method, &[g])?) { Ok(0) } else { s.r32(g) } }
+fn ask_real<S: Sys>(s: &S, g: u64, o: u64, method: u64) -> Answer { s.w64(g, 0)?; if failed(invoke(s, o, method, &[g])?) { Ok(0) } else { s.r64(g) } }
+fn ask_object<S: Sys>(s: &S, g: u64, o: u64, method: u64) -> Answer { s.w64(g, 0)?; if failed(invoke(s, o, method, &[g])?) { Ok(0) } else { word(s, g) } }
+
+/// The window's own provider, and the elements in it.
+fn uia_window<S: Sys>(s: &S, v: u64, h: u64, p: u64, i: u64) -> Result<(), Fault> {
+    uia_fill(s, v, p, i, true)?;
+    if wanted(v, h) && uia_act(s, v, p, i)? { poke(v + V_FOUND, 1); }
+    uia_children(s, v, h, p, h, 0)
+}
+fn uia_children<S: Sys>(s: &S, v: u64, h: u64, p: u64, key: u64, depth: u64) -> Result<(), Fault> {
+    if depth > 60 || over(s, v) { return Ok(()); }
+    let g = peek(v + V_GUEST);
+    let f = query(s, p, FRAGMENT)?;
+    if f == 0 { return Ok(()); }
+    // NavigateDirection_FirstChild 3, then NavigateDirection_NextSibling 1 of each.
+    let mut c = uia_go(s, g, f, 3)?;
+    release(s, f)?;
+    let mut n = 0u64;
+    let mut result = Ok(());
+    while c != 0 {
+        if result.is_ok() { result = uia_element(s, v, h, c, key, n, depth); }
+        let next = if result.is_ok() && !over(s, v) && n < 2000 { uia_go(s, g, c, 1)? } else { 0 };
+        release(s, c)?;
+        c = next;
+        n += 1;
+    }
+    result
+}
+fn uia_go<S: Sys>(s: &S, g: u64, f: u64, way: u64) -> Answer {
+    s.w64(g, 0)?;
+    if failed(invoke(s, f, 3, &[way, g])?) { return Ok(0); }
+    word(s, g)
+}
+/// The key of an element: what its provider says it is, or its place.
+fn uia_key<S: Sys>(s: &S, g: u64, f: u64, h: u64, key: u64, n: u64) -> Answer {
+    let a = ask_object(s, g, f, 4)?;
+    if a == 0 { return Ok(mix(key, n)); }
+    let (count, _) = crate::safearray::bound(s, a, 0)?;
+    let at = word(s, crate::safearray::data_at(s, a))?;
+    let mut k = mix(h, 0x55494100);
+    for i in 0..least(count, 64) { k = mix(k, s.r32(at + 4 * i)?); }
+    crate::safearray::SafeArrayDestroy(s, a)?;
+    Ok(if count == 0 { mix(key, n) } else { k })
+}
+/// A fragment, and those in it.
+fn uia_element<S: Sys>(s: &S, v: u64, h: u64, f: u64, key: u64, n: u64, depth: u64) -> Result<(), Fault> {
+    let g = peek(v + V_GUEST);
+    let p = query(s, f, crate::uia::IPROVIDER)?;
+    if p == 0 { return Ok(()); }
+    let mark = s.t(SCRATCH);
+    // One that stands for a window of the program's.
+    let other = signed32(property_number(s, g, p, U_BOUNDS_WINDOW, VT_I4, 0)?) & 0xFFFFFFFF;
+    let other = if other == 0 { crate::uia::window_of(s, g, p)? } else { other };
+    if other != 0 && other != h && record(s, other) != 0 { release(s, p)?; return window_tree(s, v, other, other); }
+    let k = uia_key(s, g, f, h, key, n)?;
+    let i = put(v, k, 0, 0, Rect::new(0, 0, 0, 0));
+    s.clear(g, 32)?;
+    if !failed(invoke(s, f, 5, &[g])?) {
+        let (x, y, w, t) = (whole_of(s.r64(g)?), whole_of(s.r64(g + 8)?), whole_of(s.r64(g + 16)?), whole_of(s.r64(g + 24)?));
+        place(at(v, i), Rect::new(x, y, x + w, y + t));
+    }
+    uia_fill(s, v, p, i, false)?;
+    // One without a place isn't shown; what is in it may be.
+    let e = at(v, i);
+    if peek(e + R_W) == 0 || peek(e + R_H) == 0 { flag(v, i, NOTHING); }
+    if wanted(v, k) { poke(v + V_FOUND, 1); uia_act(s, v, p, i)?; }
+    release(s, p)?;
+    s.set_t(SCRATCH, mark);
+    let parent = peek(v + V_PARENT);
+    poke(v + V_PARENT, i + 1);
+    let r = uia_children(s, v, h, f, k, depth + 1);
+    poke(v + V_PARENT, parent);
+    r
+}
+/// A double without its fraction, or 0 for one that no screen has.
+fn whole_of(bits: u64) -> i64 {
+    let d = f64::from_bits(bits);
+    if d >= 0.0 && d < 1000000.0 { (d as u64) as i64 } else if d < 0.0 && d > -1000000.0 { minus((-d) as u64) as i64 } else { 0 }
+}
+fn uia_fill<S: Sys>(s: &S, v: u64, p: u64, i: u64, overlay: bool) -> Result<(), Fault> {
+    let g = peek(v + V_GUEST);
+    let quiet = peek(v + V_SEEK) != 0;
+    let kind = property_number(s, g, p, U_TYPE, VT_I4, 0)?;
+    let role = if kind >= 50000 && kind < 50041 { TYPES[(kind - 50000) as usize] } else { CLIENT };
+    if kind != 0 && !(overlay && (kind == 50032 || kind == 50033 || kind == 50025)) || !overlay { poke(at(v, i) + R_ROLE, role); }
+    if !quiet {
+        let name = property_text(s, g, p, U_NAME)?;
+        if name.count != 0 { text(v, i, R_NAME, name); }
+        let help = property_text(s, g, p, U_HELP)?;
+        if help.count != 0 { text(v, i, R_HELP, help); }
+        if kind == 50025 || kind == 0 && !overlay { let t = property_text(s, g, p, U_TYPE_NAME)?; if t.count != 0 { text(v, i, R_KIND, t); } }
+    }
+    let mut state = 0u64;
+    let on = property_number(s, g, p, U_ENABLED, VT_BOOL, 1)? != 0;
+    if !on { state |= UNAVAILABLE; }
+    if !overlay {
+        if property_number(s, g, p, U_CONTROL, VT_BOOL, 1)? == 0 { state |= NOTHING; }
+        if property_number(s, g, p, U_FOCUSABLE, VT_BOOL, 0)? != 0 {
+            state |= FOCUSABLE;
+            can(v, i, 1 << FOCUS_IT);
+            if property_number(s, g, p, U_FOCUS, VT_BOOL, 0)? != 0 { state |= FOCUSED; poke(v + V_FOCUS, i + 1); }
+        }
+        if property_number(s, g, p, U_OFFSCREEN, VT_BOOL, 0)? != 0 { state |= OFFSCREEN; }
+    }
+    if (kind == 50004 || kind == 50030) && property_number(s, g, p, U_SECRET, VT_BOOL, 0)? != 0 { state |= PROTECTED; }
+    if !quiet && (kind == 50007 || kind == 50024 || kind == 50019 || kind == 50011 || kind == 50029) {
+        let e = at(v, i);
+        poke(e + R_INDEX, property_number(s, g, p, U_INDEX, VT_I4, 0)?);
+        poke(e + R_OF, property_number(s, g, p, U_OF, VT_I4, 0)?);
+        poke(e + R_LEVEL, property_number(s, g, p, U_LEVEL, VT_I4, 0)?);
+    }
+    flag(v, i, state);
+    uia_patterns(s, v, p, i, patterns(kind), overlay)?;
+    if !on { poke(at(v, i) + R_ACTIONS, 0); }
+    Ok(())
+}
+fn uia_patterns<S: Sys>(s: &S, v: u64, p: u64, i: u64, asked: u64, overlay: bool) -> Result<(), Fault> {
+    let g = peek(v + V_GUEST);
+    let quiet = peek(v + V_SEEK) != 0;
+    // The text of an edit control, with its selection, is the control's own.
+    let known = overlay && peek(at(v, i) + R_STATE) & (EDITABLE | NUMBER) != 0;
+    if asked & 1 != 0 { let o = pattern(s, g, p, 10000, INVOKE)?; if o != 0 { can(v, i, 1 << PRESS); release(s, o)?; } }
+    if asked & 2 != 0 {
+        let o = pattern(s, g, p, 10015, TOGGLE)?;
+        if o != 0 {
+            // ToggleState_On 1, ToggleState_Indeterminate 2.
+            let on = ask(s, g, o, 4)?;
+            let e = at(v, i);
+            poke(e + R_STATE, peek(e + R_STATE) & !(CHECKED | MIXED) | if on == 1 { CHECKED } else if on == 2 { MIXED } else { 0 });
+            if peek(e + R_ROLE) != CHECKBUTTON && peek(e + R_ROLE) != MENUITEM { poke(e + R_ROLE, CHECKBUTTON); }
+            can(v, i, 1 << PRESS);
+            release(s, o)?;
+        }
+    }
+    if asked & 16 != 0 {
+        let o = pattern(s, g, p, 10010, SELECTION_ITEM)?;
+        if o != 0 {
+            if ask(s, g, o, 6)? != 0 { flag(v, i, if peek(at(v, i) + R_ROLE) == RADIOBUTTON { CHECKED } else { SELECTED }); }
+            flag(v, i, SELECTABLE);
+            can(v, i, 1 << PICK | 1 << PRESS);
+            release(s, o)?;
+        }
+    }
+    if asked & 32 != 0 {
+        let o = pattern(s, g, p, 10005, EXPAND_COLLAPSE)?;
+        if o != 0 {
+            // ExpandCollapseState_Collapsed 0, Expanded 1, PartiallyExpanded 2, LeafNode 3.
+            let k = ask(s, g, o, 5)?;
+            let e = at(v, i);
+            poke(e + R_STATE, peek(e + R_STATE) & !(EXPANDED | COLLAPSED) | if k == 0 { COLLAPSED } else if k < 3 { EXPANDED } else { 0 });
+            if k < 3 { can(v, i, 1 << EXPAND | 1 << COLLAPSE | 1 << PRESS); }
+            release(s, o)?;
+        }
+    }
+    if asked & 128 != 0 { let o = pattern(s, g, p, 10017, SCROLL_ITEM)?; if o != 0 { can(v, i, 1 << SCROLL_TO); release(s, o)?; } }
+    if known { return Ok(()); }
+    if asked & 8 != 0 {
+        let o = pattern(s, g, p, 10003, RANGE_VALUE)?;
+        if o != 0 {
+            let (now, high, low, step) = (ask_real(s, g, o, 4)?, ask_real(s, g, o, 6)?, ask_real(s, g, o, 7)?, ask_real(s, g, o, 9)?);
+            range(v, i, low, high, now, step);
+            if ask(s, g, o, 5)? == 0 { can(v, i, 1 << INCREMENT | 1 << DECREMENT | 1 << SET_NUMBER); }
+            release(s, o)?;
+        }
+    }
+    let secret = peek(at(v, i) + R_STATE) & PROTECTED != 0;
+    if asked & 4 != 0 {
+        let o = pattern(s, g, p, 10002, VALUE)?;
+        if o != 0 {
+            if ask(s, g, o, 5)? == 0 { can(v, i, 1 << SET_VALUE); } else { flag(v, i, READONLY); }
+            if !quiet && !secret && peek(at(v, i) + R_STATE) & NUMBER == 0 { let b = ask_object(s, g, o, 4)?; let t = string(s, b)?; text(v, i, R_VALUE, t); }
+            release(s, o)?;
+        }
+    }
+    if asked & 64 != 0 && !secret {
+        let o = pattern(s, g, p, 10014, TEXT_PROVIDER)?;
+        if o != 0 { let r = uia_text(s, v, o, i); release(s, o)?; r?; }
+    }
+    Ok(())
+}
+/// A text with a selection. The methods of ITextProvider and ITextRangeProvider that this calls are GetSelection 3 and DocumentRange 7;
+/// Clone 3, GetText 12, MoveEndpointByUnit 14, MoveEndpointByRange 15 and Select 16.
+fn uia_text<S: Sys>(s: &S, v: u64, o: u64, i: u64) -> Result<(), Fault> {
+    can(v, i, 1 << SELECT_RANGE);
+    if peek(v + V_SEEK) != 0 { return Ok(()); }
+    let g = peek(v + V_GUEST);
+    let all = ask_object(s, g, o, 7)?;
+    if all == 0 { return Ok(()); }
+    let t = range_text(s, g, all, 200000)?;
+    poke(at(v, i) + R_VALUE, 0);
+    text(v, i, R_VALUE, t);
+    // Whether a field has lines the documentation has no property for.
+    if peek(at(v, i) + R_ROLE) == DOCUMENT || t.find(10) < t.count || t.find(13) < t.count { flag(v, i, LINES); }
+    let a = ask_object(s, g, o, 3)?;
+    if a != 0 {
+        let (count, _) = crate::safearray::bound(s, a, 0)?;
+        let one = if count == 0 { 0 } else { word(s, word(s, crate::safearray::data_at(s, a))?)? };
+        let before = if one == 0 { 0 } else { ask_object(s, g, all, 3)? };
+        if before != 0 {
+            // From the text's start up to the selection's: TextPatternRangeEndpoint_End 1, _Start 0.
+            if !failed(invoke(s, before, 15, &[1, one, 0])?) {
+                let from = range_text(s, g, before, 200000)?.count;
+                let n = range_text(s, g, one, 200000)?.count;
+                selection(v, i, from, from + n);
+            }
+            release(s, before)?;
+        }
+        crate::safearray::SafeArrayDestroy(s, a)?;
+    }
+    release(s, all)?;
+    Ok(())
+}
+fn range_text<S: Sys>(s: &S, g: u64, r: u64, most: u64) -> Result<Wide, Fault> {
+    s.w64(g, 0)?;
+    if failed(invoke(s, r, 12, &[most, g])?) { return Ok(Wide { at: 0, count: 0 }); }
+    string(s, word(s, g)?)
+}
+/// Does what is wanted with a provider's element, if it can.
+fn uia_act<S: Sys>(s: &S, v: u64, p: u64, i: u64) -> Result<bool, Fault> {
+    let g = peek(v + V_GUEST);
+    let action = peek(v + V_ACTION);
+    if peek(at(v, i) + R_STATE) & UNAVAILABLE != 0 { return Ok(true); }
+    match action {
+        PRESS => {
+            let o = pattern(s, g, p, 10000, INVOKE)?;
+            if o != 0 { return uia_done(s, o, 3); }
+            let o = pattern(s, g, p, 10015, TOGGLE)?;
+            if o != 0 { return uia_done(s, o, 3); }
+            let o = pattern(s, g, p, 10010, SELECTION_ITEM)?;
+            if o != 0 { return uia_done(s, o, 3); }
+            let o = pattern(s, g, p, 10005, EXPAND_COLLAPSE)?;
+            if o != 0 { let open = ask(s, g, o, 5)? == 1; return uia_done(s, o, if open { 4 } else { 3 }); }
+            Ok(false)
+        }
+        PICK => { let o = pattern(s, g, p, 10010, SELECTION_ITEM)?; if o != 0 { uia_done(s, o, 3) } else { Ok(false) } }
+        EXPAND | COLLAPSE => { let o = pattern(s, g, p, 10005, EXPAND_COLLAPSE)?; if o != 0 { uia_done(s, o, if action == EXPAND { 3 } else { 4 }) } else { Ok(false) } }
+        SCROLL_TO => { let o = pattern(s, g, p, 10017, SCROLL_ITEM)?; if o != 0 { uia_done(s, o, 3) } else { Ok(false) } }
+        FOCUS_IT => { let f = query(s, p, FRAGMENT)?; if f != 0 { uia_done(s, f, 7) } else { Ok(false) } }
+        SET_VALUE => {
+            let o = pattern(s, g, p, 10002, VALUE)?;
+            if o == 0 { return Ok(false); }
+            let t = given(s, v);
+            let r = invoke(s, o, 3, &[t])?;
+            release(s, o)?;
+            Ok(!failed(r))
+        }
+        INCREMENT | DECREMENT | SET_NUMBER => {
+            let o = pattern(s, g, p, 10003, RANGE_VALUE)?;
+            if o == 0 { return Ok(false); }
+            let (now, high, low, step) = (f64::from_bits(ask_real(s, g, o, 4)?), f64::from_bits(ask_real(s, g, o, 6)?), f64::from_bits(ask_real(s, g, o, 7)?), f64::from_bits(ask_real(s, g, o, 9)?));
+            let step = if step > 0.0 { step } else { (high - low) / 20.0 };
+            let mut to = if action == SET_NUMBER { f64::from_bits(number(v, 0)) } else if action == INCREMENT { now + step } else { now - step };
+            if to > high { to = high; }
+            if to < low { to = low; }
+            set_real(s, o, to.to_bits())?;
+            release(s, o)?;
+            Ok(true)
+        }
+        SELECT_RANGE => {
+            let o = pattern(s, g, p, 10014, TEXT_PROVIDER)?;
+            if o == 0 { return Ok(false); }
+            let r = ask_object(s, g, o, 7)?;
+            release(s, o)?;
+            if r == 0 { return Ok(false); }
+            // Its end to its start, then the end and the start so many characters on: TextUnit_Character 0.
+            let (a, n) = (number(v, 0), number(v, 1));
+            invoke(s, r, 15, &[1, r, 0])?;
+            invoke(s, r, 14, &[1, 0, a + n, g])?;
+            invoke(s, r, 14, &[0, 0, a, g])?;
+            uia_done(s, r, 16)
+        }
+        _ => Ok(false),
+    }
+}
+/// Calls a method without arguments, and lets go of the interface.
+fn uia_done<S: Sys>(s: &S, o: u64, method: u64) -> Result<bool, Fault> { let r = invoke(s, o, method, &[])?; release(s, o)?; Ok(!failed(r)) }
+/// IRangeValueProvider::SetValue, whose argument is a double: in a vector register, or two words of the stack.
+fn set_real<S: Sys>(s: &S, o: u64, bits: u64) -> Result<(), Fault> {
+    if s.narrow() { invoke(s, o, 3, &[bits & 0xFFFFFFFF, bits >> 32])?; return Ok(()); }
+    // The first real number of an ARM64 program's is in d0, whichever argument it is, and a call into it takes d0 from here too.
+    let at = if s.arm() { VECTORS } else { VECTORS + 16 };
+    s.set_t(at, bits);
+    s.set_t(at + 8, 0);
+    invoke(s, o, 3, &[bits])?;
+    Ok(())
+}

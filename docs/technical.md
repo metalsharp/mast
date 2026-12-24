@@ -76,6 +76,7 @@ tests/processes/run.sh            # child processes, pipes, cmd.exe
 tests/sockets/run.sh              # Windows Sockets
 tests/stress/run.sh 3             # M3's exit test: Node.js, LuaJIT and PyPy, three rounds
 tests/gui/run.sh                  # windows, controls, dialogs, the shell, embedding, Mac apps for programs
+tests/voice/run.sh                # what VoiceOver finds in windows, hears and does
 tests/launching/run.sh            # programs from the internet, their apps, and apps for games of launchers
 tests/cxx/run.sh                  # C++ of every Visual C++ runtime from 2005 on
 tests/sandbox/run.sh              # an app in the App Sandbox that runs a program
