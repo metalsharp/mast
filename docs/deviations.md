@@ -65,6 +65,7 @@ Most have one of three reasons:
 | What | What the page says | What Mast does | Why |
 | --- | --- | --- | --- |
 | Assemblies side by side | A DLL is taken from `WinSxS` only if a manifest names its assembly | It is also taken, of the newest version, without a manifest: the Visual C++ runtimes of 2005 and 2008 before Mast's own, anything else once nothing else has the name. `FindActCtxSectionString` says the same | A game finds the C++ library that its redistributable installed |
+| A bare copy of a Visual C++ runtime of 2005 or 2008 beside a program | It ends the program with "R6034": only an installed one, or one with its manifest beside it, runs | Mast installs the copy in the container's `WinSxS` and takes it from there | Games bring them so, and count on a setup that ran before |
 | The `WNet` functions | Network connections | No network and no connections | The Mac mounts shares itself |
 | User-mode scheduling | `EnterUmsSchedulingMode` and its kin | `ERROR_NOT_SUPPORTED` | Windows 11 has the same answer |
 

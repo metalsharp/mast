@@ -1340,11 +1340,11 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `mbtowc` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/mbtowc-mbtowc-l) | 3 fields | Waits | Waits |
 | `MCIWndCreateA` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-mciwndcreatea) | – | Waits | Waits |
 | `MCIWndCreateW` | msvfw32.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/vfw/nf-vfw-mciwndcreatew) | – | Waits | Waits |
-| `MD4Final` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md4final) | – | Waits | Waits |
-| `MD4Update` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md4update) | – | Waits | Waits |
-| `MD5Final` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md5final) | – | Waits | Waits |
-| `MD5Init` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md5init) | – | Waits | Waits |
-| `MD5Update` | advapi32.dll | implemented | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/md5update) | – | Waits | Waits |
+| `MD4Final` | ntdll.dll | implemented | `runtime/src/odds.rt` | no page of its own | – | Waits | Waits |
+| `MD4Update` | ntdll.dll | implemented | `runtime/src/odds.rt` | no page of its own | – | Waits | Waits |
+| `MD5Final` | ntdll.dll | implemented | `runtime/src/odds.rt` | no page of its own | – | Waits | Waits |
+| `MD5Init` | ntdll.dll | implemented | `runtime/src/odds.rt` | no page of its own | – | Waits | Waits |
+| `MD5Update` | ntdll.dll | implemented | `runtime/src/odds.rt` | no page of its own | – | Waits | Waits |
 | `memchr` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memchr-wmemchr) | 1 fields | Waits | Waits |
 | `memcmp` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memcmp-wmemcmp) | 1 fields | Waits | Waits |
 | `memcpy` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memcpy-wmemcpy) | – | Waits | Waits |

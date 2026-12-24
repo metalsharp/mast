@@ -19,6 +19,9 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `TaskkillStart` | taskkill.exe | partial | `runtime/src/programs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill) | – | Waits | Waits |
 | `TasklistStart` | tasklist.exe | partial | `runtime/src/tools.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/tasklist) | – | Waits | Waits |
 | `Tbsi_Context_Create` | tbs.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsi_context_create) | – | Waits | Waits |
+| `Tbsi_Get_OwnerAuth` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsi_get_ownerauth) | – | Waits | Waits |
+| `Tbsi_Get_TCG_Log` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsi_get_tcg_log) | – | Waits | Waits |
+| `Tbsi_Get_TCG_Log_Ex` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsi_get_tcg_log_ex) | – | Waits | Waits |
 | `Tbsi_GetDeviceInfo` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsi_getdeviceinfo) | – | Waits | Waits |
 | `Tbsip_Cancel_Commands` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsip_cancel_commands) | – | Waits | Waits |
 | `Tbsip_Context_Close` | tbs.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/tbs/nf-tbs-tbsip_context_close) | – | Waits | Waits |

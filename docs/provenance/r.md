@@ -446,15 +446,24 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlCompareUnicodeString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcompareunicodestring) | – | Waits | Waits |
 | `RtlCopyMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcopymemory) | – | Waits | Waits |
 | `RtlCopyUnicodeString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcopyunicodestring) | – | Waits | Waits |
+| `RtlCreateEnvironment` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
+| `RtlCreateEnvironmentEx` | ntdll.dll | partial | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `RtlCreateHeap` | ntdll.dll | partial | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreateheap) | – | Waits | Waits |
+| `RtlCreateProcessParameters` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
+| `RtlCreateProcessParametersEx` | ntdll.dll | partial | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `RtlCreateUnicodeString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
+| `RtlCreateUserProcess` | ntdll.dll | partial | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `RtlCreateUserThread` | ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `RtlDecodePointer` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlDeleteCriticalSection` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlDeleteFunctionTable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtldeletefunctiontable) | – | Waits | Waits |
 | `RtlDeleteGrowableFunctionTable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtldeletegrowablefunctiontable) | – | Waits | Waits |
+| `RtlDeNormalizeProcessParams` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
+| `RtlDestroyEnvironment` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `RtlDestroyHeap` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtldestroyheap) | – | Waits | Waits |
+| `RtlDestroyProcessParameters` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `RtlDosPathNameToNtPathName_U` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
+| `RtlDosPathNameToNtPathName_U_WithStatus` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlDowncaseUnicodeChar` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtldowncaseunicodechar) | – | Waits | Waits |
 | `RtlEncodePointer` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlEnterCriticalSection` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -465,9 +474,13 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlEthernetStringToAddressW` | ntdll.dll | implemented | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlethernetstringtoaddressw) | – | Waits | Waits |
 | `RtlExitUserProcess` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlExitUserThread` | ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
+| `RtlExpandEnvironmentStrings` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
+| `RtlExpandEnvironmentStrings_U` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `RtlFillMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfillmemory) | 1 fields | Waits | Waits |
+| `RtlFindCharInUnicodeString` | ntdll.dll | partial | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlFindClearBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindclearbits) | – | Waits | Waits |
 | `RtlFindClearBitsAndSet` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindclearbitsandset) | – | Waits | Waits |
+| `RtlFindMessage` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlFindSetBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindsetbits) | – | Waits | Waits |
 | `RtlFindSetBitsAndClear` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfindsetbitsandclear) | – | Waits | Waits |
 | `RtlFirstEntrySList` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -485,6 +498,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlGetUnloadEventTraceEx` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/rtlgetunloadeventtraceex) | – | Waits | Waits |
 | `RtlGetVersion` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetversion) | 6 fields | Waits | Waits |
 | `RtlGrowFunctionTable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlgrowfunctiontable) | – | Waits | Waits |
+| `RtlHashUnicodeString` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlhashunicodestring) | – | Waits | Waits |
 | `RtlInitAnsiString` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlinitansistring) | – | Waits | Waits |
 | `RtlInitializeBitMap` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializebitmap) | – | Waits | Waits |
 | `RtlInitializeConditionVariable` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -520,6 +534,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlLeaveCriticalSection` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlLookupFunctionEntry` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtllookupfunctionentry) | 3 fields | Waits | Waits |
 | `RtlMoveMemory` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlmovememory) | – | Waits | Waits |
+| `RtlNormalizeProcessParams` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `RtlNtStatusToDosError` | ntdll.dll | partial | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror) | 16 fields | Waits | Waits |
 | `RtlNumberOfClearBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlnumberofclearbits) | – | Waits | Waits |
 | `RtlNumberOfSetBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlnumberofsetbits) | – | Waits | Waits |
@@ -527,6 +542,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlQueryDepthSList` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlQueryElevationFlags` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlQueryEnvironmentVariable` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
+| `RtlQueryEnvironmentVariable_U` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `RtlQueryWnfStateData` | ntdll.dll | stub | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `RtlRaiseException` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlraiseexception) | 14 fields | Waits | Waits |
 | `RtlRaiseStatus` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlraisestatus) | – | Waits | Waits |
@@ -544,8 +560,11 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlSetBit` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsetbit) | – | Waits | Waits |
 | `RtlSetBits` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsetbits) | – | Waits | Waits |
 | `RtlSetCriticalSectionSpinCount` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
+| `RtlSetEnvironmentVar` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
+| `RtlSetEnvironmentVariable` | ntdll.dll | implemented | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `RtlSetLastWin32Error` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlSetLastWin32ErrorAndNtStatusFromNtStatus` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
+| `RtlSetUnhandledExceptionFilter` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `RtlSizeHeap` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlSleepConditionVariableCS` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlSleepConditionVariableSRW` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
@@ -563,8 +582,10 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlUnwindEx` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlunwindex) | – | Waits | Waits |
 | `RtlUpcaseUnicodeChar` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlupcaseunicodechar) | – | Waits | Waits |
 | `RtlUserFiberStart` | ntdll.dll | implemented | `runtime/src/fiber.rt` | no page of its own | – | Waits | Waits |
+| `RtlUserThreadStart` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlUTF8ToUnicodeN` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlutf8tounicoden) | – | Waits | Waits |
 | `RtlValidateHeap` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
+| `RtlVerifyVersionInfo` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlverifyversioninfo) | 3 fields | Waits | Waits |
 | `RtlVirtualUnwind` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlvirtualunwind) | 2 fields | Waits | Waits |
 | `RtlWaitOnAddress` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlWakeAddressAll` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |

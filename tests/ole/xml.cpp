@@ -105,6 +105,11 @@ static void errors() {
     VARIANT_BOOL yes = 5; Text good(L"<a/>"); IS(d->loadXML(good, &yes), S_OK); Ref<IXMLDOMParseError> e; IS(d->get_parseError(&e), S_OK); long v = 5; IS(e->get_errorCode(&v), S_FALSE); IS(v, 0);
     Value gone(L"C:\\not\\there.xml"); IS(d->load(gone, &yes), S_FALSE); IS(yes, VARIANT_FALSE); IS(e->get_errorCode(&v), S_OK); IS(v, (long)0x800C0006);
     Doc old; if (read(old, L"<!DOCTYPE a [<!ELEMENT a ANY> <!-- ]> -->]><a/>", CLASS_3)) { Ref<IXMLDOMDocumentType> t; IS(old->get_doctype(&t), S_OK); Text n; if (t.p) { IS(t->get_name(&n), S_OK); TEXT_IS(n.b, L"a"); } }
+    // A document's own entities, in texts and values, and in each other; the first of a name counts. One that is made of itself has no end.
+    Doc own; if (read(own, L"<!DOCTYPE a [<!-- <!ENTITY e 'no'> --><!ENTITY e \"an &#x20AC; &f;\"><!ENTITY f 'inner &amp; one'><!ENTITY e 'late'>]><a b='&f;'>1 &e; 2</a>", CLASS_3)) {
+        Ref<IXMLDOMElement> e; own->get_documentElement(&e); Text x, b(L"b"); IS(e->get_text(&x), S_OK); TEXT_IS(x.b, L"1 an \x20AC inner & one 2"); Value v; IS(e->getAttribute(b, &v), S_OK); if (v.vt == VT_BSTR) TEXT_IS(v.bstrVal, L"inner & one");
+    }
+    Doc endless; if (make(endless, CLASS_3)) { VARIANT_BOOL got = 5; Text x(L"<!DOCTYPE a [<!ENTITY r '&r;'>]><a>&r;</a>"); IS(endless->loadXML(x, &got), S_FALSE); }
 }
 static void changing() {
     Doc d; if (!make(d)) return;

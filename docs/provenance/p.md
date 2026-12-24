@@ -15,8 +15,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `PackageNameAndPublisherIdFromFamilyName` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-packagenameandpublisheridfromfamilyname) | – | Waits | Waits |
 | `PackDDElParam` | user32.dll | implemented | `runtime/src/dde.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dde/nf-dde-packddelparam) | – | Waits | Waits |
 | `PackTouchHitTestingProximityEvaluation` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-packtouchhittestingproximityevaluation) | – | Waits | Waits |
-| `PageSetupDlgA` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-pagesetupdlga) | – | Waits | Waits |
-| `PageSetupDlgW` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-pagesetupdlgw) | – | Waits | Waits |
+| `PageSetupDlgA` | comdlg32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-pagesetupdlga) | – | Waits | Waits |
+| `PageSetupDlgW` | comdlg32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-pagesetupdlgw) | – | Waits | Waits |
 | `PaintDesktop` | user32.dll | implemented | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-paintdesktop) | – | Waits | Waits |
 | `PaintRgn` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-paintrgn) | – | Waits | Waits |
 | `ParseApplicationUserModelId` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-parseapplicationusermodelid) | – | Waits | Waits |
@@ -412,10 +412,10 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `powf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/pow-powf-powl) | 1 fields | Waits | Waits |
 | `PrefetchVirtualMemory` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory) | – | Waits | Waits |
 | `PrepareTape` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_more_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-preparetape) | – | Waits | Waits |
-| `PrintDlgA` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlga) | – | Waits | Waits |
-| `PrintDlgExA` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgexa) | – | Waits | Waits |
-| `PrintDlgExW` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgexw) | – | Waits | Waits |
-| `PrintDlgW` | comdlg32.dll | partial | `runtime/src/comdlg.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgw) | – | Waits | Waits |
+| `PrintDlgA` | comdlg32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlga) | – | Waits | Waits |
+| `PrintDlgExA` | comdlg32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgexa) | – | Waits | Waits |
+| `PrintDlgExW` | comdlg32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgexw) | – | Waits | Waits |
+| `PrintDlgW` | comdlg32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgw) | – | Waits | Waits |
 | `PrinterProperties` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-printerproperties) | – | Waits | Waits |
 | `printf` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_io.rt` | no page of its own | – | Waits | Waits |
 | `printf_s` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |

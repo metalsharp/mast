@@ -11,7 +11,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `Ellipse` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-ellipse) | – | Waits | Waits |
 | `EmptyClipboard` | user32.dll | implemented | `runtime/src/clipboard.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-emptyclipboard) | – | Waits | Waits |
 | `EnableMenuItem` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enablemenuitem) | – | Waits | Waits |
-| `EnableMouseInPointer` | user32.dll | partial | `runtime/src/display.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enablemouseinpointer) | – | Waits | Waits |
+| `EnableMouseInPointer` | user32.dll | partial | `runtime/src/pointer.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enablemouseinpointer) | – | Waits | Waits |
 | `EnableNonClientDpiScaling` | user32.dll | partial | `runtime/src/look.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enablenonclientdpiscaling) | – | Waits | Waits |
 | `EnableProcessOptionalXStateFeatures` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-enableprocessoptionalxstatefeatures) | – | Waits | Waits |
 | `EnableRouter` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-enablerouter) | – | Waits | Waits |
@@ -31,11 +31,11 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `EndBufferedPaint` | uxtheme.dll | implemented | `runtime/src/theme.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-endbufferedpaint) | – | Waits | Waits |
 | `EndDeferWindowPos` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enddeferwindowpos) | – | Waits | Waits |
 | `EndDialog` | user32.dll | implemented | `runtime/src/dialog.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enddialog) | – | Waits | Waits |
-| `EndDoc` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enddoc) | – | Waits | Waits |
-| `EndDocPrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enddocprinter) | – | Waits | Waits |
+| `EndDoc` | gdi32.dll | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enddoc) | – | Waits | Waits |
+| `EndDocPrinter` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enddocprinter) | – | Waits | Waits |
 | `EndMenu` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endmenu) | – | Waits | Waits |
-| `EndPage` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-endpage) | – | Waits | Waits |
-| `EndPagePrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-endpageprinter) | – | Waits | Waits |
+| `EndPage` | gdi32.dll | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-endpage) | – | Waits | Waits |
+| `EndPagePrinter` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-endpageprinter) | – | Waits | Waits |
 | `EndPaint` | user32.dll | implemented | `runtime/src/paint.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endpaint) | – | Waits | Waits |
 | `EndPanningFeedback` | uxtheme.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-endpanningfeedback) | – | Waits | Waits |
 | `EndPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-endpath) | – | Waits | Waits |
@@ -88,12 +88,12 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `EnumFontFamiliesW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesw) | – | Waits | Waits |
 | `EnumFontsA` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontsa) | – | Waits | Waits |
 | `EnumFontsW` | gdi32.dll | implemented | `runtime/src/gdi_fonts.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontsw) | – | Waits | Waits |
-| `EnumFormsA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumformsa) | – | Waits | Waits |
-| `EnumFormsW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumformsw) | – | Waits | Waits |
+| `EnumFormsA` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumformsa) | – | Waits | Waits |
+| `EnumFormsW` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumformsw) | – | Waits | Waits |
 | `EnumICMProfilesA` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumicmprofilesa) | – | Waits | Waits |
 | `EnumICMProfilesW` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumicmprofilesw) | – | Waits | Waits |
-| `EnumJobsA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumjobsa) | – | Waits | Waits |
-| `EnumJobsW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumjobsw) | – | Waits | Waits |
+| `EnumJobsA` | winspool.drv | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumjobsa) | – | Waits | Waits |
+| `EnumJobsW` | winspool.drv | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumjobsw) | – | Waits | Waits |
 | `EnumLanguageGroupLocalesA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumlanguagegrouplocalesa) | – | Waits | Waits |
 | `EnumLanguageGroupLocalesW` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_formats.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumlanguagegrouplocalesw) | – | Waits | Waits |
 | `EnumMetaFile` | gdi32.dll | implemented | `runtime/src/wmf.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enummetafile) | – | Waits | Waits |
@@ -107,8 +107,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `EnumPrinterDataW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprinterdataw) | – | Waits | Waits |
 | `EnumPrinterDriversA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprinterdriversa) | – | Waits | Waits |
 | `EnumPrinterDriversW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprinterdriversw) | – | Waits | Waits |
-| `EnumPrintersA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintersa) | – | Waits | Waits |
-| `EnumPrintersW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintersw) | – | Waits | Waits |
+| `EnumPrintersA` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintersa) | – | Waits | Waits |
+| `EnumPrintersW` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintersw) | – | Waits | Waits |
 | `EnumPrintProcessorDatatypesA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintprocessordatatypesa) | – | Waits | Waits |
 | `EnumPrintProcessorDatatypesW` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintprocessordatatypesw) | – | Waits | Waits |
 | `EnumPrintProcessorsA` | winspool.drv | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-enumprintprocessorsa) | – | Waits | Waits |
@@ -175,7 +175,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `erfcl` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/erf-erff-erfl-erfc-erfcf-erfcl) | – | Waits | Waits |
 | `erff` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/erf-erff-erfl-erfc-erfcf-erfcl) | – | Waits | Waits |
 | `erfl` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/erf-erff-erfl-erfc-erfcf-erfcl) | – | Waits | Waits |
-| `Escape` | gdi32.dll | implemented | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-escape) | – | Waits | Waits |
+| `Escape` | gdi32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-escape) | – | Waits | Waits |
 | `EscapeCommFunction` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-escapecommfunction) | – | Waits | Waits |
 | `EvaluateProximityToPolygon` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-evaluateproximitytopolygon) | – | Waits | Waits |
 | `EvaluateProximityToRect` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-evaluateproximitytorect) | – | Waits | Waits |
@@ -239,7 +239,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `ExpungeConsoleCommandHistoryW` | kernelbase.dll, kernel32.dll | stub | `runtime/src/k_buffers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/console/console-functions) | – | Waits | Waits |
 | `ExtCreatePen` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extcreatepen) | – | Waits | Waits |
 | `ExtCreateRegion` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extcreateregion) | – | Waits | Waits |
-| `ExtEscape` | gdi32.dll | implemented | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extescape) | – | Waits | Waits |
+| `ExtEscape` | gdi32.dll | partial | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extescape) | – | Waits | Waits |
 | `ExtFloodFill` | gdi32.dll | implemented | `runtime/src/glyphs.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-extfloodfill) | – | Waits | Waits |
 | `ExtractAssociatedIconA` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extractassociatedicona) | – | Waits | Waits |
 | `ExtractAssociatedIconExA` | shell32.dll | partial | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extractassociatediconexa) | – | Waits | Waits |

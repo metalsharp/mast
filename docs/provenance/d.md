@@ -115,6 +115,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DbgPrint` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprint) | – | Waits | Waits |
 | `DbgPrintEx` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprintex) | – | Waits | Waits |
 | `DbgPrompt` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprompt) | – | Waits | Waits |
+| `DbgUiRemoteBreakin` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
+| `DbgUserBreakPoint` | ntdll.dll | implemented | x86 code | guest code, see `signatures/guest.s` | – | Waits | Waits |
 | `DceErrorInqTextA` | rpcrt4.dll | implemented | `runtime/src/uuid.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-dceerrorinqtexta) | – | Waits | Waits |
 | `DceErrorInqTextW` | rpcrt4.dll | implemented | `runtime/src/uuid.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/rpcdce/nf-rpcdce-dceerrorinqtextw) | – | Waits | Waits |
 | `DdeAbandonTransaction` | user32.dll | partial | `runtime/src/dde.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddeml/nf-ddeml-ddeabandontransaction) | – | Waits | Waits |
@@ -150,14 +152,14 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DdeUnaccessData` | user32.dll | implemented | `runtime/src/dde.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddeml/nf-ddeml-ddeunaccessdata) | – | Waits | Waits |
 | `DdeUninitialize` | user32.dll | implemented | `runtime/src/dde.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ddeml/nf-ddeml-ddeuninitialize) | – | Waits | Waits |
 | `DeactivateActCtx` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_actctx.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deactivateactctx) | – | Waits | Waits |
-| `DebugActiveProcess` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-debugactiveprocess) | – | Waits | Waits |
-| `DebugActiveProcessStop` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-debugactiveprocessstop) | – | Waits | Waits |
-| `DebugBreakProcess` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugbreakprocess) | – | Waits | Waits |
+| `DebugActiveProcess` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/debug.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-debugactiveprocess) | – | Waits | Waits |
+| `DebugActiveProcessStop` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/debug.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/debugapi/nf-debugapi-debugactiveprocessstop) | – | Waits | Waits |
+| `DebugBreakProcess` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/debug.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugbreakprocess) | – | Waits | Waits |
 | `DebugConnect` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnect) | – | Waits | Waits |
 | `DebugConnectWide` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugconnectwide) | – | Waits | Waits |
 | `DebugCreate` | dbgeng.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbgeng/nf-dbgeng-debugcreate) | – | Waits | Waits |
 | `DebugSetMute` | d3dcompiler_47.dll | implemented | `runtime/src/d3dcompiler.rt` | no page of its own | – | Waits | Waits |
-| `DebugSetProcessKillOnExit` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugsetprocesskillonexit) | – | Waits | Waits |
+| `DebugSetProcessKillOnExit` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/debug.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-debugsetprocesskillonexit) | – | Waits | Waits |
 | `DecryptFileA` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-decryptfilea) | – | Waits | Waits |
 | `DecryptFileW` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-decryptfilew) | – | Waits | Waits |
 | `DecryptMessage` | secur32.dll | implemented | `runtime/src/sspi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-decryptmessage) | – | Waits | Waits |
@@ -258,8 +260,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DestroyPropertySheetPage` | comctl32.dll | implemented | `runtime/src/propsheet.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/prsht/nf-prsht-destroypropertysheetpage) | – | Waits | Waits |
 | `DestroySyntheticPointerDevice` | user32.dll | stub | `runtime/src/user_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-destroysyntheticpointerdevice) | – | Waits | Waits |
 | `DestroyWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-destroywindow) | – | Waits | Waits |
-| `DeviceCapabilitiesA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-devicecapabilitiesa) | – | Waits | Waits |
-| `DeviceCapabilitiesW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-devicecapabilitiesw) | – | Waits | Waits |
+| `DeviceCapabilitiesA` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-devicecapabilitiesa) | – | Waits | Waits |
+| `DeviceCapabilitiesW` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-devicecapabilitiesw) | – | Waits | Waits |
 | `DeviceIoControl` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_files.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-deviceiocontrol) | – | Waits | Waits |
 | `DevicePowerClose` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-devicepowerclose) | – | Waits | Waits |
 | `DevicePowerEnumDevices` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-devicepowerenumdevices) | – | Waits | Waits |
@@ -333,8 +335,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DnsQuery_UTF8` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_utf8) | – | Waits | Waits |
 | `DnsQuery_W` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_w) | – | Waits | Waits |
 | `DnsRecordListFree` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsrecordlistfree) | – | Waits | Waits |
-| `DocumentPropertiesA` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesa) | – | Waits | Waits |
-| `DocumentPropertiesW` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesw) | – | Waits | Waits |
+| `DocumentPropertiesA` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesa) | – | Waits | Waits |
+| `DocumentPropertiesW` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesw) | – | Waits | Waits |
 | `DoDragDrop` | ole32.dll | partial | `runtime/src/dragdrop.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) | – | Waits | Waits |
 | `DoEnvironmentSubstA` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-doenvironmentsubsta) | – | Waits | Waits |
 | `DoEnvironmentSubstW` | shell32.dll | implemented | `runtime/src/shell_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-doenvironmentsubstw) | – | Waits | Waits |
@@ -413,10 +415,14 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DsAddressToSiteNamesExA` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsaddresstositenamesexa) | – | Waits | Waits |
 | `DsAddressToSiteNamesExW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsaddresstositenamesexw) | – | Waits | Waits |
 | `DsAddressToSiteNamesW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsaddresstositenamesw) | – | Waits | Waits |
+| `DsBindA` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsbinda) | – | Waits | Waits |
+| `DsBindW` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsbindw) | – | Waits | Waits |
 | `DsDeregisterDnsHostRecordsA` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsderegisterdnshostrecordsa) | – | Waits | Waits |
 | `DsDeregisterDnsHostRecordsW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsderegisterdnshostrecordsw) | – | Waits | Waits |
 | `DsEnumerateDomainTrustsA` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsenumeratedomaintrustsa) | – | Waits | Waits |
 | `DsEnumerateDomainTrustsW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsenumeratedomaintrustsw) | – | Waits | Waits |
+| `DsFreeSpnArrayA` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsfreespnarraya) | – | Waits | Waits |
+| `DsFreeSpnArrayW` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsfreespnarrayw) | – | Waits | Waits |
 | `DsGetDcCloseW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsgetdcclosew) | – | Waits | Waits |
 | `DsGetDcNameA` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsgetdcnamea) | – | Waits | Waits |
 | `DsGetDcNameW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsgetdcnamew) | – | Waits | Waits |
@@ -429,9 +435,17 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DsGetForestTrustInformationW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsgetforesttrustinformationw) | – | Waits | Waits |
 | `DsGetSiteNameA` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsgetsitenamea) | – | Waits | Waits |
 | `DsGetSiteNameW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsgetsitenamew) | – | Waits | Waits |
+| `DsGetSpnA` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsgetspna) | – | Waits | Waits |
+| `DsGetSpnW` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsgetspnw) | – | Waits | Waits |
+| `DsMakeSpnA` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsmakespna) | – | Waits | Waits |
+| `DsMakeSpnW` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsmakespnw) | – | Waits | Waits |
 | `DsMergeForestTrustInformationW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsmergeforesttrustinformationw) | – | Waits | Waits |
 | `DsRoleFreeMemory` | netapi32.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsrole/nf-dsrole-dsrolefreememory) | – | Waits | Waits |
 | `DsRoleGetPrimaryDomainInformation` | netapi32.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsrole/nf-dsrole-dsrolegetprimarydomaininformation) | – | Waits | Waits |
+| `DsServerRegisterSpnA` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsserverregisterspna) | – | Waits | Waits |
+| `DsServerRegisterSpnW` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsserverregisterspnw) | – | Waits | Waits |
+| `DsUnBindA` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsunbinda) | – | Waits | Waits |
+| `DsUnBindW` | ntdsapi.dll | implemented | `runtime/src/directory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ntdsapi/nf-ntdsapi-dsunbindw) | – | Waits | Waits |
 | `DsValidateSubnetNameA` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsvalidatesubnetnamea) | – | Waits | Waits |
 | `DsValidateSubnetNameW` | netapi32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dsgetdc/nf-dsgetdc-dsvalidatesubnetnamew) | – | Waits | Waits |
 | `DuplicateEncryptionInfoFile` | advapi32.dll | stub | `runtime/src/odds.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winefs/nf-winefs-duplicateencryptioninfofile) | – | Waits | Waits |

@@ -226,6 +226,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `ldexpf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/ldexp) | – | Waits | Waits |
 | `ldiv` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/div) | – | Waits | Waits |
 | `LdrAccessResource` | ntdll.dll | implemented | `runtime/src/k_base.rt` | no page of its own | – | Waits | Waits |
+| `LdrEnumerateLoadedModules` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `LdrFindEntryForAddress` | ntdll.dll | implemented | `runtime/src/k_spaces.rt` | no page of its own | – | Waits | Waits |
 | `LdrFindResource_U` | ntdll.dll | implemented | `runtime/src/k_base.rt` | no page of its own | – | Waits | Waits |
 | `LdrGetDllHandle` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |

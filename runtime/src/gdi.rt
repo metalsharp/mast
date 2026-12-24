@@ -743,10 +743,12 @@ pub fn CreatePatternBrush<S: Sys>(s: &S, bitmap: u64) -> Answer {
 /// CreateDIBPatternBrushPt: a packed DIB, its header then its colours and bits.
 pub fn CreateDIBPatternBrushPt<S: Sys>(s: &S, packed: u64, usage: u64) -> Answer {
     let info = parse_info(s, packed, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let (w, h) = (info.width, abs_i(info.height) as u64);
-    let o = brush_record(1, 0, 0);
+    if info.compression != 1 && info.compression != 2 && w * h != 0 { s.span(info.bits_after, dib_stride(w, info.depth) * h, READ)?; }
     let p = keep(4 * w * h + 4);
-    convert_dib_to(s, info, info.bits_after, p, w, h);
+    if let Err(e) = convert_dib_to(s, info, info.bits_after, p, w, h) { give_back(p); return Err(e); }
+    let o = brush_record(1, 0, 0);
     poke(o + B_PATTERN, p); poke(o + B_PW, w); poke(o + B_PH, h);
     poke(o + B_STYLE, 6);
     Ok(insert(s, o))
@@ -2624,7 +2626,7 @@ pub fn PolyTextOutW<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer {
 pub fn CreateBitmap<S: Sys>(s: &S, w: u64, h: u64, planes: u64, depth: u64, bits: u64) -> Answer {
     ready(s);
     let (w, h) = (signed32(w) as i64, signed32(h) as i64);
-    if w < 0 || h < 0 || w > 0x10000 || h > 0x10000 { return crate::k_base::fail(s, 87); }
+    if w < 0 || h < 0 || w > 0x10000 || h > 0x10000 || w * h > 1 << 29 { return crate::k_base::fail(s, 87); }
     if w == 0 || h == 0 { return Ok(stock_handle(20)); }
     let given = (depth & 0xFFFF) * (planes & 0xFFFF);
     let depth = if given == 1 { 1 } else { 32 };
@@ -2700,14 +2702,19 @@ fn parse_info<S: Sys>(s: &S, at: u64, usage: u64) -> Result<Info, Fault> {
     if compression == 3 && depth == 16 && red == 0x7C00 && green == 0x3E0 && blue == 0x1F { red = 0; green = 0; blue = 0; }
     Ok(Info { width: w, height: h, depth, compression, table: t, colors, red, green, blue, header: size, bits_after: table + entry * colors, pal })
 }
+/// Whether a DIB's header is of one that can be: a file may say anything. A depth of 0 is for a JPEG or PNG that goes to a printer.
+fn sound(info: Info) -> bool {
+    let rows = abs_i(info.height) as u64;
+    let depth = match info.depth { 1 | 4 | 8 | 16 | 24 | 32 => true, _ => false };
+    depth && info.compression != 4 && info.compression != 5 && info.width < 1 << 24 && rows < 1 << 24 && info.width * rows <= 1 << 29
+}
 fn dib_stride(width: u64, depth: u64) -> u64 { ((width * depth + 31) / 32) * 4 }
 /// A DIB's pixels into 32-bit ones, top down, `w` by `h`: RLE ones are decoded.
-fn convert_dib_to<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
+fn convert_dib_to<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) -> Result<(), Fault> {
     let rows = abs_i(info.height) as u64;
     let stride = dib_stride(info.width, info.depth);
     if info.compression == 1 || info.compression == 2 {
-        rle(s, info, bits, to, w, h);
-        return;
+        return rle(s, info, bits, to, w, h);
     }
     let from = scratch(s, 80);
     fill(from, 0, 80);
@@ -2720,9 +2727,10 @@ fn convert_dib_to<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64)
     fill(out, 0, 80);
     poke(out, to); poke(out + 8, w); poke(out + 16, h); poke(out + 24, 4 * w); poke(out + 32, 32);
     s.gdi(G_CONVERT, from, out, 0, 0, 0, 0);
+    Ok(())
 }
-/// BI_RLE8 and BI_RLE4's runs, bottom up.
-fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
+/// BI_RLE8 and BI_RLE4's runs, bottom up. They end where they say, so each byte is looked for on its own.
+fn rle<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) -> Result<(), Fault> {
     let four = info.compression == 2;
     let (mut x, mut y) = (0u64, 0u64);
     let mut p = bits;
@@ -2731,7 +2739,7 @@ fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
     let mut guard = 0u64;
     while y < h && guard < 0x4000000 {
         guard += 1;
-        let (n, v) = (peek8(p), peek8(p + 1));
+        let (n, v) = (s.r8(p)?, s.r8(p + 1)?);
         p += 2;
         if n != 0 {
             let mut i = 0u64;
@@ -2741,11 +2749,11 @@ fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
         match v {
             0 => { x = 0; y += 1; }
             1 => break,
-            2 => { x += peek8(p); y += peek8(p + 1); p += 2; }
+            2 => { x += s.r8(p)?; y += s.r8(p + 1)?; p += 2; }
             _ => {
                 let mut i = 0u64;
                 while i < v {
-                    let idx = if four { let b = peek8(p + i / 2); if i & 1 == 0 { b >> 4 } else { b & 15 } } else { peek8(p + i) };
+                    let idx = if four { let b = s.r8(p + i / 2)?; if i & 1 == 0 { b >> 4 } else { b & 15 } } else { s.r8(p + i)? };
                     let _ = put(x, y, color(idx));
                     x += 1;
                     i += 1;
@@ -2755,6 +2763,7 @@ fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
             }
         }
     }
+    Ok(())
 }
 /// CreateDIBSection: the guest's memory for its bits, in the format asked for. A section's view is not mapped;
 /// with a section the memory is the runtime's.
@@ -2762,7 +2771,7 @@ pub fn CreateDIBSection<S: Sys>(s: &S, _dc: u64, at: u64, usage: u64, bits_to: u
     ready(s);
     let info = parse_info(s, at, usage)?;
     let (w, rows) = (info.width, abs_i(info.height) as u64);
-    if w == 0 || rows == 0 || w > 0x10000 || rows > 0x10000 || info.compression == 1 || info.compression == 2 { return crate::k_base::fail(s, 87); }
+    if !sound(info) || w == 0 || rows == 0 || w > 0x10000 || rows > 0x10000 || info.compression == 1 || info.compression == 2 { return crate::k_base::fail(s, 87); }
     let stride = dib_stride(w, info.depth);
     let size = stride * rows;
     let offset = offset & 0xFFFFFFFF;
@@ -2866,12 +2875,13 @@ pub fn SetDIBits<S: Sys>(s: &S, _dc: u64, bitmap: u64, start: u64, lines: u64, b
     let o = of_type(s, bitmap, OBJ_BITMAP);
     if o == 0 { return Ok(0); }
     let info = parse_info(s, at, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let (w, h) = (peek(o + M_WIDTH), peek(o + M_HEIGHT));
     let rows = abs_i(info.height) as u64;
-    let tmp = keep(4 * info.width * rows + 4);
     let bits_size = if info.compression == 1 || info.compression == 2 { s.r32(at + 20)? } else { dib_stride(info.width, info.depth) * rows };
     let p = s.span(bits, if bits_size == 0 { 1 } else { bits_size }, READ)?;
-    convert_dib_to(s, info, p, tmp, info.width, rows);
+    let tmp = keep(4 * info.width * rows + 4);
+    if let Err(e) = convert_dib_to(s, info, p, tmp, info.width, rows) { give_back(tmp); return Err(e); }
     sync_in(s, o);
     let (pixels, stride) = bitmap_pixels(o);
     let (start, lines) = (start & 0xFFFFFFFF, lines & 0xFFFFFFFF);
@@ -2912,6 +2922,7 @@ pub fn GetDIBits<S: Sys>(s: &S, _dc: u64, bitmap: u64, start: u64, lines: u64, b
         return Ok(h);
     }
     let info = parse_info(s, at, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let rows = abs_i(info.height) as u64;
     let stride = dib_stride(info.width, info.depth);
     sync_in(s, o);
@@ -3025,12 +3036,13 @@ pub fn StretchDIBits<S: Sys>(s: &S, h: u64, x: u64, y: u64, w: u64, hh: u64, sx:
     let d = dc_of(s, h);
     if d == 0 || bits == 0 { return Ok(0); }
     let info = parse_info(s, at, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let rows = abs_i(info.height) as u64;
     let bits_size = if info.compression == 1 || info.compression == 2 { s.r32(at + 20)? } else { dib_stride(info.width, info.depth) * rows };
     let p = s.span(bits, if bits_size == 0 { 1 } else { bits_size }, READ)?;
     let mem = keep(4 * info.width * rows + 4);
     let mark = s.t(crate::own::SCRATCH);
-    convert_dib_to(s, info, p, mem, info.width, rows);
+    if let Err(e) = convert_dib_to(s, info, p, mem, info.width, rows) { give_back(mem); return Err(e); }
     // A memory DC of the runtime's for the pixels.
     let o = keep(M_SIZE);
     poke(o + O_TYPE, OBJ_BITMAP);

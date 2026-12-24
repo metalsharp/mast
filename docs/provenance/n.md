@@ -279,12 +279,14 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `NtCreateFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile) | 4 fields | Waits | Waits |
 | `NtCreateIoCompletion` | ntdll.dll, ntdll.dll | partial | `runtime/src/port.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateKey` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatekey) | – | Waits | Waits |
+| `NtCreateKeyedEvent` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateMutant` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateSection` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatesection) | – | Waits | Waits |
 | `NtCreateSemaphore` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateThreadEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateTimer` | ntdll.dll, ntdll.dll | implemented | `runtime/src/timer.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateTransaction` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatetransaction) | – | Waits | Waits |
+| `NtCreateUserProcess` | ntdll.dll, ntdll.dll | partial | `runtime/src/native_start.rt` | no page of its own | – | Waits | Waits |
 | `NtDelayExecution` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtDeleteKey` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntdeletekey) | – | Waits | Waits |
 | `NtDeleteValueKey` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntdeletevaluekey) | – | Waits | Waits |
@@ -339,6 +341,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `NtRaiseHardError` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `NtReadFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntreadfile) | 3 fields | Waits | Waits |
 | `NtReadVirtualMemory` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
+| `NtReleaseKeyedEvent` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtReleaseMutant` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtReleaseSemaphore` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtRemoveIoCompletion` | ntdll.dll, ntdll.dll | implemented | `runtime/src/port.rt` | no page of its own | – | Waits | Waits |
@@ -365,6 +368,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `NtUnmapViewOfSection` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntunmapviewofsection) | – | Waits | Waits |
 | `NtUnmapViewOfSectionEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/placeholders.rt` | no page of its own | – | Waits | Waits |
 | `NtWaitForAlertByThreadId` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
+| `NtWaitForKeyedEvent` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtWaitForMultipleObjects` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtWaitForSingleObject` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntwaitforsingleobject) | 2 fields | Waits | Waits |
 | `NtWriteFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntwritefile) | 2 fields | Waits | Waits |

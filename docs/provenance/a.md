@@ -9,9 +9,9 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | Function | DLLs | Status | Code | Written from | Conformance tests | Review | Scan |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `abort` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/abort) | – | Waits | Waits |
-| `AbortDoc` | gdi32.dll | partial | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-abortdoc) | – | Waits | Waits |
+| `AbortDoc` | gdi32.dll | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-abortdoc) | – | Waits | Waits |
 | `AbortPath` | gdi32.dll | implemented | `runtime/src/gdi_shapes.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-abortpath) | – | Waits | Waits |
-| `AbortPrinter` | winspool.drv | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-abortprinter) | – | Waits | Waits |
+| `AbortPrinter` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-abortprinter) | – | Waits | Waits |
 | `AbortSystemShutdownA` | advapi32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-abortsystemshutdowna) | – | Waits | Waits |
 | `AbortSystemShutdownW` | advapi32.dll | partial | `runtime/src/user.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-abortsystemshutdownw) | – | Waits | Waits |
 | `abs` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/abs-labs-llabs-abs64) | 1 fields | Waits | Waits |

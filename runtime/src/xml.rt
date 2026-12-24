@@ -7,7 +7,7 @@
 //! Partial: of a document type only its name is kept, so its entities and default values aren't known.
 
 use crate::effects::*;
-use crate::own::{Buffer, Wide, ascii, give_back, keep, keep_wide, same};
+use crate::own::{Buffer, Wide, ascii, give_back, keep, keep_wide, same, scratch};
 use crate::state::*;
 
 // A node: the next of all of the document's, what kind it is, its place in the tree, its name and its value, an element's
@@ -338,8 +338,10 @@ fn name_end(w: Wide, i: u64) -> u64 {
     i
 }
 /// A text between two places with its references' characters, and every line's end as one unit; in an attribute's value they are spaces.
-/// Or where a reference is that has no meaning.
-fn decoded<S: Sys>(s: &S, w: Wide, from: u64, to: u64, value: bool) -> Result<Wide, u64> {
+/// Or where a reference is that has no meaning. `types` is the document's own `<!DOCTYPE …>`, whose entities count too, and `left` where
+/// the numbers are of how many more of those are looked up and how deep this one is: entities made of entities would grow without an end.
+/// Partial: an entity with tags in it, and one in a file of its own, has no meaning.
+fn decoded<S: Sys>(s: &S, w: Wide, from: u64, to: u64, value: bool, types: Wide, left: u64) -> Result<Wide, u64> {
     let mut plain = true;
     let mut i = from;
     while i < to { let c = w.get(i); if c == 38 || c == 13 || value && c < 32 { plain = false; break; } i += 1; }
@@ -375,10 +377,42 @@ fn decoded<S: Sys>(s: &S, w: Wide, from: u64, to: u64, value: bool) -> Result<Wi
         else if is_text(name, b"amp") { b.unit(38); }
         else if is_text(name, b"quot") { b.unit(34); }
         else if is_text(name, b"apos") { b.unit(39); }
-        else { return Err(i); }
+        else {
+            if peek(left) == 0 || peek(left + 8) == 32 || b.size > 1 << 24 { return Err(i); }
+            poke(left, peek(left) - 1);
+            let Some(inner) = entity(types, name) else { return Err(i); };
+            if inner.find(60) != inner.count { return Err(i); }
+            poke(left + 8, peek(left + 8) + 1);
+            match decoded(s, inner, 0, inner.count, value, types, left) { Ok(v) => b.wide(v), Err(_) => return Err(i) }
+            poke(left + 8, peek(left + 8) - 1);
+        }
         i = end + 1;
     }
     Ok(Wide { at: b.at, count: b.size / 2 })
+}
+/// What a document's own `<!DOCTYPE …>` says that an entity stands for, by the first `<!ENTITY name "…">` of its name.
+fn entity(types: Wide, name: Wide) -> Option<Wide> {
+    let mut i = 0u64;
+    while i < types.count {
+        let c = types.get(i);
+        if c == 34 || c == 39 { i += 2 + types.from(i + 1).find(c); continue; }
+        if there(types, i, b"<!--") { i = find(types, i + 4, b"-->") + 3; continue; }
+        if there(types, i, b"<!ENTITY") {
+            let at = skip(types, i + 8);
+            let after = name_end(types, at);
+            let open = skip(types, after);
+            let quote = types.get(open);
+            if after != at && equal(types.from(at).first(after - at), name) {
+                if quote != 34 && quote != 39 { return None; }
+                let rest = types.from(open + 1);
+                return Some(rest.first(rest.find(quote)));
+            }
+            i = if after > i { after } else { i + 8 };
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 /// Whether an element keeps the spaces between its tags: as `xml:space` says it, or the document.
 fn keeps_spaces<S: Sys>(s: &S, t: u64, e: u64) -> bool {
@@ -396,6 +430,10 @@ fn read_into<S: Sys>(s: &S, t: u64, top: u64, w: Wide) -> Result<(), (u64, u64)>
     let whole = peek(top + KIND) == DOCUMENT;
     let mut parent = top;
     let mut roots = 0u64;
+    let mut types = Wide { at: 0, count: 0 };
+    let left = scratch(s, 16);
+    poke(left, 100000);
+    poke(left + 8, 0);
     let mut i = if w.get(0) == 0xFEFF { 1u64 } else { 0 };
     let start = i;
     while i < w.count {
@@ -406,7 +444,7 @@ fn read_into<S: Sys>(s: &S, t: u64, top: u64, w: Wide) -> Result<(), (u64, u64)>
             if parent == top && whole {
                 if !empty { return Err((BAD_TOP, first)); }
             } else if !empty || keeps_spaces(s, t, parent) {
-                let v = match decoded(s, w, i, end, false) { Ok(v) => v, Err(at) => return Err((BAD_ENTITY, at)) };
+                let v = match decoded(s, w, i, end, false, types, left) { Ok(v) => v, Err(at) => return Err((BAD_ENTITY, at)) };
                 put_in(parent, named(t, TEXT, Wide { at: 0, count: 0 }, v), 0);
             }
             i = end;
@@ -448,6 +486,7 @@ fn read_into<S: Sys>(s: &S, t: u64, top: u64, w: Wide) -> Result<(), (u64, u64)>
                 j += 1;
             }
             if j >= w.count { return Err((NO_CLOSE, i)); }
+            types = w.from(i).first(j + 1 - i);
             put_in(parent, named(t, DOCTYPE, w.from(at).first(after - at), w.from(i).first(j + 1 - i)), 0);
             i = j + 1;
         } else if w.get(i + 1) == 47 {
@@ -481,7 +520,7 @@ fn read_into<S: Sys>(s: &S, t: u64, top: u64, w: Wide) -> Result<(), (u64, u64)>
                 let close = at + 1 + w.from(at + 1).find(quote);
                 if close >= w.count { return Err((NO_CLOSE, at)); }
                 if attribute(e, name) != 0 { return Err((TWICE, next)); }
-                let v = match decoded(s, w, at + 1, close, true) { Ok(v) => v, Err(at) => return Err((BAD_ENTITY, at)) };
+                let v = match decoded(s, w, at + 1, close, true, types, left) { Ok(v) => v, Err(at) => return Err((BAD_ENTITY, at)) };
                 put_attribute(e, named(t, ATTR, name, v));
                 j = close + 1;
             }
