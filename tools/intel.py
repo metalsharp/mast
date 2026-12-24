@@ -34,7 +34,7 @@ CHANGES = [
     # There is nothing to translate.
     ('runtime/src/start.rt', 'if !s.arm() && crate::translations::use_cached(s) {', 'if false {'),
     # The stubs find the thread's records in its TEB.
-    ('runtime/src/process.rt', '    poke(t + TEB, teb);\n', '    poke(t + TEB, teb);\n    poke(teb + 0x1F08, t);\n'),
+    ('runtime/src/process.rt', '    poke(t + TEB, teb);\n', '    poke(t + TEB, teb);\n    poke(teb + 0x18F8, t);\n'),
     ('runtime/src/threads.rt', 'if s.arm() && peek(t + IN_GUEST) == 1 { s.stop_now(t); }', 'if peek(t + IN_GUEST) == 1 { s.stop_now(t); }'),
     # A call that is made again: at the stub's own instruction, or at one like it, see mast_arm_start in host/intel/signals.c.
     ('runtime/src/dispatch.rt', 'else { s.set_t(RIP, s.t(RIP) - 2); }', 'else { s.set_t(RIP, if peek16(s.t(RIP) - 2) == 0x050F { s.t(RIP) - 2 } else { 0x7FFE2000 }); }'),

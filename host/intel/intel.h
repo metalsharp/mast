@@ -36,7 +36,7 @@
 
 // The thread's records, in its TEB past what Windows has there.
 #define TEB_SELF 0x30
-#define TEB_THREAD 0x1F08
+#define TEB_THREAD 0x18F8
 
 // The page behind KUSER_SHARED_DATA has the ways into the runtime, for the stubs: of an export, and of a system service.
 #define ENTRIES 0x7FFE1000
