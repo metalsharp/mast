@@ -568,7 +568,11 @@ static void add_interface(const mbi_interface *of) {
 // PLACES in runtime/src/vm.rt.
 static int guests(uint64_t at) {
     return (at >= 0x10000 && at < 0xFFFF0000) || (at >= 0x140000000 && at < 0x160000000) || (at >= 0x100000000 && at < 0x110000000) || (at >= 0x10000000000 && at < 0x20000000000)
+#if defined(__x86_64__)
+        || (at >= 0x7FF600000000 && at < 0x7FF700000000);    // tools/intel.py
+#else
         || (at >= 0x7FF600000000 && at < 0x7FFF00000000);
+#endif
 }
 static uint8_t page_of(uint64_t at) {
     if (at >> 47 || !bridge_pages) return 0;
@@ -921,6 +925,12 @@ uint64_t mast_native_free(uint64_t t, uint32_t number) {
 }
 
 // The guest's stub of a native function: mov r10, rcx; mov eax, number; syscall; ret. The runtime's lock is held.
+#if defined(__x86_64__)
+// With call [7FFE1010h] in the place of the syscall, see host/intel/dispatch.s.
+#define INTO "\xff\x14\x25\x10\x10\xfe\x7f\xc3"
+#else
+#define INTO "\x0f\x05\xc3\xcc\xcc\xcc\xcc\xcc"
+#endif
 static uint64_t stub_of(uint64_t t, uint32_t number) {
     static uint64_t block, used;
     Native *n = native(number);
@@ -941,7 +951,7 @@ static uint64_t stub_of(uint64_t t, uint32_t number) {
     uint32_t value = number | NATIVE_BIT;
     memcpy(at, "\x4c\x8b\xd1\xb8", 4);
     memcpy(at + 4, &value, 4);
-    memcpy(at + 8, "\x0f\x05\xc3\xcc\xcc\xcc\xcc\xcc", 8);
+    memcpy(at + 8, INTO, 8);
     used += 16;
     n->stub = (uint64_t)at;
     return n->stub;
@@ -1247,7 +1257,9 @@ static uint64_t attach(void) {
     // Marked as a stack: a bridge that is called on it lends the guest what it has there, see touch().
     void *stack = mmap(NULL, BIG_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, VM_MAKE_TAG(VM_MEMORY_STACK), 0);
     if (stack == MAP_FAILED) return 0;
+#if !defined(__x86_64__)
     if (thread_set_x86_64_compat(1)) { munmap(stack, BIG_STACK); bridge_say("a native thread can't have the memory ordering of x86"); return 0; }
+#endif
     mast_runtime_lock();
     uint64_t t = mast_bridge_ask(service, ASK_THREAD, 0, 0, 0, 0);
     mast_runtime_unlock();
@@ -1261,6 +1273,7 @@ static uint64_t attach(void) {
     return t;
 }
 
+#if !defined(__x86_64__)    // host/intel/signals.c has the handlers there
 // Native code jumped to an address of the guest's, whose pages the Mac can't run: it goes on in mast_guest_entry. Any
 // other fault ends the process as it would without this.
 static void on_fault(int number, siginfo_t *info, void *context) {
@@ -1289,6 +1302,7 @@ static void on_fault(int number, siginfo_t *info, void *context) {
     write(2, line, n < (int)sizeof line ? n : (int)sizeof line);
     signal(number, SIG_DFL);
 }
+#endif
 
 // What Mast provides.
 
@@ -1658,10 +1672,12 @@ static void start(void) {
     main_image = main;
     const char *wanted = getenv("MAST_BRIDGE_LOG");
     if (wanted && *wanted) bridge_level = atoi(wanted);
+#if !defined(__x86_64__)
     struct sigaction act = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK };
     sigemptyset(&act.sa_mask);
     sigaction(SIGSEGV, &act, NULL);
     sigaction(SIGBUS, &act, NULL);
+#endif
     services = (mbi_host){
         MBI_ABI_VERSION, sizeof(mbi_host), host_read, host_write, host_map, host_expose, host_conceal, host_allocate, host_release,
         host_add_interfaces, host_expose_object, host_function_for_program, host_export_for_program, host_describe_program_function,
@@ -1902,7 +1918,7 @@ static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
         uint32_t value = (number ? number - 1 : 0x3FFFFFFF) | NATIVE_BIT;
         memcpy(stub, "\x4c\x8b\xd1\xb8", 4);
         memcpy(stub + 4, &value, 4);
-        memcpy(stub + 8, "\x0f\x05\xc3\xcc\xcc\xcc\xcc\xcc", 8);
+        memcpy(stub + 8, INTO, 8);
     }
     os_unfair_lock_unlock(&tables);
     put32(e + 16, 1); put32(e + 20, most); put32(e + 24, names);

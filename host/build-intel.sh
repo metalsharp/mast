@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Copyright 2026 MetalSharp
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# host/build-intel.sh [OUT]: the second build of Mast, for macOS 15 and later: x86-64 throughout, under Rosetta 2 on a Mac with Apple
+# silicon, with the program's code run as it is. docs/rosetta.md says what it has and what it hasn't. OUT is where the package
+# goes, build/intel/mast.framework if it isn't said.
+#
+# rustc compiles the runtime here, as tools/quick.py does for tests: Rattle has no compiler for this processor on a Mac yet.
+# INPUTS is a build/ folder with third_party, blood and text.s, which this reads and leaves as they are.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+inputs=${INPUTS:-$root/build}
+work=$root/build/intel
+framework=${1:-$work/mast.framework}
+version=$framework/Versions/A
+app=$version/Helpers/mast-host.app
+third=${MAST_THIRD_PARTY:-$inputs/third_party}
+target=x86_64-apple-macos15.0
+compile() { clang -target $target -Wunguarded-availability "$@"; }
+
+# A copy of the sources, with the changes of tools/intel.py.
+tree=$work/tree
+mkdir -p "$tree/build/host"
+for part in api-layer app assets bridges cpu docs host include readers resources runtime signatures third_party tools; do
+  [ ! -e "$root/$part" ] || rsync -a --delete --exclude .blood "$root/$part" "$tree/"
+done
+cp LICENSE *.md "$tree/"
+python3 -B "$tree/tools/intel.py" sources "$tree"
+cp "$inputs/text.s" "$tree/build/"
+python3 -B "$tree/tools/intel.py" signatures "$tree" "$(xcrun -f clang)" > /dev/null
+
+# The runtime, unless nothing of it changed.
+now=$(cat "$tree"/runtime/src/*.rt "$tree/runtime/imports" "$tree/runtime/exports" tools/quick.py | shasum -a 256)
+if [ ! -e "$work/runtime.o" ] || [ "$now" != "$(cat "$work/runtime.made" 2>/dev/null)" ]; then
+  rm -f "$work/runtime.made"
+  QUICK_TARGET=$target python3 tools/quick.py runtime "$tree" "$work" "$work/runtime.o"
+  echo "$now" > "$work/runtime.made"
+fi
+
+# The readers in Blood: a library of their own, as Blood makes archives for arm64 only.
+readers=$tree/build/readers
+mkdir -p "$readers"
+blood=${BLOOD:-$(ls -d "$inputs"/blood/*/blood | tail -1)}
+if [ ! -e "$readers/libreaders.dylib" ] || [ -n "$(find readers -newer "$readers/libreaders.dylib" -name '*.blood' | head -1)" ]; then
+  mkdir -p "$work/home"
+  (cd "$tree/readers" && HOME=$work/home "$blood" build readers --release --lto full --emit cdylib --target $target --emit-header "$readers/readers.h" -o "$readers/libreaders.dylib")
+fi
+
+cd "$tree"
+objects=build/host
+rm -rf "$objects" "$framework"
+mkdir -p "$objects" "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources,Helpers,Bridges}
+for part in dispatch native; do compile -I . -x assembler-with-cpp -c "host/intel/$part.s" -o "$objects/$part.o"; done
+compile -I . -x assembler-with-cpp -c build/thunks.s -o "$objects/thunks.o"
+compile -c build/text.s -o "$objects/text.o"
+for part in host signals; do compile -Wall -Werror -O2 -I . -c "host/intel/$part.c" -o "$objects/intel-$part.o"; done
+for part in ui input tray dock panel bundles launchers locale print bridge-ui remote frame; do
+  compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c "host/$part.m" -o "$objects/$part.o"
+done
+for part in draw priority secure signer translations tls changes readers sockets confine share events logs bridge bridge-narrow bridge-structures; do
+  compile -Wall -Werror -Wno-deprecated-declarations -O2 -I . -I "$third/native/include" -c "host/$part.c" -o "$objects/$part.o"
+done
+
+sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > "$objects/visible"
+printf '_mast_host_main\n_mast_command\n' >> "$objects/visible"
+cp "$readers/libreaders.dylib" "$version/Libraries/"
+compile -dynamiclib -o "$version/Libraries/libmast.dylib" "$objects"/*.o "$work/runtime.o" "$version/Libraries/libreaders.dylib" \
+  -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,"$objects/visible" -Wl,-dead_strip -Wl,-rpath,@loader_path \
+  -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
+  -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework CoreServices -framework Metal \
+  -framework IOKit -framework IOSurface -framework Carbon -lcups -lcompression
+compile -dynamiclib -x c /dev/null -o "$version/mast" -install_name @rpath/mast.framework/Versions/A/mast \
+  -Wl,-reexport_library,"$version/Libraries/libmast.dylib" -Wl,-rpath,@loader_path/Libraries
+# The segment __GUEST has all that programs may have below 8 GB, and the program itself is at 8 GB: only one that doesn't move can say so.
+compile -o "$app/Contents/MacOS/mast-host" host/intel/main.s "$version/Libraries/libmast.dylib" \
+  -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x200000000 -Wl,-segaddr,__GUEST,0x10000 -Wl,-segprot,__GUEST,-,- \
+  -Wl,-rpath,@executable_path/../../../../Libraries 2> >(grep -v 'no_pie is deprecated' >&2)
+printf '.text\n.globl _main\n_main: jmp _mast_command\n' > "$objects/mast.s"
+compile -o "$version/Helpers/mast" "$objects/mast.s" "$version/Libraries/libmast.dylib" -Wl,-rpath,@executable_path/../Libraries
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include -DMAST_APP_STUB host/app.m -o "$version/Helpers/mast-stub" \
+  -framework AppKit -framework UniformTypeIdentifiers
+
+# The fonts, SDL for Windows and Mono are the main build's; the Mac's libraries among them are for arm64.
+bash third_party/bundle.sh "$third" "$version"
+rm -rf "$version/Libraries/Bundled"
+
+cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
+cp resources/Info.plist resources/features LICENSE "$version/Resources/"
+python3 -B tools/hive.py resources/registry.txt build/resources/system.hive
+cp -R build/resources/system build/resources/system.hive build/resources/signatures.db "$version/Resources/"
+rm -rf "$version/Resources/system/Windows/SysArm64"
+cp -R resources/files/. "$version/Resources/system/"
+grep -v '^#' resources/folders | while IFS= read -r folder; do mkdir -p "$version/Resources/system/$folder"; done
+ln -s A "$framework/Versions/Current"
+for name in mast Headers Libraries Helpers Resources Bridges; do ln -s "Versions/Current/$name" "$framework/$name"; done
+
+# Under Rosetta memory that is made into code needs no entitlement, so an ad-hoc signature does for tests.
+cp host/Info.plist "$app/Contents/Info.plist"
+plutil -replace LSMinimumSystemVersion -string 15.0 "$app/Contents/Info.plist"
+xattr -cr "$framework"
+sign() { codesign --force --timestamp=none --sign "${MAST_IDENTITY:--}" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
+for library in "$version"/Libraries/*.dylib; do sign "$library"; done
+sign "$app"
+game=$version/Helpers/mast-host-game.app
+cp -R "$app" "$game"
+plutil -replace LSApplicationCategoryType -string public.app-category.games "$game/Contents/Info.plist"
+plutil -replace LSSupportsGameMode -bool true "$game/Contents/Info.plist"
+sign "$game"
+sign --identifier framework.mast.command "$version/Helpers/mast"
+sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
+sign "$framework"
+echo "$framework"

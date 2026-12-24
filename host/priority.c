@@ -58,6 +58,7 @@ void mast_thread_level(uint64_t given) {
     }
 }
 
+#if !defined(__x86_64__)    // host/intel/host.c has these for x86
 // Puts `new` in the bits `part` of the aligned word at `at` if they are `old`, and leaves its others alone.
 static int exchange_part(uint64_t *at, uint64_t part, uint64_t old, uint64_t new) {
     for (uint64_t word = __atomic_load_n(at, __ATOMIC_SEQ_CST); (word & part) == old;)
@@ -108,3 +109,4 @@ uint64_t mast_counter_scale(void) {
     }
     return 0;
 }
+#endif

@@ -1,0 +1,45 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// The build for Rosetta 2, see docs/rosetta.md: where a thread's records have what the guest's native code needs. The places are
+// those of ARM64 programs, see host/arm.h, whose code runs as it is too.
+#pragma once
+#include "host/state.h"
+
+// How the guest goes on: after a call of the API, with the registers in the records but for those that no call keeps, or with
+// all of them, x87's and the upper halves of ymm0 to ymm15 among them.
+#define THREAD_HOW 0x7F0
+#define HOW_CALLED 0
+#define HOW_WHOLE 2
+
+// The host's stack pointer while the guest runs, whether it runs, whether the thread was made ready, the base of the Mac's gs,
+// whether a step of the program's was taken while it called, and where the image of FXRSTOR is.
+#define I_HOST 0x920
+#define I_RUNS 0x928
+#define I_READY 0x930
+#define I_BASE 0x938
+#define I_STEP 0x940
+#define I_IMAGE 0x960
+
+// The registers past those of host/state.h.
+#define RBX 0x18
+#define RBP 0x28
+#define RSI 0x30
+#define RDI 0x38
+#define R8 0x40
+#define R9 0x48
+#define R11 0x58
+#define R12 0x60
+#define R13 0x68
+#define R14 0x70
+#define R15 0x78
+
+// The thread's records, in its TEB past what Windows has there.
+#define TEB_SELF 0x30
+#define TEB_THREAD 0x1F08
+
+// The page behind KUSER_SHARED_DATA has the ways into the runtime, for the stubs: of an export, and of a system service.
+#define ENTRIES 0x7FFE1000
+
+// The Mac's call that sets the base of gs.
+#define SET_GS 0x3000003

@@ -5,7 +5,8 @@
 
 Rattle's front end takes most of an hour for the runtime. Rattle is close enough to Rust that rustc takes the same sources in under
 a minute, once the few names that are Rattle's own have a stand-in. What it makes is for trying a change: a package that anybody else
-gets is built by Rattle, which refuses things that rustc takes. ROOT has the sources, WORK is a folder for the copies, OUT the object."""
+gets is built by Rattle, which refuses things that rustc takes. ROOT has the sources, WORK is a folder for the copies, OUT the object.
+QUICK_TARGET is another processor and macOS than arm64-apple-macos27.0, see tools/intel.py."""
 import glob, os, re, shutil, subprocess, sys
 
 TYPES = {'i': 'u64', 'd': 'f64', 's': 'f32'}
@@ -91,12 +92,14 @@ def main():
     if out == 'check':
         sys.exit(subprocess.run(['rustc', '--edition', '2021', '--crate-type', 'lib', '--emit=metadata', '-C', 'panic=abort', '-A', 'warnings', '--error-format=short', '--out-dir', work, folder + '/lib.rs'], cwd=folder).returncode)
     archive = '%s/%s.a' % (work, what)
-    r = subprocess.run(['nice', 'rustc', '--edition', '2021', '--crate-type', 'staticlib', '-C', 'panic=abort', '-C', 'opt-level=' + os.environ.get('OPT', '1'), '-C', 'codegen-units=4', '-C', 'overflow-checks=off', '-A', 'warnings', '-o', archive, folder + '/lib.rs'])
+    target = os.environ.get('QUICK_TARGET', 'arm64-apple-macos27.0')
+    other = ['--target', 'x86_64-apple-darwin'] if target.startswith('x86_64') else []
+    r = subprocess.run(['nice', 'rustc', *other, '--edition', '2021', '--crate-type', 'staticlib', '-C', 'panic=abort', '-C', 'opt-level=' + os.environ.get('OPT', '1'), '-C', 'codegen-units=4', '-C', 'overflow-checks=off', '-A', 'warnings', '-o', archive, folder + '/lib.rs'])
     if r.returncode: sys.exit(1)
     visible = []
     if what == 'cpu':
         listed = work + '/cpu.exports'; write(listed, ''.join('_%s\n' % r[0] for r in rows(root + '/cpu/exports'))); visible = ['-Wl,-exported_symbols_list,' + listed]
-    sys.exit(subprocess.run(['clang', '-target', 'arm64-apple-macos27.0', '-r', '-nostdlib', '-Wl,-force_load,' + archive, *visible, '-o', out]).returncode)
+    sys.exit(subprocess.run(['clang', '-target', target, '-r', '-nostdlib', '-Wl,-force_load,' + archive, *visible, '-o', out]).returncode)
 
 
 main()

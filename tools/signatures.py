@@ -734,11 +734,16 @@ def provenance():
     print('%d rows, %d with tests' % (total[0], total[-1]))
 
 
-if len(sys.argv) == 3 and sys.argv[1] == 'build':
-    build(sys.argv[2])
-elif sys.argv[1:] == ['provenance']:
-    provenance()
-elif sys.argv[1:] == ['links']:
-    print('\n'.join(sorted({f.doc for f in read()[1] if f.doc})))
-else:
-    sys.exit(__doc__)
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == 'build':
+        build(sys.argv[2])
+    elif sys.argv[1:] == ['provenance']:
+        provenance()
+    elif sys.argv[1:] == ['links']:
+        print('\n'.join(sorted({f.doc for f in read()[1] if f.doc})))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()
