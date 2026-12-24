@@ -113,6 +113,35 @@ static void group_box(void) {
     DestroyWindow(parent);
 }
 
+/* A dialog of the program's own that lays out its controls at WM_SIZE, and makes them after CreateWindowEx: an overlapped window's
+   first WM_SIZE comes as it is shown. A popup's and a child's come as they are made. */
+static HWND late_child;
+static int first_sizes;
+static LRESULT CALLBACK first_size_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SIZE) { first_sizes++; MoveWindow(late_child, 10, 10, LOWORD(l) - 20, HIWORD(l) - 20, TRUE); }
+    return DefWindowProcW(h, m, w, l);
+}
+static void first_size(void) {
+    WNDCLASSW c = {.lpfnWndProc = first_size_proc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"FirstSize"};
+    RegisterClassW(&c);
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"FirstSize", L"First size", WS_THICKFRAME, 60, 60, 640, 250, NULL, NULL, c.hInstance, NULL);
+    int made = first_sizes;
+    late_child = CreateWindowExW(0, L"EDIT", L"text", WS_CHILD, 0, 0, 0, 0, h, NULL, c.hInstance, NULL);
+    MoveWindow(h, 100, 100, 640, 250, TRUE);
+    ShowWindow(late_child, SW_SHOW);
+    ShowWindow(h, SW_SHOW);
+    RECT all, r;
+    GetClientRect(h, &all); GetClientRect(late_child, &r);
+    CHECK(made == 0 && first_sizes == 1 && r.right > 500 && r.right >= all.right - 24, "a first WM_SIZE: %d as it was made, %d after it was shown, the child %ld of %ld", made, first_sizes, r.right, all.right);
+    ShowWindow(h, SW_HIDE); ShowWindow(h, SW_SHOW);
+    CHECK(first_sizes == 1, "shown again, %d WM_SIZE", first_sizes);
+    DestroyWindow(h);
+    late_child = NULL; first_sizes = 0;
+    h = CreateWindowExW(0, L"FirstSize", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, c.hInstance, NULL);
+    CHECK(first_sizes == 1, "a popup's WM_SIZE as it is made: %d", first_sizes);
+    DestroyWindow(h);
+}
+
 /* SetWindowPlacement showing a hidden window: its WM_SIZE finds it visible, so its children measure as they are. */
 static int sized, sized_visible;
 static LRESULT CALLBACK placed(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -263,6 +292,7 @@ int main(void) {
           "a class no one has: %lu", GetLastError());
     tooltips();
     owner_drawn_tabs();
+    first_size();
     placement();
     rectangles();
     group_box();

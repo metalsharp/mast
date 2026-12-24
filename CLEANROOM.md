@@ -18,7 +18,7 @@ rules make that statement one that can be defended. They bind everyone who write
   <img src="assets/docs/cleanroom-fence-light.svg" width="100%" alt="Two groups with a fence between them. The core group writes the loader, the translator, the runtime and the Windows API, and has not worked on Wine or ReactOS. The bridge group ports the graphics engines, whose code faces Wine, and writes no core API code. Only mbi.h, which is Mast's own, crosses the fence. Below: what may be used, such as Microsoft's public pages and standards, and what may not, such as Wine, ReactOS, Microsoft's source and the text of the SDK's headers.">
 </picture>
 
-**On this page:** [Sources](#sources) · [How the work is done](#how-the-work-is-done) · [The attestation](#the-attestation)
+**On this page:** [Sources](#sources) · [How the work is done](#how-the-work-is-done) · [What was seen by accident](#what-was-seen-by-accident) · [The attestation](#the-attestation)
 
 ## Sources
 
@@ -62,6 +62,14 @@ taken from elsewhere keeps its licence and its notices.
 > [!IMPORTANT]
 > The owner decided on 20 December 2026 that the reviews and scans of rules 4 and 5 happen when the project is finished.
 > Until then PROVENANCE.md lists what waits for them.
+
+## What was seen by accident
+
+Rule 7 keeps these too, so that the review can look at the code in question.
+
+| Date | What | The code | What it rests on instead |
+| --- | --- | --- | --- |
+| 24 December 2026 | A web search about the order of window messages answered with a summary that paraphrased an old document of Wine's. No page of it was opened | The first WM_SIZE of an overlapped window, `F_FIRST_SIZE` in `runtime/src/window.rt` | The idea was written down before the search. A game's dialog needs it, as a trace of its calls shows, and Microsoft's page on WM_WINDOWPOSCHANGED |
 
 ## The attestation
 
