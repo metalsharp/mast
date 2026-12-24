@@ -129,6 +129,11 @@ void mast_intel_x87(uint64_t t, const char *f) {
     }
 }
 
+// A process with descriptors of its own, a 32-bit program's, gets a larger state of the thread from the Mac with each signal: four more
+// words before the floating-point state.
+static int larger(const ucontext_t *u) { return u->uc_mcsize == sizeof(struct __darwin_mcontext64_full) || u->uc_mcsize == sizeof(struct __darwin_mcontext_avx64_full); }
+static char *floats(ucontext_t *u) { return (char *)&u->uc_mcontext->__fs.__fpu_fcw + (larger(u) ? sizeof(struct __darwin_x86_thread_full_state64) - sizeof(struct __darwin_x86_thread_state64) : 0); }
+
 // All that the guest's thread had goes to its records.
 static void take(uint64_t t, ucontext_t *u) {
     const __typeof__(u->uc_mcontext->__ss) *s = &u->uc_mcontext->__ss;
@@ -138,14 +143,14 @@ static void take(uint64_t t, ucontext_t *u) {
     else for (int i = 0; i < 8; i++) F(t, 8 * i) = (uint32_t)general[i];
     F(t, CPU_RIP) = s->__rip;
     F(t, CPU_FLAGS) = (s->__rflags & 0x244DD5) | 0x202;
-    const char *f = (const char *)&u->uc_mcontext->__fs.__fpu_fcw;
+    const char *f = floats(u);
     mast_intel_x87(t, f);
     // See dispatch.s for bits 7 to 12.
     F(t, CPU_MXCSR) = (*(const uint32_t *)(f + 24) & 0xE07F) | (F(t, CPU_MXCSR) & 0x1F80);
     memcpy((void *)(t + CPU_VECTORS), f + 160, 256);
     if (u->uc_mcsize >= sizeof(struct __darwin_mcontext_avx64)) {
         const struct __darwin_mcontext_avx64 *wide = (const void *)u->uc_mcontext;
-        memcpy((void *)(t + CPU_UPPERS), &wide->__fs.__fpu_ymmh0, 256);
+        memcpy((void *)(t + CPU_UPPERS), f + ((const char *)&wide->__fs.__fpu_ymmh0 - (const char *)&wide->__fs.__fpu_fcw), 256);
     }
     F(t, THREAD_HOW) = HOW_WHOLE;
 }
@@ -250,12 +255,18 @@ int mast_intel_signal(int number, siginfo_t *info, void *context, uint64_t had) 
     s->__rip = (uint64_t)mast_intel_left;
     s->__rflags &= ~(uint64_t)(FLAG_STEP | FLAG_DOWN);
     s->__cs = 0x2B;
-    char *f = (char *)&u->uc_mcontext->__fs.__fpu_fcw;
+    char *f = floats(u);
     *(uint16_t *)f = 0x37F;
     *(uint16_t *)(f + 2) = 0;
     f[4] = 0;
     *(uint32_t *)(f + 24) = 0x1F80;
     return 0;
+}
+
+// The process is a 32-bit program's.
+uint64_t x86_mode(uint64_t narrow) {
+    if (narrow) describe(LDT_CODE, 0x00CFFB000000FFFF);
+    return narrow;
 }
 
 // Before the first thread runs the guest: the handlers, and the page that the stubs find the runtime's entries in.
@@ -266,7 +277,6 @@ uint64_t mast_arm_start(void) {
     for (uint64_t at = 0; at < 8192 && !mast_intel_place; at += 8) { uint64_t word; __asm__ volatile("movq %%gs:(%1), %0" : "=r"(word) : "r"(at)); if (word == (uint64_t)&key) mast_intel_place = at; }
     pthread_setspecific(key, NULL);
     if (!mast_intel_place) abort();
-    describe(LDT_CODE, 0x00CFFB000000FFFF);
     struct sigaction act = { .sa_sigaction = mast_intel_on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART };
     sigfillset(&act.sa_mask);
     int wanted[] = { SIGILL, SIGTRAP, SIGFPE, SIGSEGV, SIGBUS, SIGEMT, SIGSYS };

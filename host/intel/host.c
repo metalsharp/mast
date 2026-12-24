@@ -8,7 +8,9 @@
 #include <Security/Security.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <crt_externs.h>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
 #include <mach/mach_vm.h>
 #include <errno.h>
 #include <os/lock.h>
@@ -94,6 +96,34 @@ void mast_end_thread(void) { mast_runtime_unlock(); pthread_exit(NULL); }
 
 // mast-host's main.
 
+// The places that programs have, see PLACES in runtime/src/vm.rt: those below 8 GB are the segment __GUEST of mast-host's, which
+// nothing else can have got. The others are free nearly always. One time in a hundred the Mac put something of its own there before
+// the first line of this ran: then the process begins again, and gets other places. Nothing else may have them until the runtime does.
+static const uint64_t places[][2] = { { 0x10000000000, 0x20000000000 }, { 0x7FF600000000, 0x7FF700000000 } };
+static void hold_places(char **arguments) {
+    static const char name[] = "MAST_STARTED_AGAIN";
+    int held = 0;
+    for (int i = 0; i < 2; i++) {
+        mach_vm_address_t at = places[i][0];
+        held += !mach_vm_map(mach_task_self(), &at, places[i][1] - at, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_NONE);
+    }
+    const char *before = getenv(name);
+    int times = before ? atoi(before) : 0;
+    char path[4096];
+    uint32_t size = sizeof path;
+    if (held != 2 && times < 20 && !_NSGetExecutablePath(path, &size)) {
+        char number[8];
+        snprintf(number, sizeof number, "%d", times + 1);
+        setenv(name, number, 1);
+        execv(path, arguments);
+    }
+    unsetenv(name);
+}
+uint64_t mast_release_low(void) {
+    for (int i = 0; i < 2; i++) if (mach_vm_deallocate(mach_task_self(), places[i][0], places[i][1] - places[i][0])) return 1;
+    return 0;
+}
+
 static _Noreturn void say(const char *text) { write(2, text, strlen(text)); _exit(126); }
 static uint64_t given[3];
 static void *guest(void *unused) {
@@ -103,27 +133,14 @@ static void *guest(void *unused) {
     _exit(126);
 }
 void mast_host_main(uint64_t count, uint64_t arguments, uint64_t environment) {
+    hold_places((char **)arguments);
+    environment = (uint64_t)*_NSGetEnviron();
     given[0] = count, given[1] = arguments, given[2] = environment;
     mast_ui_prepare();
     if (begin(guest, NULL, 0x4000000)) say("mast: the program's thread can't be made\n");
     // The main thread is AppKit's, once the program shows a window; until then it waits.
     mast_ui_main();
     say("mast: the program's thread can't be made\n");
-}
-
-// The places that programs have, see PLACES in runtime/src/vm.rt: those below 8 GB are the segment __GUEST of mast-host's, which
-// nothing else can have got. The others are free, or the process can't go on.
-uint64_t mast_release_low(void) {
-    static const uint64_t places[][2] = { { 0x10000000000, 0x20000000000 }, { 0x7FF600000000, 0x7FF700000000 } };
-    for (int i = 0; i < 2; i++) {
-        mach_vm_address_t at = places[i][0];
-        mach_vm_size_t size;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object;
-        if (!mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &n, &object) && at < places[i][1]) return 1;
-    }
-    return 0;
 }
 
 // Texts and lists.
@@ -192,7 +209,6 @@ uint64_t mast_intel_spawn(pid_t *id, const char *path, const void *actions, cons
 uint64_t (*x86_unpacker)(uint8_t *, uint64_t, const uint8_t *, uint64_t);
 uint64_t mast_opcodes(void) { return 0; }
 uint64_t mast_forms(void) { return 0; }
-uint64_t x86_mode(uint64_t narrow) { return narrow; }
 uint64_t x86_forget(uint64_t *t, uint64_t at, uint64_t size) { (void)t; (void)at; (void)size; return 0; }
 uint64_t x86_alias(uint64_t *t, uint64_t a, uint64_t b) { (void)t; (void)a; (void)b; return 0; }
 uint64_t x86_ahead(uint64_t *t, const uint64_t *what) { (void)t; (void)what; return 0; }
