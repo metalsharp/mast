@@ -22,7 +22,7 @@ graphics engines are arm64.
 ```sh
 host/build-intel.sh                                                     # build/intel/mast.framework and build/intel/Mast.app
 tools/dev run --with build/intel/mast.framework PROGRAM.exe             # tries a program, with folders of its own
-tests/intel/plain.sh && tests/intel/icon.sh                             # what only this build has
+tools/dev test --with build/intel/mast.framework intel                  # what only this build has: no certificate, an icon
 tools/dev test --with build/intel/mast.framework conformance threads    # suites
 ```
 
@@ -111,14 +111,9 @@ In cxx, the part with Microsoft's own redistributables was skipped, as they were
 64 bits, broker, crash, crt32, cxx, debug, locale, msi, offline, processes, readers, setups, sockets and threads, and conformance with the same two
 differences.
 
-Several suites look at `build/mast.framework` itself, so a copy of the package goes there first. The host programs of some are compiled for the
-Mac's own processor, and two variables make them x86-64:
-
-```sh
-cp -Rc build/intel/mast.framework build/intel/Mast.app build/
-export TARGET=x86_64-apple-macos15.0 CCC_OVERRIDE_OPTIONS="# +-arch +x86_64"   # the second not for conformance, bridge and those with other compilers
-tools/dev test --with build/mast.framework framework exit sandbox confined services64 services32 drawing64 drawing32
-```
+Several suites look at `build/mast.framework` itself, so in a checkout without the main build a copy of the package goes there first:
+`cp -Rc build/intel/mast.framework build/intel/Mast.app build/`, and then `--with build/mast.framework`. `tools/dev test` sees that a package is
+x86-64, and has the suites' own programs for the Mac compiled for that.
 
 ## What Rosetta doesn't do
 
