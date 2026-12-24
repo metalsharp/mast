@@ -50,7 +50,7 @@ for test in "${tests[@]}"; do
         i686-w64-mingw32-ld -o "$out/program/$test-$runtime.exe" -e _entry --subsystem console "$out/$test-$runtime.o" \
             "${libs[@]}" -L"$mingw_lib" -lkernel32
         echo "== $test, $runtime"
-        MAST_CONTAINERS="$PWD/$out/containers" "$mast" run "$out/program/$test-$runtime.exe" || failed=$((failed + 1))
+        MAST_CONTAINERS="$PWD/$out/containers" MAST_LOGS=none "$mast" run "$out/program/$test-$runtime.exe" || failed=$((failed + 1))
     done
 done
 echo "$failed failed"

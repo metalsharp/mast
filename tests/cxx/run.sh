@@ -50,7 +50,7 @@ for test in eh rtti seh; do
         x86_64-w64-mingw32-ld -o "$out/program/$test-$runtime.exe" -e entry --subsystem console "$out/$test-$runtime.o" \
             "${libs[@]}" -L"$mingw_lib" -lkernel32
         echo "== $test, $runtime"
-        MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run "$out/program/$test-$runtime.exe" \
+        MAST_CONTAINERS="$PWD/$out/containers" MAST_LOGS=none build/mast.framework/Helpers/mast run "$out/program/$test-$runtime.exe" \
             || failed=$((failed + 1))
     done
 done
@@ -103,7 +103,7 @@ if [ -f "$redist/2015-2022/files/msvcp140.dll_amd64" ] && [ -f "$redist/2013/fil
                  cp "$redist/2013/files/F_CENTRAL_msvcr120_x64" "$dir/msvcr120.dll" ;;
         esac
         echo "== msvcp, $setup"
-        MAST_CONTAINERS="$PWD/$out/containers" build/mast.framework/Helpers/mast run "$dir/msvcp.exe" || failed=$((failed + 1))
+        MAST_CONTAINERS="$PWD/$out/containers" MAST_LOGS=none build/mast.framework/Helpers/mast run "$dir/msvcp.exe" || failed=$((failed + 1))
     done
 else
     echo "msvcp: skipped, without Microsoft's redistributables in $redist"

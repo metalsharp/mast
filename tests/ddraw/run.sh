@@ -15,7 +15,7 @@ for bits in 64 32; do
   kind=$([ $bits = 64 ] && echo x86_64 || echo i686)
   $kind-w64-mingw32-gcc -O2 -Wall -static "$here/program.c" -o "$out/program$bits.exe" -DCOBJMACROS -DINITGUID -lddraw -ldxguid -lole32 -lgdi32 -luser32
 done
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_FULL_SCREEN=window
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_LOGS=none MAST_FULL_SCREEN=window
 failed=0 only=("$@")
 one() { # NAME WINDOW [PICTURE X,Y=COLOR...]...
   local name=$1 title=$2 bits code picture; shift 2
