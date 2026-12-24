@@ -195,14 +195,14 @@ pub fn unwound<S: Sys>(s: &S, target: u64, record: u64) {
 // Unwinding.
 
 /// Destroys the frame's objects from one state to another, which is one of its parents.
-fn unwind_frame<S: Sys>(s: &S, f: &Info, parent: u64, from: i64, to: i64) -> Result<(), Fault> {
+fn unwind_frame<S: Sys>(s: &S, f: &Info, parent: u64, from: i64, to: i64, dc: u64) -> Result<(), Fault> {
     let mut state = from;
     let mut guard = 0u64;
     while state > to && (state as u64) < f.states && guard < 0x100000 {
         let e = f.unwind_map + 8 * state as u64;
         let next = signed(s.r32(e)?);
         let action = s.r32(e + 4)?;
-        if action != 0 { s.call(f.base + action, &[parent, parent])?; }
+        if action != 0 { crate::arm::call_part(s, f.base + action, &[parent, parent], dc)?; }
         state = next;
         guard += 1;
     }
@@ -275,10 +275,12 @@ pub fn frame_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, dc: u
     let base = s.r64(dc + D_BASE)?;
     let data = s.r64(dc + D_DATA)?;
     let Some(f) = info(s, base, base + s.r32(data)?)? else { return Ok(1); };
-    let pc = s.r64(dc + D_PC)?.wrapping_sub(base);
+    // Where a call returns to may have the next state already.
+    let back = if s.arm() && s.r32(dc + 0x4C)? & 0xFF != 0 { 4 } else { 0 };
+    let pc = s.r64(dc + D_PC)?.wrapping_sub(base + back);
     let begin = s.r32(s.r64(dc + D_ENTRY)?)?;
     let funclet = owner(s, &f, begin)?;
-    let parent = match funclet { Some((_, h)) => s.r64((frame as i64 + signed(s.r32(h + 16)?)) as u64)?, None => frame };
+    let parent = match funclet { Some(_) if s.arm() => crate::arm::second(s, frame)?, Some((_, h)) => s.r64((frame as i64 + signed(s.r32(h + 16)?)) as u64)?, None => frame };
     let state = match active_state(s, frame) { Some(v) => v, None => ip_state(s, &f, pc)? };
     let flags = s.r32(record + R_FLAGS)?;
     let code = s.r32(record)?;
@@ -288,12 +290,12 @@ pub fn frame_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, dc: u
         if flags & TARGET_UNWIND != 0 && code == CONSOLIDATE && s.r32(record + R_COUNT)? >= 8
             && s.r64(record + R_PARAMETERS)? == s.p(CATCH_CALL) && s.r64(record + R_PARAMETERS + 8)? == frame {
             let low = s.r64(record + R_PARAMETERS + 48)? as i64;
-            unwind_frame(s, &f, parent, state, low)?;
+            unwind_frame(s, &f, parent, state, low, dc)?;
             return Ok(1);
         }
         // A catch funclet's objects go, down to its catch's first state; its parent's frame does the rest.
         let to = match funclet { Some((t, _)) => try_block(s, &f, t)?.high + 1, None => -1 };
-        unwind_frame(s, &f, parent, state, to)?;
+        unwind_frame(s, &f, parent, state, to, dc)?;
         return Ok(1);
     }
 

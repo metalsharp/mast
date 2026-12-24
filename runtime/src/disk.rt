@@ -1,0 +1,126 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The disk as a device, `\\.\PhysicalDrive0`, and the drives' volumes on it, `\\.\C:`: programs open them to ask what they are,
+//! which needs no right. The disk is Mast's own, an SSD with a serial number that belongs to the container, and as large as the
+//! Mac's. Partial: its sectors can't be read or written, which on Windows only an administrator may.
+
+use crate::effects::*;
+use crate::own::{Buffer, Wide, scratch};
+use crate::state::*;
+use crate::status::*;
+
+const SECTOR: u64 = 512;
+const PRODUCT: &[u8] = b"Mast Disk\0";
+const REVISION: &[u8] = b"1.0\0";
+
+/// The drive that a device's name after its prefix means: 0 for the whole disk, or None if it is another name.
+pub fn named<S: Sys>(s: &S, name: Wide) -> Option<u64> {
+    if name.is(b"PhysicalDrive0") { return Some(0); }
+    let l = crate::text::upper(name.get(0));
+    if name.count == 2 && name.get(1) == 58 && l >= 65 && l <= 90 && crate::path::root(s, l) != 0 { return Some(l); }
+    if name.count < 40 && name.starts(b"HarddiskVolume") {
+        let rest = name.from(14);
+        let (n, used) = crate::text::number(rest, 10);
+        if used == rest.count && used != 0 && n >= 1 && n <= 26 && crate::path::root(s, n + 64) != 0 { return Some(n + 64); }
+    }
+    None
+}
+
+/// How large the disk is, in whole cylinders.
+fn whole<S: Sys>(s: &S, letter: u64) -> u64 {
+    let root = crate::path::root(s, if letter == 0 { 67 } else { letter });
+    let (all, _) = s.space(root);
+    let cylinder = 255 * 63 * SECTOR;
+    all / cylinder * cylinder
+}
+/// STORAGE_DEVICE_DESCRIPTOR: FILE_DEVICE_DISK's direct access, not removable, with a queue, no maker as of any NVMe disk, the
+/// places of its texts, and BusTypeNvme.
+fn describe<S: Sys>(s: &S, b: &mut Buffer<S>) {
+    let serial = 40 + PRODUCT.len() as u64 + REVISION.len() as u64;
+    b.u32(40);
+    b.u32(serial + 17);
+    b.u32(0x01000000);
+    b.u32(0);
+    b.u32(40);
+    b.u32(40 + PRODUCT.len() as u64);
+    b.u32(serial);
+    b.u32(17);
+    b.u32(0);
+    b.u32(0);
+    b.text(PRODUCT);
+    b.text(REVISION);
+    let id = scratch(s, 16);
+    crate::machine::bytes_of_number(s, id);
+    for i in 0..8u64 { let v = peek8(id + 8 + i) ^ 0xA5; for d in [v >> 4, v & 15].iter() { b.byte(if *d < 10 { 48 + *d } else { 55 + *d }); } }
+    b.byte(0);
+}
+/// IOCTL_STORAGE_QUERY_PROPERTY: STORAGE_PROPERTY_QUERY has the property and whether it is to be told, 0, or if there is one, 1.
+fn property<S: Sys>(s: &S, input: u64, size: u64, b: &mut Buffer<S>) -> Result<u64, Fault> {
+    if size < 8 { return Ok(INVALID_PARAMETER); }
+    let (what, how) = (s.r32(input)?, s.r32(input + 4)?);
+    if how > 1 { return Ok(INVALID_PARAMETER); }
+    match what {
+        0 => describe(s, b),
+        1 => {
+            // STORAGE_ADAPTER_DESCRIPTOR: a megabyte at a time, in 257 pages, at any address of 4 bytes; NVMe 1.4.
+            for v in [32u64, 32, 0x100000, 257, 3, 0x00010000, 0x00000011, 0x00040001].iter() { b.u32(*v); }
+        }
+        // The alignment of accesses, with sectors of 4096 bytes behind those of 512.
+        6 => { for v in [28u64, 28, 64, 0, SECTOR, 4096, 0].iter() { b.u32(*v); } }
+        // No penalty for a seek, and TRIM.
+        7 => { for v in [12u64, 12, 0].iter() { b.u32(*v); } }
+        8 => { for v in [12u64, 12, 1].iter() { b.u32(*v); } }
+        _ => return Ok(NOT_SUPPORTED),
+    }
+    if how == 1 { b.size = 0; }
+    Ok(SUCCESS)
+}
+/// The control codes: the status and the bytes given. `letter` is 0 for the disk itself.
+pub fn control<S: Sys>(s: &S, letter: u64, access: u64, code: u64, input: u64, input_size: u64, output: u64, output_size: u64) -> Result<(u64, u64), Fault> {
+    // The code itself says which rights of the handle it needs: 1 for reading, 2 for writing.
+    let needs = (code >> 14) & 3;
+    if needs & !access & 3 != 0 { return Ok((ACCESS_DENIED, 0)); }
+    let mut b = Buffer::new(s);
+    // Whether what doesn't fit is told as far as it does.
+    let mut partly = false;
+    match code & 0xFFFFFFFF {
+        0x2D1400 => { let r = property(s, input, input_size, &mut b)?; if r != SUCCESS { return Ok((r, 0)); } partly = output_size >= 8; }
+        // IOCTL_STORAGE_GET_DEVICE_NUMBER: the disk, 0, and the partition.
+        0x2D1080 => { b.u32(7); b.u32(0); b.u32(if letter == 0 { 0 } else { letter - 64 }); }
+        // IOCTL_STORAGE_CHECK_VERIFY2: the medium is there. FSCTL_IS_VOLUME_MOUNTED.
+        0x2D0800 => {}
+        0x90028 => if letter == 0 { return Ok((INVALID_DEVICE_REQUEST, 0)); },
+        // IOCTL_DISK_GET_DRIVE_GEOMETRY and _EX: FixedMedia 12.
+        0x70000 | 0x700A0 => {
+            let all = whole(s, letter);
+            b.u64(all / (255 * 63 * SECTOR));
+            b.u32(12);
+            b.u32(255);
+            b.u32(63);
+            b.u32(SECTOR);
+            if code & 0xFFFFFFFF == 0x700A0 { b.u64(all); b.u64(0); }
+        }
+        // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: one part of disk 0, from its first megabyte on.
+        0x560000 => {
+            if letter == 0 { return Ok((INVALID_DEVICE_REQUEST, 0)); }
+            b.u64(1);
+            b.u64(0);
+            b.u64(0x100000);
+            b.u64(whole(s, letter));
+        }
+        // IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: the size of the name, and the name.
+        0x4D0008 => {
+            let mut n = Buffer::new(s);
+            if letter == 0 { n.ascii(b"\\Device\\Harddisk0\\DR0"); } else { n.ascii(b"\\Device\\HarddiskVolume"); n.number(letter - 64, true); }
+            b.unit(n.size);
+            b.bytes(n.at, n.size);
+            if output_size < b.size { if output_size >= 2 { s.w16(output, n.size)?; } return Ok((0x80000005, 2)); }
+        }
+        _ => return Ok((INVALID_DEVICE_REQUEST, 0)),
+    }
+    if b.size > output_size && !partly { return Ok((BUFFER_TOO_SMALL, 0)); }
+    let n = least(b.size, output_size);
+    if n != 0 { s.give(output, b.at, n)?; }
+    Ok((SUCCESS, n))
+}

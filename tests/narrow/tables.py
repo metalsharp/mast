@@ -280,7 +280,7 @@ class Narrow:
                         result, arguments = signature(words[4], where)
                         for a in [result] + arguments:
                             structures.argument(a, where, len(arguments))
-                elif words[3] not in found[dll] and words[3] not in exports[dll] and words[3] not in ('guest', 'x87', 'sse2'):
+                elif words[3] not in found[dll] and words[3] not in exports[dll] and (dll, words[3]) not in self.export32 and words[3] not in ('guest', 'x87', 'sse2'):
                     self.problems.append('%s: %s has no %s' % (where, dll, words[3]))
             elif len(words) == 2 and words[1] == 'cdecl':
                 self.cdecl.add(row(words[0]))

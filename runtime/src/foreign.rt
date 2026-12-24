@@ -46,6 +46,9 @@ const T_CHANGES: u64 = 40;
 const T_FOREGROUND: u64 = 48;
 /// The random part of the names that processes take frames by, see `host/remote.m`.
 const T_LAYERS: u64 = 56;
+/// The processes that watch what happens to others' windows, see `watch`: a host's number and which events, 32 times.
+const T_WATCHERS: u64 = 64;
+const WATCHERS: u64 = 32;
 
 // A window's record there. How many windows of this place are gone stays when it is cleared.
 const R_HANDLE: u64 = 0;
@@ -146,6 +149,7 @@ const SHARE: u64 = 9;
 const PROP: u64 = 10;
 const LONG: u64 = 11;
 const LAYER: u64 = 12;
+const EVENT: u64 = 13;
 
 // What the window's thread is asked for in the place of a message, past all messages' numbers.
 pub const DO: u64 = 1 << 32;
@@ -352,6 +356,7 @@ pub fn ending<S: Sys>(s: &S) {
     if f == 0 || peek(f + P_TABLE) == 0 { return; }
     let t = peek(f + P_TABLE);
     let me = s.host_id();
+    if s.p(WIN_EVENTS) != 0 { watch(s, 0); }
     let mut i = FIRST;
     while i < peek(t + T_HIGH) {
         let r = t + RECORD * i;
@@ -434,6 +439,45 @@ fn put<S: Sys>(s: &S, host: u64, kind: u64, h: u64, message: u64, wp: u64, lp: u
     s.share_word(RING, b + B_WORD, 0, 0);
     true
 }
+/// This process wants to hear of these events, bits of `winevents::bit`, of others' windows; none ends it.
+pub fn watch<S: Sys>(s: &S, events: u64) {
+    let t = table(s);
+    if t == 0 { return; }
+    open_box(s);
+    let me = s.host_id();
+    s.lock_word(t + T_LOCK, true);
+    let (mut i, mut at) = (0u64, 0u64);
+    while i < WATCHERS {
+        let e = t + T_WATCHERS + 16 * i;
+        if peek(e) == me { at = e; break; }
+        if at == 0 && (peek(e) == 0 || !s.alive(peek(e))) { at = e; }
+        i += 1;
+    }
+    if at != 0 { poke(at, if events != 0 { me } else { 0 }); poke(at + 8, events); }
+    s.unlock_word(t + T_LOCK);
+}
+/// Something happened to a window of this process: the others that watch hear of it.
+pub fn tell_watchers<S: Sys>(s: &S, event: u64, window: u64, object: u64, child: u64, thread: u64, time: u64) {
+    let f = s.p(FOREIGN);
+    if f == 0 || peek(f + P_TABLE) == 0 { return; }
+    let t = peek(f + P_TABLE);
+    let me = s.host_id();
+    let mut i = 0u64;
+    while i < WATCHERS {
+        let e = t + T_WATCHERS + 16 * i;
+        let host = peek(e);
+        if host != 0 && host != me && peek(e + 8) & crate::winevents::bit(event) != 0 {
+            let there = put(s, host, EVENT, window, event, (object & 0xFFFFFFFF) | child << 32, (thread & 0xFFFFFFFF) | time << 32, 0, s.id() & !3);
+            // One that ended without a word.
+            if !there && !s.alive(host) {
+                s.lock_word(t + T_LOCK, true);
+                if peek(e) == host { poke(e, 0); poke(e + 8, 0); }
+                s.unlock_word(t + T_LOCK);
+            }
+        }
+        i += 1;
+    }
+}
 /// What the box's thread does, from `child::watch`: it never ends before the process, and runs no code of the program's.
 pub fn work(record_at: u64) -> u64 {
     let s = Mac { thread: peek(record_at + 24) };
@@ -498,6 +542,7 @@ fn entry<S: Sys>(s: &S, e: u64) {
         return;
     }
     if kind == LOOK { sync(s); return; }
+    if kind == EVENT { crate::winevents::came(s, message, h, wp & 0xFFFFFFFF, wp >> 32, lp & 0xFFFFFFFF, lp >> 32, more); return; }
     if kind == LAYER {
         // The one that draws is watched, so that its layer goes when it ends.
         let _ = box_of(s, from);

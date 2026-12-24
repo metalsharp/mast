@@ -1,0 +1,160 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// The critical section: `RtlEnterCriticalSection` and `RtlLeaveCriticalSection` as signatures/guest.s does them without the
+/// runtime, against `section_enter` and `section_leave` of runtime/src/sync.rt, which hold the runtime's lock. Both change
+/// LockCount by compare and exchange alone: bit 0 is clear while it is taken, bit 1 is clear while a thread that was woken
+/// is on its way, and the rest is the ones' complement of the number that waits.
+///
+/// Three threads take it and give it back. No two may have it at once, and none may sleep with nobody left to wake it.
+namespace models
+
+const FREE: i32 = -1
+
+@derive(Copy, Eq, Hash, Show)
+enum At { Outside, WantLock, Inside, Counted, Asleep, Woken, Taking, Has, WantLeave, Leave, Wake, Unlock, Done }
+
+@derive(Eq, Hash, Show)
+struct Section {
+    count: i32,
+    /// The threads that sleep for it, first come first.
+    list: Vec<u8>,
+    /// Who has the runtime's lock, 255 for nobody.
+    runtime: u8,
+    at: Vec<At>,
+    rounds: Vec<u8>,
+}
+
+@derive(Copy, Eq, Hash)
+struct Turn { who: u8, quick: bool }
+
+/// What each part is for: with one changed the model has to break.
+@derive(Copy)
+struct Rules {
+    /// The quick leave looks whether threads wait.
+    looks: bool = true,
+    /// A woken thread says that nobody is on the way any more.
+    arrives: bool = true,
+    /// A thread counts itself before it sleeps.
+    counts: bool = true,
+    /// The quick enter takes only a section that is free, by compare and exchange.
+    exchanges: bool = true,
+}
+
+fn taken(v: i32) -> bool { (v & 1) == 0 }
+fn waited_for(v: i32) -> bool { (v | 3) != -1 }
+
+/// `n.at[w] = to`, as a step that happened.
+fn goes(mut n: Section, w: u64, to: At) -> bool { n.at[w] = to; true }
+fn lock(mut n: Section, w: u64, to: At) -> bool {
+    if n.runtime != 255 { return false }
+    n.runtime = w.to_u8()
+    goes(mut n, w, to)
+}
+fn unlock(mut n: Section, w: u64, to: At) -> bool { n.runtime = 255; goes(mut n, w, to) }
+
+fn turn(r: Rules, mut n: Section, a: Turn) -> bool {
+    let w = a.who.to_u64()
+    match n.at[w] {
+        .Outside => {
+            if n.rounds[w] == 0 { return !a.quick && goes(mut n, w, .Done) }
+            // It spins for a while and then goes to the runtime, whatever it saw last.
+            if !a.quick { return goes(mut n, w, .WantLock) }
+            if r.exchanges && n.count != FREE { return false }
+            n.count = -2
+            goes(mut n, w, .Has)
+        }
+        .WantLock => !a.quick && lock(mut n, w, .Inside),
+        .Inside => {
+            if a.quick { return false }
+            if !taken(n.count) { n.count = n.count & ~1; return unlock(mut n, w, .Has) }
+            if r.counts { n.count -= 4 }
+            goes(mut n, w, .Counted)
+        }
+        // It has the runtime's lock from the count to its place in the list; quick code runs meanwhile.
+        .Counted => { if a.quick { return false }; n.list.push(a.who); unlock(mut n, w, .Asleep) }
+        .Asleep => false,
+        .Woken => !a.quick && lock(mut n, w, .Taking),
+        .Taking => {
+            if a.quick { return false }
+            if r.counts { n.count += 4 }
+            if r.arrives { n.count = n.count | 2 }
+            goes(mut n, w, .Inside)
+        }
+        .Has => {
+            if !a.quick { return goes(mut n, w, .WantLeave) }
+            let v = n.count
+            if r.looks && v != -2 && (v & 2) != 0 { return false }
+            n.count = v + 1
+            n.rounds[w] -= 1
+            goes(mut n, w, .Outside)
+        }
+        .WantLeave => !a.quick && lock(mut n, w, .Leave),
+        .Leave => {
+            if a.quick { return false }
+            let v = n.count
+            let wakes = (v & 2) != 0 && waited_for(v)
+            n.count = if wakes { (v | 1) & ~2 } else { v | 1 }
+            goes(mut n, w, if wakes { At.Wake } else { At.Unlock })
+        }
+        .Wake => {
+            if a.quick { return false }
+            if n.list.len() == 0 { n.count = n.count | 2 } else {
+                let first = n.list[0].to_u64()
+                let rest: Vec<u8> = []
+                for i in 1..n.list.len() { rest.push(n.list[i]) }
+                n.list = rest
+                n.at[first] = .Woken
+            }
+            goes(mut n, w, .Unlock)
+        }
+        .Unlock => { if a.quick { return false }; n.rounds[w] -= 1; unlock(mut n, w, .Outside) }
+        .Done => false,
+    }
+}
+
+impl verify.Model<Section, Turn> for Rules {
+    fn init(_m: Self, mut out: Vec<Section>) {
+        out.push(Section { count: FREE, list: [], runtime: 255, at: Vec.filled<At>(3, At.Outside), rounds: Vec.filled<u8>(3, 2u8) })
+    }
+    fn actions(_m: Self, _s: Section, mut out: Vec<Turn>) {
+        for who: u8 in 0..3 { out.push(Turn { who, quick: true }); out.push(Turn { who, quick: false }) }
+    }
+    fn step(m: Self, s: Section, a: Turn) -> Option<Section> {
+        let n = s.clone()
+        if turn(m, mut n, a) { .Some(n) } else { .None }
+    }
+    fn check(_m: Self, s: Section, mut broken: Vec<verify.FailureId>) {
+        let has: u64 = 0
+        let sleeps = false
+        let moves = false
+        for at in s.at {
+            if at is .Has | .WantLeave | .Leave { has += 1 }
+            if at is .Asleep { sleeps = true } else if !(at is .Done) { moves = true }
+        }
+        if has > 1 { broken.push(verify.FailureId.invariant("section", .Custom("two have it"))) }
+        if sleeps && !moves { broken.push(verify.FailureId.invariant("section", .Custom("sleeps for ever"))) }
+        if !moves && !sleeps && s.count != FREE { broken.push(verify.FailureId.invariant("section", .Custom("not free in the end"))) }
+    }
+}
+impl verify.Named<Turn> for Rules {
+    fn action_name(_m: Self, a: Turn) -> str { if a.quick { "${a.who} quick" } else { "${a.who} runtime" } }
+}
+
+fn sections(r: Rules) -> verify.Proof<Turn> {
+    let sp = verify.spec<Rules, Section, Turn>(r)
+    sp.try_explore(name: "section").verdict
+}
+
+test "a critical section is one thread's, and wakes who waits" {
+    sections(Rules {}).assert_proved()
+}
+
+test "each rule of the critical section is needed" {
+    verify.assert_all_break([
+        verify.breaks("the look for who waits", sections(Rules { looks: false }), .{}),
+        verify.breaks("the word that one arrived", sections(Rules { arrives: false }), .{}),
+        verify.breaks("the count of who waits", sections(Rules { counts: false }), .{}),
+        verify.breaks("the exchange", sections(Rules { exchanges: false }), .{}),
+    ])
+}

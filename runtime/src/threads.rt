@@ -85,7 +85,7 @@ pub fn create<S: Sys>(s: &S, size: u64, flags: u64, start: u64, parameter: u64, 
     poke(o + object::BORN, peek(t + CREATED));
     poke(t + HOW, how);
     poke(t + OWN_HANDLE, h);
-    poke(t + SUSPENDED, if flags & CREATE_SUSPENDED != 0 { 1 } else { 0 });
+    poke(t + SUSPENDED, if flags & CREATE_SUSPENDED != 0 { 1 } else { 0 } + if crate::debug::still(s) { FROZEN } else { 0 });
     poke(t + NEXT_THREAD, s.p(THREADS));
     s.set_p(THREADS, t);
     s.set_p(THREAD_COUNT, s.p(THREAD_COUNT) + 1);
@@ -113,6 +113,7 @@ pub fn run<S: Sys>(s: &S) -> ! {
     s.set_t(HOST_THREAD, s.host_thread());
     if s.t(PRIORITY_WANTED) == 0 { s.set_priority(0); }
     hold(s);
+    crate::debug::thread_began(s);
     let code = match begin(s) {
         // _beginthread's function returns nothing.
         Ok(code) => if s.t(HOW) == CRT_CLOSES { 0 } else { code & 0xFFFFFFFF },
@@ -176,6 +177,7 @@ pub fn take_in<S: Sys>(s: &S) -> u64 {
 /// The first thing on that thread: Windows tells the DLLs of every thread of the process.
 pub fn taken_in<S: Sys>(s: &S) {
     s.set_t(HOST_THREAD, s.host_thread());
+    crate::debug::thread_began(s);
     if module::thread_storage(s).is_err() { return; }
     let _ = crate::loader_lock::thread_calls(s, module::THREAD_ATTACH);
 }
@@ -184,25 +186,53 @@ pub fn let_go<S: Sys>(s: &S) {
     if s.p(EXITING) != 0 { return; }
     let _ = crate::k_base::fls_end(s);
     let _ = crate::loader_lock::thread_calls(s, module::THREAD_DETACH);
+    crate::debug::thread_ends(s, 0);
     wind_up(s, 0);
     unlink(s, s.thread());
     object::release(s, s.t(OWN_OBJECT));
+    let_memory_go(s);
+}
+/// Gives back what an ended thread had in the program's memory, its storage, stack and TEB, and its scratch space, the last
+/// of all. The record stays, as others may still know it. The first thread's memory stays too, and all of it while the process ends.
+fn let_memory_go<S: Sys>(s: &S) {
+    if s.p(EXITING) != 0 || s.t(OWN_STACK) == 0 { return; }
+    module::drop_storage(s);
+    crate::heap::end_stocks(s);
+    // A thread that ends in a fiber leaves its own stack to the fiber that has it.
+    if s.t(STACK_LOW) == s.t(OWN_STACK) { let _ = crate::vm::release(s, s.t(OWN_STACK), 0, crate::vm::MEM_RELEASE); }
+    let _ = crate::vm::release(s, s.t(TEB), 0, crate::vm::MEM_RELEASE);
+    // The rooms that calls keep their structures and texts in.
+    let heap = s.p(HEAP);
+    if s.t(FIBER) != 0 { poke(s.t(FIBER) + crate::fiber::SAVED_ROOM, 0); }
+    if s.t(NARROW_ROOM) != 0 { let _ = crate::vm::release(s, s.t(NARROW_ROOM), 0, crate::vm::MEM_RELEASE); }
+    if s.t(UI_ROOM) != 0 {
+        if s.narrow() { let _ = crate::vm::release(s, s.t(UI_ROOM), 0, crate::vm::MEM_RELEASE); } else { crate::heap::free(s, heap, s.t(UI_ROOM)); }
+    }
+    if s.t(LOW_ROOM) != 0 { crate::heap::free(s, heap, s.t(LOW_ROOM)); }
+    if s.t(NET_RESULTS) != 0 { crate::k_memory::free_guest(s, s.t(NET_RESULTS)); }
+    if s.t(WAIT_BLOCKS) != 0 { give_back(s.t(WAIT_BLOCKS)); s.set_t(WAIT_BLOCKS, 0); }
+    s.drop_scratch();
 }
 
 /// Ends the calling thread with nothing more run in it.
 pub fn finish<S: Sys>(s: &S, code: u64) -> ! {
+    s.set_t(TERMINATING, 0);
+    crate::debug::thread_ends(s, code);
     wind_up(s, code);
     let o = s.t(OWN_OBJECT);
     if s.t(HOW) == CRT_CLOSES { let _ = object::close(s, s.t(OWN_HANDLE)); }
     unlink(s, s.thread());
     let last = s.p(THREAD_COUNT) == 0;
     object::release(s, o);
+    if s.p(EXITING) == 0 { crate::user::drop_queue(s); }
     // While the process ends, the thread that ends it does the rest.
     if last && s.p(EXITING) == 0 { process::leave(s, code); }
+    let_memory_go(s);
     s.end_thread()
 }
 /// Lets go of what a thread has, and tells those that wait for its end.
 fn wind_up<S: Sys>(s: &S, code: u64) {
+    if s.p(EXITING) == 0 { crate::hooks::thread_ended(s); crate::window::thread_ended(s); crate::timers::thread_ended(s); crate::winevents::thread_ended(s); }
     let me = s.t(THREAD_ID);
     // Mutants that it has are abandoned: the next thread to wait for one gets it, and is told.
     let mut i = 0u64;
@@ -264,31 +294,41 @@ fn hold<S: Sys>(s: &S) {
 
 /// What a thread does at a safepoint, which another thread asked for, or the translator when its cache is full.
 pub fn safepoint<S: Sys>(s: &S) {
-    if s.cache_full() { collect_code(s); }
+    // One thread is enough: the others that found the cache full stand still for it, as all do.
+    if s.cache_full() && s.p(COLLECTOR) == 0 { collect_code(s); }
     hold(s);
 }
 
+/// What the count of a thread that was stopped for a collection has more, above all that the program counts itself.
+const COLLECTING: u64 = 1 << 32;
+/// And what it has more while another thread tells a debugger of an event, see `debug`.
+pub const FROZEN: u64 = 1 << 31;
 /// Drops the oldest generation of the code cache, see `cpu::jit::collect`. Every other thread is suspended and
-/// asked to stop, and this waits, holding the runtime's lock between looks, until none runs guest code. A thread
+/// asked to stop, and this waits, holding the runtime's lock for each look, until none runs guest code. A thread
 /// that returns from a call of the API needs the lock to go on and then stops at its safepoint, so none can be in
-/// guest code while the lock is held.
+/// guest code while the lock is held. One that is about to call the API is out of guest code before it waits for the
+/// lock: many want it here, and this thread would wait for that one's turn.
 fn collect_code<S: Sys>(s: &S) {
     let me = s.thread();
-    let mut t = s.p(THREADS);
-    while t != 0 { if t != me { poke(t + SUSPENDED, peek(t + SUSPENDED) + 1); ask(s, t); } t = peek(t + NEXT_THREAD); }
+    s.set_p(COLLECTOR, me);
+    let (from, mut last) = (s.ticks(), 0u64);
     loop {
-        let mut busy = false;
+        // All are asked before one is looked at. Some may only have begun while this one waited.
         let mut t = s.p(THREADS);
-        while t != 0 { if t != me && peek(t + IN_GUEST) != 0 { busy = true; } t = peek(t + NEXT_THREAD); }
-        if !busy { break; }
+        while t != 0 { if t != me && peek(t + SUSPENDED) < COLLECTING { poke(t + SUSPENDED, peek(t + SUSPENDED) + COLLECTING); ask(s, t); } t = peek(t + NEXT_THREAD); }
+        let mut busy = false;
+        t = s.p(THREADS);
+        while t != 0 { if t != me && peek(t + IN_GUEST) == 1 { busy = true; last = t; } t = peek(t + NEXT_THREAD); }
+        if !busy { all_seen(s); break; }
         s.give_way();
     }
-    s.collect_code();
+    s.collect_code(s.ticks() - from, last);
+    s.set_p(COLLECTOR, 0);
     let mut t = s.p(THREADS);
     while t != 0 {
         if t != me {
             let before = peek(t + SUSPENDED);
-            if before != 0 { poke(t + SUSPENDED, before - 1); if before == 1 { sync::rouse(s, t); } }
+            if before >= COLLECTING { poke(t + SUSPENDED, before - COLLECTING); if before == COLLECTING { sync::rouse(s, t); } }
         }
         t = peek(t + NEXT_THREAD);
     }
@@ -297,33 +337,40 @@ fn collect_code<S: Sys>(s: &S) {
 /// Asks another thread to stop at its next safepoint, and wakes it if it waits.
 pub fn ask<S: Sys>(s: &S, t: u64) {
     poke(t + SAFEPOINT, 1);
+    // Before anyone looks whether the thread is in guest code: it says so without the lock, see `Lfree` in host/dispatch.s.
+    all_seen(s);
+    if s.arm() && peek(t + IN_GUEST) == 1 { s.stop_now(t); }
     sync::rouse(s, t);
 }
+/// What this thread wrote is there for all others before it reads on, and what they wrote before what it read is there for it.
+fn all_seen<S: Sys>(s: &S) { let at = s.thread() + SAFEPOINT; let v = peek(at); let _ = s.exchange(at, 8, v, v); }
+/// Whether a thread that was asked to stop runs no guest code now, and won't before it was let go on. Its registers are there.
+pub fn out_of_guest<S: Sys>(s: &S, t: u64) -> bool { if peek(t + IN_GUEST) != 0 { return false; } all_seen(s); true }
 
 /// SuspendThread: the count before.
 pub fn suspend<S: Sys>(s: &S, o: u64) -> u64 {
     let t = records_of(o);
-    if t == 0 { return 0; }
+    if t == 0 { return if crate::far::is(o) { crate::far::suspend(s, o).unwrap_or(0xFFFFFFFF) } else { 0 }; }
     let before = peek(t + SUSPENDED);
     poke(t + SUSPENDED, before + 1);
     if t == s.thread() { hold(s); } else { ask(s, t); }
-    before
+    before % FROZEN
 }
 /// ResumeThread: the count before.
 pub fn resume<S: Sys>(s: &S, o: u64) -> u64 {
     let t = records_of(o);
     if t == 0 { return crate::child::resume(s, o); }
     let before = peek(t + SUSPENDED);
-    if before != 0 {
+    if before % FROZEN != 0 {
         poke(t + SUSPENDED, before - 1);
         if before == 1 { sync::rouse(s, t); }
     }
-    before
+    before % FROZEN
 }
 /// TerminateThread.
 pub fn terminate<S: Sys>(s: &S, o: u64, code: u64) {
     let t = records_of(o);
-    if t == 0 { return; }
+    if t == 0 { if crate::far::is(o) { let _ = crate::far::terminate(s, o, code); } return; }
     if t == s.thread() { finish(s, code); }
     poke(t + TERMINATING, ENDING | (code & 0xFFFFFFFF));
     ask(s, t);
@@ -337,14 +384,9 @@ pub fn end_others<S: Sys>(s: &S) {
     }
 }
 
-/// Whether a thread stands still where its registers can be read: it is suspended and runs no guest code.
-pub fn stands(o: u64) -> bool {
-    let t = records_of(o);
-    t != 0 && peek(t + SUSPENDED) != 0 && peek(t + IN_GUEST) == 0
-}
 /// Waits until a suspended thread stands still.
 pub fn wait_still<S: Sys>(s: &S, o: u64) {
     let t = records_of(o);
     if t == 0 || t == s.thread() { return; }
-    while peek(t + SUSPENDED) != 0 && peek(t + IN_GUEST) != 0 && records_of(o) != 0 { s.give_way(); }
+    while peek(t + SUSPENDED) != 0 && !out_of_guest(s, t) && records_of(o) != 0 { s.give_way(); }
 }

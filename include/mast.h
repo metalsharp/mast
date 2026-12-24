@@ -50,6 +50,8 @@ typedef enum mast_stdio {
 
 enum {
     MAST_FLAG_TRACE = 1,         /* the program's calls to Windows go to standard error */
+    MAST_FLAG_NO_NETWORK = 2,    /* the program, and what it starts, reaches nothing beyond this Mac */
+    MAST_FLAG_SANDBOX = 4,       /* they reach their container, their folder and what the user grants, and no other file of the user's */
 };
 
 /* Where the program's windows go. */
@@ -118,10 +120,18 @@ typedef struct mast_image_info {
     char company[256];
     char product[256];
     char container_id[64];       /* empty if the program's folder would get one at the first launch */
+    uint32_t is_game;            /* it draws or plays as games do, by what it imports */
+    char description[256];
 } mast_image_info;
 
 /* Reads what a file is, without running or changing anything. */
 mast_status mast_inspect(const char *exe_path, mast_image_info *out);
+/* The program's icon, with its largest picture, as the bytes of an .ico file, which ImageIO reads. The caller frees them. MAST_NOT_FOUND
+   if it has none. */
+mast_status mast_program_icon(const char *exe_path, void **ico, size_t *size);
+/* Who signed the program, in UTF-8. 1 if the signature is good and leads to a root that macOS or Windows trusts, 0 if nobody signed it, and
+   -1 if the signature isn't good or the file was changed after it. */
+int mast_signer(const char *exe_path, char *name, size_t size);
 
 /* What mast_check says of each function that a program imports. */
 typedef enum mast_export_status {
@@ -183,6 +193,14 @@ typedef enum mast_access {
    deleted. MAST_UNSUPPORTED when all of F: to Y: are taken. `windows_path`, which may be NULL, gets the path that
    the programs see, such as F:\notes.txt, in UTF-8, in `size` bytes. */
 mast_status mast_container_grant(mast_container *container, const char *host_path, mast_access access, char *windows_path, size_t size);
+
+/* An app of the Mac's for a program that was opened where it lies, in ~/Applications/Mast: with the program's name and icon, and gone
+   when the program is. MAST_UNSUPPORTED if it gets none: an installer, a program that a launcher installed, which has one already, or one
+   whose app the user took away. That holds until the program is downloaded again. */
+mast_status mast_app_add(const char *exe_path, mast_container *container);
+/* Looks at all containers: makes apps for the games that launchers have installed, and takes away those whose programs are gone. launchd
+   does this by itself as those folders change. */
+mast_status mast_apps_update(void);
 
 typedef struct mast_caps {
     uint32_t struct_size;        /* sizeof(mast_caps), from the caller */

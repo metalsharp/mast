@@ -19,7 +19,7 @@ uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
 #define TOP (STACK + STACK_SIZE - 0x100)
 static uint64_t pages[0x8000];
 static uint8_t part[0x100000];
-_Alignas(16) static uint64_t state[0x200];
+_Alignas(16) static uint64_t state[0x280];
 static int bad;
 
 static void allow(uint64_t at, uint64_t size, uint8_t what) {
@@ -140,7 +140,8 @@ static void by_hand(int translate) {
         {"int 2E", {0xCD, 0x2E}, STOP_ILLEGAL, 0},
         {"int 2D", {0xCD, 0x2D}, STOP_INTERRUPT, 0},
         {"int 29", {0xCD, 0x29}, STOP_INTERRUPT, 0},
-        {"a VEX prefix", {0xC5, 0xF8, 0x77}, STOP_ILLEGAL, 0},
+        {"vzeroupper", {0xC5, 0xF8, 0x77, 0xCC}, STOP_BREAKPOINT, 4},
+        {"a VEX prefix of no instruction", {0xC5, 0xF8, 0x04, 0xC0}, STOP_ILLEGAL, 0},
         {"pushfd; push cs; push 40000009; iretd", {0x9C, 0x0E, 0x68, 9, 0, 0, 0x40, 0xCF, 0xF4, 0xCC}, STOP_BREAKPOINT, 10},
         {"xor eax, eax; dec eax; into", {0x31, 0xC0, 0x48, 0xCE, 0xCC}, STOP_BREAKPOINT, 5},
         {"mov eax, 7FFFFFFF; inc eax; into", {0xB8, 0xFF, 0xFF, 0xFF, 0x7F, 0x40, 0xCE, 0xCC}, STOP_INTERRUPT, 7},

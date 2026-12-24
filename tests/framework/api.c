@@ -6,6 +6,7 @@
 
 #include <dispatch/dispatch.h>
 #include <mast/mast.h>
+#include <removefile.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,7 +84,7 @@ int main(int argc, char **argv) {
 
     // Looking changes nothing.
     mast_image_info info = {sizeof info};
-    CHECK(mast_inspect(exits, &info) == MAST_OK && info.machine == 0x8664 && info.subsystem == 3 && !info.is_library && !info.company[0]);
+    CHECK(mast_inspect(exits, &info) == MAST_OK && (info.machine == 0x8664 || info.machine == 0xAA64) && info.subsystem == 3 && !info.is_library && !info.company[0]);
     CHECK(!info.container_id[0] && !info.is_signed);
     CHECK(mast_inspect(named, &info) == MAST_OK && !strcmp(info.company, "Mast Tests") && !strcmp(info.product, "Named Program"));
     CHECK(strlen(info.container_id) == 32);
@@ -209,6 +210,7 @@ int main(int argc, char **argv) {
 
     mast_caps caps = {sizeof caps};
     CHECK(mast_capabilities(&caps) == MAST_OK && caps.pages_4k && caps.x86_ordering && caps.address_space);
+    CHECK(removefile(folder, NULL, REMOVEFILE_RECURSIVE) == 0);
     printf("framework: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

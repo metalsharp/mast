@@ -4,11 +4,15 @@
 // dinput8.dll and dinput.dll, from Microsoft's documentation of DirectInput: the keyboard, the mouse, and controllers by
 // the sources of sources.hpp.
 //
-// Partial: no force feedback, which Windows' own driver for these controllers doesn't have in DirectInput either, and
-// no action maps (EnumDevicesBySemantics finds nothing).
+// Force feedback is in force.cpp, for controllers with motors, and action maps are by actions.cpp.
+//
+// Partial: effects from files and to them, whose format isn't documented, and ConfigureDevices, a dialog to change an
+// action map, which isn't kept from one run to the next either.
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include "actions.hpp"
+#include "force.hpp"
 #include "sources.hpp"
 
 struct DIOBJECTDATAFORMAT { const GUID *pguid; DWORD dwOfs, dwType, dwFlags; };
@@ -26,12 +30,18 @@ MBI_STRUCTURE(DIDATAFORMAT, "size:self object_size:u32 flags:u32 data_size:u32 c
 #define SAME_IN_BOTH(type, name, rest) \
     template <> inline constexpr const char *mbi::structure_name<type> = name; \
     template <> constinit const mbi_structure mbi::structure<type> = { name, "size:u32 rest:bytes*" #rest, sizeof(type), 0 };
+template <class T> struct DIEFFECTINFO { DWORD dwSize; GUID guid; DWORD dwEffType, dwStaticParams, dwDynamicParams; T tszName[260]; };
+static_assert(sizeof(DIEFFECTINFO<char>) == 292 && sizeof(DIEFFECTINFO<WCHAR>) == 552);
+SAME_IN_BOTH(DIEFFECTINFO<char>, "DIEFFECTINFOA", 288)
+SAME_IN_BOTH(DIEFFECTINFO<WCHAR>, "DIEFFECTINFOW", 548)
 SAME_IN_BOTH(DIDEVICEINSTANCE<char>, "DIDEVICEINSTANCEA", 576)
 SAME_IN_BOTH(DIDEVICEINSTANCE<WCHAR>, "DIDEVICEINSTANCEW", 1096)
 SAME_IN_BOTH(DIDEVICEOBJECTINSTANCE<char>, "DIDEVICEOBJECTINSTANCEA", 312)
 SAME_IN_BOTH(DIDEVICEOBJECTINSTANCE<WCHAR>, "DIDEVICEOBJECTINSTANCEW", 572)
 template <class T> using EnumDevicesCallback = BOOL (*)(const DIDEVICEINSTANCE<T> *, void *);
 template <class T> using EnumObjectsCallback = BOOL (*)(const DIDEVICEOBJECTINSTANCE<T> *, void *);
+template <class T> using EnumEffectsCallback = BOOL (*)(const DIEFFECTINFO<T> *, void *);
+using EnumCreatedCallback = BOOL (*)(IDirectInputEffect *, void *);
 
 // The A and the W interfaces have the same methods, each version those of the one before it first. Version 8 of
 // IDirectInput has what 2 has and then its own.
@@ -59,12 +69,12 @@ struct IDirectInputDevice##S : IUnknown { \
 }; \
 MBI_INTERFACE(IDirectInputDevice##S, IUnknown, device1, GetCapabilities, EnumObjects, GetProperty, SetProperty, Acquire, Unacquire, GetDeviceState, GetDeviceData, SetDataFormat, SetEventNotification, SetCooperativeLevel, GetObjectInfo, GetDeviceInfo, RunControlPanel, Initialize) \
 struct IDirectInputDevice2##S : IDirectInputDevice##S { \
-    virtual HRESULT CreateEffect(const GUID &kind, const void *effect, mbi::out<void *> out, IUnknown *outer) = 0; \
-    virtual HRESULT EnumEffects(void *callback, void *context, DWORD kind) = 0; \
-    virtual HRESULT GetEffectInfo(void *out, const GUID &kind) = 0; \
+    virtual HRESULT CreateEffect(const GUID &kind, const void *effect, IDirectInputEffect **out, IUnknown *outer) = 0; \
+    virtual HRESULT EnumEffects(EnumEffectsCallback<T> callback, void *context, DWORD kind) = 0; \
+    virtual HRESULT GetEffectInfo(mbi::io<DIEFFECTINFO<T>> out, const GUID &kind) = 0; \
     virtual HRESULT GetForceFeedbackState(DWORD *out) = 0; \
     virtual HRESULT SendForceFeedbackCommand(DWORD command) = 0; \
-    virtual HRESULT EnumCreatedEffectObjects(void *callback, void *context, DWORD flags) = 0; \
+    virtual HRESULT EnumCreatedEffectObjects(EnumCreatedCallback callback, void *context, DWORD flags) = 0; \
     virtual HRESULT Escape(void *what) = 0; \
     virtual HRESULT Poll() = 0; \
     virtual HRESULT SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA *data, DWORD *count, DWORD flags) = 0; \
@@ -94,7 +104,7 @@ MBI_INTERFACE(IDirectInput2##S, IDirectInput##S, input2, FindDevice) \
 struct IDirectInput7##S : IDirectInput2##S { virtual HRESULT CreateDeviceEx(const GUID &device, const GUID &iid, mbi::any out, IUnknown *outer) = 0; }; \
 MBI_INTERFACE(IDirectInput7##S, IDirectInput2##S, input7, CreateDeviceEx) \
 struct IDirectInput8##S : IDirectInput2##S { \
-    virtual HRESULT EnumDevicesBySemantics(const T *user, void *format, void *callback, void *context, DWORD flags) = 0; \
+    virtual HRESULT EnumDevicesBySemantics(const T *user, void *format, BOOL (*callback)(const DIDEVICEINSTANCE<T> *, IDirectInputDevice8##S *, DWORD, DWORD, void *), void *context, DWORD flags) = 0; \
     virtual HRESULT ConfigureDevices(void *callback, void *params, DWORD flags, void *context) = 0; \
 }; \
 MBI_INTERFACE(IDirectInput8##S, IDirectInput2##S, input8, EnumDevicesBySemantics, ConfigureDevices)
@@ -117,7 +127,10 @@ constexpr GUID axis_guid(uint32_t a) { GUID g = mbi::guid_of("A36D02E0-C9F3-11CF
 constexpr GUID X_AXIS = axis_guid(0xA36D02E0), Y_AXIS = axis_guid(0xA36D02E1), Z_AXIS = axis_guid(0xA36D02E2), RZ_AXIS = axis_guid(0xA36D02E3), SLIDER = axis_guid(0xA36D02E4), BUTTON = axis_guid(0xA36D02F0), POV_HAT = axis_guid(0xA36D02F2),
     RX_AXIS = axis_guid(0xA36D02F4), RY_AXIS = axis_guid(0xA36D02F5), KEY = mbi::guid_of("55728220-D33C-11CF-BFC7-444553540000");
 
+constexpr DWORD FF_ACTUATOR = 0x01000000, FF_TRIGGER = 0x02000000;
 DWORD type_of(const Control &c) { return (c.kind == Control::axis ? (c.relative ? RELAXIS : ABSAXIS) : c.kind == Control::pov ? POV : PSHBUTTON) | static_cast<DWORD>(c.instance) << 8; }
+// What takes part in force feedback, as DIDFT_FFACTUATOR and DIDFT_FFEFFECTTRIGGER.
+DWORD force_of(const Source &s, uint32_t i) { return s.takes_force(i) ? FF_ACTUATOR : s.rumbles && s.controls[i].kind == Control::button ? FF_TRIGGER : 0; }
 GUID guid_of(const Source &s, const Control &c) {
     if (c.kind == Control::button) return s.kind == Source::keyboard ? KEY : BUTTON;
     if (c.kind == Control::pov) return POV_HAT;
@@ -160,6 +173,7 @@ template <class T> bool instance_info(const Source &s, bool old, DIDEVICEINSTANC
     text(out->tszInstanceName, 260, s.name);
     text(out->tszProductName, 260, s.name);
     if (size == whole && s.kind != Source::mouse && s.kind != Source::keyboard) { out->wUsagePage = s.page; out->wUsage = s.usage; }
+    if (size == whole && s.rumbles) out->guidFFDriver = mbi::guid_of("4D617374-666F-7263-8000-000000000001");      // there is one; nothing loads it
     return true;
 }
 std::shared_ptr<Source> find(const GUID &g) {
@@ -195,6 +209,9 @@ class Device final : public Object<IDirectInputDevice8A, IDirectInputDevice8W> {
     Waitable event;
     HWND window = 0;
     DWORD level = 0;
+    std::shared_ptr<Forces> forces;     // of a source with motors
+    LONG centered = 0;
+    std::string user;                   // whom an action map was set for
     static std::atomic<DWORD> sequence;
 
     LONG scaled(uint32_t c, LONG v) const {
@@ -257,7 +274,7 @@ class Device final : public Object<IDirectInputDevice8A, IDirectInputDevice8W> {
         auto *d = static_cast<Device *>(context);
         if (e != MBI_WINDOW_DEACTIVATED && e != MBI_WINDOW_DESTROYED) return;
         std::lock_guard g(d->lock);
-        if (d->acquired && d->level & FOREGROUND) { d->acquired = false; d->lost = true; d->event.set(); }
+        if (d->acquired && d->level & FOREGROUND) { d->acquired = false; d->lost = true; d->event.set(); if (d->forces) d->forces->hold(false); }
         if (d->level & EXCLUSIVE && host->size > offsetof(mbi_host, input_exclusive)) host->input_exclusive(0);
         // Its letting go isn't heard by a program that isn't in front.
         release_keys();
@@ -286,8 +303,12 @@ public:
         now.resize(n);
         moved.resize(n);
         hears = source->listen([this](const std::vector<Source::Change> &c, DWORD t) { changed(c, t); });
+        if (!source->rumbles) return;
+        forces = std::make_shared<Forces>(source);
+        forces->control = [this](DWORD what, DWORD how) { return object(what, how); };
+        forces->name = [this](uint32_t c, DWORD how) { return how == BY_ID ? type_of(source->controls[c]) | force_of(*source, c) : size && slot_of[c] >= 0 ? slots[static_cast<size_t>(slot_of[c])].offset : offset_of(*source, c); };
     }
-    ~Device() override { source->unlisten(hears); hold_mouse(false); forget_window(); }
+    ~Device() override { if (forces) forces->close(); source->unlisten(hears); hold_mouse(false); forget_window(); }
 
     HRESULT GetCapabilities(DIDEVCAPS *out) override {
         if (!out || (out->dwSize != sizeof *out && out->dwSize != 24)) return E_INVALIDARG;
@@ -297,6 +318,7 @@ public:
         out->dwFlags = source->there() ? 1 : 0;     // DIDC_ATTACHED
         out->dwDevType = device_type(*source, old);
         for (auto &c : source->controls) (c.kind == Control::axis ? out->dwAxes : c.kind == Control::pov ? out->dwPOVs : out->dwButtons)++;
+        if (forces) { out->dwFlags |= 0x100 | EFFECT_FEATURES; if (n == sizeof *out) { out->dwFFSamplePeriod = out->dwFFMinTimeResolution = 8000; out->dwFFDriverVersion = 1; } }      // DIDC_FORCEFEEDBACK
         return S_OK;
     }
     template <class T> bool object_info(uint32_t i, DIDEVICEOBJECTINSTANCE<T> *out) {
@@ -308,8 +330,9 @@ public:
         out->dwSize = n;
         out->guidType = guid_of(*source, c);
         out->dwOfs = size && slot_of[i] >= 0 ? slots[static_cast<size_t>(slot_of[i])].offset : offset_of(*source, i);
-        out->dwType = type_of(c);
-        out->dwFlags = c.kind == Control::axis ? 0x100 : 0;     // DIDOI_ASPECTPOSITION
+        DWORD f = force_of(*source, i);
+        out->dwType = type_of(c) | f;
+        out->dwFlags = (c.kind == Control::axis ? 0x100 : 0) | f >> 24;     // DIDOI_ASPECTPOSITION, FFACTUATOR and FFEFFECTTRIGGER
         text(out->tszName, 260, c.name);
         if (n == whole) { out->wUsagePage = c.page; out->wUsage = c.usage; }
         return true;
@@ -319,7 +342,7 @@ public:
         for (uint32_t i = 0; i < source->controls.size(); i++) {
             DWORD t = type_of(source->controls[i]);
             if (flags & 0xFF && !(flags & t & 0xFF)) continue;
-            if (flags & ALIAS_FF) continue;         // only what takes force feedback: nothing
+            if (flags & ALIAS_FF & ~force_of(*source, i)) continue;
             if ((flags & ANYINSTANCE) != 0 && (flags & ANYINSTANCE) != ANYINSTANCE && (flags & ANYINSTANCE) != (t & ANYINSTANCE)) continue;
             DIDEVICEOBJECTINSTANCE<T> o = {};
             o.dwSize = sizeof o;
@@ -354,8 +377,9 @@ public:
             return S_OK;
         case 5: if (!one) return DIERR_OBJECTNOTFOUND; *d = static_cast<LONG>(ranges[c].dead); return S_OK;
         case 6: if (!one) return DIERR_OBJECTNOTFOUND; *d = static_cast<LONG>(ranges[c].full); return S_OK;
-        case 7: if (!all) return E_INVALIDARG; *d = 10000; return S_OK;
-        case 9: return E_NOTIMPL;
+        case 7: if (!all) return E_INVALIDARG; *d = forces ? static_cast<LONG>(forces->gain()) : 10000; return S_OK;
+        case 8: if (!forces) return E_NOTIMPL; if (!all) return E_INVALIDARG; if (!acquired || !(level & EXCLUSIVE)) return DIERR_NOTEXCLUSIVEACQUIRED; *d = 0; return S_OK;     // how full it is
+        case 9: if (!forces) return E_NOTIMPL; if (!all) return E_INVALIDARG; *d = centered; return S_OK;
         case 12: {
             if (h->dwSize < 16 + 16 + 520) return E_INVALIDARG;
             if (source->path.empty() && source->kind != Source::pad) return E_NOTIMPL;
@@ -372,6 +396,7 @@ public:
         case 20: return one ? wide(source->controls[c].name) : DIERR_OBJECTNOTFOUND;
         case 22: { if (!one) return DIERR_OBJECTNOTFOUND; if (h->dwSize < 16 + word) return E_INVALIDARG; memcpy(d, &ranges[c].data, word); return S_OK; }
         case 23: if (!one || source->kind != Source::keyboard) return E_NOTIMPL; *d = source->controls[c].instance & 0x80 ? 0xE000 | (source->controls[c].instance & 0x7F) : source->controls[c].instance; return S_OK;
+        case 25: if (!all) return E_INVALIDARG; if (user.empty()) return S_FALSE; return wide(user);
         case 24: if (!source->vendor) return E_NOTIMPL; *d = static_cast<LONG>(static_cast<DWORD>(source->model) << 16 | source->vendor); return S_OK;
         }
         return E_NOTIMPL;
@@ -398,8 +423,8 @@ public:
         case 4: if (h->dwSize < 24 || d[0] > d[1]) return E_INVALIDARG; if (!all && source->controls[c].relative) return E_NOTIMPL; return each([&](Range &r) { r.min = d[0]; r.max = d[1]; });
         case 5: if (static_cast<DWORD>(*d) > 10000) return E_INVALIDARG; return each([&](Range &r) { r.dead = static_cast<DWORD>(*d); });
         case 6: if (static_cast<DWORD>(*d) > 10000) return E_INVALIDARG; return each([&](Range &r) { r.full = static_cast<DWORD>(*d); });
-        case 7: return static_cast<DWORD>(*d) > 10000 ? E_INVALIDARG : DI_NOEFFECT;
-        case 9: return E_NOTIMPL;
+        case 7: if (!all || static_cast<DWORD>(*d) > 10000) return E_INVALIDARG; if (!forces) return DI_NOEFFECT; forces->gain(static_cast<DWORD>(*d)); return S_OK;
+        case 9: if (!forces) return E_NOTIMPL; if (!all || (*d != 0 && *d != 1)) return E_INVALIDARG; if (acquired) return DIERR_ACQUIRED; centered = *d; return S_OK;      // no motor turns the sticks
         case 10: case 11: case 21: return S_OK;     // calibration: these controls come calibrated
         case 13: case 14: return S_OK;
         case 22: { if (h->dwSize < 16 + word) return E_INVALIDARG; uint64_t v = 0; memcpy(&v, d, word); for (uint32_t i = 0; i < ranges.size(); i++) if (all || i == c) ranges[i].data = v; return S_OK; }
@@ -421,18 +446,19 @@ public:
             overflow = false;
             acquired = true;
             lost = false;
+            if (forces && level & EXCLUSIVE) forces->hold(true);
         }
         hold_mouse(true);
         return S_OK;
     }
     HRESULT Unacquire() override {
-        { std::lock_guard g(lock); lost = false; if (!acquired) return DI_NOEFFECT; acquired = false; }
+        { std::lock_guard g(lock); lost = false; if (!acquired) return DI_NOEFFECT; acquired = false; if (forces) forces->hold(false); }
         hold_mouse(false);
         return S_OK;
     }
     // Why the device can't be read now: the lock is held. Input is lost once, and then the device isn't acquired.
     HRESULT readable() {
-        if (acquired && !source->there()) { acquired = false; lost = true; }
+        if (acquired && !source->there()) { acquired = false; lost = true; if (forces) forces->hold(false); }
         if (acquired) return S_OK;
         bool was = std::exchange(lost, false);
         return was ? DIERR_INPUTLOST : DIERR_NOTACQUIRED;
@@ -489,6 +515,7 @@ public:
                 DWORD t = type_of(c[k]);
                 if (of[k] >= 0 || !(w.dwType & t & 0xFF)) continue;
                 if ((w.dwType & ANYINSTANCE) != ANYINSTANCE && (w.dwType & ANYINSTANCE) != (t & ANYINSTANCE)) continue;
+                if (w.dwType & ALIAS_FF & ~force_of(*source, k)) continue;
                 if (w.pguid && *w.pguid != guid_of(*source, c[k])) continue;
                 found = k;
             }
@@ -535,16 +562,50 @@ public:
     HRESULT RunControlPanel(HWND, DWORD) override { return S_OK; }
     HRESULT Initialize(HANDLE, DWORD, const GUID &) override { return S_OK; }
 
-    HRESULT CreateEffect(const GUID &, const void *, mbi::out<void *> out, IUnknown *) override { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
-    HRESULT EnumEffects(void *callback, void *, DWORD) override { return callback ? S_OK : E_INVALIDARG; }
-    HRESULT GetEffectInfo(void *, const GUID &) override { return DIERR_DEVICENOTREG; }
-    HRESULT GetForceFeedbackState(DWORD *out) override { if (!out) return E_INVALIDARG; *out = 0; return E_NOTIMPL; }
-    HRESULT SendForceFeedbackCommand(DWORD) override { return E_NOTIMPL; }
-    HRESULT EnumCreatedEffectObjects(void *callback, void *, DWORD) override { return callback ? S_OK : E_INVALIDARG; }
+    HRESULT CreateEffect(const GUID &kind, const void *effect, IDirectInputEffect **out, IUnknown *outer) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        return forces ? forces->create(kind, effect, out) : E_NOTIMPL;
+    }
+    template <class T> static bool effect_info(const EffectKind &k, DIEFFECTINFO<T> *out) {
+        if (!out || out->dwSize != sizeof *out) return false;
+        *out = { sizeof *out, k.id, k.type | EFFECT_FEATURES, 0x3FF, 0x3FF, {} };       // every parameter can be set, and changed as it plays
+        text(out->tszName, 260, k.name);
+        return true;
+    }
+    template <class T> HRESULT effects(EnumEffectsCallback<T> callback, void *context, DWORD kind) {
+        if (!callback) return E_INVALIDARG;
+        for (size_t i = 0; forces && i < effect_kind_count; i++) {
+            DIEFFECTINFO<T> e = {};
+            e.dwSize = sizeof e;
+            effect_info(effect_kinds[i], &e);
+            if ((!(kind & 0xFF) || (kind & 0xFF) == effect_kinds[i].type) && !(kind & 0xFF00 & ~e.dwEffType) && !callback(&e, context)) break;
+        }
+        return S_OK;
+    }
+    HRESULT EnumEffects(EnumEffectsCallback<char> c, void *x, DWORD k) override { return effects<char>(c, x, k); }
+    HRESULT EnumEffects(EnumEffectsCallback<WCHAR> c, void *x, DWORD k) override { return effects<WCHAR>(c, x, k); }
+    template <class T> HRESULT info_of(DIEFFECTINFO<T> *out, const GUID &kind) {
+        for (size_t i = 0; forces && i < effect_kind_count; i++) if (effect_kinds[i].id == kind) return effect_info(effect_kinds[i], out) ? S_OK : E_INVALIDARG;
+        return DIERR_DEVICENOTREG;
+    }
+    HRESULT GetEffectInfo(mbi::io<DIEFFECTINFO<char>> out, const GUID &kind) override { return info_of(out.to, kind); }
+    HRESULT GetEffectInfo(mbi::io<DIEFFECTINFO<WCHAR>> out, const GUID &kind) override { return info_of(out.to, kind); }
+    HRESULT GetForceFeedbackState(DWORD *out) override { if (!out) return E_INVALIDARG; *out = 0; return forces ? forces->state(*out) : E_NOTIMPL; }
+    HRESULT SendForceFeedbackCommand(DWORD what) override { return forces ? forces->command(what) : E_NOTIMPL; }
+    HRESULT EnumCreatedEffectObjects(EnumCreatedCallback callback, void *context, DWORD flags) override {
+        if (!callback || flags) return E_INVALIDARG;
+        if (!forces) return S_OK;
+        bool on = true;
+        for (auto *e : forces->list()) { if (on) on = callback(e, context) != 0; e->Release(); }
+        return S_OK;
+    }
     HRESULT Escape(void *) override { return E_NOTIMPL; }
     HRESULT Poll() override {
         std::lock_guard g(lock);
-        if (acquired) return source->there() ? DI_NOEFFECT : (acquired = false, lost = false, DIERR_INPUTLOST);
+        if (acquired && source->there()) return DI_NOEFFECT;
+        if (acquired) { acquired = lost = false; if (forces) forces->hold(false); return DIERR_INPUTLOST; }
         return std::exchange(lost, false) ? DIERR_INPUTLOST : DIERR_NOTACQUIRED;
     }
     HRESULT SendDeviceData(DWORD, const DIDEVICEOBJECTDATA *, DWORD *, DWORD) override { return E_NOTIMPL; }
@@ -552,10 +613,58 @@ public:
     HRESULT EnumEffectsInFile(const WCHAR *, void *, void *, DWORD) override { return E_NOTIMPL; }
     HRESULT WriteEffectToFile(const char *, DWORD, void *, DWORD) override { return E_NOTIMPL; }
     HRESULT WriteEffectToFile(const WCHAR *, DWORD, void *, DWORD) override { return E_NOTIMPL; }
-    HRESULT BuildActionMap(void *, const char *, DWORD) override { return E_NOTIMPL; }
-    HRESULT BuildActionMap(void *, const WCHAR *, DWORD) override { return E_NOTIMPL; }
-    HRESULT SetActionMap(void *, const char *, DWORD) override { return E_NOTIMPL; }
-    HRESULT SetActionMap(void *, const WCHAR *, DWORD) override { return E_NOTIMPL; }
+    // Writes into each action which control of this device it is for.
+    HRESULT build(ActionFormat f, DWORD flags) {
+        if (!f.good() || flags & ~7u) return E_INVALIDARG;
+        auto of = map_actions(*source, f);
+        bool any = false;
+        for (DWORD i = 0; i < f.count(); i++) {
+            auto a = f.action(i);
+            if (a.flags() & ACTION_APP_MAPPED) { if (a.device() == source->instance) { a.how() = HOW_APP_REQUESTED; any = true; } continue; }
+            // DIDBAM_PRESERVE leaves what is mapped, and DIDBAM_INITIALIZE only takes away.
+            if (flags & 1 && a.how() != HOW_UNMAPPED) continue;
+            bool mapped = !(flags & 2) && of[i] != ~0u;
+            a.device() = mapped ? source->instance : GUID_NULL;
+            a.object() = mapped ? type_of(source->controls[of[i]]) : 0;
+            a.how() = mapped ? HOW_DEFAULT : HOW_UNMAPPED;
+            any |= mapped;
+        }
+        return any || flags & 2 ? S_OK : DI_NOEFFECT;
+    }
+    HRESULT BuildActionMap(void *f, const char *, DWORD flags) override { return build({ static_cast<uint8_t *>(f), false }, flags); }
+    HRESULT BuildActionMap(void *f, const WCHAR *, DWORD flags) override { return build({ static_cast<uint8_t *>(f), true }, flags); }
+    // From now on the device gives a number for each action, in the actions' order.
+    HRESULT use(ActionFormat f, const std::string &who, DWORD flags) {
+        if (!f.good() || flags & ~3u) return E_INVALIDARG;
+        std::lock_guard g(lock);
+        if (acquired) return DIERR_ACQUIRED;
+        if (flags & 1) { user.clear(); return S_OK; }       // DIDSAM_NOUSER
+        std::vector<Slot> s;
+        std::vector<int> of(source->controls.size(), -1);
+        auto r = ranges;
+        for (DWORD i = 0; i < f.count(); i++) {
+            auto a = f.action(i);
+            if (a.how() == HOW_UNMAPPED || !(a.device() == source->instance)) continue;
+            uint32_t c = object(a.object(), BY_ID);
+            if (c == ~0u || of[c] >= 0) continue;
+            of[c] = static_cast<int>(s.size());
+            s.push_back({ i * 4, c, source->controls[c].kind == Control::pov });
+            r[c].data = a.data();
+            if (source->controls[c].kind == Control::axis && !(a.flags() & ACTION_NO_RANGE) && f.least() < f.most()) { r[c].min = f.least(); r[c].max = f.most(); }
+        }
+        if (s.empty()) return DI_NOEFFECT;
+        slots = std::move(s);
+        slot_of = std::move(of);
+        ranges = std::move(r);
+        size = f.count() * 4;
+        user = who;
+        room = std::min<DWORD>(f.buffer(), 1024);
+        ring.assign(room, {});
+        first = count = 0;
+        return flags & 2 ? HRESULT(0xB) : S_OK;     // DIDSAM_FORCESAVE: DI_SETTINGSNOTSAVED
+    }
+    HRESULT SetActionMap(void *f, const char *who, DWORD flags) override { return use({ static_cast<uint8_t *>(f), false }, who ? who : "User", flags); }
+    HRESULT SetActionMap(void *f, const WCHAR *who, DWORD flags) override { return use({ static_cast<uint8_t *>(f), true }, who ? narrow(who) : "User", flags); }
     HRESULT GetImageInfo(void *) override { return E_NOTIMPL; }
 };
 std::atomic<DWORD> Device::sequence{0};
@@ -575,8 +684,8 @@ bool wanted(const Source &s, DWORD kind, bool old) {
 }
 template <class T> HRESULT list_devices(DWORD kind, EnumDevicesCallback<T> callback, void *context, DWORD flags, bool old) {
     if (!callback) return E_INVALIDARG;
-    if (flags & 0x100) return S_OK;         // DIEDFL_FORCEFEEDBACK: none
     for (auto &s : sources()) {
+        if (flags & 0x100 && !s->rumbles) continue;     // DIEDFL_FORCEFEEDBACK
         if (!wanted(*s, kind, old)) continue;
         DIDEVICEINSTANCE<T> i = {};
         i.dwSize = sizeof i;
@@ -615,8 +724,35 @@ template <class T> HRESULT list_devices(DWORD kind, EnumDevicesCallback<T> callb
 class Input8 final : public Object<IDirectInput8A, IDirectInput8W> {
 public:
     SHARED(false)
-    HRESULT EnumDevicesBySemantics(const char *, void *, void *, void *, DWORD) override { return S_OK; }
-    HRESULT EnumDevicesBySemantics(const WCHAR *, void *, void *, void *, DWORD) override { return S_OK; }
+    // The devices that some of the actions can be mapped to: controllers first, then the mouse and the keyboard.
+    template <class T, class I> static HRESULT semantics(ActionFormat f, BOOL (*callback)(const DIDEVICEINSTANCE<T> *, I *, DWORD, DWORD, void *), void *context, DWORD flags) {
+        if (!f.good() || !callback) return E_INVALIDARG;
+        struct Found { std::shared_ptr<Source> source; DWORD how; };
+        std::vector<Found> found;
+        auto all = sources();
+        std::stable_partition(all.begin(), all.end(), [](auto &s) { return s->kind != Source::mouse && s->kind != Source::keyboard; });
+        for (auto &s : all) {
+            if (flags & 0x100 && !s->rumbles) continue;             // DIEDBSFL_FORCEFEEDBACK
+            if (flags & 0x4000 && s->kind != Source::other) continue;       // DIEDBSFL_NONGAMINGDEVICES
+            DWORD how = 0;
+            auto of = map_actions(*s, f);
+            // DIEDBS_MAPPEDPRI1 and 2: a genre's semantics have bits for the controls that its games need, and for others.
+            for (DWORD i = 0; i < f.count(); i++) if (of[i] != ~0u) how |= f.action(i).semantic() & 0x1000 ? 2 : 1;
+            if (how) found.push_back({ s, how });
+        }
+        for (size_t i = 0; i < found.size(); i++) {
+            DIDEVICEINSTANCE<T> d = {};
+            d.dwSize = sizeof d;
+            instance_info(*found[i].source, false, &d);
+            auto *device = new Device(found[i].source, false);
+            BOOL on = callback(&d, device, found[i].how, static_cast<DWORD>(found.size() - 1 - i), context);
+            device->Release();
+            if (!on) break;
+        }
+        return S_OK;
+    }
+    HRESULT EnumDevicesBySemantics(const char *, void *f, BOOL (*c)(const DIDEVICEINSTANCE<char> *, IDirectInputDevice8A *, DWORD, DWORD, void *), void *x, DWORD flags) override { return semantics({ static_cast<uint8_t *>(f), false }, c, x, flags); }
+    HRESULT EnumDevicesBySemantics(const WCHAR *, void *f, BOOL (*c)(const DIDEVICEINSTANCE<WCHAR> *, IDirectInputDevice8W *, DWORD, DWORD, void *), void *x, DWORD flags) override { return semantics({ static_cast<uint8_t *>(f), true }, c, x, flags); }
     HRESULT ConfigureDevices(void *, void *, DWORD, void *) override { return E_NOTIMPL; }
 };
 class Input7 final : public Object<IDirectInput7A, IDirectInput7W> {
@@ -678,8 +814,8 @@ std::vector<mbi_module> dinput_modules() { return { { "dinput8.dll", v8, std::si
 #define BOTH(name) mbi::interface<name##A>, mbi::interface<name##W>
 std::vector<mbi_structure> dinput_structures() {
     return { mbi::structure<DIOBJECTDATAFORMAT>, mbi::structure<DIDATAFORMAT>, mbi::structure<DIDEVICEINSTANCE<char>>, mbi::structure<DIDEVICEINSTANCE<WCHAR>>, mbi::structure<DIDEVICEOBJECTINSTANCE<char>>,
-        mbi::structure<DIDEVICEOBJECTINSTANCE<WCHAR>> };
+        mbi::structure<DIDEVICEOBJECTINSTANCE<WCHAR>>, mbi::structure<DIEFFECTINFO<char>>, mbi::structure<DIEFFECTINFO<WCHAR>> };
 }
 std::vector<mbi_interface> dinput_interfaces() {
-    return { BOTH(IDirectInputDevice), BOTH(IDirectInputDevice2), BOTH(IDirectInputDevice7), BOTH(IDirectInputDevice8), BOTH(IDirectInput), BOTH(IDirectInput2), BOTH(IDirectInput7), BOTH(IDirectInput8) };
+    return { mbi::interface<IDirectInputEffect>, BOTH(IDirectInputDevice), BOTH(IDirectInputDevice2), BOTH(IDirectInputDevice7), BOTH(IDirectInputDevice8), BOTH(IDirectInput), BOTH(IDirectInput2), BOTH(IDirectInput7), BOTH(IDirectInput8) };
 }

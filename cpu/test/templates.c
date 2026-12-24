@@ -22,7 +22,7 @@ int main(void) {
     if (mmap((void *)(CODE & ~0x3FFFull), 0x4000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) return 1;
     pages[CODE >> 32] = (uint64_t)part;
     part[(CODE >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
-    _Alignas(16) static uint64_t state[0x200];
+    _Alignas(16) static uint64_t state[0x280];
     state[CPU_PAGES / 8] = (uint64_t)pages;
     state[CPU_OPCODES / 8] = (uint64_t)x86_opcodes;
     state[CPU_FORMS / 8] = (uint64_t)x86_forms;

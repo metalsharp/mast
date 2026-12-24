@@ -95,6 +95,9 @@ template <class C> C *program_text(const std::string &t) {
 }
 uint64_t certificate_context(const std::string &der);           // a PCCERT_CONTEXT of crypt32.dll, or 0
 
+// What INTERNET_OPTION_CLIENT_CERT_CONTEXT and WinHTTP's own take: a PCCERT_CONTEXT whose private key is in Mast's stores.
+ClientCertificate client_certificate(const void *context);
+
 std::vector<mbi_export> wininet_exports();
 std::vector<mbi_export> cache_exports();
 std::vector<mbi_export> winhttp_exports();

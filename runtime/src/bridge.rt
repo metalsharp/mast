@@ -26,14 +26,32 @@ const END: u64 = 7;
 const LIST: u64 = 8;
 const REMOTE: u64 = 10;
 const SERVE: u64 = 11;
+const FILE: u64 = 12;
+const FILES: u64 = 13;
+const TOGETHER: u64 = 14;
 /// mbi_window_event's last, and 0 for a change that the C side looks up.
 const GONE: u64 = 6;
 
-/// Whether a bridge has this DLL, and whether it comes before a DLL that the program ships.
-pub fn has<S: Sys>(s: &S, name: Wide) -> (bool, bool) {
-    let r = s.bridge(HAS, small(s, name), 0);
-    (r != 0, r == 2)
+/// The file that shows as a bridge's DLL in System32, a path of the Mac's, or 0. `name` is a C string.
+pub fn file<S: Sys>(s: &S, name: u64) -> u64 {
+    let mut n = 0u64;
+    while peek8(name + n) != 0 { n += 1; }
+    if n > 63 { 0 } else { s.bridge(FILE, name, 0) }
 }
+/// The names of the DLLs that bridges have for this process, each ended by a zero, and the size of them all.
+pub fn files<S: Sys>(s: &S) -> (u64, u64) {
+    let room = s.bridge(FILES, 0, 0);
+    let at = crate::own::scratch(s, room + 1);
+    (at, least(s.bridge(FILES, at, room), room))
+}
+/// Whether a bridge has this DLL, and whether it comes before a DLL that the program ships.
+/// The third says that it comes before one that the program names with its own folder too. `asker` is as for `image`.
+pub fn has<S: Sys>(s: &S, name: Wide, asker: u64) -> (bool, bool, bool) {
+    let r = s.bridge(HAS, small(s, name), asker);
+    (r != 0, r >= 2, r == 3)
+}
+/// The program's DLLs come from bridges that have this one too, where another would have them without it.
+pub fn together<S: Sys>(s: &S, name: &[u8]) { s.bridge(TOGETHER, { let mut b = Buffer::new(s); b.text(name); b.ended() }, 0); }
 fn small<S: Sys>(s: &S, name: Wide) -> u64 {
     let (at, n, _) = text::narrow(s, text::UTF8, name, 63);
     let mut b = Buffer::new(s);
@@ -41,12 +59,15 @@ fn small<S: Sys>(s: &S, name: Wide) -> u64 {
     b.ended()
 }
 /// The open file of the DLL's image, which the bridge is loaded for. Other threads may run the runtime meanwhile.
-pub fn image<S: Sys>(s: &S, name: Wide) -> Option<u64> {
-    let r = s.bridge(IMAGE, small(s, name), 0);
-    if r == 0 { return None; }
+/// `asker` is the number of the person's own engine whose DLL asks, or 0, with NEXT_ONE if it asks for the one after its own.
+/// The second is the number of the engine that gave it, if that is one of the person's own.
+pub fn image<S: Sys>(s: &S, name: Wide, asker: u64) -> Option<(u64, u64)> {
+    let r = s.bridge(IMAGE, small(s, name), asker);
+    if r & 0xFFFFFFFF == 0 { return None; }
     s.set_p(BRIDGED, 1);
-    Some(r - 1)
+    Some(((r & 0xFFFFFFFF) - 1, r >> 32))
 }
+pub const NEXT_ONE: u64 = 0x100;
 /// An access of the guest's outside its own memory: 8 to run what is there, 1 to write and 0 to read. If it was to a
 /// bridge's function or to memory that the guest may use from now on, the guest goes on, and this is true.
 pub fn reached<S: Sys>(s: &S, at: u64, kind: u64) -> bool {
@@ -127,7 +148,8 @@ fn shown<S: Sys>(s: &S, h: u64) -> u64 { if s.narrow() { crate::narrow::handle_o
 fn answer<S: Sys>(s: &S, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let a = if s.narrow() && of_handle(what) { crate::narrow::handle_in(s, a) } else { a };
     match what {
-        1 => match vm::allocate(s, 0, 0x10000, vm::MEM_COMMIT | vm::MEM_RESERVE, 0x20, 0) { Ok((at, _)) => at, Err(_) => 0 },
+        // An ARM64 program's memory has its protection for the C side too, which fills this.
+        1 => match vm::allocate(s, 0, 0x10000, vm::MEM_COMMIT | vm::MEM_RESERVE, if s.arm() { 0x40 } else { 0x20 }, 0) { Ok((at, _)) => at, Err(_) => 0 },
         2 => match call(s, a, b, c) { Ok(v) => v, Err(_) => 0 },
         3 => if a != 0 { s.new_thread() } else { crate::threads::take_in(s) },
         4 => { crate::threads::taken_in(s); 0 }
@@ -137,6 +159,9 @@ fn answer<S: Sys>(s: &S, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         8 => { object::release(s, a); 0 }
         9 => waitable(s, object::EVENT, b, a, c),
         10 => waitable(s, object::SEMAPHORE, a, b, c),
+        // An engine sets what the program gave it long before. A handle that the program closed since may be a file's by now, whose
+        // fields aren't an event's.
+        11 | 12 if peek(a + object::TYPE) != (if what == 11 { object::EVENT } else { object::SEMAPHORE }) => 0,
         11 => {
             crate::shared_object::begin(s, a, true);
             poke(a + object::SIGNAL, b);
@@ -166,6 +191,9 @@ fn answer<S: Sys>(s: &S, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             if peek(w + window::W_FLAGS) & window::F_LAYER == 0 {
                 poke(w + window::W_FLAGS, peek(w + window::W_FLAGS) | window::F_LAYER);
                 s.set_p(LAYERS, s.p(LAYERS) + 1);
+                // The window that a game draws in, if a person wants it to fill the screen. Smaller ones are splash screens.
+                let r = window::rect_in_parent(w);
+                if crate::options::full(s) && window::top_level(s, w) && r.r - r.l >= 640 && r.b - r.t >= 480 { let _ = crate::display::fill_screen(s, w, true, 0); }
             }
             1
         }
@@ -180,6 +208,16 @@ fn answer<S: Sys>(s: &S, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         21 => mac_path(s, a, b, c),
         22 => setting(s, a, b, c, d),
         23 => {
+            // This process's own .exe: the host's arguments have that of the first one, which started the others.
+            let own = module::nth(s, 0);
+            if own != 0 {
+                let path = module::full_path(own);
+                let mut w = Buffer::new(s);
+                w.bytes(path.at, 2 * path.count);
+                w.byte(0); w.byte(0);
+                let n = mac_path(s, w.at, a, b);
+                if n != 0 { return n; }
+            }
             let program = peek(s.p(HOST_ARGUMENTS) + 24);
             give(program, crate::own::size_of_text(program), a, b)
         }
@@ -200,6 +238,7 @@ fn answer<S: Sys>(s: &S, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         }
         31 => crate::foreign::layer_name(s, a, b),
         32 => crate::foreign::set_layer(s, a, b),
+        33 => { vm::put(s, a, b); 1 }
         30 => { let (w, h) = window::screen_size(s); window::pack32(w, h) }
         _ => 0,
     }
@@ -264,11 +303,11 @@ fn give(from: u64, size: u64, to: u64, room: u64) -> u64 {
 }
 
 /// The Mac's path of a file or folder of the guest's, whether or not it is there.
-fn mac_path<S: Sys>(s: &S, path: u64, to: u64, room: u64) -> u64 {
+pub fn mac_path<S: Sys>(s: &S, path: u64, to: u64, room: u64) -> u64 {
     let mut count = 0u64;
     while peek16(path + 2 * count) != 0 { count += 1; }
     let Ok(spot) = crate::path::resolve(s, Wide { at: path, count }) else { return 0; };
-    if spot.drive <= crate::path::SOCKET_DEVICE { return 0; }
+    if spot.drive <= crate::path::DISK_DEVICE { return 0; }
     let (root, below) = match crate::file::find(s, spot.drive, spot.path) {
         Ok(f) => (f.root, f.path),
         Err(_) => (crate::path::root(s, spot.drive), spot.path),

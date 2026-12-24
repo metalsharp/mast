@@ -4,7 +4,9 @@
 #
 # tests/input/run.sh [PART...]: controllers, the keyboard, the mouse, HID devices and the lists of devices, without any of
 # them: see program.cpp. `host/build.sh` comes first; MAST is the package's command, if it is another one. BITS=32 builds the
-# program for 32-bit Windows. The parts are xinput, dinput, rawinput, hid, devices and olddinput.
+# program for 32-bit Windows. The parts are xinput, controllers, dinput, rawinput, hid, devices, olddinput, forces, actions,
+# pointer (the mouse as a pointer), quit and stuck (the Mac's Quit, which `stuck` takes 25 s to end), of which dinput, rawinput
+# and the last three show a window.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=$PWD/tests/input out=${OUT:-$PWD/build/tests/input${BITS:-}}
@@ -21,6 +23,8 @@ click 200 200
 key w
 wait 300
 S
+printf '%s\n' 'window Input ready' 'wait 100' 'click 200 200' 'window Input again' 'wait 100' 'click 210 210' 'wait 300' > "$out/clicks"
+printf '%s\n' 'window Input ready' 'wait 100' 'quit' > "$out/quits"
 cd "$out"        # the program sees the folder that it was started in
 failed=0
 one() { # NAME ENVIRONMENT...
@@ -29,12 +33,23 @@ one() { # NAME ENVIRONMENT...
   if env "$@" timeout 60 "$mast" run "$out/program.exe" "$name" . | tee "$out/$name.txt" && grep -q "^$name: done, 0 failed" "$out/$name.txt"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
 }
 : > "$out/pads"
-[ $# != 0 ] || set -- xinput dinput rawinput hid devices olddinput
+[ $# != 0 ] || set -- xinput controllers dinput rawinput hid devices olddinput forces actions pointer quit stuck
 for part in "$@"; do
   case $part in
     dinput|rawinput) one $part MAST_PADS="$out/pads" MAST_INPUT_SCRIPT="$out/script" ;;
+    pointer) one pointer MAST_INPUT_SCRIPT="$out/clicks" ;;
+    quit) one quit MAST_INPUT_SCRIPT="$out/quits" ;;
+    stuck)
+      echo stuck; began=$SECONDS
+      env MAST_INPUT_SCRIPT="$out/quits" timeout 60 "$mast" run "$out/program.exe" stuck . > "$out/stuck.txt" 2>&1 || true
+      took=$((SECONDS - began))
+      if grep -q '^quit: closed' "$out/stuck.txt" && ! grep -q '^quit: asked' "$out/stuck.txt" && [ $took -ge 18 ] && [ $took -le 32 ]; then echo "  ok, ended after $took s"; else echo "  FAILED after $took s"; failed=$((failed + 1)); fi ;;
     hid) rm -f "$out/hid" "$out/hid.out"; one hid MAST_HID="$out/hid" MAST_PADS="$out/pads" ;;
-    *) one $part MAST_PADS="$out/pads" ;;
+    controllers)
+      # A Steam Controller, an Xbox 360 controller and an 8BitDo SN30 Pro.
+      printf '%s\n' "28de 1102 2041 32767 -32768 -5000 5000 32767 0" "045e 028e 302 0 0 0 0 0 16384" "2dc8 6001 41c 0 0 0 0 0 0" > "$out/pads-sdl"
+      rm -f "$out/pads-sdl.motors"; one $part MAST_SDL_PADS="$out/pads-sdl" ;;
+    *) rm -f "$out/pads.motors"; one $part MAST_PADS="$out/pads" ;;
   esac
 done
 [ "$failed" = 0 ] && echo "input: passed" || { echo "input: $failed failed"; exit 1; }

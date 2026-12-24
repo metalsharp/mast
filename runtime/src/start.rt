@@ -22,6 +22,17 @@ const SCRATCH_SIZE: u64 = 0x10000000;
 /// The status that a launcher sees when Mast itself can't start the program.
 pub const CANNOT_START: u64 = 0xE0000001;
 
+/// MAST_TRACE's list for this program: `game.exe:LIST` is for that one alone, for a game that a launcher starts. An empty one
+/// for the others.
+fn trace_of(s: &Mac, at: u64, path: Wide) -> u64 {
+    let mut colon = 0u64;
+    while peek8(at + colon) != 0 && peek8(at + colon) != 58 { colon += 1; }
+    if peek8(at + colon) == 0 { return at; }
+    let (wanted, _) = text::widen(s, text::UTF8, at, colon);
+    if path.count > wanted.count && path.get(path.count - wanted.count - 1) == 92 && text::same(path.from(path.count - wanted.count), wanted) { at + colon + 1 }
+    else { at + length(at) }
+}
+
 fn length(at: u64) -> u64 { host::strlen(at) }
 fn starts(at: u64, words: &[u8]) -> bool {
     for i in 0..words.len() { if peek8(at + i as u64) != words[i] as u64 { return false; } }
@@ -74,6 +85,12 @@ pub fn start(count: u64, arguments: u64, environment: u64) -> u64 {
         s.set_p(REPORT, text::number(w, 10).0 + 1);
     }
 
+    match host::mast_confine(container, resources, program, work) {
+        0 => {}
+        1 => give_up(&s, b"this program is to run without a network, and the Mac doesn't let Mast keep it from it", 0, b"", CANNOT_START),
+        _ => give_up(&s, b"this program is to run in a sandbox, and the Mac doesn't let Mast put it in one", 0, b"", CANNOT_START),
+    }
+    crate::options::read(&s, environment);
     if !take_space() { give_up(&s, b"the program's address space can't be taken", 0, b"", CANNOT_START); }
 
     s.set_p(ROOT_OVERLAY, folder(&s, container, length(container), b"the container "));
@@ -90,6 +107,9 @@ pub fn start(count: u64, arguments: u64, environment: u64) -> u64 {
     };
     if registry::load(&s, hive, own).is_err() { give_up(&s, b"the registry of the container at ", container, b" isn't one", CANNOT_START); }
     s.close(hive);
+    // The lock says that a program runs in the container. One that only translates for later is no reason to keep it: LOCK_UN.
+    if crate::translations::translating(environment) { host::flock(s.p(HIVE) - 1, 8); }
+    crate::machine::describe(&s);
 
     // A program in the container is on C:, and any other is on D:.
     let inside = length(container);
@@ -119,7 +139,10 @@ pub fn start(count: u64, arguments: u64, environment: u64) -> u64 {
         let text_at = peek(e);
         // A process that another started has that one's environment instead.
         if starts(text_at, b"MAST_SET_") && s.p(BIRTH) == 0 { extra.u64(text_at + 9); }
-        if starts(text_at, b"MAST_TRACE=") && peek8(text_at + 11) != 0 { s.set_p(TRACE, if peek8(text_at + 11) == 0x31 { 1 } else { text_at + 11 }); s.set_p(TELL_FAULTS, 1); }
+        if starts(text_at, b"MAST_TRACE=") {
+            let list = trace_of(&s, text_at + 11, path);
+            if peek8(list) != 0 { s.set_p(TRACE, if peek8(list) == 0x31 { 1 } else { list }); s.set_p(TELL_FAULTS, 1); }
+        }
         if starts(text_at, b"MAST_FAULTS=") && peek8(text_at + 12) != 0 { s.set_p(TELL_FAULTS, 1); }
         // Only the process that Mast.framework started has the descriptor: one that it starts doesn't.
         if starts(text_at, b"MAST_EVENTS=") && s.p(BIRTH) == 0 {
@@ -184,10 +207,23 @@ fn run(s: &Mac, path: Wide, program: u64, work: bool, arguments: u64, count: u64
     let found = match crate::file::find(s, spot.drive, spot.path) { Ok(f) => f, Err(_) => give_up(s, b"there is no program at ", program, b"", OBJECT_NAME_NOT_FOUND) };
     let file = match s.open(found.root, found.path, O_READ) { Ok(f) => f, Err(_) => give_up(s, b"the program can't be read: ", program, b"", ACCESS_DENIED) };
     let read = pe::read_headers(s, file);
+    let narrow = match read { Ok((h, b)) => pe::is_narrow(s, file, &h, b), Err(_) => false };
+    let older = read.is_ok() && crate::image::is_older(s, file);
     s.close(file);
+    if let Ok((h, _)) = read { if h.machine == 0xAA64 {
+        s.set_t(ARM, 1);
+        s.set_p(ARM_ENTRY, host::mast_arm_start());
+    } }
     let Ok((h, _)) = read else { give_up(s, b"this is no Windows program: ", program, b"", INVALID_IMAGE_FORMAT) };
     if h.library { give_up(s, b"this is a DLL, and not a program: ", program, b"", INVALID_IMAGE_FORMAT); }
-    if h.machine == 0x14C && !h.managed { crate::narrow_process::begin(s, if h.large { 0xFFFF0000 } else { 0x7FFE0000 }); }
+    if narrow { crate::narrow_process::begin(s, if h.large { 0xFFFF0000 } else { 0x7FFE0000 }); }
+    if s.arm() {
+        vm::shared(s);
+        process::clocks(s);
+        // The runtime has its own view of the page. The program's is one that nothing can be done with, until it wants to read it.
+        s.set_p(ARM_SHARED, host::mast_arm_view(vm::SHARED));
+        s.guard(vm::SHARED, 4096, 0);
+    }
     process::set_up(s)?;
     process::set_up_thread(s, h.stack, h.stack_commit, (s.id() & !3) + 4)?;
     s.set_p(STACK_RESERVE, h.stack);
@@ -198,29 +234,41 @@ fn run(s: &Mac, path: Wide, program: u64, work: bool, arguments: u64, count: u64
     let m = module::program(s, path)?;
     crate::peers::publish(s, Wide { at: peek(m + module::PATH), count: peek(m + module::PATH + 8) });
     let Some(nt) = module::loaded(s, ascii(s, b"ntdll.dll")) else { return Err(DLL_NOT_FOUND); };
-    crate::child::wait_to_go(s);
+    let changed = crate::child::wait_to_go(s, m, nt);
+    crate::debug::born(s);
+    crate::debug::started(s);
     s.set_p(CALL_RETURN, module::own(s, nt, b"MastCallbackReturn"));
+    if s.arm() { s.set_p(ARM_BEHIND, module::own(s, nt, b"DbgBreakPoint") + 4); }
     s.set_p(CONSOLIDATE_RETURN, module::own(s, nt, b"MastConsolidateReturn"));
     s.set_p(CATCH_CALL, module::own(s, nt, b"MastCallCatch"));
     s.set_p(FIBER_START, module::own(s, nt, b"RtlUserFiberStart"));
+    if older { crate::bridge::together(s, b"d3d10.dll"); }
     // Its DLLs are all there before translations are looked up or made, and none has run.
     module::bind_program(s, m)?;
     // mast-translate translates what the program has loaded and runs none of it.
     if given.translating { s.exit(crate::translations::make(s)); }
     s.set_p(GIVEN_ARGUMENTS, given.arguments);
     s.set_p(GIVEN_ENVIRONMENT, given.environment);
-    if crate::translations::use_cached(s) { crate::translations::start_translating(s, given.arguments, given.environment, 0); }
-    match go(s, m) { Ok(status) => Err(status), Err(_) => Err(ACCESS_VIOLATION) }
+    if !s.arm() && crate::translations::use_cached(s) { crate::translations::start_translating(s, given.arguments, given.environment, 0); }
+    crate::debug::first_stop(s);
+    match go(s, m, changed) { Ok(status) => Err(status), Err(_) => Err(ACCESS_VIOLATION) }
 }
 
 /// Runs the DLLs' code and then the program. What comes back is a status that kept it from starting.
-fn go(s: &Mac, m: u64) -> Answer {
+fn go(s: &Mac, m: u64, changed: u64) -> Answer {
     // A thread that a DLL starts from its DllMain waits until all of them have begun.
     crate::loader_lock::enter(s, false)?;
     let status = module::begin(s, m)?;
     crate::loader_lock::leave(s)?;
     if status != 0 { return Ok(status); }
-    let entry = peek(m + module::ENTRY);
+    // The one that started it, suspended, had its first thread begin somewhere else.
+    if changed != 0 { if s.narrow() { crate::narrow_exception::restore_at(s.thread(), changed); } else { crate::exception::restore_at(s.thread(), changed); } s.run_guest(); let code = s.t(RAX); process::exit(s, code & 0xFFFFFFFF); }
+    let mut entry = peek(m + module::ENTRY);
+    // What a program of .NET's own code has as its entry point is a jump to this, for processors that need one.
+    if peek(m + module::STATE) & module::ONLY_IL != 0 {
+        let base = crate::k_base::load_library(s, ascii(s, b"mscoree.dll"), 0)?;
+        entry = match module::at_base(s, base) { Some(core) => module::own(s, core, b"_CorExeMain"), None => 0 };
+    }
     if entry == 0 { return Ok(INVALID_IMAGE_FORMAT); }
     // The first function of a thread gets the PEB, and what it returns ends the process.
     let first = if s.narrow() { crate::narrow_process::peb(s) } else { s.p(PEB) };

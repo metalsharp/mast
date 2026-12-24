@@ -76,6 +76,39 @@ static void wasapi() {
     CoTaskMemFree(mix);
     CHECK(clock->Release() >= 0); r->Release(); CHECK(c->Release() == 0); CHECK(d->Release() == 0); CHECK(e->Release() == 0);
 }
+// A game that writes 10 ms each time it is told to and is 35 ms late four times, as SDL's sound thread does under load. The
+// first times are heard; from then on the engine keeps enough in reserve.
+static void late() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *e; IMMDevice *d; IAudioClient *c; IAudioRenderClient *r; WAVEFORMATEX *mix;
+    OK(CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&e));
+    OK(e->GetDefaultAudioEndpoint(eRender, eConsole, &d));
+    OK(d->Activate(IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&c));
+    OK(c->GetMixFormat(&mix));
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    OK(c->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, mix, NULL));
+    OK(c->SetEventHandle(event));
+    OK(c->GetService(IID_IAudioRenderClient, (void **)&r));
+    UINT32 size, waiting, each = mix->nSamplesPerSec / 100;
+    OK(c->GetBufferSize(&size));
+    UINT64 done = 0, total = mix->nSamplesPerSec * 3;
+    int stops = 0;
+    OK(c->Start());
+    while (done < total) {
+        if (WaitForSingleObject(event, 1000)) { fail("no event", __LINE__, 0); return; }
+        if (stops < 4 && done >= mix->nSamplesPerSec * (UINT64)(1 + stops) / 2) { stops++; Sleep(35); }
+        OK(c->GetCurrentPadding(&waiting));
+        CHECK(waiting <= size);
+        if (waiting > each) continue;
+        BYTE *p;
+        OK(r->GetBuffer(each, &p));
+        for (UINT32 i = 0; i < each; i++, done++) for (int k = 0; k < mix->nChannels; k++) ((float *)p)[i * mix->nChannels + k] = (float)(0.25 * sin(2 * PI * 1000 * done / mix->nSamplesPerSec));
+        OK(r->ReleaseBuffer(each, 0));
+    }
+    Sleep(200);
+    OK(c->Stop());
+    r->Release(); c->Release(); d->Release(); e->Release();
+}
 // The Mac's own device, with silence only: it takes what it is given in time, its clock goes as the Mac's does, and what
 // is written waits no longer than the program's buffer and one of the device's.
 static void device() {
@@ -206,6 +239,22 @@ static void xaudio2() {
     calculate(h, &l, &em, X3DAUDIO_CALCULATE_MATRIX | X3DAUDIO_CALCULATE_DOPPLER, &d);
     printf("x3daudio: %.3f %.3f, distance %.1f, doppler %.3f\n", matrix[0], matrix[1], d.EmitterToListenerDistance, d.DopplerFactor);
     CHECK(matrix[0] < 0.01f && fabs(matrix[1] - 0.25f) < 0.01f && fabs(d.DopplerFactor - 1.111f) < 0.01f);
+}
+// A voice that asks for no conversion, as Wwise's does, into a mix of another rate: it's as long and as high as it should be.
+static void unconverted() {
+    IXAudio2 *x; IXAudio2MasteringVoice *m; IXAudio2SourceVoice *s;
+    OK(XAudio2Create(&x, 0, XAUDIO2_DEFAULT_PROCESSOR));
+    OK(x->CreateMasteringVoice(&m, 2, 44100));
+    WAVEFORMATEX f = pcm(2, 48000, 16);
+    Callback c;
+    OK(x->CreateSourceVoice(&s, &f, XAUDIO2_VOICE_NOSRC | XAUDIO2_VOICE_NOPITCH, 1.0f, &c));
+    XAUDIO2_BUFFER b = {};
+    b.pAudioData = (BYTE *)tone(48000, 1000, 0.25, 48000, 2); b.AudioBytes = 48000 * 4; b.Flags = XAUDIO2_END_OF_STREAM;
+    OK(s->SubmitSourceBuffer(&b));
+    OK(s->Start());
+    CHECK(WaitForSingleObject(c.over, 3000) == 0);
+    Sleep(60);
+    x->Release();
 }
 // 2.7 by COM, whose interface has three methods more at its begin.
 struct Old2 : IUnknown {
@@ -630,8 +679,32 @@ static void more() {
     store->Release(); volume->Release(); d->Release(); e->Release();
 }
 
+// waveOutReset while the engine gives blocks back, from four devices at once: neither may wait for the other for ever.
+static LONG resets_now;
+static DWORD WINAPI resetting(void *) {
+    HWAVEOUT h; WAVEFORMATEX f = pcm(1, 22050, 16); static short none[64];
+    if (waveOutOpen(&h, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL)) return 1;
+    for (int n = 0; n < 1500; n++) {
+        WAVEHDR w[8] = {};
+        for (auto &b : w) { b.lpData = (char *)none; b.dwBufferLength = sizeof none; waveOutPrepareHeader(h, &b, sizeof b); waveOutWrite(h, &b, sizeof b); }
+        if (n % 3 == 0) { waveOutPause(h); waveOutRestart(h); }
+        if (n % 5 == 0) Sleep(1);
+        waveOutReset(h);
+        for (auto &b : w) if (!(b.dwFlags & WHDR_DONE) || waveOutUnprepareHeader(h, &b, sizeof b)) return 2;
+        InterlockedIncrement(&resets_now);
+    }
+    return waveOutClose(h);
+}
+static void resets() {
+    HANDLE t[4]; DWORD began = GetTickCount();
+    for (auto &h : t) h = CreateThread(nullptr, 0, resetting, nullptr, 0, nullptr);
+    if (WaitForMultipleObjects(4, t, TRUE, 30000) == WAIT_TIMEOUT) { printf("resets: stuck after %ld\n", resets_now); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+    for (HANDLE h : t) { DWORD c = 9; GetExitCodeThread(h, &c); ZERO(c); CloseHandle(h); }
+    printf("resets: %ld in %lu ms\n", resets_now, GetTickCount() - began);
+    CHECK(resets_now == 6000);
+}
 int main(int count, char **names) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "dsound", dsound }, { "waveout", waveout }, { "timers", timers }, { "midi", midi }, { "files", files }, { "effects", effects }, { "more", more } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "late", late }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "unconverted", unconverted }, { "dsound", dsound }, { "waveout", waveout }, { "resets", resets }, { "timers", timers }, { "midi", midi }, { "files", files }, { "effects", effects }, { "more", more } };
     for (int i = 1; i < count; i++) for (auto &t : all) if (!strcmp(names[i], t.name)) { t.run(); printf("%s: done\n", t.name); }
     return failures != 0;
 }

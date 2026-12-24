@@ -1,0 +1,90 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Mac's Quit, from the menu bar and the Dock. Windows has no such command: closing a program's windows is the nearest,
+//! and one that lives on as an icon in the tray hides them and stays. A Mac's user expects it to end. So the windows are
+//! asked to close first, as Alt+F4 would, which leaves a program the time and the chance to ask about work that isn't saved.
+//! Once nothing of it is on the screen and it still runs, it is told what the Restart Manager tells programs that must close,
+//! WM_QUERYENDSESSION and WM_ENDSESSION with ENDSESSION_CLOSEAPP. What still runs a while after that is ended.
+//!
+//! A program may be several processes: its windows may be a helper's, as those of programs with a browser engine are. The
+//! ones that belong together are those that the first of them started from its own folder and the folders in that.
+
+use crate::effects::*;
+use crate::foreign;
+use crate::own::{give_back, scratch};
+use crate::state::*;
+use crate::window::{self, F_MESSAGE_ONLY, W_FLAGS, W_H, W_OWNER, W_STYLE, W_THREAD, W_W, WS_VISIBLE};
+
+const WM_SYSCOMMAND: u64 = 0x112;
+const SC_CLOSE: u64 = 0xF060;
+const WM_QUERYENDSESSION: u64 = 0x11;
+const WM_ENDSESSION: u64 = 0x16;
+const ENDSESSION_CLOSEAPP: u64 = 1;
+/// The most processes of a program that count.
+const MOST: u64 = 64;
+/// How long a program has to end once it was told to, in units of 100 ns. One without a window can't be told.
+const PATIENCE: u64 = 20 * 10000000;
+const PATIENCE_UNTOLD: u64 = 3 * 10000000;
+
+/// Whether the window is one that its program has on the screen.
+fn on_screen(w: u64) -> bool {
+    peek(w + W_STYLE) & WS_VISIBLE != 0 && peek(w + W_OWNER) == 0 && peek(w + W_FLAGS) & F_MESSAGE_ONLY == 0 && peek(w + W_W) != 0 && peek(w + W_H) != 0
+}
+/// Whose a window is: 1 for this process's, 2 for another's of the program, 0 for others.
+fn whose(w: u64, program: u64, count: u64) -> u64 {
+    if !foreign::is(w) { return if peek(w + W_THREAD) != 0 { 1 } else { 0 }; }
+    let number = foreign::process_of(w);
+    let mut i = 0u64;
+    while i < count { if peek(program + 8 * i) == number { return 2; } i += 1; }
+    0
+}
+fn post<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64) {
+    if foreign::is(w) { let _ = foreign::post(s, w, message, wp, lp); } else { window::post(s, w, message, wp, lp); }
+}
+
+/// Quit was chosen, at `turn` 0, and once a second after that for a while.
+pub fn event<S: Sys>(s: &S, turn: u64) {
+    if foreign::some(s) { foreign::sync(s); }
+    let program = scratch(s, 8 * MOST);
+    let count = crate::peers::program(s, program, MOST);
+    let list = window::top_levels(s);
+    let (mut own, mut others, mut told) = (0u64, 0u64, 0u64);
+    let mut i = 0u64;
+    while peek(list + 8 * i) != 0 {
+        let w = peek(list + 8 * i);
+        if on_screen(w) { match whose(w, program, count) { 1 => own += 1, 2 => others += 1, _ => {} } }
+        i += 1;
+    }
+    if turn == 0 && own + others != 0 {
+        s.set_p(QUIT_TOLD, 0);
+        // Its own windows, or those of the program's other processes if it shows none itself.
+        let which = if own != 0 { 1 } else { 2 };
+        i = 0;
+        while peek(list + 8 * i) != 0 {
+            let w = peek(list + 8 * i);
+            if on_screen(w) && whose(w, program, count) == which { post(s, w, WM_SYSCOMMAND, SC_CLOSE, 0); }
+            i += 1;
+        }
+    } else if own + others == 0 {
+        if s.p(QUIT_TOLD) == 0 {
+            i = 0;
+            while peek(list + 8 * i) != 0 {
+                let w = peek(list + 8 * i);
+                if peek(w + W_FLAGS) & F_MESSAGE_ONLY == 0 && whose(w, program, count) != 0 {
+                    post(s, w, WM_QUERYENDSESSION, 0, ENDSESSION_CLOSEAPP);
+                    post(s, w, WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP);
+                    told += 1;
+                }
+                i += 1;
+            }
+            s.set_p(QUIT_TOLD, s.now() + if told != 0 { PATIENCE } else { PATIENCE_UNTOLD });
+        } else if s.now() > s.p(QUIT_TOLD) {
+            give_back(list);
+            crate::peers::end_program(s, program, count);
+            return;
+        }
+    }
+    // With a window still there, the program asks something or isn't done, and what happens next is its user's choice.
+    give_back(list);
+}

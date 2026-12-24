@@ -9,6 +9,8 @@
 #   tools/engines.sh status            each engine's commit, and how far MetalSharp-Wine's or the repository's is
 #   tools/engines.sh update [ENGINE]   merges the commit that MetalSharp-Wine has, else the repository's branch
 #   tools/engines.sh collect FOLDER    the built bridges, for MAST_MORE_BRIDGES, see host/build.sh
+#   tools/engines.sh save              Mast's commits of each engine as src/engines/NAME.bundle, and src/engines.lock
+#   tools/engines.sh fetch [ENGINE]    makes src/ from these two and the engines' public repositories
 #
 # METALSHARP_WINE names a checkout of MetalSharp-Wine, which is only read. Nothing is ever pushed: the engines'
 # repositories are public.
@@ -26,6 +28,25 @@ newest() { # NAME BRANCH
   git -C "src/$1" rev-parse FETCH_HEAD
 }
 what=${1:-status} only=${2:-}
+if [ "$what" = fetch ]; then
+  while IFS='|' read -r name address branch base commit; do
+    [[ $name != \#* ]] && [ -n "$name" ] || continue
+    [ -z "$only" ] || [ "$only" = "$name" ] || continue
+    [ ! -e "src/$name" ] || { echo "$name: src/$name is there already"; continue; }
+    git clone -q --no-checkout --single-branch --branch "$branch" "$address" "src/$name"
+    git -C "src/$name" cat-file -e "$base" 2> /dev/null || git -C "src/$name" fetch -q origin "$base"
+    git -C "src/$name" fetch -q "$PWD/src/engines/$name.bundle" mast
+    [ "$(git -C "src/$name" rev-parse FETCH_HEAD)" = "$commit" ] || { echo "$name: the bundle isn't of $commit" >&2; exit 1; }
+    git -C "src/$name" checkout -q -B mast "$commit"
+    git -C "src/$name" submodule -q update --init --recursive
+    echo "$name: $commit"
+  done < src/engines.lock
+  exit
+fi
+if [ "$what" = save ]; then
+  mkdir -p src/engines
+  echo "# The engines in src/, by tools/engines.sh save: folder|repository|its branch|the commit of it that Mast's stand on|Mast's commit" > src/engines.lock
+fi
 for engine in $engines; do
   IFS=: read -r name branch bridges <<< "$engine"
   [ -d "src/$name/.git" ] || { [ "$what" != status ] || echo "$name: not here"; continue; }
@@ -44,6 +65,13 @@ for engine in $engines; do
       [ -d "$folder" ] || { echo "$bridge: not built"; continue; }
       rm -rf "${only:?}/$bridge" && mkdir -p "$only" && cp -R "$folder" "$only/"
     done ;;
-  *) sed -n '9,11s/^#   //p' "$0"; exit 1 ;;
+  save)
+    [ -z "$(git -C "src/$name" status --porcelain --untracked-files=no)" ] || { echo "$name has changes that aren't committed"; exit 1; }
+    commit=$(git -C "src/$name" rev-parse mast)
+    base=$(git -C "src/$name" merge-base mast "$(newest "$name" "$branch")")
+    git -C "src/$name" bundle create -q "$PWD/src/engines/$name.bundle" "$base..mast"
+    echo "$name|$(git -C "src/$name" remote get-url origin)|$branch|$base|$commit" >> src/engines.lock
+    echo "$name: $(git -C "src/$name" rev-list --count "$base..mast") commits, $(($(stat -f %z "src/engines/$name.bundle") / 1024)) KB" ;;
+  *) sed -n '9,13s/^#   //p' "$0"; exit 1 ;;
   esac
 done

@@ -1,0 +1,136 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// MSZIP: each block of a cabinet is "CK" and a stream of RFC 1951, which goes back into the 32 KB before the block.
+namespace readers
+
+const BLOCK: u64 = 0x8000
+const LETTERS: u64 = 0
+const FAR: u64 = 1716
+const ZIPPED: u64 = 2 * 1716
+
+/// The words of `kept`. The window is of 64 KB, zeros at a folder's start.
+@export("mast_mszip_words") pub fn mast_mszip_words() -> u64 { ZIPPED }
+
+/// Makes sure of 49 bits at least.
+@inline
+fn fill_low(data: [u8], mut b: Bits) {
+    while b.have <= 48 {
+        b.hold |= word(data, b.at) << b.have
+        b.at += 2
+        b.have += 16
+    }
+}
+@inline
+fn low(data: [u8], mut b: Bits, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    fill_low(data, mut b)
+    let v = b.hold & ((1u64 << n) - 1)
+    b.hold = b.hold >> n
+    b.have -= n
+    v
+}
+@inline
+fn low_symbol(mut b: Bits, code: [u32]) -> u64 {
+    let e = code[b.hold & 0x3FF].to_u64()
+    if e == 0 { e = long(code, b.hold.reverse_bits() >> 48) }
+    let n = e & 0xFF
+    if n == 0 { return NONE }
+    b.hold = b.hold >> n
+    b.have -= n
+    e >> 8
+}
+
+/// The codes of a block that tells them.
+fn told(data: [u8], mut b: Bits, mut kept: [u32]) -> bool {
+    let order: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let letters = low(data, mut b, 5) + 257
+    let all = letters + low(data, mut b, 5) + 1
+    let count = low(data, mut b, 4) + 4
+    let few: [u8; 19] = [0u8; 19]
+    for i in 0..count { few[order[i]] = low(data, mut b, 3).to_u8() }
+    if !make(few, mut kept[FAR..FAR + CODE], true) { return false }
+    let lengths: [u8; 320] = [0u8; 320]
+    let i: u64 = 0
+    while i < all {
+        fill_low(data, mut b)
+        let c = low_symbol(mut b, kept[FAR..FAR + CODE])
+        if c < 16 { lengths[i] = c.to_u8(); i += 1; continue }
+        let v: u8 = 0
+        let times: u64 = 0
+        if c == 16 { if i == 0 { return false }; v = lengths[i - 1]; times = 3 + low(data, mut b, 2) }
+        else if c == 17 { times = 3 + low(data, mut b, 3) }
+        else if c == 18 { times = 11 + low(data, mut b, 7) }
+        else { return false }
+        if i + times > all { return false }
+        std.slice.fill<u8>(mut lengths[i..i + times], v)
+        i += times
+    }
+    make(lengths[0..letters], mut kept[LETTERS..LETTERS + CODE], true) && make(lengths[letters..all], mut kept[FAR..FAR + CODE], true)
+}
+/// The codes that RFC 1951 gives.
+fn given(mut kept: [u32]) -> bool {
+    let lengths: [u8; 288] = [8u8; 288]
+    std.slice.fill<u8>(mut lengths[144..256], 9u8)
+    std.slice.fill<u8>(mut lengths[256..280], 7u8)
+    let five: [u8; 32] = [5u8; 32]
+    make(lengths, mut kept[LETTERS..LETTERS + CODE], true) && make(five, mut kept[FAR..FAR + CODE], true)
+}
+
+/// Unpacks a block of `plain` bytes. It is in the last `plain` bytes of the window's first 32 KB then, which are the 32 KB
+/// that the next block goes back into. 1, or 0 if the data is bad.
+@export("mast_mszip") pub fn mast_mszip(data: [u8], mut window: [u8], mut kept: [u32], plain: u64) -> u32 {
+    if unpack_mszip(data, mut window, mut kept, plain) { 1 } else { 0 }
+}
+fn unpack_mszip(data: [u8], mut window: [u8], mut kept: [u32], plain: u64) -> bool {
+    if window.len != 2 * BLOCK || kept.len != ZIPPED || plain > BLOCK || data.len < 2 || word(data, 0) != 0x4B43 { return false }
+    let stop = BLOCK + plain
+    let to = BLOCK
+    let b = Bits { at: 2, hold: 0, have: 0 }
+    loop {
+        let last = low(data, mut b, 1)
+        let kind = low(data, mut b, 2)
+        if kind == 0 {
+            // Stored: from the next whole byte on. What was read ahead goes back.
+            let at = b.at - b.have / 8
+            let count = word(data, at)
+            at += 4
+            if to + count > stop || at + count > data.len { return false }
+            std.slice.copy_from<u8>(mut window[to..to + count], data[at..at + count])
+            to += count
+            b = Bits { at: at + count, hold: 0, have: 0 }
+        } else {
+            let good = if kind == 1 { given(mut kept) } else if kind == 2 { told(data, mut b, mut kept) } else { false }
+            if !good || !run_mszip(data, mut b, mut window, kept, mut to, stop) { return false }
+        }
+        if last != 0 { break }
+        if b.at > data.len + 8 { return false }
+    }
+    if to != stop { return false }
+    std.slice.copy_within<u8>(mut window, 0, plain, BLOCK)
+    true
+}
+
+fn run_mszip(data: [u8], mut b: Bits, mut window: [u8], kept: [u32], mut to: u64, stop: u64) -> bool {
+    let letters = kept[LETTERS..LETTERS + CODE]
+    let fars = kept[FAR..FAR + CODE]
+    loop {
+        fill_low(data, mut b)
+        let c = low_symbol(mut b, letters)
+        if c < 256 { if to >= stop { return false }; window[to] = c.to_u8(); to += 1; continue }
+        if c == 256 { return true }
+        if c > 285 { return false }
+        let i = c - 257
+        // 34 bits are left at least; the longest length has 5 more.
+        let count = if i < 8 { 3 + i } else if i == 28 { 258 } else { let e = (i - 4) >> 2; 3 + ((4 + (i & 3)) << e) + low(data, mut b, e) }
+        fill_low(data, mut b)
+        let f = low_symbol(mut b, fars)
+        if f > 29 { return false }
+        let far = if f < 4 { 1 + f } else { let e = (f - 2) >> 1; 1 + ((2 + (f & 1)) << e) + low(data, mut b, e) }
+        if far > to || to + count > stop { return false }
+        let n: u64 = 0
+        if far >= 8 { while n + 8 <= count { std.bytes.store_u64_le_slice(mut window, to + n, std.bytes.load_u64_le(window, to + n - far)); n += 8 } }
+        while n < count { window[to + n] = window[to + n - far]; n += 1 }
+        to += count
+    }
+}

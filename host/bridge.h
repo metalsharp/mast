@@ -5,8 +5,8 @@
 #pragma once
 
 // The runtime asks: mast_bridge(thread, what, a, b, c, d, e, f). It holds the runtime's lock.
-#define BRIDGE_HAS 1          // a: a DLL's name, a C string: 0 no bridge has it, 1 one has, 2 and comes before the program's
-#define BRIDGE_IMAGE 2        // a: the name. The descriptor of the DLL's image, plus 1, or 0. It lets the lock go meanwhile.
+#define BRIDGE_HAS 1          // a: a DLL's name, a C string: 0 no bridge has it, 1 one has, 2 and comes before the program's, 3 and also before one that the program names with its folder. b: see BRIDGE_IMAGE
+#define BRIDGE_IMAGE 2        // a: the name. b: the number of the person's own engine whose DLL asks, or 0, and 0x100 if it asks for the one after its own. The descriptor of the DLL's image, plus 1, or 0, and in the upper half the number of the person's own engine that gave it. It lets the lock go meanwhile.
 #define BRIDGE_FETCH 3        // a: an address that the guest jumped to: where the guest's stub of that function is, or 0
 #define BRIDGE_TOUCH 4        // a: an address that the guest read (b 0) or wrote (b 1): 1 if it may now
 #define BRIDGE_NAME 5         // a: the number of a native function: its name, a C string
@@ -15,6 +15,9 @@
 #define BRIDGE_LIST 8         // a: a DLL's name: the name of the bridge that has it; or 0, and b: a number from 0: a bridge's name
 #define BRIDGE_REMOTE 10      // a: a window in one of this process's, b: the number of the frames that it shows, or 0
 #define BRIDGE_SERVE 11       // a: the name that this process takes others' frames by, a C string
+#define BRIDGE_FILE 12        // a: a DLL's name: the path of a file that shows as it in System32, a C string, or 0
+#define BRIDGE_FILES 13       // a: where the names of all DLLs go that this process can have from bridges, b: room: their size
+#define BRIDGE_TOGETHER 14    // a: a DLL's name: from now on the DLLs of bridges without it come from those with it, where these have them
 #define BRIDGE_EXPORT 9       // a: a DLL's name, b: a function's, or #N: whether its bridge has it, for `mast check`
 
 // The C side asks the runtime: mast_bridge_ask(thread, what, a, b, c, d), with the runtime's lock held.
@@ -51,6 +54,7 @@
 #define ASK_INPUT_REPORT 28   // a: that handle, b: a report, c: its size: 1 if the program wants them
 
 #define ASK_REMOTE 31         // a: a window in one of another process, b: where the name goes that that one takes frames by
+#define ASK_PUT 33            // a: where in the guest's memory, b: 64 bits, which go there even if the guest may only read it
 #define ASK_REMOTE_LAYER 32   // a: that window, b: the number that its frames have, or 0
 #define REMOTE_NAME 64
 

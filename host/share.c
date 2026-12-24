@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // host/share.c: how the processes of a session wake each other: sleeping on a word of memory that they share, and
-// hearing of a process that ends. The rest of what they share is in runtime/src/foreign.rt.
+// hearing of a process that ends. The rest of what they share is in runtime/src/foreign.rt. And how the threads of one
+// process do.
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -45,4 +46,27 @@ uint64_t mast_share_word(uint64_t what, uint64_t a, uint64_t b, uint64_t c) {
         return 1;
     }
     return 0;
+}
+
+// mast_wake(at): wakes the thread that sleeps on the 32 bits at `at`, once this thread lets the runtime's lock go, which it
+// holds. The bits are set already, so a thread that is only about to sleep doesn't.
+extern void mast_plain_unlock(void);
+enum { MOST = 32 };
+uint32_t mast_waking;
+static uint64_t woken[MOST];
+static void wake(uint64_t at) { os_sync_wake_by_address_any((void *)at, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
+uint64_t mast_wake(uint64_t at) {
+    if (mast_waking < MOST) woken[mast_waking++] = at; else wake(at);
+    return 0;
+}
+void mast_unlock_waking(void) {
+    uint64_t mine[MOST];
+    uint32_t n = mast_waking;
+    for (uint32_t i = 0; i < n; i++) mine[i] = woken[i];
+    mast_waking = 0;
+    mast_plain_unlock();
+    // A thread that ended meanwhile has given its memory back, and nobody is woken there.
+    int before = errno;
+    for (uint32_t i = 0; i < n; i++) wake(mine[i]);
+    errno = before;
 }

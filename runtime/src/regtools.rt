@@ -1,0 +1,408 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! reg.exe and regedit.exe, by Microsoft's pages on them, and the text form of the registry that both read and write: "How to
+//! add, modify, or delete registry subkeys and values by using a .reg file".
+
+use crate::effects::*;
+use crate::k_files as files;
+use crate::k_reg::{self, code};
+use crate::msi_db::NOTHING;
+use crate::own::{Buffer, Wide, ascii, keep_wide, scratch};
+use crate::registry;
+use crate::state::*;
+use crate::text;
+use crate::tools::{Words, ask, begins, digits, end, is, print, tell, words};
+
+const KINDS: [(&[u8], u64); 10] = [(b"REG_NONE", 0), (b"REG_SZ", 1), (b"REG_EXPAND_SZ", 2), (b"REG_BINARY", 3), (b"REG_DWORD", 4), (b"REG_DWORD_BIG_ENDIAN", 5), (b"REG_LINK", 6), (b"REG_MULTI_SZ", 7), (b"REG_QWORD", 11), (b"REG_DWORD_LITTLE_ENDIAN", 4)];
+const ROOTS: [(&[u8], &[u8], u64); 5] = [
+    (b"HKCR", b"HKEY_CLASSES_ROOT", 0x80000000), (b"HKCU", b"HKEY_CURRENT_USER", 0x80000001), (b"HKLM", b"HKEY_LOCAL_MACHINE", 0x80000002), (b"HKU", b"HKEY_USERS", 0x80000003), (b"HKCC", b"HKEY_CURRENT_CONFIG", 0x80000005),
+];
+fn same(w: Wide, t: &[u8]) -> bool { let mut ok = w.count == t.len() as u64; for i in 0..t.len() { if text::upper(w.get(i as u64)) != t[i] as u64 { ok = false; } } ok }
+/// A key's text as its root and the rest, and the whole of it with the root's long name; none if it names no root.
+fn root_of<S: Sys>(s: &S, w: Wide) -> Option<(u64, Wide, Wide)> {
+    // \\computer\ of this one.
+    let w = if w.starts(b"\\\\") { let r = w.from(2); r.from(r.find(92) + 1) } else { w };
+    let n = w.find(92);
+    let (root, mut rest) = (w.first(n), w.from(n + 1));
+    while rest.count != 0 && rest.get(rest.count - 1) == 92 { rest = rest.first(rest.count - 1); }
+    for (short, long, h) in ROOTS.iter() {
+        if !same(root, short) && !same(root, long) { continue; }
+        let mut b = Buffer::new(s);
+        b.ascii(long);
+        if rest.count != 0 { b.unit(92); b.wide(rest); }
+        return Some((*h, rest, b.done()));
+    }
+    None
+}
+fn open<S: Sys>(s: &S, root: u64, path: Wide) -> Result<u64, u64> { let base = k_reg::node(s, root, path, 0)?; if path.count == 0 { Ok(base) } else { registry::open(s, base, path) } }
+fn create<S: Sys>(s: &S, root: u64, path: Wide) -> Result<u64, u64> { let base = k_reg::node(s, root, path, 0)?; if path.count == 0 { Ok(base) } else { registry::create(s, base, path, false).map(|(k, _)| k) } }
+fn remove<S: Sys>(s: &S, root: u64, path: Wide) -> Result<(), u64> { let k = open(s, root, path)?; k_reg::clear(s, k)?; registry::delete(s, k) }
+
+fn digit(c: u64) -> u64 { let c = text::lower(c); if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 103 { c - 87 } else { 99 } }
+/// A number in text, of base 16 after 0x.
+fn number(w: Wide) -> u64 { if w.get(0) == 48 && text::lower(w.get(1)) == 120 { text::number(w.from(2), 16).0 } else { text::number(w, 10).0 } }
+fn put_hex<S: Sys>(b: &mut Buffer<S>, v: u64, n: u64) { for i in 0..n { let d = v >> (4 * (n - 1 - i)) & 15; b.unit(if d < 10 { 48 + d } else { 87 + d }); } }
+
+// reg.exe.
+
+/// Partial: save, restore, load, unload, compare and flags need hives as files or change nothing here, and fail or are taken so.
+pub fn RegStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let what = a.get(0);
+    for i in 1..a.n { let w = a.get(i); if is(w, b"/reg:32") { s.set_t(KEY_VIEW, 0x200); } else if is(w, b"/reg:64") { s.set_t(KEY_VIEW, 0x100); } }
+    let r = if is(what, b"add") { add(s, a) } else if is(what, b"delete") { delete(s, a) } else if is(what, b"query") { query(s, a) } else if is(what, b"copy") { copy_key(s, a) }
+        else if is(what, b"import") { return import(s, a.get(1), true); }
+        else if is(what, b"export") { let e = export(s, a.get(2), a.get(1))?; return if e { end(s, 1, b"The operation completed successfully.\r\n", 0) } else { missing(s) }; }
+        else if is(what, b"flags") { Ok(0) }
+        else if a.n == 0 || is(what, b"/?") { return end(s, 1, b"REG Operation [Parameter List]\r\n\r\n  Operation  [ QUERY   | ADD    | DELETE  | COPY    |\r\n               SAVE    | LOAD   | UNLOAD  | RESTORE |\r\n               COMPARE | EXPORT | IMPORT  | FLAGS ]\r\n", if a.n == 0 { 1 } else { 0 }); }
+        else { Ok(1314) };
+    match r? {
+        0 => end(s, 1, if is(what, b"query") { b"" } else { b"The operation completed successfully.\r\n" }, 0),
+        2 => missing(s),
+        5 | 1314 => end(s, 2, b"ERROR: Access is denied.\r\n", 1),
+        GIVEN_UP => end(s, 2, b"The operation was cancelled by the user.\r\n", 1),
+        BAD_KEY => end(s, 2, b"ERROR: Invalid key name.\r\nType \"REG /?\" for usage.\r\n", 1),
+        TOLD => crate::process::exit(s, 1),
+        _ => end(s, 2, b"ERROR: Invalid syntax.\r\nType \"REG /?\" for usage.\r\n", 1),
+    }
+}
+const GIVEN_UP: u64 = 0x10001;
+const BAD_KEY: u64 = 0x10002;
+const TOLD: u64 = 0x10003;
+fn missing<S: Sys>(s: &S) -> Answer { end(s, 2, b"ERROR: The system was unable to find the specified registry key or value.\r\n", 1) }
+/// What an option has after it, and whether it is there.
+fn option(a: Words, name: &[u8]) -> Option<Wide> { for i in 2..a.n { if is(a.get(i), name) { return Some(a.get(i + 1)); } } None }
+fn flag(a: Words, name: &[u8]) -> bool { option(a, name).is_some() }
+/// Asks unless /f says not to: without an answer, no.
+fn sure<S: Sys>(s: &S, a: Words, question: &[u8], w: Wide, rest: &[u8]) -> bool {
+    if flag(a, b"/f") { return true; }
+    let mut b = Buffer::new(s);
+    b.ascii(question); b.wide(w); b.ascii(rest);
+    print(s, 1, b.done());
+    match crate::cmd::read_line(s, s.p(STANDARD)) { Some(w) => text::lower(w.get(0)) == 121, None => false }
+}
+fn add<S: Sys>(s: &S, a: Words) -> Answer {
+    let Some((root, path, _)) = root_of(s, a.get(1)) else { return Ok(BAD_KEY); };
+    let named = option(a, b"/v");
+    let given = option(a, b"/d").unwrap_or(NOTHING);
+    let kind = match option(a, b"/t") {
+        None => 1,
+        Some(w) => { let mut k = 99u64; for (name, n) in KINDS.iter() { if same(w, name) { k = *n; } } if k == 99 { return Ok(87); } k }
+    };
+    let k = match create(s, root, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    if named.is_none() && !flag(a, b"/ve") { return Ok(0); }
+    let name = named.unwrap_or(NOTHING);
+    if registry::get(k, name).is_ok() && !sure(s, a, b"Value ", name, b" exists, overwrite(Yes/No)? ") { return Ok(GIVEN_UP); }
+    let mut b = Buffer::new(s);
+    match kind {
+        4 | 5 => { let v = number(given); b.u32(if kind == 5 { (v & 0xFF) << 24 | (v & 0xFF00) << 8 | v >> 8 & 0xFF00 | v >> 24 & 0xFF } else { v }); }
+        11 => b.u64(number(given)),
+        0 | 3 => { let mut i = 0u64; while i + 1 < given.count { let (x, y) = (digit(given.get(i)), digit(given.get(i + 1))); if x > 15 || y > 15 { return Ok(87); } b.byte(x << 4 | y); i += 2; } }
+        7 => {
+            let by = option(a, b"/s").unwrap_or(NOTHING);
+            let mut i = 0u64;
+            while i < given.count {
+                if by.count != 0 && given.get(i) == by.get(0) { b.unit(0); i += 1; } else if by.count == 0 && given.get(i) == 92 && given.get(i + 1) == 48 { b.unit(0); i += 2; } else { b.unit(given.get(i)); i += 1; }
+            }
+            if given.count != 0 { b.unit(0); }
+            b.unit(0);
+        }
+        _ => { b.wide(given); b.unit(0); }
+    }
+    Ok(match registry::set(s, k, name, kind, b.at, b.size) { Ok(()) => 0, Err(e) => code(e) })
+}
+fn delete<S: Sys>(s: &S, a: Words) -> Answer {
+    let Some((root, path, whole)) = root_of(s, a.get(1)) else { return Ok(BAD_KEY); };
+    let k = match open(s, root, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let named = option(a, b"/v");
+    if named.is_some() || flag(a, b"/ve") {
+        let name = named.unwrap_or(NOTHING);
+        if registry::get(k, name).is_err() { return Ok(2); }
+        if !sure(s, a, b"Delete the registry value ", name, b" (Yes/No)? ") { return Ok(GIVEN_UP); }
+        return Ok(match registry::unset(s, k, name) { Ok(()) => 0, Err(e) => code(e) });
+    }
+    if flag(a, b"/va") {
+        if !sure(s, a, b"Delete all values under the registry key ", whole, b" (Yes/No)? ") { return Ok(GIVEN_UP); }
+        while let Ok(v) = registry::nth_value(k, 0) { if let Err(e) = registry::unset(s, k, registry::name_of(v)) { return Ok(code(e)); } }
+        return Ok(0);
+    }
+    if path.count == 0 { return Ok(5); }
+    if !sure(s, a, b"Permanently delete the registry key ", whole, b" (Yes/No)? ") { return Ok(GIVEN_UP); }
+    Ok(match remove(s, root, path) { Ok(()) => 0, Err(e) => code(e) })
+}
+fn put_value<S: Sys>(s: &S, b: &mut Buffer<S>, v: u64) {
+    let (name, kind, at, size) = (registry::name_of(v), peek(v + registry::KIND), peek(v + registry::DATA), peek(v + registry::SIZE));
+    b.ascii(b"    ");
+    if name.count == 0 { b.ascii(b"(Default)"); } else { b.wide(name); }
+    b.ascii(b"    ");
+    let mut known = false;
+    for (n, k) in KINDS.iter() { if *k == kind && !known { b.ascii(n); known = true; } }
+    if !known { b.ascii(b"REG_NONE"); }
+    b.ascii(b"    ");
+    match kind {
+        1 | 2 => b.wide(Wide { at, count: size / 2 }.trim()),
+        4 | 11 if size == 4 || size == 8 => { let v = if size == 4 { peek32(at) } else { peek(at) }; b.ascii(b"0x"); let n = digits(v); put_hex(b, v, n); }
+        7 => { let w = Wide { at, count: size / 2 }.trim(); for i in 0..w.count { if w.get(i) == 0 { b.ascii(b"\\0"); } else { b.unit(w.get(i)); } } }
+        _ => for i in 0..size { b.hex(peek8(at + i), 2, true); },
+    }
+    b.ascii(b"\r\n");
+}
+/// Whether a text, with * and ? for others, is what /f looks for: in a name anywhere, or all of it with /e.
+fn wanted<S: Sys>(s: &S, w: Wide, what: Wide, exact: bool) -> bool {
+    if what.count == 0 { return true; }
+    let mut b = Buffer::new(s);
+    if !exact { b.unit(42); }
+    b.wide(what);
+    if !exact { b.unit(42); }
+    crate::path::fits(w, b.done())
+}
+/// Prints a key and, with /s, those below it: how many of its values or keys there were.
+fn show<S: Sys>(s: &S, a: Words, k: u64, whole: Wide, name: Option<Wide>, what: Wide, deep: bool) -> u64 {
+    let mark = s.t(crate::own::SCRATCH);
+    let mut b = Buffer::new(s);
+    let mut n = 0u64;
+    let exact = flag(a, b"/e");
+    let (keys, data) = (flag(a, b"/k"), flag(a, b"/d"));
+    let kind = option(a, b"/t").unwrap_or(NOTHING);
+    let mut i = 0u64;
+    while let Ok(v) = registry::nth_value(k, i) {
+        i += 1;
+        let own = registry::name_of(v);
+        if let Some(name) = name { if !(if name.find(42) < name.count { crate::path::fits(own, name) } else { text::same(own, name) }) { continue; } }
+        if kind.count != 0 { let mut hit = false; for (t, x) in KINDS.iter() { if same(kind, t) && *x == peek(v + registry::KIND) { hit = true; } } if !hit { continue; } }
+        if what.count != 0 {
+            let words = Wide { at: peek(v + registry::DATA), count: peek(v + registry::SIZE) / 2 }.trim();
+            let texts = matches!(peek(v + registry::KIND), 1 | 2 | 7);
+            let hit = (!keys && !data && wanted(s, own, what, exact)) || ((data || !keys) && texts && wanted(s, words, what, exact));
+            if !hit { continue; }
+        }
+        if n == 0 { b.wide(whole); b.ascii(b"\r\n"); }
+        put_value(s, &mut b, v);
+        n += 1;
+    }
+    let listed = n != 0 || (name.is_none() && what.count == 0);
+    if listed && n == 0 && deep { b.wide(whole); b.ascii(b"\r\n"); }
+    if listed && !(name.is_some()) || n != 0 { b.ascii(b"\r\n"); }
+    if b.size != 0 && (n != 0 || deep) { print(s, 1, b.done()); }
+    let mut i = 0u64;
+    let mut plain = Buffer::new(s);
+    while let Ok(c) = registry::nth_key(k, i) {
+        i += 1;
+        let mut t = Buffer::new(s);
+        t.wide(whole); t.unit(92); t.wide(registry::name_of(c));
+        let below = t.done();
+        if deep {
+            if what.count != 0 && !data && wanted(s, registry::name_of(c), what, exact) { let mut t = Buffer::new(s); t.wide(below); t.ascii(b"\r\n\r\n"); print(s, 1, t.done()); n += 1; }
+            n += show(s, a, c, below, name, what, true);
+        } else if name.is_none() && (what.count == 0 || wanted(s, registry::name_of(c), what, exact)) { plain.wide(below); plain.ascii(b"\r\n"); n += 1; }
+    }
+    if plain.size != 0 { print(s, 1, plain.done()); }
+    s.set_t(crate::own::SCRATCH, mark);
+    n
+}
+fn query<S: Sys>(s: &S, a: Words) -> Answer {
+    let Some((root, path, whole)) = root_of(s, a.get(1)) else { return Ok(BAD_KEY); };
+    let k = match open(s, root, path) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let name = if flag(a, b"/ve") { Some(NOTHING) } else { match option(a, b"/v") { Some(w) => if w.get(0) == 47 { None } else { Some(w) }, None => None } };
+    let what = option(a, b"/f").unwrap_or(NOTHING);
+    // One value is told by the key as it is asked for.
+    if let Some(name) = name { if !flag(a, b"/s") && name.count == 0 && registry::get(k, name).is_err() { return Ok(2); } }
+    tell(s, 1, b"\r\n");
+    let n = show(s, a, k, whole, name, what, flag(a, b"/s"));
+    if what.count != 0 {
+        let mut b = Buffer::new(s);
+        b.ascii(b"End of search: "); b.number(n, true); b.ascii(b" match(es) found.\r\n");
+        print(s, 1, b.done());
+        return Ok(if n == 0 { TOLD } else { 0 });
+    }
+    Ok(if n == 0 && name.is_some() { 2 } else { 0 })
+}
+fn copy_all<S: Sys>(s: &S, from: u64, to: u64, deep: bool) -> Result<(), u64> {
+    let mut i = 0u64;
+    while let Ok(v) = registry::nth_value(from, i) { registry::set(s, to, registry::name_of(v), peek(v + registry::KIND), peek(v + registry::DATA), peek(v + registry::SIZE))?; i += 1; }
+    let mut i = 0u64;
+    while deep { let Ok(k) = registry::nth_key(from, i) else { break; }; i += 1; let (n, _) = registry::create(s, to, registry::name_of(k), false)?; if n != from { copy_all(s, k, n, true)?; } }
+    Ok(())
+}
+fn copy_key<S: Sys>(s: &S, a: Words) -> Answer {
+    let (Some((r, p, _)), Some((q, t, _))) = (root_of(s, a.get(1)), root_of(s, a.get(2))) else { return Ok(BAD_KEY); };
+    let from = match open(s, r, p) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    let to = match create(s, q, t) { Ok(k) => k, Err(e) => return Ok(code(e)) };
+    Ok(match copy_all(s, from, to, flag(a, b"/s")) { Ok(()) => 0, Err(e) => code(e) })
+}
+
+// The text form.
+
+/// Reads a file of the text form. With `told`, as reg.exe, the answer is printed.
+fn import<S: Sys>(s: &S, name: Wide, told: bool) -> Answer {
+    let path = crate::path::full(s, name);
+    let r = match text_of(s, path) { None => 2, Some((w, narrow)) => if take(s, w, narrow) { 0 } else { 1 } };
+    if told {
+        if r == 2 { return end(s, 2, b"ERROR: Error opening the file. There may be a disk or file system error.\r\n", 1); }
+        return if r == 0 { end(s, 2, b"The operation completed successfully.\r\n", 0) } else { end(s, 2, b"ERROR: The specified file is not a registry script. You can only import registry files.\r\n", 1) };
+    }
+    Ok(r)
+}
+/// A file's text and whether it is of the old form, whose data has texts in the ANSI page.
+fn text_of<S: Sys>(s: &S, path: Wide) -> Option<(Wide, bool)> {
+    let (at, size) = crate::k_volumes::whole_file(s, path).ok()?;
+    if size >= 2 && peek16(at) == 0xFEFF { return Some((Wide { at: at + 2, count: size / 2 - 1 }, false)); }
+    let skip = if size >= 3 && peek32(at) & 0xFFFFFF == 0xBFBBEF { 3 } else { 0 };
+    let w = keep_wide(text::widen(s, if skip != 0 { text::UTF8 } else { text::ANSI }, at + skip, size - skip).0);
+    Some((w, trimmed(w).starts(b"REGEDIT4")))
+}
+fn trimmed(w: Wide) -> Wide {
+    let mut w = w;
+    while w.count != 0 && w.get(0) <= 32 { w = w.from(1); }
+    while w.count != 0 && w.get(w.count - 1) <= 32 { w = w.first(w.count - 1); }
+    w
+}
+/// A text in quotes at the start of a line, without its escapes, and what follows it.
+fn quoted<S: Sys>(s: &S, w: Wide) -> Option<(Wide, Wide)> {
+    if w.get(0) != 34 { return None; }
+    let mut b = Buffer::new(s);
+    let mut i = 1u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c == 34 { return Some((b.done(), w.from(i + 1))); }
+        if c == 92 && i + 1 < w.count { i += 1; let n = w.get(i); b.unit(if n == 110 { 10 } else if n == 114 { 13 } else { n }); } else { b.unit(c); }
+        i += 1;
+    }
+    None
+}
+/// Does what the text says: whether it is of the form at all.
+fn take<S: Sys>(s: &S, w: Wide, narrow: bool) -> bool {
+    let mut rest = w;
+    let first = trimmed(rest.first(rest.find(10)));
+    if !first.starts(b"REGEDIT4") && !first.starts(b"Windows Registry Editor Version") { return false; }
+    let mut key = 0u64;
+    rest = rest.from(rest.find(10) + 1);
+    while rest.count != 0 {
+        let mark = s.t(crate::own::SCRATCH);
+        // A line that ends with \ goes on in the next, outside of quotes.
+        let mut b = Buffer::new(s);
+        loop {
+            let l = trimmed(rest.first(rest.find(10)));
+            rest = rest.from(rest.find(10) + 1);
+            let more = b.size != 0 || (l.get(0) != 91 && l.get(0) != 59);
+            if more && l.count != 0 && l.get(l.count - 1) == 92 && rest.count != 0 && !ends_quoted(l) { b.wide(l.first(l.count - 1)); continue; }
+            b.wide(l);
+            break;
+        }
+        let l = b.done();
+        if l.get(0) == 91 && l.count > 2 {
+            let mut n = l.count - 1;
+            while n > 1 && l.get(n) != 93 { n -= 1; }
+            let inner = l.from(1).first(n - 1);
+            let gone = inner.get(0) == 45;
+            key = 0;
+            if let Some((root, path, _)) = root_of(s, if gone { inner.from(1) } else { inner }) {
+                if gone { if path.count != 0 { let _ = remove(s, root, path); } } else { key = create(s, root, path).unwrap_or(0); }
+            }
+        } else if key != 0 && (l.get(0) == 34 || l.get(0) == 64) {
+            let (name, more) = if l.get(0) == 64 { (NOTHING, l.from(1)) } else { quoted(s, l).unwrap_or((NOTHING, NOTHING)) };
+            let more = trimmed(more);
+            if more.get(0) == 61 { value(s, key, name, trimmed(more.from(1)), narrow); }
+        }
+        s.set_t(crate::own::SCRATCH, mark);
+    }
+    true
+}
+/// Whether a line's last \ is in quotes, or there is an odd number of quotes before it.
+fn ends_quoted(l: Wide) -> bool { let (mut open, mut i) = (false, 0u64); while i < l.count { let c = l.get(i); if open && c == 92 { i += 1; } else if c == 34 { open = !open; } i += 1; } open }
+fn value<S: Sys>(s: &S, key: u64, name: Wide, w: Wide, narrow: bool) {
+    if w.get(0) == 45 { let _ = registry::unset(s, key, name); return; }
+    if let Some((t, _)) = quoted(s, w) { let mut b = Buffer::new(s); b.wide(t); b.unit(0); let _ = registry::set(s, key, name, 1, b.at, b.size); return; }
+    if begins(w, b"dword:") { let r = scratch(s, 8); poke(r, text::number(trimmed(w.from(6)), 16).0 & 0xFFFFFFFF); let _ = registry::set(s, key, name, 4, r, 4); return; }
+    if !begins(w, b"hex") { return; }
+    let k = w.find(58);
+    let kind = if w.get(3) == 40 { text::number(w.from(4), 16).0 } else { 3 };
+    let mut b = Buffer::new(s);
+    let mut i = k + 1;
+    while i < w.count {
+        let x = digit(w.get(i));
+        if x > 15 { if w.get(i) == 59 { break; } i += 1; continue; }
+        let y = digit(w.get(i + 1));
+        if y > 15 { b.byte(x); i += 1; } else { b.byte(x << 4 | y); i += 2; }
+    }
+    if narrow && matches!(kind, 1 | 2 | 7) { let t = text::widen(s, text::ANSI, b.at, b.size).0; let _ = registry::set(s, key, name, kind, t.at, 2 * t.count); return; }
+    let _ = registry::set(s, key, name, kind, b.at, b.size);
+}
+fn put_quoted<S: Sys>(b: &mut Buffer<S>, w: Wide) { b.unit(34); for i in 0..w.count { let c = w.get(i); if c == 34 || c == 92 { b.unit(92); } b.unit(c); } b.unit(34); }
+fn put_key<S: Sys>(s: &S, b: &mut Buffer<S>, k: u64, whole: Wide) {
+    b.ascii(b"\r\n["); b.wide(whole); b.ascii(b"]\r\n");
+    let mut i = 0u64;
+    while let Ok(v) = registry::nth_value(k, i) {
+        i += 1;
+        let (name, kind, at, size) = (registry::name_of(v), peek(v + registry::KIND), peek(v + registry::DATA), peek(v + registry::SIZE));
+        let start = b.size;
+        if name.count == 0 { b.unit(64); } else { put_quoted(b, name); }
+        b.unit(61);
+        let w = Wide { at, count: size / 2 };
+        // A text that is only one, with its zero.
+        if kind == 1 && size >= 2 && size & 1 == 0 && w.find(0) == w.count - 1 && w.find(10) == w.count && w.find(13) == w.count { put_quoted(b, w.first(w.count - 1)); }
+        else if kind == 4 && size == 4 { b.ascii(b"dword:"); put_hex(b, peek32(at), 8); }
+        else {
+            b.ascii(b"hex");
+            if kind != 3 { b.unit(40); let n = digits(kind); put_hex(b, kind, n); b.unit(41); }
+            b.unit(58);
+            let mut line = (b.size - start) / 2;
+            for i in 0..size {
+                put_hex(b, peek8(at + i), 2);
+                line += 3;
+                if i + 1 != size { b.unit(44); if line > 76 { b.ascii(b"\\\r\n  "); line = 2; } }
+            }
+        }
+        b.ascii(b"\r\n");
+    }
+    let mut i = 0u64;
+    while let Ok(c) = registry::nth_key(k, i) { i += 1; let mut t = Buffer::new(s); t.wide(whole); t.unit(92); t.wide(registry::name_of(c)); let w = t.done(); put_key(s, b, c, w); }
+}
+/// Writes a key and all below it into a file: whether the key is there.
+fn export<S: Sys>(s: &S, name: Wide, key: Wide) -> Result<bool, Fault> {
+    let Some((root, path, whole)) = root_of(s, key) else { return Ok(false); };
+    let Ok(k) = open(s, root, path) else { return Ok(false); };
+    let mut b = Buffer::new(s);
+    b.unit(0xFEFF);
+    b.ascii(b"Windows Registry Editor Version 5.00\r\n");
+    put_key(s, &mut b, k, whole);
+    b.ascii(b"\r\n");
+    let h = files::create_file(s, crate::path::full(s, name), 0x40000000, 0, 2, 0x80)?;
+    let Ok(o) = files::file_of(s, h) else { return Ok(false); };
+    let _ = crate::file::write(s, o, b.at, b.size, None);
+    crate::object::close(s, h);
+    Ok(true)
+}
+
+/// regedit.exe: a file to take in, without questions with /s; /e writes a key to one, and /d takes a key away. Partial: there is
+/// no window to look at the registry with.
+pub fn RegeditStart<S: Sys>(s: &S, _peb: u64) -> Answer {
+    let a = words(s);
+    let mut quiet = false;
+    let mut code = 0u64;
+    let mut i = 0u64;
+    while i < a.n {
+        let w = a.get(i);
+        i += 1;
+        if is(w, b"/s") || is(w, b"-s") { quiet = true; continue; }
+        if is(w, b"/e") || is(w, b"/a") || is(w, b"-e") { let whole = if a.get(i + 1).count == 0 { ascii(s, b"HKEY_LOCAL_MACHINE") } else { a.get(i + 1) }; if !export(s, a.get(i), whole)? { code = 1; } break; }
+        if is(w, b"/d") || is(w, b"-d") { if let Some((root, path, _)) = root_of(s, a.get(i)) { if path.count != 0 { let _ = remove(s, root, path); } } break; }
+        if w.get(0) == 47 && w.count == 2 { continue; }
+        if !quiet {
+            let mut b = Buffer::new(s);
+            b.ascii(b"Adding information can unintentionally change or delete values and cause components to stop working correctly. If you do not trust the source of this information in ");
+            b.wide(w);
+            b.ascii(b", do not add it to the registry.\n\nAre you sure you want to continue?");
+            // MB_YESNO and MB_ICONWARNING; IDYES is 6.
+            if ask(s, b"Registry Editor", b.done(), 0x34)? != 6 { continue; }
+        }
+        let r = import(s, w, false)?;
+        if r != 0 { code = 1; }
+        if quiet { continue; }
+        let mut b = Buffer::new(s);
+        if r == 0 { b.ascii(b"The keys and values contained in "); b.wide(w); b.ascii(b" have been successfully added to the registry."); } else { b.ascii(b"Cannot import "); b.wide(w); b.ascii(if r == 2 { b": Error opening the file." } else { b": The specified file is not a registry script." }); }
+        ask(s, b"Registry Editor", b.done(), if r == 0 { 0x40 } else { 0x10 })?;
+    }
+    crate::process::exit(s, code)
+}

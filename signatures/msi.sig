@@ -98,12 +98,12 @@ MsiQueryProductStateW i32(wstr) @113 implemented
 MsiQueryProductStateA i32(str) @112 implemented
 MsiGetProductInfoW u32(wstr,wstr,ptr,ptr) @70 implemented
 MsiGetProductInfoA u32(str,str,ptr,ptr) @67 implemented
-MsiGetProductInfoExW u32(wstr,wstr,u32,wstr,ptr,ptr) implemented
-MsiGetProductInfoExA u32(str,str,u32,str,ptr,ptr) implemented
+MsiGetProductInfoExW u32(wstr,wstr,u32,wstr,ptr,ptr) @248 implemented
+MsiGetProductInfoExA u32(str,str,u32,str,ptr,ptr) @247 implemented
 MsiEnumProductsW u32(u32,ptr) @45 implemented
 MsiEnumProductsA u32(u32,ptr) @44 implemented
-MsiEnumProductsExW u32(wstr,wstr,u32,u32,ptr,ptr,ptr,ptr) implemented
-MsiEnumProductsExA u32(str,str,u32,u32,ptr,ptr,ptr,ptr) implemented
+MsiEnumProductsExW u32(wstr,wstr,u32,u32,ptr,ptr,ptr,ptr) @246 implemented
+MsiEnumProductsExA u32(str,str,u32,u32,ptr,ptr,ptr,ptr) @245 implemented
 MsiEnumRelatedProductsW u32(wstr,u32,u32,ptr) @205 implemented
 MsiEnumRelatedProductsA u32(str,u32,u32,ptr) @204 implemented
 MsiGetProductCodeW u32(wstr,ptr) @66 implemented
@@ -112,12 +112,12 @@ MsiEnumFeaturesW u32(wstr,u32,ptr,ptr) @43 implemented
 MsiEnumFeaturesA u32(str,u32,ptr,ptr) @42 implemented
 MsiQueryFeatureStateW i32(wstr,wstr) @111 implemented
 MsiQueryFeatureStateA i32(str,str) @110 implemented
-MsiQueryFeatureStateExW u32(wstr,wstr,u32,wstr,ptr) implemented
-MsiQueryFeatureStateExA u32(str,str,u32,str,ptr) implemented
+MsiQueryFeatureStateExW u32(wstr,wstr,u32,wstr,ptr) @252 implemented
+MsiQueryFeatureStateExA u32(str,str,u32,str,ptr) @251 implemented
 MsiUseFeatureW u32(wstr,wstr) @155 partial
 MsiUseFeatureA u32(str,str) @154 partial
-MsiUseFeatureExW u32(wstr,wstr,u32,u32) partial
-MsiUseFeatureExA u32(str,str,u32,u32) partial
+MsiUseFeatureExW u32(wstr,wstr,u32,u32) @193 partial
+MsiUseFeatureExA u32(str,str,u32,u32) @192 partial
 MsiGetFeatureUsageW u32(wstr,wstr,ptr,ptr) @60 partial
 MsiGetFeatureUsageA u32(str,str,ptr,ptr) @59 partial
 MsiEnumComponentsW u32(u32,ptr) @41 implemented
@@ -126,8 +126,8 @@ MsiEnumClientsW u32(wstr,u32,ptr) @37 implemented
 MsiEnumClientsA u32(str,u32,ptr) @36 implemented
 MsiGetComponentPathW u32(ptr,wstr,ptr,ptr) @173 implemented
 MsiGetComponentPathA u32(ptr,str,ptr,ptr) @172 implemented
-MsiGetComponentPathExW u32(ptr,wstr,wstr,u32,ptr,ptr) implemented
-MsiGetComponentPathExA u32(ptr,str,str,u32,ptr,ptr) implemented
+MsiGetComponentPathExW u32(ptr,wstr,wstr,u32,ptr,ptr) @294 implemented
+MsiGetComponentPathExA u32(ptr,str,str,u32,ptr,ptr) @293 implemented
 MsiLocateComponentW u32(wstr,ptr,ptr) @90 implemented
 MsiLocateComponentA u32(str,ptr,ptr) @89 implemented
 MsiProvideComponentW u32(ptr,wstr,wstr,u32,ptr,ptr) @107 partial
@@ -138,12 +138,12 @@ MsiEnumComponentQualifiersW u32(wstr,u32,ptr,ptr,ptr,ptr) @39 partial
 MsiEnumComponentQualifiersA u32(str,u32,ptr,ptr,ptr,ptr) @38 partial
 MsiEnumPatchesW u32(wstr,u32,ptr,ptr,ptr) @181 partial
 MsiEnumPatchesA u32(str,u32,ptr,ptr,ptr) @180 partial
-MsiEnumPatchesExW u32(wstr,wstr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr) partial
-MsiEnumPatchesExA u32(str,str,u32,u32,u32,ptr,ptr,ptr,ptr,ptr) partial
+MsiEnumPatchesExW u32(wstr,wstr,u32,u32,u32,ptr,ptr,ptr,ptr,ptr) @270 partial
+MsiEnumPatchesExA u32(str,str,u32,u32,u32,ptr,ptr,ptr,ptr,ptr) @269 partial
 MsiGetPatchInfoW u32(wstr,wstr,ptr,ptr) @179 partial
 MsiGetPatchInfoA u32(str,str,ptr,ptr) @178 partial
-MsiGetPatchInfoExW u32(wstr,wstr,wstr,u32,wstr,ptr,ptr) partial
-MsiGetPatchInfoExA u32(str,str,str,u32,str,ptr,ptr) partial
+MsiGetPatchInfoExW u32(wstr,wstr,wstr,u32,wstr,ptr,ptr) @244 partial
+MsiGetPatchInfoExA u32(str,str,str,u32,str,ptr,ptr) @243 partial
 MsiIsProductElevatedW u32(wstr,ptr) @215 implemented
 MsiIsProductElevatedA u32(str,ptr) @214 implemented
 MsiGetShortcutTargetW u32(wstr,ptr,ptr,ptr) @217 partial
@@ -158,24 +158,25 @@ MsiGetFileHashW u32(wstr,u32,ptr) @219 implemented
 MsiGetFileHashA u32(str,u32,ptr) @218 implemented
 MsiVerifyPackageW u32(wstr) @157 implemented
 MsiVerifyPackageA u32(str) @156 implemented
-MsiSourceListGetInfoW u32(wstr,wstr,u32,u32,wstr,ptr,ptr) partial
-MsiSourceListGetInfoA u32(str,str,u32,u32,str,ptr,ptr) partial
-MsiSourceListSetInfoW u32(wstr,wstr,u32,u32,wstr,wstr) partial
-MsiSourceListSetInfoA u32(str,str,u32,u32,str,str) partial
-MsiSourceListAddSourceW u32(wstr,wstr,u32,wstr) partial
-MsiSourceListAddSourceA u32(str,str,u32,str) partial
-MsiSourceListAddSourceExW u32(wstr,wstr,u32,u32,wstr,u32) partial
-MsiSourceListAddSourceExA u32(str,str,u32,u32,str,u32) partial
-MsiSourceListAddMediaDiskW u32(wstr,wstr,u32,u32,u32,wstr,wstr) partial
-MsiSourceListAddMediaDiskA u32(str,str,u32,u32,u32,str,str) partial
-MsiSourceListClearAllW u32(wstr,wstr,u32) partial
-MsiSourceListClearAllA u32(str,str,u32) partial
-MsiSourceListForceResolutionW u32(wstr,wstr,u32) partial
-MsiSourceListForceResolutionA u32(str,str,u32) partial
-MsiSourceListEnumSourcesW u32(wstr,wstr,u32,u32,u32,ptr,ptr) partial
-MsiSourceListEnumSourcesA u32(str,str,u32,u32,u32,ptr,ptr) partial
+MsiSourceListGetInfoW u32(wstr,wstr,u32,u32,wstr,ptr,ptr) @266 partial
+MsiSourceListGetInfoA u32(str,str,u32,u32,str,ptr,ptr) @265 partial
+MsiSourceListSetInfoW u32(wstr,wstr,u32,u32,wstr,wstr) @268 partial
+MsiSourceListSetInfoA u32(str,str,u32,u32,str,str) @267 partial
+MsiSourceListAddSourceW u32(wstr,wstr,u32,wstr) @211 partial
+MsiSourceListAddSourceA u32(str,str,u32,str) @210 partial
+MsiSourceListAddSourceExW u32(wstr,wstr,u32,u32,wstr,u32) @256 partial
+MsiSourceListAddSourceExA u32(str,str,u32,u32,str,u32) @255 partial
+MsiSourceListAddMediaDiskW u32(wstr,wstr,u32,u32,u32,wstr,wstr) @274 partial
+MsiSourceListAddMediaDiskA u32(str,str,u32,u32,u32,str,str) @273 partial
+MsiSourceListClearAllW u32(wstr,wstr,u32) @209 partial
+MsiSourceListClearAllA u32(str,str,u32) @208 partial
+MsiSourceListForceResolutionW u32(wstr,wstr,u32) @213 partial
+MsiSourceListForceResolutionA u32(str,str,u32) @212 partial
+MsiSourceListEnumSourcesW u32(wstr,wstr,u32,u32,u32,ptr,ptr) @264 partial
+MsiSourceListEnumSourcesA u32(str,str,u32,u32,u32,ptr,ptr) @263 partial
 
 module msi_main msi
+DllGetVersion i32(ptr) implemented shlwapi
 MsiInstallProductW u32(wstr,wstr) @88 implemented
 MsiInstallProductA u32(str,str) @87 implemented
 MsiConfigureProductW u32(wstr,u32,u32) @16 implemented
@@ -191,25 +192,25 @@ MsiReinstallFeatureA u32(str,str,u32) @126 implemented
 MsiSetInternalUI u32(u32,ptr) @141 implemented
 MsiSetExternalUIW ptr(ptr,u32,ptr) @137 implemented
 MsiSetExternalUIA ptr(ptr,u32,ptr) @136 implemented
-MsiSetExternalUIRecord u32(ptr,u32,ptr,ptr) implemented
+MsiSetExternalUIRecord u32(ptr,u32,ptr,ptr) @281 implemented
 MsiEnableLogW u32(u32,wstr,u32) @169 implemented
 MsiEnableLogA u32(u32,str,u32) @168 implemented
-MsiBeginTransactionW u32(wstr,u32,ptr,ptr) partial
-MsiBeginTransactionA u32(str,u32,ptr,ptr) partial
-MsiEndTransaction u32(u32) partial
-MsiJoinTransaction u32(u32,u32,ptr) partial
+MsiBeginTransactionW u32(wstr,u32,ptr,ptr) @285 partial
+MsiBeginTransactionA u32(str,u32,ptr,ptr) @284 partial
+MsiEndTransaction u32(u32) @286 partial
+MsiJoinTransaction u32(u32,u32,ptr) @287 partial
 MsiApplyPatchW u32(wstr,wstr,u32,wstr) @175 implemented
 MsiApplyPatchA u32(str,str,u32,str) @174 implemented
-MsiApplyMultiplePatchesW u32(wstr,wstr,wstr) partial
-MsiApplyMultiplePatchesA u32(str,str,str) partial
+MsiApplyMultiplePatchesW u32(wstr,wstr,wstr) @240 partial
+MsiApplyMultiplePatchesA u32(str,str,str) @239 partial
 MsiRemovePatchesW u32(wstr,wstr,u32,wstr) @238 partial
 MsiRemovePatchesA u32(str,str,u32,str) @237 partial
-MsiDetermineApplicablePatchesW u32(wstr,u32,ptr) partial
-MsiDetermineApplicablePatchesA u32(str,u32,ptr) partial
-MsiDeterminePatchSequenceW u32(wstr,wstr,u32,u32,ptr) partial
-MsiDeterminePatchSequenceA u32(str,str,u32,u32,ptr) partial
-MsiExtractPatchXMLDataW u32(wstr,u32,ptr,ptr) partial
-MsiExtractPatchXMLDataA u32(str,u32,ptr,ptr) partial
+MsiDetermineApplicablePatchesW u32(wstr,u32,ptr) @278 partial
+MsiDetermineApplicablePatchesA u32(str,u32,ptr) @277 partial
+MsiDeterminePatchSequenceW u32(wstr,wstr,u32,u32,ptr) @254 partial
+MsiDeterminePatchSequenceA u32(str,str,u32,u32,ptr) @253 partial
+MsiExtractPatchXMLDataW u32(wstr,u32,ptr,ptr) @242 partial
+MsiExtractPatchXMLDataA u32(str,u32,ptr,ptr) @241 partial
 
 # The installer's own, behind its dialogs.
 module msi_ui msi

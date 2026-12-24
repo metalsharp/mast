@@ -30,6 +30,8 @@ const SECTION_KEY: u64 = 1 << 56;
 const SRW_KEY: u64 = 2 << 56;
 const CONDITION_KEY: u64 = 3 << 56;
 const ONCE_KEY: u64 = 4 << 56;
+const RELEASE_KEY: u64 = 5 << 56;
+const AWAIT_KEY: u64 = 6 << 56;
 
 /// What `wait_or_change` gives when its word changed.
 pub const CHANGED: u64 = 0xFFFF;
@@ -53,6 +55,8 @@ pub fn left<S: Sys>(s: &S, end: u64) -> u64 {
 
 /// Wakes the thread with these records, if it sleeps.
 pub fn rouse<S: Sys>(s: &S, thread: u64) {
+    // Who set it before has it woken.
+    if peek32(thread + WAKE) != 0 { return; }
     poke32(thread + WAKE, 1);
     s.wake(thread + WAKE);
 }
@@ -68,7 +72,8 @@ fn sleep<S: Sys>(s: &S, units: u64) {
 fn ready<S: Sys>(s: &S, o: u64) -> bool {
     match peek(o + TYPE) {
         // A port's SIGNAL counts its packets, which the waiter takes itself, see `port`.
-        EVENT | SEMAPHORE | THREAD_OBJECT | TIMER | PORT | crate::object::DEBUG => peek(o + SIGNAL) != 0,
+        THREAD_OBJECT => { crate::far::refresh(s, o); peek(o + SIGNAL) != 0 }
+        EVENT | SEMAPHORE | TIMER | PORT | crate::object::DEBUG => peek(o + SIGNAL) != 0,
         PROCESS_OBJECT => { crate::peers::refresh(s, o); peek(o + SIGNAL) != 0 }
         MUTANT => peek(o + SIGNAL) == 0 || peek(o + OWNER) == s.t(THREAD_ID),
         FILE => true,
@@ -179,7 +184,7 @@ fn wait_in<S: Sys>(s: &S, list: u64, count: u64, all: bool, end: u64, alertable:
         if alertable && s.t(APCS) != 0 { break USER_APC; }
         if let Some(r) = ended(s, list, count, all) { break r; }
         if word != 0 && peek(word) != 0 { break CHANGED; }
-        let mut units = least(left(s, end), crate::timer::soonest(s));
+        let mut units = least(left(s, end), crate::timer::soonest(s, list, count, alertable));
         // Another process can't wake it: it looks again in a while, sooner at first.
         if crate::shared_object::any_shared(list, count) { units = least(units, polled); polled = least(2 * polled, crate::shared_object::POLL); }
         if units == 0 { if left(s, end) == 0 { break TIMEOUT; } continue; }
@@ -206,7 +211,7 @@ pub fn pause<S: Sys>(s: &S, limit: u64, alertable: bool) -> Answer {
         let units = left(s, end);
         if units == 0 { return Ok(SUCCESS); }
         poke32(s.thread() + WAKE, 0);
-        sleep(s, if alertable { least(units, crate::timer::soonest(s)) } else { units });
+        sleep(s, if alertable { least(units, crate::timer::soonest(s, 0, 0, true)) } else { units });
     }
 }
 
@@ -299,9 +304,13 @@ pub fn limit_of<S: Sys>(s: &S, at: u64) -> Answer {
 }
 pub fn milliseconds(value: u64) -> u64 { if value & 0xFFFFFFFF == 0xFFFFFFFF { FOREVER } else { (value & 0xFFFFFFFF) * 10000 } }
 
-// RTL_CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount. LockCount is
-// -1 while no thread has it and -2 while one does, and LockSemaphore counts the threads that wait. A 32-bit program's
+// RTL_CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount. A 32-bit program's
 // has 24 bytes, and the four that aren't numbers of 32 bits take 4 each.
+//
+// LockCount is what threads fight for, in the form that Microsoft's page on displaying critical sections gives: bit 0 is clear
+// while a thread has it, bit 1 is clear while a thread that was woken for it is on its way, and the rest is the ones' complement
+// of the number of threads that wait. So -1 is free and -2 is taken. The other fields are the owner's to write. A section that
+// nobody else wants is taken and left by `signatures/guest.s` without the runtime, so here LockCount changes by `exchange` alone.
 struct Section { p: u64, small: bool }
 impl Section {
     fn at<S: Sys>(s: &S, at: u64) -> Result<Section, Fault> {
@@ -310,21 +319,21 @@ impl Section {
     }
     fn get(&self, wide: u64, narrow: u64) -> u64 { if self.small { peek32(self.p + narrow) } else { peek(self.p + wide) } }
     fn set(&self, wide: u64, narrow: u64, value: u64) { if self.small { poke32(self.p + narrow, value); } else { poke(self.p + wide, value); } }
-    fn set_locks(&self, value: u64) { poke32(self.p + if self.small { 4 } else { 8 }, value); }
+    fn place(&self) -> u64 { self.p + if self.small { 4 } else { 8 } }
+    fn locks(&self) -> u64 { peek32(self.place()) }
+    fn change<S: Sys>(&self, s: &S, old: u64, new: u64) -> bool { s.exchange(self.place(), 4, old, new & 0xFFFFFFFF) }
     fn depth(&self) -> u64 { peek32(self.p + if self.small { 8 } else { 12 }) }
     fn set_depth(&self, value: u64) { poke32(self.p + if self.small { 8 } else { 12 }, value); }
     fn owner(&self) -> u64 { self.get(16, 12) }
     fn set_owner(&self, value: u64) { self.set(16, 12, value); }
-    fn waiters(&self) -> u64 { self.get(24, 16) }
-    fn set_waiters(&self, value: u64) { self.set(24, 16, value); }
 }
 pub fn section_new<S: Sys>(s: &S, at: u64, spin: u64) -> Result<(), Fault> {
     let c = Section::at(s, at)?;
     c.set(0, 0, 0xFFFFFFFFFFFFFFFF);
-    c.set_locks(0xFFFFFFFF);
+    poke32(c.place(), 0xFFFFFFFF);
     c.set_depth(0);
     c.set_owner(0);
-    c.set_waiters(0);
+    c.set(24, 16, 0);
     c.set(32, 20, spin & 0xFFFFFF);
     Ok(())
 }
@@ -336,17 +345,21 @@ pub fn section_enter<S: Sys>(s: &S, at: u64, only_try: bool) -> Result<bool, Fau
     let me = s.t(THREAD_ID);
     loop {
         let c = Section::at(s, at)?;
-        let depth = c.depth();
-        if depth == 0 || c.owner() == me {
-            if depth == 0 { c.set_locks(0xFFFFFFFE); c.set_owner(me); }
-            c.set_depth(depth + 1);
+        if c.owner() == me { c.set_depth(c.depth() + 1); return Ok(true); }
+        let v = c.locks();
+        // One of zeros, which a program forgot to initialize, is free too.
+        if v & 1 != 0 || (v == 0 && c.owner() == 0 && c.depth() == 0) {
+            if !c.change(s, v, if v == 0 { 0xFFFFFFFE } else { v & !1 }) { continue; }
+            c.set_owner(me);
+            c.set_depth(1);
             return Ok(true);
         }
         if only_try { return Ok(false); }
-        c.set_waiters(c.waiters() + 1);
+        if !c.change(s, v, v.wrapping_sub(4)) { continue; }
         wait_key(s, SECTION_KEY | at, FOREVER);
+        // It waits no more, and is the one that was on its way.
         let c = Section::at(s, at)?;
-        c.set_waiters(c.waiters().wrapping_sub(1));
+        loop { let v = c.locks(); if c.change(s, v, (v + 4) | 2) { break; } }
     }
 }
 pub fn section_leave<S: Sys>(s: &S, at: u64) -> Result<(), Fault> {
@@ -355,12 +368,16 @@ pub fn section_leave<S: Sys>(s: &S, at: u64) -> Result<(), Fault> {
     // Leaving one that the thread doesn't have is the program's error, and does nothing.
     if depth == 0 || c.owner() != s.t(THREAD_ID) { return Ok(()); }
     c.set_depth(depth - 1);
-    if depth == 1 {
-        c.set_owner(0);
-        c.set_locks(0xFFFFFFFF);
-        if c.waiters() != 0 { wake_key(s, SECTION_KEY | at, false); }
+    if depth != 1 { return Ok(()); }
+    c.set_owner(0);
+    loop {
+        let v = c.locks();
+        let wakes = v & 2 != 0 && v | 3 != 0xFFFFFFFF;
+        if !c.change(s, v, if wakes { (v | 1) & !2 } else { v | 1 }) { continue; }
+        // One that waited is gone without a wake only if its thread was ended.
+        if wakes && wake_key(s, SECTION_KEY | at, false) == 0 { loop { let v = c.locks(); if c.change(s, v, v | 2) { break; } } }
+        return Ok(());
     }
-    Ok(())
 }
 
 // SRWLOCK: bit 0 is set while it is held, bit 1 while threads wait, and the bits from 4 on count the threads that
@@ -369,40 +386,53 @@ pub fn section_leave<S: Sys>(s: &S, at: u64) -> Result<(), Fault> {
 const HELD: u64 = 1;
 const WAITING: u64 = 2;
 const ONE_SHARED: u64 = 16;
+/// One that nobody else wants is taken and given back by `signatures/guest.s`, so the word changes by `exchange` alone.
+struct Word { p: u64, size: u64 }
+impl Word {
+    fn at<S: Sys>(s: &S, at: u64) -> Result<Word, Fault> { let size = if s.small(at) { 4 } else { 8 }; Ok(Word { p: s.span(at, size, WRITE)?, size }) }
+    fn get(&self) -> u64 { if self.size == 4 { peek32(self.p) } else { peek(self.p) } }
+    fn change<S: Sys>(&self, s: &S, old: u64, new: u64) -> bool { s.exchange(self.p, self.size, old, new) }
+}
 pub fn srw_take<S: Sys>(s: &S, at: u64, alone: bool, only_try: bool) -> Result<bool, Fault> {
     loop {
-        let v = s.rp(at)?;
+        let w = Word::at(s, at)?;
+        let v = w.get();
         if v & HELD == 0 {
-            s.wp(at, v | HELD | if alone { 0 } else { ONE_SHARED })?;
-            return Ok(true);
+            if w.change(s, v, v | HELD | if alone { 0 } else { ONE_SHARED }) { return Ok(true); }
+            continue;
         }
         // Readers join readers, unless a writer waits: then they wait too, so that writers don't starve.
-        if !alone && v >= ONE_SHARED && v & WAITING == 0 { s.wp(at, v + ONE_SHARED)?; return Ok(true); }
+        if !alone && v >= ONE_SHARED && v & WAITING == 0 {
+            if w.change(s, v, v + ONE_SHARED) { return Ok(true); }
+            continue;
+        }
         if only_try { return Ok(false); }
-        s.wp(at, v | WAITING)?;
-        wait_key(s, SRW_KEY | at, FOREVER);
+        if w.change(s, v, v | WAITING) { wait_key(s, SRW_KEY | at, FOREVER); }
     }
 }
 pub fn srw_give<S: Sys>(s: &S, at: u64, alone: bool) -> Result<(), Fault> {
-    let v = s.rp(at)?;
-    if v & HELD == 0 { return Ok(()); }
-    let readers = v >> 4;
-    let left = if alone || readers <= 1 { 0 } else { v - ONE_SHARED };
-    if left != 0 { return s.wp(at, left); }
-    s.wp(at, 0)?;
-    // Each thread that waited looks again, and marks the lock again if it still has to wait.
-    if v & WAITING != 0 { wake_key(s, SRW_KEY | at, true); }
-    Ok(())
+    let w = Word::at(s, at)?;
+    loop {
+        let v = w.get();
+        if v & HELD == 0 { return Ok(()); }
+        let left = if alone || v >> 4 <= 1 { 0 } else { v - ONE_SHARED };
+        if !w.change(s, v, left) { continue; }
+        // Each thread that waited looks again, and marks the lock again if it still has to wait.
+        if left == 0 && v & WAITING != 0 { wake_key(s, SRW_KEY | at, true); }
+        return Ok(());
+    }
 }
 
-// Condition variables: the variable's word is never read, only its address.
+// Condition variables: the variable's word is 1 while threads may wait for it, which `signatures/guest.s` looks at before it
+// has one woken, and otherwise only its address counts. A thread marks it before it gives the lock back, so that who changes
+// under the lock what is waited for sees the mark.
 fn condition_end<S: Sys>(s: &S, woken: bool) -> Answer {
     if woken { return Ok(1); }
     crate::rtl::set_last_error(s, ERROR_TIMEOUT);
     Ok(0)
 }
 pub fn sleep_on_section<S: Sys>(s: &S, at: u64, section: u64, limit: u64) -> Answer {
-    s.rp(at)?;
+    s.wp(at, 1)?;
     let end = deadline(s, limit);
     section_leave(s, section)?;
     let woken = wait_key(s, CONDITION_KEY | at, end);
@@ -410,7 +440,7 @@ pub fn sleep_on_section<S: Sys>(s: &S, at: u64, section: u64, limit: u64) -> Ans
     condition_end(s, woken)
 }
 pub fn sleep_on_srw<S: Sys>(s: &S, at: u64, lock: u64, limit: u64, shared: bool) -> Answer {
-    s.rp(at)?;
+    s.wp(at, 1)?;
     let end = deadline(s, limit);
     srw_give(s, lock, !shared)?;
     let woken = wait_key(s, CONDITION_KEY | at, end);
@@ -419,14 +449,24 @@ pub fn sleep_on_srw<S: Sys>(s: &S, at: u64, lock: u64, limit: u64, shared: bool)
 }
 /// The NT forms: a status.
 pub fn sleep_status<S: Sys>(s: &S, at: u64, lock: u64, limit: u64, srw: bool, shared: bool) -> Answer {
-    s.rp(at)?;
+    s.wp(at, 1)?;
     let end = deadline(s, limit);
     if srw { srw_give(s, lock, !shared)?; } else { section_leave(s, lock)?; }
     let woken = wait_key(s, CONDITION_KEY | at, end);
     if srw { srw_take(s, lock, !shared, false)?; } else { section_enter(s, lock, false)?; }
     Ok(if woken { SUCCESS } else { TIMEOUT })
 }
-pub fn wake_condition<S: Sys>(s: &S, at: u64, all: bool) -> Result<(), Fault> { s.rp(at)?; wake_key(s, CONDITION_KEY | at, all); Ok(()) }
+pub fn wake_condition<S: Sys>(s: &S, at: u64, all: bool) -> Result<(), Fault> {
+    s.rp(at)?;
+    wake_key(s, CONDITION_KEY | at, all);
+    if !waited_for(s, CONDITION_KEY | at) { s.wp(at, 0)?; }
+    Ok(())
+}
+fn waited_for<S: Sys>(s: &S, key: u64) -> bool {
+    let mut t = peek(s.t(PROCESS) + KEYED_FIRST);
+    while t != 0 { if peek(t + KEYED) == key { return true; } t = peek(t + KEYED_NEXT); }
+    false
+}
 
 // INIT_ONCE: the low two bits are 0 before, 1 while it runs and 2 once it is done, and the rest is the context.
 /// Waits while another thread runs the initialisation, and gives the state when it isn't running.
@@ -443,14 +483,28 @@ pub fn once_done<S: Sys>(s: &S, at: u64, value: u64) -> Result<(), Fault> {
     Ok(())
 }
 
+/// A keyed event: each wait for a key meets one release of it, and whichever comes first waits for the other. `number` is
+/// the event's, 0 for the process's own.
+pub fn keyed<S: Sys>(s: &S, number: u64, key: u64, release: bool, limit: u64) -> Answer {
+    let key = (number & 0xFF) << 48 | key & 0xFFFFFFFFFFFF;
+    let (mine, other) = if release { (RELEASE_KEY, AWAIT_KEY) } else { (AWAIT_KEY, RELEASE_KEY) };
+    if wake_key(s, other | key, false) != 0 { return Ok(SUCCESS); }
+    Ok(if wait_key(s, mine | key, deadline(s, limit)) { SUCCESS } else { TIMEOUT })
+}
+
 /// WaitOnAddress: whether the value at `at` of `size` bytes is still the one at `compare`, and if so a wait for a
 /// wake of that address. It tells whether the wait ended other than by its limit.
 pub fn wait_address<S: Sys>(s: &S, at: u64, compare: u64, size: u64, limit: u64) -> Result<Option<bool>, Fault> {
     if size != 1 && size != 2 && size != 4 && size != 8 { return Ok(None); }
     let read = |p: u64| -> u64 { match size { 1 => peek8(p), 2 => peek16(p), 4 => peek32(p), _ => peek(p) } };
-    let now = read(s.span(at, size, READ)?);
     let expected = read(s.span(compare, size, READ)?);
-    if now != expected { return Ok(Some(true)); }
-    Ok(Some(wait_key(s, at, deadline(s, limit))))
+    let place = s.span(at, size, READ)?;
+    // Counted before it looks: who changes the value looks at the count after that, see `signatures/guest.s`.
+    let count = s.p(PEB) + crate::process::OWN_IN_PEB + 8 + if s.narrow() { 0x3000 } else { 0 };
+    let add = |n: u64| { loop { let v = peek32(count); if s.exchange(count, 4, v, v.wrapping_add(n) & 0xFFFFFFFF) { break; } } };
+    add(1);
+    let r = if read(place) != expected { true } else { wait_key(s, at, deadline(s, limit)) };
+    add(0xFFFFFFFF);
+    Ok(Some(r))
 }
 pub fn wake_address<S: Sys>(s: &S, at: u64, all: bool) { wake_key(s, at, all); }

@@ -1,0 +1,217 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SetWinEventHook: what happens to windows, for programs that watch it, as those that read the screen do. The events are those of
+//! this process's windows and what it tells of with NotifyWinEvent, and those of the session's other processes, which put them into
+//! the boxes of the processes that watch, see `foreign::watch`. A hook with WINEVENT_INCONTEXT is called at once, and only for this
+//! process; any other in the thread that set it, as that one looks for messages.
+
+use crate::effects::*;
+use crate::own::{give_back, keep};
+use crate::rtl::set_last_error;
+use crate::state::*;
+
+// A hook: the next, its handle, the events from and to, its function, the thread that has it, the thread and the process that it
+// is for, or 0, and its flags.
+const H_NEXT: u64 = 0;
+const H_HANDLE: u64 = 8;
+const H_FIRST: u64 = 16;
+const H_LAST: u64 = 24;
+const H_PROC: u64 = 32;
+const H_OWNER: u64 = 40;
+const H_THREAD: u64 = 48;
+const H_FLAGS: u64 = 56;
+const H_PROCESS: u64 = 64;
+const H_SIZE: u64 = 72;
+// An event that waits for its thread: the next, the hook's handle, that thread, the event, window, object, child, the thread that it
+// happened in and when.
+const E_NEXT: u64 = 0;
+const E_HOOK: u64 = 8;
+const E_OWNER: u64 = 16;
+const E_EVENT: u64 = 24;
+const E_WINDOW: u64 = 32;
+const E_OBJECT: u64 = 40;
+const E_CHILD: u64 = 48;
+const E_THREAD: u64 = 56;
+const E_TIME: u64 = 64;
+const E_SIZE: u64 = 72;
+
+pub const FOREGROUND: u64 = 3;
+pub const MENU_START: u64 = 6;
+pub const MENU_END: u64 = 7;
+pub const MINIMIZE_START: u64 = 0x16;
+pub const MINIMIZE_END: u64 = 0x17;
+pub const CREATE: u64 = 0x8000;
+pub const DESTROY: u64 = 0x8001;
+pub const SHOW: u64 = 0x8002;
+pub const HIDE: u64 = 0x8003;
+pub const FOCUS: u64 = 0x8005;
+pub const LOCATION: u64 = 0x800B;
+pub const NAME: u64 = 0x800C;
+/// OBJID_WINDOW, OBJID_CLIENT and OBJID_CARET.
+pub const WINDOW: u64 = 0;
+pub const CLIENT: u64 = 0xFFFFFFFC;
+
+pub fn SetWinEventHook<S: Sys>(s: &S, first: u64, last: u64, module: u64, proc: u64, process: u64, thread: u64, flags: u64) -> Answer {
+    let (first, last, flags) = (first & 0xFFFFFFFF, last & 0xFFFFFFFF, flags & 0xFFFFFFFF);
+    // ERROR_INVALID_FILTER_PROC, ERROR_INVALID_HOOK_FILTER, and ERROR_HOOK_NEEDS_HMOD for one that is called at once.
+    if proc == 0 { set_last_error(s, 1427); return Ok(0); }
+    if first > last { set_last_error(s, 1426); return Ok(0); }
+    if flags > 7 { set_last_error(s, 87); return Ok(0); }
+    if flags & 4 != 0 && module == 0 { set_last_error(s, 1428); return Ok(0); }
+    let h = keep(H_SIZE);
+    s.set_p(NOTICE_NEXT, s.p(NOTICE_NEXT) + 1);
+    poke(h + H_HANDLE, 0x4E560000 + 8 * s.p(NOTICE_NEXT));
+    poke(h + H_FIRST, first);
+    poke(h + H_LAST, last);
+    poke(h + H_PROC, proc);
+    poke(h + H_OWNER, s.thread());
+    poke(h + H_THREAD, thread & 0xFFFFFFFF);
+    poke(h + H_PROCESS, process & 0xFFFFFFFC);
+    // One for another process only hears nothing of this one, as with WINEVENT_SKIPOWNPROCESS 2.
+    let other = process & 0xFFFFFFFC != 0 && process & 0xFFFFFFFC != s.id() & !3;
+    poke(h + H_FLAGS, if other { flags | 2 } else { flags });
+    poke(h + H_NEXT, s.p(WIN_EVENTS));
+    s.set_p(WIN_EVENTS, h);
+    if outside(s, h) != 0 { watch(s); }
+    Ok(peek(h + H_HANDLE))
+}
+/// An event's place in the numbers that say which events a process wants of others: the system's and those of objects each have
+/// theirs, all the rest have one.
+pub fn bit(event: u64) -> u64 { if event > 0 && event < 32 { 1 << event } else if event >= 0x8000 && event < 0x8020 { 1 << (32 + event - 0x8000) } else { 1 } }
+/// The events that a hook wants of other processes' windows.
+fn outside<S: Sys>(s: &S, h: u64) -> u64 {
+    let process = peek(h + H_PROCESS);
+    if peek(h + H_FLAGS) & 4 != 0 || (process != 0 && process == s.id() & !3) { return 0; }
+    let (first, last) = (peek(h + H_FIRST), peek(h + H_LAST));
+    // The numbers between those that have a place of their own.
+    let mut bits = if last >= 32 && first < 0x8000 || last >= 0x8020 || first == 0 { 1 } else { 0 };
+    let mut e = 1u64;
+    while e < 32 {
+        if first <= e && e <= last { bits |= bit(e); }
+        if first <= 0x8000 + e && 0x8000 + e <= last { bits |= bit(0x8000 + e); }
+        e += 1;
+    }
+    if first <= 0x8000 && 0x8000 <= last { bits |= bit(0x8000); }
+    bits
+}
+fn watch<S: Sys>(s: &S) {
+    let (mut h, mut bits) = (s.p(WIN_EVENTS), 0u64);
+    while h != 0 { bits |= outside(s, h); h = peek(h + H_NEXT); }
+    crate::foreign::watch(s, bits);
+}
+fn find<S: Sys>(s: &S, handle: u64) -> u64 {
+    let mut h = s.p(WIN_EVENTS);
+    while h != 0 && peek(h + H_HANDLE) != handle { h = peek(h + H_NEXT); }
+    h
+}
+fn drop_hook<S: Sys>(s: &S, h: u64) {
+    let (mut before, mut x) = (0u64, s.p(WIN_EVENTS));
+    while x != h { before = x; x = peek(x + H_NEXT); }
+    if before == 0 { s.set_p(WIN_EVENTS, peek(h + H_NEXT)); } else { poke(before + H_NEXT, peek(h + H_NEXT)); }
+    let was = outside(s, h);
+    give_back(h);
+    if was != 0 { watch(s); }
+}
+/// UnhookWinEvent, by the thread that set it, as documented.
+pub fn UnhookWinEvent<S: Sys>(s: &S, handle: u64) -> Answer {
+    let h = find(s, handle);
+    if h == 0 || peek(h + H_OWNER) != s.thread() { set_last_error(s, 6); return Ok(0); }
+    drop_hook(s, h);
+    Ok(1)
+}
+pub fn IsWinEventHookInstalled<S: Sys>(s: &S, event: u64) -> Answer {
+    let e = event & 0xFFFFFFFF;
+    let mut h = s.p(WIN_EVENTS);
+    while h != 0 { if peek(h + H_FIRST) <= e && e <= peek(h + H_LAST) { return Ok(1); } h = peek(h + H_NEXT); }
+    Ok(0)
+}
+pub fn NotifyWinEvent<S: Sys>(s: &S, event: u64, h: u64, object: u64, child: u64) -> Answer { tell(s, event & 0xFFFFFFFF, h, object & 0xFFFFFFFF, child & 0xFFFFFFFF)?; Ok(0) }
+
+/// An event for a hook's thread, after those that wait.
+fn add<S: Sys>(s: &S, h: u64, event: u64, window: u64, object: u64, child: u64, thread: u64, time: u64) {
+    let e = keep(E_SIZE);
+    poke(e + E_HOOK, peek(h + H_HANDLE));
+    poke(e + E_OWNER, peek(h + H_OWNER));
+    poke(e + E_EVENT, event);
+    poke(e + E_WINDOW, window);
+    poke(e + E_OBJECT, object);
+    poke(e + E_CHILD, child);
+    poke(e + E_THREAD, thread);
+    poke(e + E_TIME, time);
+    let mut last = s.p(WIN_EVENTS_WAITING);
+    if last == 0 { s.set_p(WIN_EVENTS_WAITING, e); }
+    else { while peek(last + E_NEXT) != 0 { last = peek(last + E_NEXT); } poke(last + E_NEXT, e); }
+    crate::user::wake_queue(s, crate::user::queue_of(peek(h + H_OWNER)));
+}
+/// Something happened in another process.
+pub fn came<S: Sys>(s: &S, event: u64, window: u64, object: u64, child: u64, thread: u64, time: u64, process: u64) {
+    let mut h = s.p(WIN_EVENTS);
+    while h != 0 {
+        if outside(s, h) != 0 && peek(h + H_FIRST) <= event && event <= peek(h + H_LAST) && (peek(h + H_THREAD) == 0 || peek(h + H_THREAD) == thread)
+            && (peek(h + H_PROCESS) == 0 || peek(h + H_PROCESS) == process) { add(s, h, event, window, object, child, thread, time); }
+        h = peek(h + H_NEXT);
+    }
+}
+/// Something happened. Costs next to nothing while nobody watches.
+pub fn tell<S: Sys>(s: &S, event: u64, window: u64, object: u64, child: u64) -> Result<(), Fault> {
+    let (me, time) = (s.t(THREAD_ID), (s.ticks() / 10000) & 0xFFFFFFFF);
+    crate::foreign::tell_watchers(s, event, window, object, child, me, time);
+    let mut h = s.p(WIN_EVENTS);
+    if h == 0 { return Ok(()); }
+    // The handles first: a function that is called may take hooks away.
+    let list = keep(8 * 64);
+    let mut n = 0u64;
+    while h != 0 {
+        let flags = peek(h + H_FLAGS);
+        let fits = peek(h + H_FIRST) <= event && event <= peek(h + H_LAST) && flags & 2 == 0
+            && (peek(h + H_THREAD) == 0 || peek(h + H_THREAD) == me) && !(flags & 1 != 0 && peek(h + H_OWNER) == s.thread());
+        if fits && flags & 4 != 0 && n < 64 { poke(list + 8 * n, peek(h + H_HANDLE)); n += 1; }
+        else if fits { add(s, h, event, window, object, child, me, time); }
+        h = peek(h + H_NEXT);
+    }
+    let mut r = Ok(());
+    let mut i = 0u64;
+    while i < n && r.is_ok() {
+        let h = find(s, peek(list + 8 * i));
+        if h != 0 { if let Err(e) = s.call(peek(h + H_PROC), &[peek(h + H_HANDLE), event, window, object, child, me, time]) { r = Err(e); } }
+        i += 1;
+    }
+    give_back(list);
+    r
+}
+/// Whether events wait for this thread.
+pub fn waiting<S: Sys>(s: &S) -> bool {
+    let mut e = s.p(WIN_EVENTS_WAITING);
+    while e != 0 { if peek(e + E_OWNER) == s.thread() { return true; } e = peek(e + E_NEXT); }
+    false
+}
+fn take<S: Sys>(s: &S) -> u64 {
+    let (mut before, mut e) = (0u64, s.p(WIN_EVENTS_WAITING));
+    while e != 0 && peek(e + E_OWNER) != s.thread() { before = e; e = peek(e + E_NEXT); }
+    if e != 0 { if before == 0 { s.set_p(WIN_EVENTS_WAITING, peek(e + E_NEXT)); } else { poke(before + E_NEXT, peek(e + E_NEXT)); } }
+    e
+}
+/// Calls this thread's functions with the events that wait. One that looks for messages itself takes the rest.
+pub fn serve<S: Sys>(s: &S) -> Result<(), Fault> {
+    if s.p(WIN_EVENTS_WAITING) == 0 { return Ok(()); }
+    loop {
+        let e = take(s);
+        if e == 0 { return Ok(()); }
+        let h = find(s, peek(e + E_HOOK));
+        let a: [u64; 7] = [peek(e + E_HOOK), peek(e + E_EVENT), peek(e + E_WINDOW), peek(e + E_OBJECT), peek(e + E_CHILD), peek(e + E_THREAD), peek(e + E_TIME)];
+        give_back(e);
+        if h != 0 { let _ = s.call(peek(h + H_PROC), &a)?; }
+    }
+}
+/// An ended thread's hooks and what waits for it.
+pub fn thread_ended<S: Sys>(s: &S) {
+    if s.p(WIN_EVENTS) == 0 && s.p(WIN_EVENTS_WAITING) == 0 { return; }
+    loop { let e = take(s); if e == 0 { break; } give_back(e); }
+    loop {
+        let mut h = s.p(WIN_EVENTS);
+        while h != 0 && peek(h + H_OWNER) != s.thread() { h = peek(h + H_NEXT); }
+        if h == 0 { return; }
+        drop_hook(s, h);
+    }
+}

@@ -6,15 +6,17 @@
 # through the interpreter alone and through the translator, and must end the same; so must each form that `blocks.py`
 # names, alone and with many numbers, also as a processor without FEAT_AFP runs them; then code that writes code must
 # see what it wrote, what is translated ahead must be all that jumps and calls reach, and locked instructions must be
-# exact and in order between threads. The same runs of 32-bit code follow, with those of functions' frames near the ends
+# exact and in order between threads, and a store with little room must run the right code. The same runs of 32-bit code follow, with those of functions' frames near the ends
 # of pages, and a program in C that llvm-mingw makes, if it is there. `../build.sh` comes first.
-# `run.sh` with TRANSLATE set compares the translator with the model.
+# `run.sh` with TRANSLATE set compares the translator with the model. CPU is another folder with cpu.o and tables.s.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) root=$(cd "$(dirname "$0")/../.." && pwd)
-out="$root/build/cpu-translator" count=${1:-10000} seed=${2:-1}
+cpu="${CPU:-$root/build}" out="$root/build/cpu-translator" count=${1:-10000} seed=${2:-1}
 rm -rf "$out" && mkdir -p "$out"
-for test in blocks changes atomics ahead; do
-  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall "$here/$test.c" "$root/build/cpu.o" "$root/build/tables.s" "$here/../host.s" -o "$out/$test"
+for test in blocks changes atomics ahead store; do
+  # Who packs files of translations is the host.
+  pack=(); [ $test != ahead ] || pack=("$root/host/translations.c" -lcompression)
+  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall "$here/$test.c" "$cpu/cpu.o" "$cpu/tables.s" "$here/../host.s" ${pack[@]+"${pack[@]}"} -o "$out/$test"
 done
 python3 "$here/blocks.py" "$count" "$seed" > "$out/blocks.txt"
 "$out/blocks" < "$out/blocks.txt"
@@ -27,12 +29,21 @@ MAST_NO_AFP=1 EACH=50 "$out/blocks" < "$out/each.txt"
 "$out/changes" 5000
 "$out/ahead"
 "$out/atomics" 10000
+"$out/store" 2000000
+"$out/store" 1000000 9
 export NARROW=1
 python3 "$here/blocks.py" "$count" "$seed" > "$out/narrow.txt"
 "$out/blocks" < "$out/narrow.txt"
 AHEAD=1 "$out/blocks" < "$out/narrow.txt"
 python3 "$here/blocks.py" 10 "$seed" each > "$out/narrow-each.txt"
 EACH=10 "$out/blocks" < "$out/narrow-each.txt"
+# The same with x87 in the form for numbers that aren't doubles, which otherwise only comes after a while.
+WIDE=1 "$out/blocks" < "$out/narrow.txt"
+WIDE=1 AHEAD=1 "$out/blocks" < "$out/narrow.txt"
+grep -E '=(f|x87)' "$out/narrow-each.txt" > "$out/narrow-x87.txt"
+EACH=400 "$out/blocks" < "$out/narrow-x87.txt"
+WIDE=1 EACH=400 "$out/blocks" < "$out/narrow-x87.txt"
+MAST_NO_AFP=1 EACH=40 "$out/blocks" < "$out/narrow-x87.txt"
 python3 "$here/blocks.py" $((count * 4)) "$seed" frames > "$out/frames.txt"
 "$out/blocks" < "$out/frames.txt"
 if command -v i686-w64-mingw32-gcc > /dev/null; then
@@ -41,10 +52,10 @@ if command -v i686-w64-mingw32-gcc > /dev/null; then
   i686-w64-mingw32-gcc -O2 -mfpmath=387 -march=i686 "${flat[@]}" "$here/flat.c" -o "$out/flat1.exe" -lgcc
   i686-w64-mingw32-gcc -O2 -mfpmath=sse -msse2 "${flat[@]}" "$here/flat.c" -o "$out/flat2.exe" -lgcc
   i686-w64-mingw32-gcc -O0 -mfpmath=387 -march=i686 "${flat[@]}" "$here/flat.c" -o "$out/flat3.exe" -lgcc
-  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -ffp-contract=off -Wall -I "$here/.." "$here/narrow.c" "$here/flat.c" "$root/build/cpu.o" "$root/build/tables.s" "$here/../host.s" -o "$out/narrow"
+  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -ffp-contract=off -Wall -I "$here/.." "$here/narrow.c" "$here/flat.c" "$cpu/cpu.o" "$cpu/tables.s" "$here/../host.s" -o "$out/narrow"
   "$out/narrow" "$out/flat1.exe" "$out/flat2.exe" "$out/flat3.exe"
   # Published answers of X25519, P-256, SHA-512 and a power of 2048 bits, with MMX, SSE2 and mul. It takes two minutes.
   i686-w64-mingw32-gcc -O2 -msse2 -fno-builtin "${flat[@]}" "$here/bignum.c" -o "$out/bignum.exe" -lgcc
-  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall -I "$here/.." "$here/narrow.c" "$here/bignum.c" "$root/build/cpu.o" "$root/build/tables.s" "$here/../host.s" -o "$out/bignum"
+  clang -arch arm64 -mmacosx-version-min=27.0 -O1 -Wall -I "$here/.." "$here/narrow.c" "$here/bignum.c" "$cpu/cpu.o" "$cpu/tables.s" "$here/../host.s" -o "$out/bignum"
   TRANSLATE=1 "$out/bignum" "$out/bignum.exe"
 fi

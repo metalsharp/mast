@@ -1,0 +1,548 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What D3DReflect gives: ID3D11ShaderReflection and ID3D12ShaderReflection, whose only differences are the register space and
+//! the range of a resource, and the objects of their constant buffers, variables and types, from Microsoft's pages on them and
+//! from what the reference answers. The numbers are in the container's parts: RDEF has the buffers and resources, the signatures
+//! the parameters, STAT the counts, and the code the rest.
+//!
+//! An object keeps a copy of the container in the program's memory, as the names it gives are places in it. Buffers, variables
+//! and types have no IUnknown and live as long as the reflection. What isn't there is an object too, whose methods fail.
+//!
+//! Partial: libraries of functions (D3DReflectLibrary) are refused, as the compiler makes none.
+
+use crate::comobj::*;
+use crate::d3ddis::{either, element, element_count, target_by_name, text_at, u2, u4, Element};
+use crate::dxbc::*;
+use crate::effects::*;
+use crate::hlsl::Bytes;
+use crate::own::{copy, fill, give_back, keep, same};
+use crate::state::*;
+
+pub const NOT_CONTAINER: u64 = 0x8876086C;
+
+const fn g(a: u64, b: u64, c: u64) -> u64 { a | b << 32 | c << 48 }
+const IID_11: (u64, u64) = (g(0x8D536CA1, 0x0CCA, 0x4956), 0x84557563697837A8);
+const IID_12: (u64, u64) = (g(0x5A58797D, 0xA72C, 0x478D), 0x8EE8EFB0C6EFA28B);
+const IID_BLOB: (u64, u64) = (g(0x8BA5FB08, 0x5195, 0x40E2), 0x02013A9C980D58AC);
+
+/// The whole object: the two vtables, its parts by place and size, and its lists.
+const COPY: u64 = DATA;
+pub const PART_12: u64 = 24;
+const INFO: u64 = 32;
+const COUNTS: u64 = 48;
+const CODE: u64 = 64;
+/// Signatures: a tag, a place and a size each, of the inputs, the outputs and the patch constants.
+const SIGNATURES: u64 = 80;
+const AON: u64 = 152;
+const FLAGS: u64 = 168;
+const BUFFERS: u64 = 176;
+const VARIABLES: u64 = 184;
+const KINDS: u64 = 192;
+const BUFFER_COUNT: u64 = 200;
+const VARIABLE_COUNT: u64 = 208;
+const SIZE: u64 = 216;
+
+/// A buffer, a variable or a type: its vtable, the reflection, and where RDEF has it. Each list's first is what isn't there.
+const EACH_PART: u64 = 80;
+const OWNER: u64 = 8;
+const PLACE: u64 = 16;
+/// A buffer: its first variable and how many. A variable: its buffer and its type.
+const FIRST: u64 = 24;
+const MANY: u64 = 32;
+const BUFFER: u64 = 24;
+const KIND: u64 = 32;
+/// A type: where it is in its struct, its first member and how many, the type it is of, its base class, and its interfaces.
+const OFFSET: u64 = 24;
+const MEMBERS: u64 = 32;
+const MEMBER_COUNT: u64 = 40;
+const SUB: u64 = 48;
+const BASE: u64 = 56;
+const FACES: u64 = 64;
+const FACE_COUNT: u64 = 72;
+/// No more types than this, whatever a damaged container says.
+const MOST_KINDS: u64 = 0x10000;
+
+pub const METHODS: [&[u8]; 19] = [
+    b"MastReflect_GetDesc", b"MastReflect_GetConstantBufferByIndex", b"MastReflect_GetConstantBufferByName", b"MastReflect_GetResourceBindingDesc",
+    b"MastReflect_GetInputParameterDesc", b"MastReflect_GetOutputParameterDesc", b"MastReflect_GetPatchConstantParameterDesc",
+    b"MastReflect_GetVariableByName", b"MastReflect_GetResourceBindingDescByName", b"MastReflect_GetMovInstructionCount",
+    b"MastReflect_GetMovcInstructionCount", b"MastReflect_GetConversionInstructionCount", b"MastReflect_GetBitwiseInstructionCount",
+    b"MastReflect_GetGSInputPrimitive", b"MastReflect_IsSampleFrequencyShader", b"MastReflect_GetNumInterfaceSlots",
+    b"MastReflect_GetMinFeatureLevel", b"MastReflect_GetThreadGroupSize", b"MastReflect_GetRequiresFlags",
+];
+pub const BUFFER_METHODS: [&[u8]; 3] = [b"MastReflectBuffer_GetDesc", b"MastReflectBuffer_GetVariableByIndex", b"MastReflectBuffer_GetVariableByName"];
+pub const VARIABLE_METHODS: [&[u8]; 4] = [
+    b"MastReflectVariable_GetDesc", b"MastReflectVariable_GetType", b"MastReflectVariable_GetBuffer", b"MastReflectVariable_GetInterfaceSlot",
+];
+pub const TYPE_METHODS: [&[u8]; 11] = [
+    b"MastReflectType_GetDesc", b"MastReflectType_GetMemberTypeByIndex", b"MastReflectType_GetMemberTypeByName", b"MastReflectType_GetMemberTypeName",
+    b"MastReflectType_IsEqual", b"MastReflectType_GetSubType", b"MastReflectType_GetBaseClass", b"MastReflectType_GetNumInterfaces",
+    b"MastReflectType_GetInterfaceByIndex", b"MastReflectType_IsOfType", b"MastReflectType_ImplementsInterface",
+];
+
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    if class == BLOB { return if iid == IID_BLOB { class } else { NO_CLASS }; }
+    if iid == IID_11 { REFLECT } else if iid == IID_12 { REFLECT_12 } else { NO_CLASS }
+}
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class != REFLECT { return Ok(()); }
+    for at in [COPY, BUFFERS, VARIABLES, KINDS] { free(s, peek(o + at)); }
+    Ok(())
+}
+
+fn info(o: u64) -> Bytes { Bytes { at: peek(o + INFO), size: peek(o + INFO + 8) } }
+fn piece(o: u64, field: u64) -> Bytes { Bytes { at: peek(o + field), size: peek(o + field + 8) } }
+fn put_piece(o: u64, field: u64, b: Bytes) { poke(o + field, b.at); poke(o + field + 8, b.size); }
+/// Whether RDEF has the longer records of model 5, and those of model 5.1: its mark says so, not its version.
+pub fn five(r: Bytes) -> bool { u4(r, 28) == tag(b"RD11") || ranged(r) }
+pub fn ranged(r: Bytes) -> bool { u4(r, 28) == 0x25441313 }
+/// Whether RDEF or STAT has a form that no shader's has: nothing can be told of such a shader but its code.
+pub fn unlike(r: Bytes, stat: Bytes) -> bool {
+    if stat.at != 0 && stat.size != 112 && stat.size != 116 && stat.size != 148 { return true; }
+    r.at != 0 && if u4(r, 16) & 0xFFFF >= 0x500 { !five(r) || u4(r, 32) != 60 } else { false }
+}
+/// A text of a part as the program gets it, 0 for none.
+fn name(r: Bytes, at: u64) -> u64 { let p = u4(r, at); if p == 0 || p >= r.size { 0 } else { r.at + p } }
+fn one(list: u64, i: u64) -> u64 { list + EACH_PART * i }
+
+/// What a shader needs of the device: SFI0's flags, but for early depth and stencil tests, and those of the code.
+pub fn needs(flags: Bytes, code: Bytes) -> u64 {
+    let mut bits = u4(flags, 0) & 0x3FFD;
+    let mut at = 8u64;
+    while at < code.size {
+        let w = u4(code, at);
+        if w & 0x7FF == 106 {
+            return bits | w >> 12 & 1 | (w >> 13 & 1) << 1 | (w >> 16 & 1) << 4 | (w >> 17 & 1) << 5 | (w >> 18 & 1) << 6;
+        }
+        let n = if w & 0x7FF == 53 { u4(code, at + 4) } else { w >> 24 & 0x7F };
+        if n == 0 { break; }
+        at += 4 * n;
+    }
+    bits
+}
+
+/// D3DReflect, with the container's bytes in the runtime's memory: the object, or why not.
+pub fn reflect<S: Sys>(s: &S, at: u64, size: u64, iid: (u64, u64)) -> Result<Result<u64, u64>, Fault> {
+    if at == 0 || size < 4 || peek32(at) != MAGIC || size < HEAD || peek32(at + 24) != size || !is_container(at, size) { return Ok(Err(NOT_CONTAINER)); }
+    if !sealed(at, size) { return Ok(Err(E_FAIL)); }
+    let class = offers(REFLECT, iid);
+    if class == NO_CLASS { return Ok(Err(E_INVALIDARG)); }
+    let (_, code) = either(at, size, SHEX, SHDR, 0);
+    let (r, stat) = (part(at, size, RDEF), part(at, size, STAT));
+    let (_, i) = either(at, size, ISGN, ISG1, 0);
+    let (_, o) = either(at, size, OSGN, OSG5, OSG1);
+    if code.at == 0 || i.at == 0 || o.at == 0 { return Ok(Err(E_INVALIDARG)); }
+    if unlike(r, stat) { return Ok(Err(E_INVALIDARG)); }
+    let new = new(s, REFLECT, SIZE);
+    if new == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    let own = room(s, size + 16);
+    if own == 0 { release(s, new)?; return Ok(Err(E_OUTOFMEMORY)); }
+    copy(own, at, size);
+    fill(own + size, 0, 16);
+    poke(new + COPY, own);
+    give_part(s, new, REFLECT_12);
+    let r = part(own, size, RDEF);
+    let (_, code) = either(own, size, SHEX, SHDR, 0);
+    put_piece(new, INFO, r);
+    put_piece(new, COUNTS, part(own, size, STAT));
+    put_piece(new, CODE, code);
+    put_piece(new, AON, part(own, size, AON9));
+    poke(new + FLAGS, needs(part(own, size, SFI0), code));
+    let (it, i) = either(own, size, ISGN, ISG1, 0);
+    let (ot, o) = either(own, size, OSGN, OSG5, OSG1);
+    let (pt, p) = either(own, size, PCSG, PSG1, 0);
+    let mut f = new + SIGNATURES;
+    for (t, b) in [(it, i), (ot, o), (pt, p)] { poke(f, t); poke(f + 8, b.at); poke(f + 16, b.size); f += 24; }
+    if !lists(s, new, r) { release(s, new)?; return Ok(Err(E_OUTOFMEMORY)); }
+    Ok(Ok(if class == REFLECT { new } else { new + PART_12 }))
+}
+
+/// How the types are gathered: a list of records of what the objects will have, with numbers for places.
+struct Found { at: u64, count: u64, room: u64 }
+fn found(f: &mut Found, place: u64, offset: u64) -> u64 {
+    if f.count >= MOST_KINDS { return 0; }
+    if f.count == f.room {
+        let more = keep(EACH_PART * f.room * 2);
+        copy(more, f.at, EACH_PART * f.count);
+        give_back(f.at);
+        f.at = more;
+        f.room *= 2;
+    }
+    let e = one(f.at, f.count);
+    poke(e + PLACE, place);
+    poke(e + OFFSET, offset);
+    f.count += 1;
+    f.count - 1
+}
+fn lists<S: Sys>(s: &S, o: u64, r: Bytes) -> bool {
+    let buffers = if u4(r, 4) < r.size { let n = u4(r, 0); let most = (r.size - u4(r, 4)) / 24; if n > most { most } else { n } } else { 0 };
+    let long = if five(r) { 40u64 } else { 24 };
+    let most = r.size / long;
+    let mut variables = 0u64;
+    for i in 0..buffers { let n = u4(r, u4(r, 4) + 24 * i + 4); if variables + n <= most { variables += n; } }
+    let b = room(s, EACH_PART * (buffers + 1));
+    let v = room(s, EACH_PART * (variables + 1));
+    poke(o + BUFFERS, b);
+    poke(o + VARIABLES, v);
+    if b == 0 || v == 0 { return false; }
+    fill(b, 0, EACH_PART * (buffers + 1));
+    fill(v, 0, EACH_PART * (variables + 1));
+    poke(o + BUFFER_COUNT, buffers);
+    poke(o + VARIABLE_COUNT, variables);
+    let mut f = Found { at: keep(EACH_PART * 64), count: 0, room: 64 };
+    found(&mut f, 0, 0);
+    let mut next = 1u64;
+    for i in 0..buffers {
+        let (e, at) = (one(b, i + 1), u4(r, 4) + 24 * i);
+        let n = u4(r, at + 4);
+        poke(e + PLACE, at);
+        poke(e + FIRST, next);
+        if next + n > variables + 1 { continue; }
+        poke(e + MANY, n);
+        for k in 0..n {
+            let (d, at) = (one(v, next), u4(r, at + 8) + long * k);
+            poke(d + PLACE, at);
+            poke(d + BUFFER, i + 1);
+            poke(d + KIND, found(&mut f, u4(r, at + 16), 0));
+            next += 1;
+        }
+    }
+    let mut i = 1u64;
+    while i < f.count {
+        let at = peek(one(f.at, i) + PLACE);
+        let (n, members) = (u4(r, at + 8) >> 16, u4(r, at + 12));
+        let first = f.count;
+        if n != 0 && f.count + n <= MOST_KINDS && members + 12 * n <= r.size {
+            for k in 0..n { found(&mut f, u4(r, members + 12 * k + 4), u4(r, members + 12 * k + 8)); }
+            let e = one(f.at, i);
+            poke(e + MEMBERS, first);
+            poke(e + MEMBER_COUNT, n);
+        }
+        if five(r) {
+            for (word, field) in [(16u64, SUB), (20, BASE)] {
+                let t = u4(r, at + word);
+                if t != 0 { let k = found(&mut f, t, 0); poke(one(f.at, i) + field, k); }
+            }
+            let (n, list) = (u4(r, at + 24), u4(r, at + 28));
+            if n != 0 && n < r.size && list + 4 * n <= r.size && f.count + n <= MOST_KINDS {
+                let first = f.count;
+                for k in 0..n { found(&mut f, u4(r, list + 4 * k), 0); }
+                let e = one(f.at, i);
+                poke(e + FACES, first);
+                poke(e + FACE_COUNT, n);
+            }
+        }
+        i += 1;
+    }
+    let t = room(s, EACH_PART * f.count);
+    poke(o + KINDS, t);
+    if t != 0 { copy(t, f.at, EACH_PART * f.count); }
+    let count = f.count;
+    give_back(f.at);
+    if t == 0 { return false; }
+    let (vb, vv, vt) = (vtable(s, REFLECT_BUFFER), vtable(s, REFLECT_VARIABLE), vtable(s, REFLECT_TYPE));
+    for i in 0..buffers + 1 { poke(one(b, i), vb); poke(one(b, i) + OWNER, o); }
+    for i in 0..variables + 1 { poke(one(v, i), vv); poke(one(v, i) + OWNER, o); }
+    for i in 0..count { poke(one(t, i), vt); poke(one(t, i) + OWNER, o); }
+    true
+}
+
+/// A structure of the program's that is written from its beginning.
+struct Pen<'a, S> { s: &'a S, at: u64, from: u64 }
+impl<'a, S: Sys> Pen<'a, S> {
+    fn n(&mut self, v: u64) -> Result<(), Fault> { self.s.w32(self.at, v)?; self.at += 4; Ok(()) }
+    fn b(&mut self, v: u64) -> Result<(), Fault> { self.s.w8(self.at, v)?; self.at += 1; Ok(()) }
+    fn p(&mut self, v: u64) -> Result<(), Fault> {
+        let w = word_size(self.s, self.from);
+        self.at = self.from + round_up(self.at - self.from, w);
+        put_word(self.s, self.at, v)?;
+        self.at += w;
+        Ok(())
+    }
+}
+fn pen<S: Sys>(s: &S, at: u64) -> Pen<'_, S> { Pen { s, at, from: at } }
+/// A name that the program gives, up to a length that none has.
+fn given<S: Sys>(s: &S, at: u64) -> Result<Bytes, Fault> {
+    if at == 0 { return Ok(Bytes { at: 0, size: 0 }); }
+    let n = s.length(at, 1)?;
+    Ok(Bytes { at: if n == 0 { at } else { s.span(at, n, READ)? }, size: n })
+}
+fn called(r: Bytes, at: u64, by: Bytes) -> bool {
+    if by.at == 0 { return false; }
+    let t = text_at(r, u4(r, at));
+    t.size == by.size && same(t.at, by.at, t.size)
+}
+
+// The reflection.
+
+/// What each number of D3D11_SHADER_DESC from the instructions on is in STAT; 99 is how many patch constants there are.
+const COUNTED: [u64; 31] = [0, 1, 10, 2, 3, 14, 15, 16, 17, 18, 4, 5, 6, 7, 8, 9, 11, 12, 13, 24, 25, 23, 99, 29, 30, 31, 32, 33, 34, 35, 36];
+
+fn signature_count(o: u64, which: u64) -> u64 {
+    let f = o + SIGNATURES + 24 * which;
+    element_count(peek(f), Bytes { at: peek(f + 8), size: peek(f + 16) })
+}
+pub fn MastReflect_GetDesc<S: Sys>(s: &S, this: u64, to: u64) -> Answer {
+    let o = whole(s, this)?;
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let (r, stat) = (info(o), piece(o, COUNTS));
+    let mut p = pen(s, to);
+    p.n(u4(piece(o, CODE), 0))?;
+    p.p(name(r, 24))?;
+    p.n(u4(r, 20))?;
+    p.n(peek(o + BUFFER_COUNT))?;
+    p.n(u4(r, 8))?;
+    p.n(signature_count(o, 0))?;
+    p.n(signature_count(o, 1))?;
+    for i in 0..31usize { let w = COUNTED[i]; p.n(if w == 99 { signature_count(o, 2) } else { u4(stat, 4 * w) })?; }
+    Ok(S_OK)
+}
+pub fn MastReflect_GetConstantBufferByIndex<S: Sys>(s: &S, this: u64, i: u64) -> Answer {
+    let o = whole(s, this)?;
+    Ok(one(peek(o + BUFFERS), if i < peek(o + BUFFER_COUNT) { i + 1 } else { 0 }))
+}
+pub fn MastReflect_GetConstantBufferByName<S: Sys>(s: &S, this: u64, by: u64) -> Answer {
+    let o = whole(s, this)?;
+    let by = given(s, by)?;
+    let r = info(o);
+    for i in 1..peek(o + BUFFER_COUNT) + 1 { let b = one(peek(o + BUFFERS), i); if called(r, peek(b + PLACE), by) { return Ok(b); } }
+    Ok(peek(o + BUFFERS))
+}
+fn resource(r: Bytes, i: u64) -> u64 { u4(r, 12) + if ranged(r) { 40 } else { 32 } * i }
+fn resource_out<S: Sys>(s: &S, r: Bytes, e: u64, to: u64, twelve: bool) -> Answer {
+    let mut p = pen(s, to);
+    p.p(name(r, e))?;
+    for w in [4u64, 20, 24, 28, 8, 12, 16] { p.n(u4(r, e + w))?; }
+    if twelve {
+        let ranged = ranged(r);
+        p.n(if ranged { u4(r, e + 32) } else { 0 })?;
+        p.n(if ranged { u4(r, e + 36) } else { u4(r, e + 20) })?;
+    }
+    Ok(S_OK)
+}
+pub fn MastReflect_GetResourceBindingDesc<S: Sys>(s: &S, this: u64, i: u64, to: u64) -> Answer {
+    let o = whole(s, this)?;
+    let r = info(o);
+    if to == 0 || i >= u4(r, 8) || resource(r, i) >= r.size { return Ok(E_INVALIDARG); }
+    resource_out(s, r, resource(r, i), to, this != o)
+}
+pub fn MastReflect_GetResourceBindingDescByName<S: Sys>(s: &S, this: u64, by: u64, to: u64) -> Answer {
+    let o = whole(s, this)?;
+    let by = given(s, by)?;
+    let r = info(o);
+    if to == 0 { return Ok(E_INVALIDARG); }
+    for i in 0..u4(r, 8) {
+        let e = resource(r, i);
+        if e >= r.size { break; }
+        if called(r, e, by) { return resource_out(s, r, e, to, this != o); }
+    }
+    Ok(E_INVALIDARG)
+}
+fn parameter<S: Sys>(s: &S, this: u64, which: u64, i: u64, to: u64) -> Answer {
+    let o = whole(s, this)?;
+    if to == 0 || i >= signature_count(o, which) { return Ok(E_INVALIDARG); }
+    let f = o + SIGNATURES + 24 * which;
+    let b = Bytes { at: peek(f + 8), size: peek(f + 16) };
+    let e: Element = element(peek(f), b, i);
+    let pixel = u4(piece(o, CODE), 0) >> 16 == 0;
+    let mut p = pen(s, to);
+    p.p(e.name.at)?;
+    p.n(e.index)?;
+    p.n(e.register)?;
+    p.n(if e.value == 0 && which == 1 && pixel { target_by_name(e.name) } else { e.value })?;
+    p.n(e.kind)?;
+    p.b(e.mask)?;
+    p.b(e.used)?;
+    p.b(0)?;
+    p.b(0)?;
+    p.n(e.stream)?;
+    p.n(e.precision)?;
+    Ok(S_OK)
+}
+pub fn MastReflect_GetInputParameterDesc<S: Sys>(s: &S, this: u64, i: u64, to: u64) -> Answer { parameter(s, this, 0, i, to) }
+pub fn MastReflect_GetOutputParameterDesc<S: Sys>(s: &S, this: u64, i: u64, to: u64) -> Answer { parameter(s, this, 1, i, to) }
+pub fn MastReflect_GetPatchConstantParameterDesc<S: Sys>(s: &S, this: u64, i: u64, to: u64) -> Answer { parameter(s, this, 2, i, to) }
+fn variable_in(o: u64, first: u64, many: u64, by: Bytes) -> u64 {
+    let (r, list) = (info(o), peek(o + VARIABLES));
+    for i in first..first + many { let v = one(list, i); if called(r, peek(v + PLACE), by) { return v; } }
+    list
+}
+pub fn MastReflect_GetVariableByName<S: Sys>(s: &S, this: u64, by: u64) -> Answer {
+    let o = whole(s, this)?;
+    Ok(variable_in(o, 1, peek(o + VARIABLE_COUNT), given(s, by)?))
+}
+fn counted<S: Sys>(s: &S, this: u64, w: u64) -> Answer { Ok(u4(piece(whole(s, this)?, COUNTS), 4 * w)) }
+pub fn MastReflect_GetMovInstructionCount<S: Sys>(s: &S, this: u64) -> Answer { counted(s, this, 19) }
+pub fn MastReflect_GetMovcInstructionCount<S: Sys>(s: &S, this: u64) -> Answer { counted(s, this, 20) }
+pub fn MastReflect_GetConversionInstructionCount<S: Sys>(s: &S, this: u64) -> Answer { counted(s, this, 21) }
+pub fn MastReflect_GetBitwiseInstructionCount<S: Sys>(s: &S, this: u64) -> Answer { counted(s, this, 22) }
+pub fn MastReflect_GetGSInputPrimitive<S: Sys>(s: &S, this: u64) -> Answer { counted(s, this, 23) }
+pub fn MastReflect_IsSampleFrequencyShader<S: Sys>(s: &S, this: u64) -> Answer { counted(s, this, 28) }
+pub fn MastReflect_GetNumInterfaceSlots<S: Sys>(s: &S, this: u64) -> Answer {
+    let r = info(whole(s, this)?);
+    Ok(if five(r) { u4(r, 56) } else { 0 })
+}
+/// The feature level of the shader's model, 11.1 for more than 8 UAVs; of a level 9 one by its Direct3D 9 code, 2.0 or 2.x.
+pub fn MastReflect_GetMinFeatureLevel<S: Sys>(s: &S, this: u64, to: u64) -> Answer {
+    let o = whole(s, this)?;
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let (v, a) = (u4(piece(o, CODE), 0) & 0xFF, piece(o, AON));
+    s.w32(to, if a.at != 0 { if u2(a, u4(a, 12)) & 0xFF != 0 { 0x9300 } else { 0x9100 } } else if peek(o + FLAGS) & 8 != 0 { 0xB100 } else if v >= 0x50 { 0xB000 } else if v == 0x41 { 0xA100 } else { 0xA000 })?;
+    Ok(S_OK)
+}
+pub fn MastReflect_GetThreadGroupSize<S: Sys>(s: &S, this: u64, x: u64, y: u64, z: u64) -> Answer {
+    let code = piece(whole(s, this)?, CODE);
+    let (mut size, mut at) = ([0u64; 3], 8u64);
+    while at < code.size {
+        let w = u4(code, at);
+        if w & 0x7FF == 155 { for i in 0..3u64 { size[i as usize] = u4(code, at + 4 + 4 * i); } break; }
+        let n = if w & 0x7FF == 53 { u4(code, at + 4) } else { w >> 24 & 0x7F };
+        if n == 0 { break; }
+        at += 4 * n;
+    }
+    s.want32(x, size[0])?;
+    s.want32(y, size[1])?;
+    s.want32(z, size[2])?;
+    Ok(size[0] * size[1] * size[2] & 0xFFFFFFFF)
+}
+pub fn MastReflect_GetRequiresFlags<S: Sys>(s: &S, this: u64) -> Answer { Ok(peek(whole(s, this)? + FLAGS)) }
+
+// A constant buffer.
+
+/// The reflection of an object of its lists; the object itself is the program's word for it, and its memory the program's too.
+fn owner<S: Sys>(s: &S, this: u64) -> Answer { s.span(this, EACH_PART, READ)?; Ok(peek(this + OWNER)) }
+
+pub fn MastReflectBuffer_GetDesc<S: Sys>(s: &S, this: u64, to: u64) -> Answer {
+    let r = info(owner(s, this)?);
+    let e = peek(this + PLACE);
+    if e == 0 { return Ok(E_FAIL); }
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let mut p = pen(s, to);
+    p.p(name(r, e))?;
+    p.n(u4(r, e + 20))?;
+    p.n(peek(this + MANY))?;
+    p.n(u4(r, e + 12))?;
+    p.n(u4(r, e + 16))?;
+    Ok(S_OK)
+}
+pub fn MastReflectBuffer_GetVariableByIndex<S: Sys>(s: &S, this: u64, i: u64) -> Answer {
+    let o = owner(s, this)?;
+    Ok(one(peek(o + VARIABLES), if i < peek(this + MANY) { peek(this + FIRST) + i } else { 0 }))
+}
+pub fn MastReflectBuffer_GetVariableByName<S: Sys>(s: &S, this: u64, by: u64) -> Answer {
+    let o = owner(s, this)?;
+    Ok(variable_in(o, peek(this + FIRST), peek(this + MANY), given(s, by)?))
+}
+
+// A variable.
+
+pub fn MastReflectVariable_GetDesc<S: Sys>(s: &S, this: u64, to: u64) -> Answer {
+    let r = info(owner(s, this)?);
+    let e = peek(this + PLACE);
+    if e == 0 { return Ok(E_FAIL); }
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let mut p = pen(s, to);
+    p.p(name(r, e))?;
+    p.n(u4(r, e + 4))?;
+    p.n(u4(r, e + 8))?;
+    p.n(u4(r, e + 12))?;
+    p.p(name(r, e + 20))?;
+    if five(r) { for w in [24u64, 28, 32, 36] { p.n(u4(r, e + w))?; } } else { for v in [0xFFFFFFFFu64, 0, 0xFFFFFFFF, 0] { p.n(v)?; } }
+    Ok(S_OK)
+}
+pub fn MastReflectVariable_GetType<S: Sys>(s: &S, this: u64) -> Answer { let o = owner(s, this)?; Ok(one(peek(o + KINDS), peek(this + KIND))) }
+pub fn MastReflectVariable_GetBuffer<S: Sys>(s: &S, this: u64) -> Answer { let o = owner(s, this)?; Ok(one(peek(o + BUFFERS), peek(this + BUFFER))) }
+/// A pointer to an interface has a slot for each of its elements.
+pub fn MastReflectVariable_GetInterfaceSlot<S: Sys>(s: &S, this: u64, i: u64) -> Answer {
+    let r = info(owner(s, this)?);
+    let e = peek(this + PLACE);
+    if e == 0 || u4(r, e + 12) & 4 == 0 || i >= most(u4(r, u4(r, e + 16) + 8) & 0xFFFF, 1) { return Ok(0xFFFFFFFF); }
+    Ok(u4(r, e + 4) + i)
+}
+
+// A type.
+
+pub fn MastReflectType_GetDesc<S: Sys>(s: &S, this: u64, to: u64) -> Answer {
+    let r = info(owner(s, this)?);
+    let e = peek(this + PLACE);
+    if e == 0 { return Ok(E_FAIL); }
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let (what, shape, more) = (u4(r, e), u4(r, e + 4), u4(r, e + 8));
+    let mut p = pen(s, to);
+    for v in [what & 0xFFFF, what >> 16, shape & 0xFFFF, shape >> 16, more & 0xFFFF, peek(this + MEMBER_COUNT), peek(this + OFFSET)] { p.n(v)?; }
+    p.p(if five(r) { name(r, e + 32) } else { 0 })?;
+    Ok(S_OK)
+}
+pub fn MastReflectType_GetMemberTypeByIndex<S: Sys>(s: &S, this: u64, i: u64) -> Answer {
+    let o = owner(s, this)?;
+    Ok(one(peek(o + KINDS), if i < peek(this + MEMBER_COUNT) { peek(this + MEMBERS) + i } else { 0 }))
+}
+/// Where RDEF has a member: its name, its type and its place.
+fn member_at(r: Bytes, this: u64, i: u64) -> u64 { u4(r, peek(this + PLACE) + 12) + 12 * i }
+pub fn MastReflectType_GetMemberTypeByName<S: Sys>(s: &S, this: u64, by: u64) -> Answer {
+    let o = owner(s, this)?;
+    let by = given(s, by)?;
+    let r = info(o);
+    for i in 0..peek(this + MEMBER_COUNT) { if called(r, member_at(r, this, i), by) { return Ok(one(peek(o + KINDS), peek(this + MEMBERS) + i)); } }
+    Ok(peek(o + KINDS))
+}
+pub fn MastReflectType_GetMemberTypeName<S: Sys>(s: &S, this: u64, i: u64) -> Answer {
+    let r = info(owner(s, this)?);
+    Ok(if i < peek(this + MEMBER_COUNT) { name(r, member_at(r, this, i)) } else { 0 })
+}
+/// Whether two are one type: one record of one shader, whichever reflection of it gave them. Two records with the same content are two types.
+fn equal(a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    let (oa, ob, pa, pb) = (peek(a + OWNER), peek(b + OWNER), peek(a + PLACE), peek(b + PLACE));
+    let (ra, rb) = (info(oa), info(ob));
+    pa != 0 && pa == pb && (oa == ob || ra.size == rb.size && same(ra.at, rb.at, ra.size))
+}
+/// Another type that the program gives: Mast's own, or it is none.
+fn other<S: Sys>(s: &S, at: u64) -> Result<bool, Fault> { Ok(at != 0 && class_of(s, at)? == REFLECT_TYPE && peek(at + PLACE) != 0) }
+pub fn MastReflectType_IsEqual<S: Sys>(s: &S, this: u64, to: u64) -> Answer {
+    owner(s, this)?;
+    if peek(this + PLACE) == 0 { return Ok(E_FAIL); }
+    if !other(s, to)? { return Ok(E_INVALIDARG); }
+    Ok(if equal(this, to) { S_OK } else { S_FALSE })
+}
+fn kind_or_none(o: u64, i: u64) -> u64 { if i == 0 { 0 } else { one(peek(o + KINDS), i) } }
+pub fn MastReflectType_GetSubType<S: Sys>(s: &S, this: u64) -> Answer {
+    let o = owner(s, this)?;
+    Ok(if peek(this + PLACE) == 0 { this } else { kind_or_none(o, peek(this + SUB)) })
+}
+pub fn MastReflectType_GetBaseClass<S: Sys>(s: &S, this: u64) -> Answer {
+    let o = owner(s, this)?;
+    Ok(if peek(this + PLACE) == 0 { this } else { kind_or_none(o, peek(this + BASE)) })
+}
+pub fn MastReflectType_GetNumInterfaces<S: Sys>(s: &S, this: u64) -> Answer { owner(s, this)?; Ok(peek(this + FACE_COUNT)) }
+pub fn MastReflectType_GetInterfaceByIndex<S: Sys>(s: &S, this: u64, i: u64) -> Answer {
+    let o = owner(s, this)?;
+    Ok(one(peek(o + KINDS), if i < peek(this + FACE_COUNT) { peek(this + FACES) + i } else { 0 }))
+}
+/// Whether it is that type or derived from it.
+pub fn MastReflectType_IsOfType<S: Sys>(s: &S, this: u64, of: u64) -> Answer {
+    let o = owner(s, this)?;
+    if peek(this + PLACE) == 0 { return Ok(E_FAIL); }
+    if !other(s, of)? { return Ok(E_INVALIDARG); }
+    let mut t = this;
+    for _ in 0..64 {
+        if equal(t, of) { return Ok(S_OK); }
+        t = kind_or_none(o, peek(t + BASE));
+        if t == 0 { break; }
+    }
+    Ok(S_FALSE)
+}
+/// Whether it or a class it is derived from has that interface.
+pub fn MastReflectType_ImplementsInterface<S: Sys>(s: &S, this: u64, face: u64) -> Answer {
+    let o = owner(s, this)?;
+    if peek(this + PLACE) == 0 { return Ok(E_FAIL); }
+    if !other(s, face)? { return Ok(E_INVALIDARG); }
+    let mut t = this;
+    for _ in 0..64 {
+        for i in 0..peek(t + FACE_COUNT) { if equal(one(peek(o + KINDS), peek(t + FACES) + i), face) { return Ok(S_OK); } }
+        t = kind_or_none(o, peek(t + BASE));
+        if t == 0 { break; }
+    }
+    Ok(S_FALSE)
+}

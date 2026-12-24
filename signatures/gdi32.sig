@@ -11,7 +11,7 @@ CreateDIBPatternBrush handle(handle,u32) implemented
 CreateBrushIndirect handle(ptr) implemented
 CreatePen handle(i32,i32,u32) implemented
 CreatePenIndirect handle(ptr) implemented
-ExtCreatePen handle(u32,u32,ptr,u32,ptr) partial
+ExtCreatePen handle(u32,u32,ptr,u32,ptr) implemented
 CreateFontIndirectW handle(ptr) implemented
 CreateFontIndirectA handle(ptr) implemented
 CreateFontIndirectExW handle(ptr) implemented
@@ -52,10 +52,10 @@ SetGraphicsMode i32(handle,i32) implemented
 GetGraphicsMode i32(handle) implemented
 SetArcDirection i32(handle,i32) implemented
 GetArcDirection i32(handle) implemented
-SetLayout u32(handle,u32) partial
+SetLayout u32(handle,u32) implemented
 GetLayout u32(handle) implemented
 SetMapperFlags u32(handle,u32) partial
-SetTextJustification bool(handle,i32,i32) partial
+SetTextJustification bool(handle,i32,i32) implemented
 SetDCBrushColor u32(handle,u32) implemented
 GetDCBrushColor u32(handle) implemented
 SetDCPenColor u32(handle,u32) implemented
@@ -80,7 +80,7 @@ ScaleViewportExtEx bool(handle,i32,i32,i32,i32,ptr) implemented
 ScaleWindowExtEx bool(handle,i32,i32,i32,i32,ptr) implemented
 LPtoDP bool(handle,ptr,i32) implemented
 DPtoLP bool(handle,ptr,i32) implemented
-SetWorldTransform bool(handle,ptr) partial
+SetWorldTransform bool(handle,ptr) implemented
 GetWorldTransform bool(handle,ptr) implemented
 ModifyWorldTransform bool(handle,ptr,u32) implemented
 GetCurrentPositionEx bool(handle,ptr) implemented
@@ -92,6 +92,8 @@ OffsetClipRgn i32(handle,i32,i32) implemented
 GetClipBox i32(handle,ptr) implemented
 GetClipRgn i32(handle,handle) implemented
 GetRandomRgn i32(handle,handle,i32) implemented
+GetMetaRgn i32(handle,handle) implemented
+SetMetaRgn i32(handle) implemented
 PtVisible bool(handle,i32,i32) implemented
 RectVisible bool(handle,ptr) implemented
 CreateRectRgn handle(i32,i32,i32,i32) implemented
@@ -115,8 +117,8 @@ BitBlt bool(handle,i32,i32,i32,i32,handle,i32,i32,u32) implemented
 StretchBlt bool(handle,i32,i32,i32,i32,handle,i32,i32,i32,i32,u32) implemented
 GdiTransparentBlt bool(handle,i32,i32,i32,i32,handle,i32,i32,i32,i32,u32) implemented
 GdiAlphaBlend bool(handle,i32,i32,i32,i32,handle,i32,i32,i32,i32,u32) implemented
-MaskBlt bool(handle,i32,i32,i32,i32,handle,i32,i32,handle,i32,i32,u32) partial
-PlgBlt bool(handle,ptr,handle,i32,i32,i32,i32,handle,i32,i32) partial
+MaskBlt bool(handle,i32,i32,i32,i32,handle,i32,i32,handle,i32,i32,u32) implemented
+PlgBlt bool(handle,ptr,handle,i32,i32,i32,i32,handle,i32,i32) implemented
 SetPixel u32(handle,i32,i32,u32) implemented
 SetPixelV bool(handle,i32,i32,u32) implemented
 GetPixel u32(handle,i32,i32) implemented
@@ -157,31 +159,15 @@ GetCharABCWidthsW bool(handle,u32,u32,ptr) implemented
 GetCharABCWidthsA bool(handle,u32,u32,ptr) implemented
 GetTextFaceW i32(handle,i32,ptr) implemented
 GetTextFaceA i32(handle,i32,ptr) implemented
-GetTextCharset i32(handle) partial
+GetTextCharset i32(handle) implemented
 GetTextCharsetInfo i32(handle,ptr,u32) implemented
 GetGlyphIndicesW u32(handle,ptr,i32,ptr,u32) implemented
-GetFontData u32(handle,u32,u32,ptr,u32) partial
-GetKerningPairsW u32(handle,u32,ptr) partial
 GetFontLanguageInfo u32(handle) partial
-GetOutlineTextMetricsW u32(handle,u32,ptr) partial
 TextOutW bool(handle,i32,i32,ptr,i32) implemented
 TextOutA bool(handle,i32,i32,ptr,i32) implemented
 ExtTextOutW bool(handle,i32,i32,u32,ptr,ptr,u32,ptr) implemented
 ExtTextOutA bool(handle,i32,i32,u32,ptr,ptr,u32,ptr) implemented
 PolyTextOutW bool(handle,ptr,i32) implemented
-EnumFontFamiliesExW i32(handle,ptr,ptr,i64,u32) implemented
-EnumFontFamiliesExA i32(handle,ptr,ptr,i64,u32) implemented
-EnumFontFamiliesW i32(handle,wstr,ptr,i64) implemented
-EnumFontFamiliesA i32(handle,str,ptr,i64) implemented
-EnumFontsW i32(handle,wstr,ptr,i64) implemented
-EnumFontsA i32(handle,str,ptr,i64) implemented
-AddFontResourceExW i32(wstr,u32,ptr) partial
-AddFontResourceExA i32(str,u32,ptr) partial
-AddFontResourceW i32(wstr) partial
-AddFontResourceA i32(str) partial
-RemoveFontResourceExW bool(wstr,u32,ptr) partial
-AddFontMemResourceEx handle(ptr,u32,ptr,ptr) implemented
-RemoveFontMemResourceEx bool(handle) partial
 CreateBitmap handle(i32,i32,u32,u32,ptr) implemented
 CreateBitmapIndirect handle(ptr) implemented
 CreateCompatibleBitmap handle(handle,i32,i32) implemented
@@ -210,15 +196,6 @@ UnrealizeObject bool(handle) partial
 GdiFlush bool() partial
 GdiSetBatchLimit u32(u32) partial
 GdiGetBatchLimit u32() partial
-BeginPath bool(handle) partial
-EndPath bool(handle) partial
-AbortPath bool(handle) partial
-StrokePath bool(handle) partial
-FillPath bool(handle) partial
-StrokeAndFillPath bool(handle) partial
-CloseFigure bool(handle) partial
-SelectClipPath bool(handle,i32) partial
-PathToRegion handle(handle) implemented
 SetMiterLimit bool(handle,f32,ptr) implemented
 GetMiterLimit bool(handle,ptr) implemented
 
@@ -227,17 +204,17 @@ GetCharABCWidthsFloatW bool(handle,u32,u32,ptr) partial
 GetCharABCWidthsFloatA bool(handle,u32,u32,ptr) partial
 GetCharWidthFloatW bool(handle,u32,u32,ptr) partial
 GetCharWidthFloatA bool(handle,u32,u32,ptr) partial
-GetOutlineTextMetricsA u32(handle,u32,ptr) partial
 GetCharacterPlacementW u32(handle,ptr,i32,i32,ptr,u32) partial
 GetCharacterPlacementA u32(handle,ptr,i32,i32,ptr,u32) partial
 TranslateCharsetInfo bool(ptr,ptr,u32) implemented
 UpdateColors bool(handle) implemented
-StartDocW i32(handle,ptr) partial
-StartDocA i32(handle,ptr) partial
-EndDoc i32(handle) partial
-StartPage i32(handle) partial
-EndPage i32(handle) partial
-AbortDoc i32(handle) partial
+module printing wingdi
+StartDocW i32(handle,ptr) implemented
+StartDocA i32(handle,ptr) implemented
+EndDoc i32(handle) implemented
+StartPage i32(handle) implemented
+EndPage i32(handle) implemented
+AbortDoc i32(handle) implemented
 SetAbortProc i32(handle,ptr) partial
 module display wingdi
 ChoosePixelFormat i32(handle,ptr) implemented
@@ -245,7 +222,7 @@ DescribePixelFormat i32(handle,i32,u32,ptr) implemented
 SetPixelFormat bool(handle,i32,ptr) implemented
 GetPixelFormat i32(handle) implemented
 SwapBuffers bool(handle) implemented
-SetDeviceGammaRamp bool(handle,ptr) partial
+SetDeviceGammaRamp bool(handle,ptr) implemented
 GetDeviceGammaRamp bool(handle,ptr) implemented
 module d3dkmt d3dkmthk
 D3DKMTEnumAdapters2 i32(ptr) implemented
@@ -340,15 +317,14 @@ GetCharABCWidthsI bool(handle,u32,u32,ptr,ptr) implemented
 GetCharWidthI bool(handle,u32,u32,ptr,ptr) implemented
 GetFontUnicodeRanges u32(handle,ptr) partial
 CancelDC bool(handle) implemented
-Escape i32(handle,i32,i32,ptr,ptr) implemented
-ExtEscape i32(handle,i32,i32,ptr,i32,ptr) implemented
+module printing wingdi
+Escape i32(handle,i32,i32,ptr,ptr) partial
+ExtEscape i32(handle,i32,i32,ptr,i32,ptr) partial
+module glyphs wingdi
 GetICMProfileW bool(handle,ptr,ptr) implemented
 GetICMProfileA bool(handle,ptr,ptr) implemented
 GetBoundsRect u32(handle,ptr,u32) partial
 SetBoundsRect u32(handle,ptr,u32) partial
-WidenPath bool(handle) partial
-RemoveFontResourceW bool(wstr) partial
-RemoveFontResourceA bool(str) partial
 ExtFloodFill bool(handle,i32,i32,u32,u32) implemented
 FloodFill bool(handle,i32,i32,u32) implemented
 ResizePalette bool(handle,u32) implemented
@@ -370,6 +346,43 @@ EnumMetaFile bool(handle,handle,ptr,i64) implemented
 GetWinMetaFileBits u32(handle,u32,ptr,i32,handle) partial
 SetWinMetaFileBits handle(u32,ptr,handle,ptr) partial
 
+module gdi_shapes wingdi
+BeginPath bool(handle) implemented
+EndPath bool(handle) implemented
+AbortPath bool(handle) implemented
+StrokePath bool(handle) implemented
+FillPath bool(handle) implemented
+StrokeAndFillPath bool(handle) implemented
+CloseFigure bool(handle) implemented
+SelectClipPath bool(handle,i32) implemented
+PathToRegion handle(handle) implemented
+GetPath i32(handle,ptr,ptr,i32) implemented
+FlattenPath bool(handle) implemented
+WidenPath bool(handle) implemented
+
+module gdi_fonts wingdi
+GetFontData u32(handle,u32,u32,ptr,u32) implemented
+GetKerningPairsW u32(handle,u32,ptr) implemented
+GetKerningPairsA u32(handle,u32,ptr) implemented
+GetOutlineTextMetricsW u32(handle,u32,ptr) implemented
+GetOutlineTextMetricsA u32(handle,u32,ptr) implemented
+EnumFontFamiliesExW i32(handle,ptr,ptr,i64,u32) implemented
+EnumFontFamiliesExA i32(handle,ptr,ptr,i64,u32) implemented
+EnumFontFamiliesW i32(handle,wstr,ptr,i64) implemented
+EnumFontFamiliesA i32(handle,str,ptr,i64) implemented
+EnumFontsW i32(handle,wstr,ptr,i64) implemented
+EnumFontsA i32(handle,str,ptr,i64) implemented
+AddFontResourceExW i32(wstr,u32,ptr) implemented
+AddFontResourceExA i32(str,u32,ptr) implemented
+AddFontResourceW i32(wstr) implemented
+AddFontResourceA i32(str) implemented
+RemoveFontResourceExW bool(wstr,u32,ptr) implemented
+RemoveFontResourceExA bool(str,u32,ptr) implemented
+RemoveFontResourceW bool(wstr) implemented
+RemoveFontResourceA bool(str) implemented
+AddFontMemResourceEx handle(ptr,u32,ptr,ptr) implemented
+RemoveFontMemResourceEx bool(handle) implemented
+
 module gradient wingdi
 GdiGradientFill bool(handle,ptr,u32,ptr,u32,u32) implemented
 
@@ -378,12 +391,10 @@ CombineTransform bool(ptr,ptr,ptr) implemented
 LineDDA bool(i32,i32,i32,i32,ptr,i64) implemented
 PolyDraw bool(handle,ptr,ptr,i32) implemented
 GetGlyphIndicesA u32(handle,ptr,i32,ptr,u32) implemented
-GetKerningPairsA = gdi32.GetKerningPairsW
-GetKerningPairs = gdi32.GetKerningPairsW
+GetKerningPairs = gdi32.GetKerningPairsA
 PolyTextOutA bool(handle,ptr,i32) implemented
 GetCharABCWidthsFloatI bool(handle,u32,u32,ptr,ptr) implemented
 CreateFontIndirectExA handle(ptr) implemented
-RemoveFontResourceExA bool(str,u32,ptr) partial
 GetEnhMetaFileDescriptionA u32(handle,u32,ptr) implemented
 GetEnhMetaFilePixelFormat u32(handle,u32,ptr) stub 0 -
 AnimatePalette bool(handle,u32,u32,ptr) partial
@@ -396,10 +407,6 @@ SetICMMode i32(handle,i32) partial
 CheckColorsInGamut bool(handle,ptr,ptr,u32) implemented
 EnumObjects i32(handle,i32,ptr,i64) implemented
 GetGlyphOutline = gdi32.GetGlyphOutlineA
-GetPath i32(handle,ptr,ptr,i32) stub 0xFFFFFFFF 1003
-FlattenPath bool(handle) stub 0 1003
-GetMetaRgn i32(handle,handle) stub 0 -
-SetMetaRgn i32(handle) stub 0 87
 GetSystemPaletteUse u32(handle) stub 1 -
 SetSystemPaletteUse u32(handle,u32) stub 0 -
 GetRasterizerCaps bool(ptr,u32) stub 0 87
@@ -464,3 +471,6 @@ ScriptGetFontFeatureTags = usp10.ScriptGetFontFeatureTags
 ScriptGetFontAlternateGlyphs = usp10.ScriptGetFontAlternateGlyphs
 ScriptSubstituteSingleGlyph = usp10.ScriptSubstituteSingleGlyph
 ScriptPositionSingleGlyph = usp10.ScriptPositionSingleGlyph
+
+module display wingdi
+GdiEntry13 u32() implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/ddquerydisplaysettingsuniqueness

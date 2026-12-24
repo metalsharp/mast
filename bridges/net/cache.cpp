@@ -1,7 +1,7 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// What wininet.dll has and Mast doesn't do: a cache, where nothing is, FTP and Gopher, modems, and decisions about
+// What wininet.dll has and Mast doesn't do: a cache, where nothing is, Gopher, modems, and decisions about
 // cookies and zones. Each function fails with the error that Microsoft documents for it, or does the nothing that is
 // asked.
 #include "handles.hpp"
@@ -39,18 +39,8 @@ BOOL SetUrlCacheEntryGroup(ptr, DWORD, int64_t, void *, DWORD, void *) { return 
 BOOL InternetLockRequestFile(HANDLE h, mbi::out<HANDLE> lock) { if (lock) *lock = 0; return nothing(of_wininet(h) ? FILE_NOT_FOUND : BAD_HANDLE); }
 BOOL InternetUnlockRequestFile(HANDLE) { return nothing(BAD_HANDLE); }
 
-// FTP and Gopher: InternetConnect gives no handle for them, so any that comes is of another kind.
+// Gopher: InternetConnect gives no handle for it, so any that comes is of another kind.
 BOOL other_kind(HANDLE h) { return nothing(of_wininet(h) ? WRONG_TYPE : BAD_HANDLE); }
-BOOL FtpOne(HANDLE h, ptr) { return other_kind(h); }
-BOOL FtpTwo(HANDLE h, ptr, ptr) { return other_kind(h); }
-BOOL FtpGetCurrentDirectory(HANDLE h, void *, DWORD *) { return other_kind(h); }
-BOOL FtpGetFile(HANDLE h, ptr, ptr, BOOL, DWORD, DWORD, uintptr_t) { return other_kind(h); }
-BOOL FtpPutFile(HANDLE h, ptr, ptr, DWORD, uintptr_t) { return other_kind(h); }
-HANDLE FtpOpenFile(HANDLE h, ptr, DWORD, DWORD, uintptr_t) { other_kind(h); return 0; }
-HANDLE FtpFindFirstFile(HANDLE h, ptr, void *, DWORD, uintptr_t) { other_kind(h); return 0; }
-BOOL FtpCommand(HANDLE h, BOOL, DWORD, ptr, uintptr_t, mbi::out<HANDLE> out) { if (out) *out = 0; return other_kind(h); }
-DWORD FtpGetFileSize(HANDLE h, DWORD *) { other_kind(h); return 0xFFFFFFFF; }
-BOOL InternetFindNextFile(HANDLE h, void *) { return other_kind(h); }
 BOOL GopherCreateLocator(ptr, WORD, ptr, ptr, DWORD, void *, DWORD *) { return nothing(NOT_SUPPORTED); }
 BOOL GopherGetLocatorType(ptr, DWORD *) { return nothing(12134); }              // ERROR_GOPHER_INVALID_LOCATOR
 HANDLE GopherFindFirstFile(HANDLE h, ptr, ptr, void *, DWORD, uintptr_t) { other_kind(h); return 0; }
@@ -88,7 +78,6 @@ DWORD ResumeSuspendedDownload(HANDLE h, DWORD) { return of_wininet(h) ? WRONG_ST
 std::vector<mbi_export> cache_exports() {
     // Both forms are one function here, as neither looks at its texts.
 #define BOTH(name) mbi::row(#name "A", name), mbi::row(#name "W", name)
-#define AS(name, function) mbi::row(#name "A", function), mbi::row(#name "W", function)
 #define ALSO(name) mbi::row(#name, name), BOTH(name)
 #define ONE(name) mbi::row(#name, name)
     return {
@@ -96,8 +85,6 @@ std::vector<mbi_export> cache_exports() {
         ONE(FindCloseUrlCache), ALSO(DeleteUrlCacheEntry), BOTH(CreateUrlCacheEntry), BOTH(CommitUrlCacheEntry), BOTH(RetrieveUrlCacheEntryFile), BOTH(RetrieveUrlCacheEntryStream), ONE(ReadUrlCacheEntryStream),
         ONE(UnlockUrlCacheEntryStream), ALSO(UnlockUrlCacheEntryFile), ONE(CreateUrlCacheGroup), ONE(DeleteUrlCacheGroup), ONE(FindFirstUrlCacheGroup), ONE(FindNextUrlCacheGroup),
         BOTH(GetUrlCacheGroupAttribute), BOTH(SetUrlCacheGroupAttribute), ALSO(SetUrlCacheEntryGroup), ONE(InternetLockRequestFile), ONE(InternetUnlockRequestFile),
-        AS(FtpCreateDirectory, FtpOne), AS(FtpDeleteFile, FtpOne), AS(FtpRemoveDirectory, FtpOne), AS(FtpSetCurrentDirectory, FtpOne), AS(FtpRenameFile, FtpTwo), BOTH(FtpGetCurrentDirectory),
-        BOTH(FtpGetFile), BOTH(FtpPutFile), BOTH(FtpOpenFile), BOTH(FtpFindFirstFile), BOTH(FtpCommand), ONE(FtpGetFileSize), BOTH(InternetFindNextFile),
         BOTH(GopherCreateLocator), BOTH(GopherGetLocatorType), BOTH(GopherFindFirstFile), BOTH(GopherOpenFile), BOTH(GopherGetAttribute),
         ONE(InternetAutodial), ONE(InternetAutodialHangup), ALSO(InternetDial), ONE(InternetHangUp), ALSO(InternetGoOnline), ALSO(InternetSetDialState),
         ONE(DetectAutoProxyUrl), ONE(InternetInitializeAutoProxyDll), ONE(InternetClearAllPerSiteCookieDecisions), BOTH(InternetEnumPerSiteCookieDecision), BOTH(InternetGetPerSiteCookieDecision),

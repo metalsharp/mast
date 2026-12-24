@@ -5,6 +5,7 @@
 //! modules as psapi lists them, the folders that DLLs are looked for in, volumes, numbers and money as the locale
 //! writes them, and the place that the user is in.
 
+use crate::locale;
 use crate::effects::*;
 use crate::k_base::{fail, put_wide, refuse};
 use crate::module;
@@ -276,10 +277,44 @@ pub fn QueryThreadCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
 
 // The modules of a process, as psapi lists them.
 
+/// The modules of another process, see `door::modules`. None if `h` is this process, or none that can be asked. A 32-bit
+/// program is told only of those that it can name.
+fn others_modules<S: Sys>(s: &S, h: u64) -> Option<(u64, u64)> {
+    if this_process(s, h) != Err(ACCESS_DENIED) { return None; }
+    let Ok(p) = crate::door::process(s, h) else { return None; };
+    if p == 0 { return None; }
+    match crate::door::modules(s, p) { Ok(list) => if s.narrow() && list.0 != list.1 && peek(list.0) >> 32 != 0 { None } else { Some(list) }, Err(_) => None }
+}
+/// The one of them at `base`, 0 for the program.
+fn others_module<S: Sys>(s: &S, h: u64, base: u64) -> Option<u64> {
+    let (mut m, end) = others_modules(s, h)?;
+    while m < end { if base == 0 || peek(m + crate::door::M_BASE) == base { return Some(m); } m = crate::door::next_module(m); }
+    None
+}
+/// A module's path in another process. The program's is there even when nothing more can be asked.
+fn others_path<S: Sys>(s: &S, h: u64, base: u64) -> Option<Wide> {
+    if this_process(s, h) != Err(ACCESS_DENIED) { return None; }
+    if base == 0 { return crate::peers::image_of(s, h); }
+    others_module(s, h, base).map(|m| crate::door::module_path(m))
+}
+
 pub fn K32EnumProcessModules<S: Sys>(s: &S, h: u64, to: u64, room: u64, got: u64) -> Answer {
+    let word = s.word(to);
+    match others_modules(s, h) {
+        Some((mut m, end)) => {
+            let mut n = 0u64;
+            while m < end {
+                if word * (n + 1) <= (room & 0xFFFFFFFF) { s.wp(to + word * n, peek(m + crate::door::M_BASE))?; }
+                n += 1;
+                m = crate::door::next_module(m);
+            }
+            s.w32(got, word * n)?;
+            return Ok(1);
+        }
+        None => {}
+    }
     if let Err(e) = this_process(s, h) { return refuse(s, e); }
     let count = s.p(MODULE_COUNT);
-    let word = s.word(to);
     s.w32(got, word * count)?;
     let mut i = 0u64;
     while i < count && word * (i + 1) <= (room & 0xFFFFFFFF) {
@@ -312,19 +347,33 @@ fn give_name<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Answer
     Ok(n)
 }
 pub fn K32GetModuleBaseNameW<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w.from(w.after_last(92)), false), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::name(m), false), Err(e) => refuse(s, e) }
 }
 pub fn K32GetModuleBaseNameA<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w.from(w.after_last(92)), true), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::name(m), true), Err(e) => refuse(s, e) }
 }
 pub fn K32GetModuleFileNameExW<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w, false), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::full_path(m), false), Err(e) => refuse(s, e) }
 }
 pub fn K32GetModuleFileNameExA<S: Sys>(s: &S, h: u64, base: u64, to: u64, room: u64) -> Answer {
+    match others_path(s, h, base) { Some(w) => return give_name(s, to, room, w, true), None => {} }
     match module_at(s, h, base) { Ok(m) => give_name(s, to, room, module::full_path(m), true), Err(e) => refuse(s, e) }
 }
 /// K32GetModuleInformation: MODULEINFO, its base, size and entry.
 pub fn K32GetModuleInformation<S: Sys>(s: &S, h: u64, base: u64, to: u64, size: u64) -> Answer {
+    match others_module(s, h, base) {
+        Some(m) => {
+            if size & 0xFFFFFFFF < 24 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
+            s.w64(to, peek(m + crate::door::M_BASE))?;
+            s.w64(to + 8, peek(m + crate::door::M_SIZE))?;
+            s.w64(to + 16, peek(m + crate::door::M_ENTRY))?;
+            return Ok(1);
+        }
+        None => {}
+    }
     let m = match module_at(s, h, base) { Ok(m) => m, Err(e) => return refuse(s, e) };
     if size & 0xFFFFFFFF < 24 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
     s.w64(to, peek(m + module::BASE))?;
@@ -559,7 +608,7 @@ pub fn GetVolumePathNameW<S: Sys>(s: &S, path: u64, to: u64, room: u64) -> Answe
     Ok(1)
 }
 
-// The locale's numbers, money and place. Mast's locale is en-US: see `k_text`.
+// The locale's numbers, money and place, see `locale`.
 
 /// A number in text, as GetNumberFormat takes it: its digits before and after the point, and whether it is
 /// negative. None if it isn't one.
@@ -576,11 +625,21 @@ fn parse_number(w: Wide) -> Option<(Wide, Wide, bool)> {
     Some((whole, part, negative))
 }
 
-/// The format of numbers: digits after the point, a leading zero, the grouping (3, or 0 for none), the point,
+/// The format of numbers: digits after the point, a leading zero, the grouping (3, 32 for a group of three and then twos, 30 for one of three alone, or 0 for none), the point,
 /// the separator and the order of the negative sign; from a NUMBERFMTW or CURRENCYFMTW, or the locale's.
 struct Format { digits: u64, leading: bool, grouping: u64, point: Wide, separator: Wide, negative: u64, positive: u64, symbol: Wide }
 
-fn format_of<S: Sys>(s: &S, given: u64, money: bool) -> Result<Format, Fault> {
+fn format_of<S: Sys>(s: &S, v: u64, given: u64, money: bool) -> Result<Format, Fault> {
+    if given == 0 && !locale::english(v) {
+        let own = |what: u64| -> Wide { match locale::fact(s, v, what, false) { Some(w) => w, None => ascii(s, b"") } };
+        // LOCALE_SGROUPING `3;0` is 3 and `3;2;0` is 32.
+        let groups = own(if money { 0x18 } else { 0x10 });
+        let grouping = if groups.count > 3 { (groups.get(0) - 48) * 10 + groups.get(2) - 48 } else { groups.get(0).wrapping_sub(48) & 15 };
+        return Ok(Format {
+            digits: locale::number(s, v, if money { 0x19 } else { 0x11 }), leading: true, grouping, point: own(if money { 0x16 } else { 0x0E }), separator: own(if money { 0x17 } else { 0x0F }),
+            negative: if money { locale::number(s, v, 0x1C) } else { 1 }, positive: if money { locale::number(s, v, 0x1B) } else { 0 }, symbol: if money { own(0x14) } else { ascii(s, b"") },
+        });
+    }
     if given == 0 {
         return Ok(Format { digits: 2, leading: true, grouping: 3, point: ascii(s, b"."), separator: ascii(s, b","), negative: if money { 0 } else { 1 }, positive: 0, symbol: ascii(s, b"$") });
     }
@@ -590,8 +649,7 @@ fn format_of<S: Sys>(s: &S, given: u64, money: bool) -> Result<Format, Fault> {
     Ok(Format {
         digits: s.r32(given)?,
         leading: s.r32(given + 4)? != 0,
-        // 3 groups by threes; 30 and 32 begin with a group of three too, which is all Mast does of them.
-        grouping: if grouping >= 10 { grouping / 10 } else { grouping },
+        grouping,
         point: s.wide(s.r64(given + 16)?)?,
         separator: s.wide(s.r64(given + 24)?)?,
         negative: s.r32(given + 32)?,
@@ -600,6 +658,14 @@ fn format_of<S: Sys>(s: &S, given: u64, money: bool) -> Result<Format, Fault> {
     })
 }
 
+/// Whether a group ends where `left` digits are left: 3 is threes, 32 one of three and then twos, 30 one of three.
+fn group_ends(grouping: u64, left: u64) -> bool {
+    if grouping == 0 { return false; }
+    if grouping < 10 { return left % grouping == 0; }
+    let (first, then) = (grouping / 10 % 10, grouping % 10);
+    if first == 0 || left < first { return false; }
+    left == first || (then != 0 && (left - first) % then == 0)
+}
 /// The number in the format, rounded half away from zero.
 fn format_number<S: Sys>(s: &S, value: Wide, f: &Format, money: bool) -> Option<Wide> {
     let (whole, part, negative) = parse_number(value)?;
@@ -631,7 +697,7 @@ fn format_number<S: Sys>(s: &S, value: Wide, f: &Format, money: bool) -> Option<
         while k < int_part.count {
             b.unit(int_part.get(k));
             let left = int_part.count - k - 1;
-            if f.grouping != 0 && left != 0 && left % f.grouping == 0 { b.wide(f.separator); }
+            if left != 0 && group_ends(f.grouping, left) { b.wide(f.separator); }
             k += 1;
         }
     }
@@ -678,9 +744,10 @@ fn format_number<S: Sys>(s: &S, value: Wide, f: &Format, money: bool) -> Option<
     Some(out.done())
 }
 
-fn number_format<S: Sys>(s: &S, value: u64, given: u64, to: u64, room: u64, money: bool) -> Answer {
+fn number_format<S: Sys>(s: &S, v: u64, value: u64, given: u64, to: u64, room: u64, money: bool) -> Answer {
+    if v == locale::NONE { return fail(s, ERROR_INVALID_PARAMETER); }
     let w = s.wide(value)?;
-    let f = format_of(s, given, money)?;
+    let f = format_of(s, v, given, money)?;
     let Some(out) = format_number(s, w, &f, money) else { return fail(s, ERROR_INVALID_PARAMETER); };
     let room = room & 0xFFFFFFFF;
     if room == 0 { return Ok(out.count + 1); }
@@ -689,62 +756,69 @@ fn number_format<S: Sys>(s: &S, value: u64, given: u64, to: u64, room: u64, mone
     s.w16(to + 2 * out.count, 0)?;
     Ok(out.count + 1)
 }
-fn known_locale_name<S: Sys>(s: &S, name: u64) -> Result<bool, Fault> {
-    if name == 0 { return Ok(true); }
-    let w = s.wide(name)?;
-    Ok(w.count == 0 || w.is(b"en-US") || w.is(b"en") || w.is(b"!x-sys-default-locale"))
-}
 pub fn GetNumberFormatEx<S: Sys>(s: &S, locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
-    if !known_locale_name(s, locale)? { return fail(s, ERROR_INVALID_PARAMETER); }
+    let v = locale::of_name(s, locale)?;
     if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
-    number_format(s, value, given, to, room, false)
+    number_format(s, v, value, given, to, room, false)
 }
-pub fn GetNumberFormatW<S: Sys>(s: &S, _locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
+pub fn GetNumberFormatW<S: Sys>(s: &S, locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
     if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
-    number_format(s, value, given, to, room, false)
+    number_format(s, locale::of_id(s, locale), value, given, to, room, false)
 }
 pub fn GetCurrencyFormatEx<S: Sys>(s: &S, locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
-    if !known_locale_name(s, locale)? { return fail(s, ERROR_INVALID_PARAMETER); }
+    let v = locale::of_name(s, locale)?;
     if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
-    number_format(s, value, given, to, room, true)
+    number_format(s, v, value, given, to, room, true)
 }
-pub fn GetCurrencyFormatW<S: Sys>(s: &S, _locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
+pub fn GetCurrencyFormatW<S: Sys>(s: &S, locale: u64, flags: u64, value: u64, given: u64, to: u64, room: u64) -> Answer {
     if given != 0 && flags & !0x80000000 != 0 { return fail(s, ERROR_INVALID_FLAGS); }
-    number_format(s, value, given, to, room, true)
+    number_format(s, locale::of_id(s, locale), value, given, to, room, true)
 }
 
-/// EnumSystemLocalesW and EnumSystemLocalesEx: the one locale there is, by its LCID in hexadecimal or its name.
-pub fn EnumSystemLocalesW<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer {
-    let place = crate::process::guest_keep(s, 18);
-    if place == 0 { return fail(s, 8); }
-    s.give_wide(place, ascii(s, b"00000409"))?;
-    s.w16(place + 16, 0)?;
-    let _ = s.call(function, &[place])?;
-    crate::heap::free(s, s.p(HEAP), place);
-    Ok(1)
-}
-pub fn EnumSystemLocalesEx<S: Sys>(s: &S, function: u64, flags: u64, parameter: u64, _reserved: u64) -> Answer {
-    let place = crate::process::guest_keep(s, 12);
-    if place == 0 { return fail(s, 8); }
-    s.give_wide(place, ascii(s, b"en-US"))?;
-    s.w16(place + 10, 0)?;
-    // LOCALE_SPECIFICDATA, unless only neutral ones are asked for.
-    if flags == 0 || flags & 2 != 0 { let _ = s.call(function, &[place, 2, parameter])?; }
-    crate::heap::free(s, s.p(HEAP), place);
-    Ok(1)
-}
-/// ResolveLocaleName: the locale that a name comes to, which is en-US for every one Mast knows.
-pub fn ResolveLocaleName<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer {
-    if !known_locale_name(s, name)? {
-        let w = s.wide(name)?;
-        // Another English one, or a language alone, comes to the one there is; others to none.
-        if !(w.count >= 2 && text::lower(w.get(0)) == 101 && text::lower(w.get(1)) == 110) {
-            if (room & 0xFFFFFFFF) == 0 { return Ok(1); }
-            s.w16(to, 0)?;
-            return Ok(1);
-        }
+/// EnumSystemLocalesW: each locale by its LCID in hexadecimal. `narrow` is EnumSystemLocalesA's.
+pub fn system_locales<S: Sys>(s: &S, function: u64, narrow: bool) -> Answer {
+    if function == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let mut i = 0u64;
+    while i < locale::count() {
+        let mut b = crate::own::Buffer::new(s);
+        b.hex(locale::id(i), 8, true);
+        let w = b.done();
+        let place = if narrow { crate::k_memory::guest_narrow(s, w)? } else { crate::k_memory::guest_wide(s, w)? };
+        if place == 0 { return fail(s, 8); }
+        let r = s.call(function, &[place]);
+        crate::k_memory::free_guest(s, place);
+        if r? & 0xFFFFFFFF == 0 { break; }
+        i += 1;
     }
-    let w = ascii(s, b"en-US");
+    Ok(1)
+}
+pub fn EnumSystemLocalesW<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer { system_locales(s, function, false) }
+/// EnumSystemLocalesEx: by name. LOCALE_WINDOWS 1, LOCALE_NEUTRALDATA 0x10 and LOCALE_SPECIFICDATA 0x20 say which, 0 all.
+pub fn EnumSystemLocalesEx<S: Sys>(s: &S, function: u64, flags: u64, parameter: u64, _reserved: u64) -> Answer {
+    if function == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let flags = flags & 0xFFFFFFFF;
+    let mut i = 0u64;
+    while i < locale::count() {
+        // A language's neutral locale comes before its main one.
+        let up = locale::up(s, i);
+        for v in [if locale::specific(up) == i { up } else { locale::NONE }, i].iter() {
+            let kind = if *v == i { 0x20 } else { 0x10 };
+            if *v == locale::NONE || (flags & 0x30 != 0 && flags & kind == 0) || (flags != 0 && flags & 0x31 == 0) { continue; }
+            let place = crate::k_memory::guest_wide(s, locale::name(s, *v))?;
+            if place == 0 { return fail(s, 8); }
+            let r = s.call(function, &[place, kind | 1, parameter]);
+            crate::k_memory::free_guest(s, place);
+            if r? & 0xFFFFFFFF == 0 { return Ok(1); }
+        }
+        i += 1;
+    }
+    Ok(1)
+}
+/// ResolveLocaleName: the nearest specific locale that there is, or an empty name.
+pub fn ResolveLocaleName<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer {
+    let v = locale::of_name(s, name)?;
+    let v = if v == locale::NONE { locale::nearest(s, s.wide(name)?) } else { locale::specific(v) };
+    let w = if v == locale::NONE { ascii(s, b"") } else { locale::name(s, v) };
     let room = room & 0xFFFFFFFF;
     if room == 0 || to == 0 { return Ok(w.count + 1); }
     if room <= w.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
@@ -753,18 +827,35 @@ pub fn ResolveLocaleName<S: Sys>(s: &S, name: u64, to: u64, room: u64) -> Answer
     Ok(w.count + 1)
 }
 
-/// GetUserGeoID: the United States, whose GEOID is 244.
-pub fn GetUserGeoID<S: Sys>(_s: &S, _class: u64) -> Answer { Ok(244) }
-/// GetGeoInfoW: what the United States is, by the GEO_ kind asked for.
+/// GetUserGeoID: the GEOID of the user's country; GEOCLASS_REGION 14 has none, GEOID_NOT_AVAILABLE.
+pub fn GetUserGeoID<S: Sys>(s: &S, _class: u64) -> Answer { Ok(locale::geo(locale::user_land(s))) }
+/// GetGeoInfoW: what a country is, by the GEO_ kind asked for. Partial: where it is, and its number, for the United States
+/// alone.
 pub fn GetGeoInfoW<S: Sys>(s: &S, id: u64, kind: u64, to: u64, room: u64, _language: u64) -> Answer {
-    if id & 0xFFFFFFFF != 244 { return fail(s, ERROR_INVALID_PARAMETER); }
-    let words: &[u8] = match kind & 0xFFFFFFFF {
-        1 => b"244", 2 => b"39.76", 3 => b"-98.5", 4 => b"US", 5 => b"USA", 6 => b"en-us", 7 => b"00000409",
-        8 => b"United States", 9 => b"United States of America", 12 => b"840", 13 => b"19", 14 => b"1", 15 => b"USD",
-        16 => b"$", 17 => b"US", 18 => b"244",
-        _ => return fail(s, ERROR_INVALID_FLAGS),
+    let land = locale::land(id & 0xFFFFFFFF);
+    if land == locale::NONE { return fail(s, ERROR_INVALID_PARAMETER); }
+    let own = locale::main_locale(land);
+    let kind = kind & 0xFFFFFFFF;
+    let w = if id & 0xFFFFFFFF == 244 {
+        let words: &[u8] = match kind {
+            1 => b"244", 2 => b"39.76", 3 => b"-98.5", 4 => b"US", 5 => b"USA", 6 => b"en-us", 7 => b"00000409",
+            8 => b"United States", 9 => b"United States of America", 12 => b"840", 13 => b"19", 14 => b"1", 15 => b"USD",
+            16 => b"$", 17 => b"US", 18 => b"244",
+            _ => return fail(s, ERROR_INVALID_FLAGS),
+        };
+        ascii(s, words)
+    } else {
+        let what = match kind {
+            1 | 18 => 0x5B, 4 | 17 => 0x5A, 5 => 0x68, 6 => 0x5C, 8 | 9 => 0x06, 14 => 0x05, 15 => 0x15, 16 => 0x14,
+            7 => { let mut b = crate::own::Buffer::new(s); b.hex(if own == locale::NONE { 0 } else { locale::id(own) }, 8, true); let w = b.done(); return geo_text(s, w, to, room); }
+            _ => return fail(s, ERROR_INVALID_FLAGS),
+        };
+        if own == locale::NONE { return fail(s, ERROR_INVALID_PARAMETER); }
+        match locale::fact(s, own, what, false) { Some(w) => w, None => return fail(s, ERROR_INVALID_FLAGS) }
     };
-    let w = ascii(s, words);
+    geo_text(s, w, to, room)
+}
+fn geo_text<S: Sys>(s: &S, w: Wide, to: u64, room: u64) -> Answer {
     let room = room & 0xFFFFFFFF;
     if room == 0 { return Ok(w.count + 1); }
     if room <= w.count { return fail(s, ERROR_INSUFFICIENT_BUFFER); }

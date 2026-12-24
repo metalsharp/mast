@@ -4,6 +4,7 @@
 // What the test programs have in common: checks, and the server's ports.
 #pragma once
 #include <windows.h>
+#include <wincrypt.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -38,6 +39,25 @@ inline std::wstring widen(const std::string &t) { return std::wstring(t.begin(),
 inline bool has(const std::string &a, const std::string &b) { return a.find(b) != std::string::npos; }
 inline std::string url(const char *server, const std::string &path) { return (!strcmp(server, "http") ? "http://127.0.0.1:" : "https://127.0.0.1:") + std::to_string(ports[server]) + path; }
 inline unsigned char big_byte(uint64_t i) { return (unsigned char)(i * 7 + i / 251); }
+
+// The certificate with a private key that certificates.sh put in a file.
+inline PCCERT_CONTEXT own_certificate(const std::string &name) {
+    FILE *f = fopen(("server/" + name + ".pfx").c_str(), "rb");
+    CHECK(f);
+    if (!f) return nullptr;
+    static char b[16384];
+    CRYPT_DATA_BLOB all = { (DWORD)fread(b, 1, sizeof b, f), (BYTE *)b };
+    fclose(f);
+    HCERTSTORE s = PFXImportCertStore(&all, L"test", CRYPT_USER_KEYSET);
+    CHECK(s);
+    PCCERT_CONTEXT c = nullptr;
+    DWORD kind;
+    BOOL mine;
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE key;
+    while (s && (c = CertEnumCertificatesInStore(s, c)) && !CryptAcquireCertificatePrivateKey(c, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, nullptr, &key, &kind, &mine)) {}
+    CHECK(c);
+    return c;                               // its store stays open, for the authority below the root is there
+}
 
 struct Test { const char *name; void (*run)(); };
 inline int run_tests(const Test *tests, size_t n, int argc, char **argv) {

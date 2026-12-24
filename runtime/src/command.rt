@@ -17,12 +17,22 @@ const HELP: &[u8] = b"mast runs Windows programs.
       --container id                           it uses this container instead of its own
       --env NAME=value                         it gets this variable
       --trace                                  its calls to Windows go to standard error
+      --no-network                             it reaches nothing beyond this Mac
+      --sandbox                                it reaches its container, its folder and what you grant it, and no
+                                               other file of yours
   mast inspect program.exe                     says what a file is, without running it
   mast check program.exe                       lists what it imports and whether Mast has each, and whether it
                                                is expected to run; the exit code is 0, 1 with gaps, 2 blocked
+  mast trace [--only LIST] FOLDER program.exe [arguments]
+                                               runs it, and each of its processes writes its calls to Windows into a
+                                               file there; LIST has names between commas, `*` at an end for any
   mast containers                              lists containers
   mast containers path id                      says where one is
   mast containers delete id                    deletes one, with all that its programs wrote
+  mast apps                                    lists the Mac's apps of Windows programs, in ~/Applications/Mast
+  mast apps add program.exe                    makes one for a program where it lies
+  mast apps update                             makes those of games that launchers installed, and takes away those
+                                               whose programs are gone; it happens by itself too
   mast doctor                                  says what Mast gets from this Mac
   mast version
 ";
@@ -56,9 +66,18 @@ fn command(s: &Mac, count: u64, a: u64) -> u64 {
     let (what, rest) = (peek(a + 8), a + 16);
     let more = count - 2;
     if text_is(what, b"run") { return run_program(s, rest); }
+    if text_is(what, b"trace") {
+        let (mut a, mut only) = (rest, 0u64);
+        if more > 2 && text_is(peek(a), b"--only") { only = peek(a + 8); a += 16; }
+        if peek(a) == 0 || peek(a + 8) == 0 { return usage(s, 2); }
+        let status = host::mast_trace_to(peek(a), only) & 0xFFFFFFFF;
+        if status != 0 { line(s, 2, &[w(s, b"mast: "), peek(a), w(s, b" can't be made or isn't a folder")]); return 1; }
+        return run_program(s, a + 8);
+    }
     if text_is(what, b"inspect") && more == 1 { return inspect(s, peek(rest)); }
     if text_is(what, b"check") && more == 1 { return check(s, peek(rest)); }
     if text_is(what, b"containers") { return containers(s, rest, more); }
+    if text_is(what, b"apps") { return apps(s, rest, more); }
     if text_is(what, b"doctor") && more == 0 { return doctor(s); }
     if (text_is(what, b"version") || text_is(what, b"--version")) && more == 0 { line(s, 1, &[w(s, b"mast "), host::mast_version()]); return 0; }
     if text_is(what, b"help") || text_is(what, b"--help") { return usage(s, 1); }
@@ -79,7 +98,9 @@ fn run_program(s: &Mac, a: u64) -> u64 {
         if peek8(it) != 45 { break; }
         a += 8;
         if text_is(it, b"--") { break; }
-        if text_is(it, b"--trace") { poke32(o + 36, 1); continue; }
+        if text_is(it, b"--trace") { poke32(o + 36, peek32(o + 36) | 1); continue; }
+        if text_is(it, b"--no-network") { poke32(o + 36, peek32(o + 36) | 2); continue; }
+        if text_is(it, b"--sandbox") { poke32(o + 36, peek32(o + 36) | 4); continue; }
         let value = peek(a);
         if value == 0 { return usage(s, 2); }
         a += 8;
@@ -121,9 +142,27 @@ fn inspect(s: &Mac, path: u64) -> u64 {
     line(s, 1, &[w(s, b"processor  "), machine, w(s, if peek32(i + 16) != 0 { b", .NET" } else { b"" })]);
     line(s, 1, &[w(s, b"company    "), i + 24]);
     line(s, 1, &[w(s, b"product    "), i + 280]);
-    line(s, 1, &[w(s, b"signer     "), w(s, if peek32(i + 20) != 0 { b"named, not verified" } else { b"none" })]);
+    let name = scratch(s, 256);
+    let signed = host::mast_signer(path, name, 256) & 0xFFFFFFFF;
+    line(s, 1, &[w(s, b"signer     "), if signed == 1 { name } else { w(s, if signed == 0 { b"none" } else { b"the signature isn't good" }) }]);
     line(s, 1, &[w(s, b"container  "), if peek8(i + 536) != 0 { i + 536 } else { w(s, b"made at the first launch") }]);
     0
+}
+
+fn apps(s: &Mac, a: u64, count: u64) -> u64 {
+    if count == 0 { host::mast_apps_tell(); return 0; }
+    if count == 1 && text_is(peek(a), b"update") {
+        let status = host::mast_apps_update() & 0xFFFFFFFF;
+        return if status != 0 { failed(s, w(s, b"apps"), status) } else { 0 };
+    }
+    if count != 2 || !text_is(peek(a), b"add") { return usage(s, 2); }
+    let (path, to) = (peek(a + 8), scratch(s, 8));
+    let mut status = launch::container_of(path, to);
+    if status == 0 {
+        status = host::mast_app_add(path, peek(to)) & 0xFFFFFFFF;
+        launch::free_container(peek(to));
+    }
+    if status != 0 { failed(s, path, status) } else { 0 }
 }
 
 fn check(s: &Mac, path: u64) -> u64 {
@@ -133,11 +172,25 @@ fn check(s: &Mac, path: u64) -> u64 {
     let r = peek(to);
     let (verdict, count, imports) = (peek32(r + 4), peek(r + 8), peek(r + 16));
     let mut counts = [0u64; 5];
+    // Of what Microsoft gives out apart from Windows: its Visual C++ runtime, and DirectX's older libraries.
+    let (mut lacks_runtime, mut lacks_directx) = (false, false);
     let mut k = 0u64;
     while k < count {
         let i = imports + 32 * k;
         let status = peek32(i + 24);
         counts[status as usize] += 1;
+        if status == crate::check::ABSENT {
+            // The names are in small letters.
+            let kinds: [&[u8]; 8] = [b"msvcp", b"msvcr", b"vcruntime", b"concrt", b"vcomp", b"mfc", b"d3dx", b"d3dcompiler_"];
+            let mut n = 0usize;
+            while n < 8 {
+                let mut same = true;
+                let mut j = 0usize;
+                while same && j < kinds[n].len() { same = peek8(peek(i + 8) + j as u64) == kinds[n][j] as u64; j += 1; }
+                if same { if n < 6 { lacks_runtime = true; } else { lacks_directx = true; } }
+                n += 1;
+            }
+        }
         let word = if status == 0 { w(s, b"conformant  ") } else if status == 1 { w(s, b"implemented ") } else if status == 2 { w(s, b"partial     ") }
             else if status == 3 { w(s, b"stub        ") } else { w(s, b"absent      ") };
         line(s, 1, &[word, peek(i + 8), w(s, b" "), peek(i + 16), w(s, if peek32(i + 28) != 0 { b"  (loaded late)" } else { b"" }),
@@ -162,6 +215,8 @@ fn check(s: &Mac, path: u64) -> u64 {
     if verdict == 0 { b.text(b"expected to run"); } else if verdict == 1 { b.text(b"expected to run with gaps"); }
     else { b.text(b"blocked: what it needs at load is absent"); }
     b.byte(10);
+    if lacks_runtime { b.text(b"it needs Microsoft's Visual C++ Redistributable, which its installer or Steam brings\n"); }
+    if lacks_directx { b.text(b"it needs Microsoft's DirectX End-User Runtime, which its installer or Steam brings\n"); }
     say(1, &mut b);
     crate::check::free(r);
     verdict

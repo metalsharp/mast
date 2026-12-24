@@ -1,0 +1,692 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What selectNodes and selectSingleNode find in a document of `xml`: "XML Path Language (XPath) 1.0", and MSXML 3's older XSL
+//! patterns, which have the same paths with operators such as `$and$`, places that count from 0, and names that are
+//! compared as they are written. An expression is made into a tree in scratch memory, and that is evaluated.
+//! Partial: no variables; `id` finds nothing, as no document type is read; of the patterns' methods only the common ones.
+
+use crate::effects::*;
+use crate::own::{Buffer, SCRATCH, Wide, scratch};
+use crate::state::*;
+use crate::xml::*;
+
+// An expression's part: what it is, two parts below it, the next of its list, its text, its number, its axis and its test, and
+// the namespace of a name.
+const OP: u64 = 0;
+const A: u64 = 8;
+const B: u64 = 16;
+const NEXT: u64 = 24;
+const WORDS: u64 = 32;
+const NUMBER: u64 = 48;
+const AXIS: u64 = 56;
+const TEST: u64 = 64;
+const URI: u64 = 72;
+const PART_SIZE: u64 = 88;
+
+const O_NUMBER: u64 = 1;
+const O_TEXT: u64 = 2;
+const O_OR: u64 = 3;
+const O_AND: u64 = 4;
+const O_EQ: u64 = 5;
+const O_NE: u64 = 6;
+const O_LT: u64 = 7;
+const O_LE: u64 = 8;
+const O_GT: u64 = 9;
+const O_GE: u64 = 10;
+const O_ADD: u64 = 11;
+const O_SUB: u64 = 12;
+const O_MUL: u64 = 13;
+const O_DIV: u64 = 14;
+const O_MOD: u64 = 15;
+const O_MINUS: u64 = 16;
+const O_UNION: u64 = 17;
+const O_CALL: u64 = 18;
+const O_PATH: u64 = 19;
+const O_FILTER: u64 = 20;
+const O_STEP: u64 = 21;
+
+const X_CHILD: u64 = 0;
+const X_DESCENDANT: u64 = 1;
+const X_PARENT: u64 = 2;
+const X_ANCESTOR: u64 = 3;
+const X_NEXT_SIBLING: u64 = 4;
+const X_SIBLING_BEFORE: u64 = 5;
+const X_FOLLOWING: u64 = 6;
+const X_PRECEDING: u64 = 7;
+const X_ATTRIBUTE: u64 = 8;
+const X_NAMESPACE: u64 = 9;
+const X_SELF: u64 = 10;
+const X_DESCENDANT_SELF: u64 = 11;
+const X_ANCESTOR_SELF: u64 = 12;
+const AXES: [&[u8]; 13] = [b"child", b"descendant", b"parent", b"ancestor", b"following-sibling", b"preceding-sibling", b"following", b"preceding",
+    b"attribute", b"namespace", b"self", b"descendant-or-self", b"ancestor-or-self"];
+
+const T_NAME: u64 = 0;
+const T_ANY: u64 = 1;
+const T_ANY_OF: u64 = 2;
+const T_NODE: u64 = 3;
+const T_TEXT: u64 = 4;
+const T_COMMENT: u64 = 5;
+const T_PROCESSING: u64 = 6;
+
+const FUNCTIONS: [&[u8]; 31] = [b"last", b"position", b"count", b"id", b"local-name", b"namespace-uri", b"name", b"string", b"concat", b"starts-with",
+    b"contains", b"substring-before", b"substring-after", b"substring", b"string-length", b"normalize-space", b"translate", b"boolean", b"not", b"true",
+    b"false", b"lang", b"number", b"sum", b"floor", b"ceiling", b"round", b"end", b"index", b"value", b"nodeName"];
+/// The least and the most arguments of each: ten times the one and the other.
+const COUNTS: [u8; 31] = [0, 0, 11, 11, 1, 1, 1, 1, 29, 22, 22, 22, 22, 23, 1, 1, 33, 11, 11, 0, 0, 11, 1, 11, 11, 11, 11, 0, 0, 1, 1];
+
+/// What an expression gives. A set of nodes is a list of them in the document's order, 8 bytes each, as `text`.
+#[derive(Clone, Copy)]
+pub struct Found { pub kind: u64, pub number: f64, pub text: Wide }
+pub const SET: u64 = 0;
+pub const NUMERIC: u64 = 1;
+pub const WORDY: u64 = 2;
+pub const TRUTH: u64 = 3;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+fn set(at: u64, count: u64) -> Found { Found { kind: SET, number: 0.0, text: Wide { at, count } } }
+fn numeric(number: f64) -> Found { Found { kind: NUMERIC, number, text: NOTHING } }
+fn wordy(text: Wide) -> Found { Found { kind: WORDY, number: 0.0, text } }
+fn truth(yes: bool) -> Found { Found { kind: TRUTH, number: if yes { 1.0 } else { 0.0 }, text: NOTHING } }
+fn not_a_number() -> f64 { f64::from_bits(0x7FF8000000000000) }
+
+// From the text to its parts.
+
+struct Reader { w: Wide, i: u64, depth: u64, old: bool, spaces: Wide }
+
+impl Reader {
+    fn skip(&mut self) { while self.i < self.w.count && blank(self.w.get(self.i)) { self.i += 1; } }
+    fn unit(&mut self) -> u64 { self.skip(); self.w.get(self.i) }
+    /// Takes a sign if it is next.
+    fn takes(&mut self, sign: &[u8]) -> bool {
+        self.skip();
+        let n = sign.len() as u64;
+        if self.i + n > self.w.count || !is_text(self.w.from(self.i).first(n), sign) { return false; }
+        self.i += n;
+        true
+    }
+    /// Takes a word if it is next and goes no further.
+    fn takes_word(&mut self, word: &[u8]) -> bool {
+        let at = self.i;
+        if self.takes(word) && !in_name(self.w.get(self.i)) { return true; }
+        self.i = at;
+        false
+    }
+    /// A name without a colon, or an empty text.
+    fn name(&mut self) -> Wide {
+        self.skip();
+        let at = self.i;
+        if letter(self.w.get(at)) && self.w.get(at) != 58 { while self.i < self.w.count && in_name(self.w.get(self.i)) && self.w.get(self.i) != 58 { self.i += 1; } }
+        self.w.from(at).first(self.i - at)
+    }
+    /// The unit after the next spaces, `more` places on.
+    fn ahead(&self, more: u64) -> u64 { let mut i = self.i; while i < self.w.count && blank(self.w.get(i)) { i += 1; } self.w.get(i + more) }
+    /// The operator of a level that is next, taken, or 0. The lowest level binds the least.
+    fn operator(&mut self, level: u64) -> u64 {
+        let old = self.old;
+        if old && self.ahead(0) == 36 {
+            return self.old_operator(level);
+        }
+        if level == 0 { if self.takes_word(b"or") || old && self.takes(b"||") { return O_OR; } }
+        else if level == 1 { if self.takes_word(b"and") || old && self.takes(b"&&") { return O_AND; } }
+        else if level == 2 { if self.takes(b"!=") { return O_NE; } if self.takes(b"=") { return O_EQ; } }
+        else if level == 3 { if self.takes(b"<=") { return O_LE; } if self.takes(b"<") { return O_LT; } if self.takes(b">=") { return O_GE; } if self.takes(b">") { return O_GT; } }
+        else if level == 4 { if self.takes(b"+") { return O_ADD; } if self.takes(b"-") { return O_SUB; } }
+        else { if self.takes(b"*") { return O_MUL; } if self.takes_word(b"div") { return O_DIV; } if self.takes_word(b"mod") { return O_MOD; } }
+        0
+    }
+    fn old_operator(&mut self, level: u64) -> u64 {
+        if level == 0 { if self.takes(b"$or$") { return O_OR; } }
+        else if level == 1 { if self.takes(b"$and$") { return O_AND; } }
+        else if level == 2 { if self.takes(b"$eq$") { return O_EQ; } if self.takes(b"$ne$") { return O_NE; } }
+        else if level == 3 { if self.takes(b"$lt$") { return O_LT; } if self.takes(b"$le$") { return O_LE; } if self.takes(b"$gt$") { return O_GT; } if self.takes(b"$ge$") { return O_GE; } }
+        0
+    }
+}
+fn part<S: Sys>(s: &S, op: u64, a: u64, b: u64) -> u64 {
+    let p = scratch(s, PART_SIZE);
+    crate::own::fill(p, 0, PART_SIZE);
+    poke(p + OP, op);
+    poke(p + A, a);
+    poke(p + B, b);
+    p
+}
+fn put_words(at: u64, w: Wide) { poke(at, w.at); poke(at + 8, w.count); }
+
+/// An expression from a level on, or None for what is none.
+fn expression<S: Sys>(s: &S, r: &mut Reader, level: u64) -> Option<u64> {
+    if level == 6 { return single(s, r); }
+    if level == 0 {
+        // As deep as the thread's stack allows it.
+        if r.depth == 64 { return None; }
+        r.depth += 1;
+    }
+    let mut left = expression(s, r, level + 1)?;
+    loop {
+        let op = r.operator(level);
+        if op == 0 { break; }
+        let right = expression(s, r, level + 1)?;
+        left = part(s, op, left, right);
+    }
+    if level == 0 { r.depth -= 1; }
+    Some(left)
+}
+fn single<S: Sys>(s: &S, r: &mut Reader) -> Option<u64> {
+    let mut signs = 0u64;
+    while r.takes(b"-") { signs += 1; }
+    if r.old && r.takes(b"$not$") {
+        let inner = single(s, r)?;
+        let call = part(s, O_CALL, inner, 0);
+        poke(call + TEST, function(crate::own::ascii(s, b"not")));
+        return Some(call);
+    }
+    let mut left = path(s, r)?;
+    while r.unit() == 124 && r.ahead(1) != 124 {
+        r.i += 1;
+        let right = path(s, r)?;
+        left = part(s, O_UNION, left, right);
+    }
+    if signs == 0 { return Some(left); }
+    // Two signs still make a number of it.
+    if signs & 1 == 0 { left = part(s, O_MINUS, left, 0); }
+    Some(part(s, O_MINUS, left, 0))
+}
+fn function(name: Wide) -> u64 { let mut i = 0usize; while i < 31 && !is_text(name, FUNCTIONS[i]) { i += 1; } i as u64 }
+/// Which test a name with brackets is, or 0.
+fn node_test(name: Wide) -> u64 {
+    if is_text(name, b"node") { T_NODE } else if is_text(name, b"text") { T_TEXT } else if is_text(name, b"comment") { T_COMMENT }
+    else if is_text(name, b"processing-instruction") || is_text(name, b"pi") { T_PROCESSING } else { 0 }
+}
+/// Adds a part to the end of the list that begins in a field.
+fn append(field: u64, p: u64) {
+    let mut at = field;
+    while peek(at) != 0 { at = peek(at) + NEXT; }
+    poke(at, p);
+}
+/// The predicates that are next, into a list's field.
+fn predicates<S: Sys>(s: &S, r: &mut Reader, field: u64) -> Option<()> {
+    while r.takes(b"[") {
+        let p = expression(s, r, 0)?;
+        if !r.takes(b"]") { return None; }
+        // One of its own, as an expression may be in a list already.
+        append(field, part(s, O_FILTER, p, 0));
+    }
+    Some(())
+}
+fn path<S: Sys>(s: &S, r: &mut Reader) -> Option<u64> {
+    let c = r.unit();
+    let digit = c >= 48 && c <= 57 || c == 46 && r.ahead(1) >= 48 && r.ahead(1) <= 57;
+    let mut base = 0u64;
+    if c == 40 {
+        r.i += 1;
+        base = expression(s, r, 0)?;
+        if !r.takes(b")") { return None; }
+    } else if c == 34 || c == 39 {
+        let from = r.i + 1;
+        let n = r.w.from(from).find(c);
+        if from + n >= r.w.count { return None; }
+        base = part(s, O_TEXT, 0, 0);
+        put_words(base + WORDS, r.w.from(from).first(n));
+        r.i = from + n + 1;
+    } else if digit {
+        let from = r.i;
+        while r.w.get(r.i) >= 48 && r.w.get(r.i) <= 57 || r.w.get(r.i) == 46 { r.i += 1; }
+        base = part(s, O_NUMBER, 0, 0);
+        let v = number_of(s, r.w.from(from).first(r.i - from));
+        if v != v { return None; }
+        poke(base + NUMBER, v.to_bits());
+    } else if letter(c) {
+        let at = r.i;
+        let name = r.name();
+        if r.ahead(0) == 40 && node_test(name) == 0 {
+            let f = function(name);
+            if f == 31 || f > 26 && !r.old { return None; }
+            r.takes(b"(");
+            base = part(s, O_CALL, 0, 0);
+            poke(base + TEST, f);
+            let mut n = 0u64;
+            while !r.takes(b")") {
+                if n != 0 && !r.takes(b",") { return None; }
+                let p = expression(s, r, 0)?;
+                append(base + A, p);
+                n += 1;
+            }
+            let allowed = COUNTS[f as usize] as u64;
+            if n < allowed / 10 || n > allowed % 10 && f != 8 { return None; }
+        } else { r.i = at; }
+    }
+    if base != 0 {
+        if r.unit() == 91 {
+            base = part(s, O_FILTER, base, 0);
+            predicates(s, r, base + B)?;
+        }
+        if r.unit() != 47 { return Some(base); }
+    }
+    let whole = part(s, O_PATH, base, 0);
+    if r.takes(b"//") {
+        poke(whole + AXIS, if base == 0 { 1 } else { 0 });
+        append(whole + B, all_below(s));
+    } else if r.takes(b"/") {
+        poke(whole + AXIS, if base == 0 { 1 } else { 0 });
+        let c = r.unit();
+        if base == 0 && !letter(c) && c != 42 && c != 46 && c != 64 { return Some(whole); }
+    }
+    loop {
+        let p = step(s, r)?;
+        append(whole + B, p);
+        if r.takes(b"//") { append(whole + B, all_below(s)); } else if !r.takes(b"/") { return Some(whole); }
+    }
+}
+fn a_step<S: Sys>(s: &S, axis: u64, test: u64) -> u64 { let p = part(s, O_STEP, 0, 0); poke(p + AXIS, axis); poke(p + TEST, test); p }
+fn all_below<S: Sys>(s: &S) -> u64 { a_step(s, X_DESCENDANT_SELF, T_NODE) }
+fn step<S: Sys>(s: &S, r: &mut Reader) -> Option<u64> {
+    if r.takes(b"..") { let p = a_step(s, X_PARENT, T_NODE); predicates(s, r, p + A)?; return Some(p); }
+    if r.takes(b".") { let p = a_step(s, X_SELF, T_NODE); predicates(s, r, p + A)?; return Some(p); }
+    let mut axis = X_CHILD;
+    if r.takes(b"@") { axis = X_ATTRIBUTE; }
+    if r.takes(b"*") { let p = a_step(s, axis, T_ANY); predicates(s, r, p + A)?; return Some(p); }
+    let mut name = r.name();
+    if name.count == 0 { return None; }
+    if r.ahead(0) == 58 && r.ahead(1) == 58 {
+        let mut i = 0usize;
+        while i < 13 && !is_text(name, AXES[i]) { i += 1; }
+        if i == 13 || axis != X_CHILD { return None; }
+        axis = i as u64;
+        r.takes(b"::");
+        if r.takes(b"*") { let p = a_step(s, axis, T_ANY); predicates(s, r, p + A)?; return Some(p); }
+        name = r.name();
+        if name.count == 0 { return None; }
+    }
+    let test = node_test(name);
+    if test != 0 && r.ahead(0) == 40 {
+        r.takes(b"(");
+        let p = a_step(s, axis, test);
+        let quote = r.unit();
+        if test == T_PROCESSING && (quote == 34 || quote == 39) {
+            let from = r.i + 1;
+            let n = r.w.from(from).find(quote);
+            put_words(p + WORDS, r.w.from(from).first(n));
+            r.i = from + n + 1;
+        }
+        if !r.takes(b")") { return None; }
+        predicates(s, r, p + A)?;
+        return Some(p);
+    }
+    let p = a_step(s, axis, T_NAME);
+    let mut whole = name;
+    if r.w.get(r.i) == 58 {
+        r.i += 1;
+        let uri = declared(r.spaces, name);
+        if uri.count == 0 && !r.old { return None; }
+        put_words(p + URI, uri);
+        if r.w.get(r.i) == 42 {
+            r.i += 1;
+            poke(p + TEST, T_ANY_OF);
+        } else {
+            let own = r.name();
+            if own.count == 0 { return None; }
+            whole = Wide { at: name.at, count: (own.at - name.at) / 2 + own.count };
+        }
+    }
+    put_words(p + WORDS, whole);
+    predicates(s, r, p + A)?;
+    Some(p)
+}
+/// The namespace of a prefix in what SelectionNamespaces says, `xmlns:a='...' xmlns:b='...'`, or an empty text.
+pub fn declared(spaces: Wide, prefix: Wide) -> Wide {
+    let mut i = 0u64;
+    while i < spaces.count {
+        while i < spaces.count && blank(spaces.get(i)) { i += 1; }
+        let name = spaces.from(i);
+        let equals = name.find(61);
+        let mut end = equals;
+        while end > 0 && blank(name.get(end - 1)) { end -= 1; }
+        let name = name.first(end);
+        let mut at = i + equals + 1;
+        while at < spaces.count && blank(spaces.get(at)) { at += 1; }
+        let quote = spaces.get(at);
+        if quote != 34 && quote != 39 { return NOTHING; }
+        let uri = spaces.from(at + 1);
+        let uri = uri.first(uri.find(quote));
+        if is_text(name.first(6), b"xmlns:") && equal(name.from(6), prefix) { return uri; }
+        i = at + 2 + uri.count;
+    }
+    NOTHING
+}
+
+// What values are as others.
+
+/// A number as XPath writes them, or none: digits with a point and a sign, and spaces around.
+pub fn number_of<S: Sys>(s: &S, w: Wide) -> f64 {
+    let (mut i, mut end) = (0u64, w.count);
+    while i < end && blank(w.get(i)) { i += 1; }
+    while end > i && blank(w.get(end - 1)) { end -= 1; }
+    let mark = s.t(SCRATCH);
+    let mut b = Buffer::new(s);
+    let (mut digits, mut points) = (0u64, 0u64);
+    if w.get(i) == 45 { b.byte(45); i += 1; }
+    while i < end {
+        let c = w.get(i);
+        if c == 46 { points += 1; if digits == 0 { b.byte(48); } } else if c >= 48 && c <= 57 { digits += 1; } else { return not_a_number(); }
+        b.byte(c);
+        i += 1;
+    }
+    if digits == 0 || points > 1 { return not_a_number(); }
+    let at = b.ended();
+    let v = f64::from_bits(s.parse(at, false).0);
+    s.set_t(SCRATCH, mark);
+    v
+}
+fn put_number<S: Sys>(s: &S, b: &mut Buffer<S>, v: f64) {
+    if v != v { b.ascii(b"NaN"); return; }
+    if v - v != 0.0 { if v < 0.0 { b.unit(45); } b.ascii(b"Infinity"); return; }
+    if v > -1.0e15 && v < 1.0e15 && (v as i64) as f64 == v {
+        let n = v as i64;
+        if n < 0 { b.unit(45); b.number((0 - n) as u64, true); } else { b.number(n as u64, true); }
+        return;
+    }
+    let _ = crate::variant::put_value(s, b, crate::variant::value(5, v.to_bits()), false, 0);
+}
+fn node_at(v: Found, i: u64) -> u64 { peek(v.text.at + 8 * i) }
+
+struct Search { tree: u64, old: bool }
+
+fn text_of_node<S: Sys>(s: &S, e: &Search, n: u64) -> Wide { if e.old { text_of(s, e.tree, n) } else { raw_text(s, n) } }
+fn as_text<S: Sys>(s: &S, e: &Search, v: Found) -> Wide {
+    if v.kind == WORDY { return v.text; }
+    if v.kind == SET { return if v.text.count == 0 { NOTHING } else { text_of_node(s, e, node_at(v, 0)) }; }
+    let mut b = Buffer::new(s);
+    if v.kind == TRUTH { if v.number != 0.0 { b.ascii(b"true"); } else { b.ascii(b"false"); } } else { put_number(s, &mut b, v.number); }
+    b.done()
+}
+fn as_number<S: Sys>(s: &S, e: &Search, v: Found) -> f64 { if v.kind == NUMERIC || v.kind == TRUTH { v.number } else { let w = as_text(s, e, v); number_of(s, w) } }
+fn as_truth(v: Found) -> bool { if v.kind == SET || v.kind == WORDY { v.text.count != 0 } else { v.number != 0.0 && v.number == v.number } }
+fn by_number(op: u64, a: f64, b: f64) -> bool { match op { O_EQ => a == b, O_NE => a != b, O_LT => a < b, O_LE => a <= b, O_GT => a > b, _ => a >= b } }
+fn compared<S: Sys>(s: &S, e: &Search, op: u64, a: Found, b: Found) -> bool {
+    let same_only = op == O_EQ || op == O_NE;
+    if a.kind == SET && b.kind != TRUTH {
+        for i in 0..a.text.count {
+            let mark = s.t(SCRATCH);
+            let one = wordy(text_of_node(s, e, node_at(a, i)));
+            let yes = compared(s, e, op, one, b);
+            s.set_t(SCRATCH, mark);
+            if yes { return true; }
+        }
+        return false;
+    }
+    if b.kind == SET && a.kind != TRUTH {
+        let turned = match op { O_LT => O_GT, O_GT => O_LT, O_LE => O_GE, O_GE => O_LE, _ => op };
+        return compared(s, e, turned, b, a);
+    }
+    if a.kind == TRUTH || b.kind == TRUTH { return by_number(op, if as_truth(a) { 1.0 } else { 0.0 }, if as_truth(b) { 1.0 } else { 0.0 }); }
+    if same_only && a.kind == WORDY && b.kind == WORDY { return equal(a.text, b.text) == (op == O_EQ); }
+    by_number(op, as_number(s, e, a), as_number(s, e, b))
+}
+
+// Evaluating.
+
+fn passes<S: Sys>(s: &S, e: &Search, p: u64, axis: u64, n: u64) -> bool {
+    let kind = peek(n + KIND);
+    // What the data model of XPath has no nodes for: the declaration, a document's type, and namespaces as attributes.
+    if !e.old && (kind == DOCTYPE || kind == PROCESSING && is_text(wide_at(n + NAME), b"xml")) { return false; }
+    let test = peek(p + TEST);
+    match test {
+        T_NODE => return true,
+        T_TEXT => return kind == TEXT || kind == CDATA,
+        T_COMMENT => return kind == COMMENT,
+        T_PROCESSING => return kind == PROCESSING && (peek(p + WORDS) == 0 || equal(wide_at(n + NAME), wide_at(p + WORDS))),
+        _ => {}
+    }
+    if kind != if axis == X_ATTRIBUTE { ATTR } else { ELEMENT } { return false; }
+    if test == T_ANY { return true; }
+    let (name, wanted, uri) = (wide_at(n + NAME), wide_at(p + WORDS), wide_at(p + URI));
+    if test == T_ANY_OF { return if uri.count == 0 { equal(prefix(name), wanted) } else { equal(space_of(s, n), uri) }; }
+    if e.old && uri.count == 0 { return equal(name, wanted); }
+    equal(name.from(own_part(name)), wanted.from(own_part(wanted))) && equal(space_of(s, n), uri)
+}
+fn is_space(n: u64) -> bool { let name = wide_at(n + NAME); is_text(name, b"xmlns") || is_text(name.first(6), b"xmlns:") }
+/// The nodes on an axis that pass a step's test, the nearest first.
+fn along<S: Sys>(s: &S, e: &Search, p: u64, n: u64, b: &mut Buffer<S>) {
+    let axis = peek(p + AXIS);
+    let of_attribute = peek(n + KIND) == ATTR;
+    if (axis == X_SELF || axis == X_DESCENDANT_SELF || axis == X_ANCESTOR_SELF) && passes(s, e, p, axis, n) { b.u64(n); }
+    match axis {
+        X_CHILD => { let mut c = peek(n + CHILD); while c != 0 { if passes(s, e, p, axis, c) { b.u64(c); } c = peek(c + AFTER); } }
+        X_DESCENDANT | X_DESCENDANT_SELF => { if !of_attribute { let mut c = following(n, n); while c != 0 { if passes(s, e, p, axis, c) { b.u64(c); } c = following(c, n); } } }
+        X_PARENT => { let c = peek(n + PARENT); if c != 0 && passes(s, e, p, axis, c) { b.u64(c); } }
+        X_ANCESTOR | X_ANCESTOR_SELF => { let mut c = peek(n + PARENT); while c != 0 { if passes(s, e, p, axis, c) { b.u64(c); } c = peek(c + PARENT); } }
+        X_NEXT_SIBLING => { if !of_attribute { let mut c = peek(n + AFTER); while c != 0 { if passes(s, e, p, axis, c) { b.u64(c); } c = peek(c + AFTER); } } }
+        X_SIBLING_BEFORE => { if !of_attribute { let mut c = peek(n + BEFORE); while c != 0 { if passes(s, e, p, axis, c) { b.u64(c); } c = peek(c + BEFORE); } } }
+        X_FOLLOWING => {
+            let mut c = if of_attribute { following(peek(n + PARENT), 0) } else { beside(n, 0) };
+            while c != 0 { if passes(s, e, p, axis, c) { b.u64(c); } c = following(c, 0); }
+        }
+        X_PRECEDING => {
+            let own = if of_attribute { peek(n + PARENT) } else { n };
+            let mut c = top_of(own);
+            let first = b.size;
+            while c != 0 && c != own { if !is_above(c, own) && passes(s, e, p, axis, c) { b.u64(c); } c = following(c, 0); }
+            turn_round(b.at + first, (b.size - first) / 8);
+        }
+        X_ATTRIBUTE => { if peek(n + KIND) == ELEMENT { let mut c = peek(n + ATTRIBUTE); while c != 0 { if (e.old || !is_space(c)) && passes(s, e, p, axis, c) { b.u64(c); } c = peek(c + AFTER); } } }
+        _ => {}
+    }
+}
+fn top_of(n: u64) -> u64 { let mut n = n; while peek(n + PARENT) != 0 { n = peek(n + PARENT); } n }
+pub fn is_above(a: u64, n: u64) -> bool { let mut n = peek(n + PARENT); while n != 0 && n != a { n = peek(n + PARENT); } n != 0 }
+fn turn_round(at: u64, count: u64) {
+    let mut i = 0u64;
+    while i < count / 2 {
+        let (a, b) = (peek(at + 8 * i), peek(at + 8 * (count - 1 - i)));
+        poke(at + 8 * i, b);
+        poke(at + 8 * (count - 1 - i), a);
+        i += 1;
+    }
+}
+/// Puts nodes of one tree in its order, each once; how many they are then.
+fn in_order(tree: u64, at: u64, count: u64) -> u64 {
+    if count < 2 { return count; }
+    let stamp = peek(tree + STAMP) + 1;
+    poke(tree + STAMP, stamp);
+    let mut left = 0u64;
+    for i in 0..count { let n = peek(at + 8 * i); if peek(n + MARK) != stamp { poke(n + MARK, stamp); left += 1; } }
+    let mut c = top_of(peek(at));
+    let mut n = 0u64;
+    while c != 0 && n < left {
+        if peek(c + MARK) == stamp { poke(at + 8 * n, c); n += 1; }
+        let mut a = if peek(c + KIND) == ELEMENT { peek(c + ATTRIBUTE) } else { 0 };
+        while a != 0 { if peek(a + MARK) == stamp { poke(at + 8 * n, a); n += 1; } a = peek(a + AFTER); }
+        c = following(c, 0);
+    }
+    n
+}
+/// Leaves of the nodes from a place on those that a list of predicates lets through.
+fn filtered<S: Sys>(s: &S, e: &Search, first: u64, at: u64, count: u64) -> u64 {
+    let (mut p, mut count) = (first, count);
+    while p != 0 {
+        let mut kept = 0u64;
+        for i in 0..count {
+            let n = peek(at + 8 * i);
+            let mark = s.t(SCRATCH);
+            let v = evaluated(s, e, peek(p + A), n, i + 1, count);
+            let yes = if v.kind == NUMERIC { v.number == (i + if e.old { 0 } else { 1 }) as f64 } else { as_truth(v) };
+            s.set_t(SCRATCH, mark);
+            if yes { poke(at + 8 * kept, n); kept += 1; }
+        }
+        count = kept;
+        p = peek(p + NEXT);
+    }
+    count
+}
+fn stepped<S: Sys>(s: &S, e: &Search, p: u64, from: Found) -> Found {
+    let axis = peek(p + AXIS);
+    let mut b = Buffer::new(s);
+    for i in 0..from.text.count {
+        let first = b.size;
+        along(s, e, p, node_at(from, i), &mut b);
+        // The predicates' own memory is gone after each, so what follows here doesn't lie in it.
+        let kept = filtered(s, e, peek(p + A), b.at + first, (b.size - first) / 8);
+        b.size = first + 8 * kept;
+    }
+    let count = b.size / 8;
+    if from.text.count > 1 { return set(b.at, in_order(e.tree, b.at, count)); }
+    if axis == X_ANCESTOR || axis == X_ANCESTOR_SELF || axis == X_SIBLING_BEFORE || axis == X_PRECEDING { turn_round(b.at, count); }
+    set(b.at, count)
+}
+fn evaluated<S: Sys>(s: &S, e: &Search, p: u64, n: u64, position: u64, size: u64) -> Found {
+    let op = peek(p + OP);
+    let (a, b) = (peek(p + A), peek(p + B));
+    match op {
+        O_NUMBER => numeric(f64::from_bits(peek(p + NUMBER))),
+        O_TEXT => wordy(wide_at(p + WORDS)),
+        O_OR => truth(as_truth(evaluated(s, e, a, n, position, size)) || as_truth(evaluated(s, e, b, n, position, size))),
+        O_AND => truth(as_truth(evaluated(s, e, a, n, position, size)) && as_truth(evaluated(s, e, b, n, position, size))),
+        O_EQ | O_NE | O_LT | O_LE | O_GT | O_GE => {
+            let x = evaluated(s, e, a, n, position, size);
+            let y = evaluated(s, e, b, n, position, size);
+            truth(compared(s, e, op, x, y))
+        }
+        O_ADD | O_SUB | O_MUL | O_DIV | O_MOD => {
+            let x = evaluated(s, e, a, n, position, size);
+            let x = as_number(s, e, x);
+            let y = evaluated(s, e, b, n, position, size);
+            let y = as_number(s, e, y);
+            numeric(match op { O_ADD => x + y, O_SUB => x - y, O_MUL => x * y, O_DIV => x / y, _ => remainder(x, y) })
+        }
+        O_MINUS => { let v = evaluated(s, e, a, n, position, size); numeric(0.0 - as_number(s, e, v)) }
+        O_UNION => {
+            let x = evaluated(s, e, a, n, position, size);
+            let y = evaluated(s, e, b, n, position, size);
+            if x.kind != SET || y.kind != SET { return set(0, 0); }
+            let mut l = Buffer::new(s);
+            l.bytes(x.text.at, 8 * x.text.count);
+            l.bytes(y.text.at, 8 * y.text.count);
+            set(l.at, in_order(e.tree, l.at, x.text.count + y.text.count))
+        }
+        O_CALL => called(s, e, p, n, position, size),
+        O_FILTER => {
+            let v = evaluated(s, e, a, n, position, size);
+            if v.kind != SET { return v; }
+            set(v.text.at, filtered(s, e, b, v.text.at, v.text.count))
+        }
+        _ => {
+            let mut v = if a != 0 { evaluated(s, e, a, n, position, size) } else {
+                let one = scratch(s, 16);
+                poke(one, if peek(p + AXIS) != 0 { top_of(n) } else { n });
+                set(one, 1)
+            };
+            if v.kind != SET { return set(0, 0); }
+            let mut next = b;
+            while next != 0 { v = stepped(s, e, next, v); next = peek(next + NEXT); }
+            v
+        }
+    }
+}
+/// Towards zero, for what a whole number of 64 bits has; more has no fraction.
+fn cut(v: f64) -> f64 { if v > -9.0e15 && v < 9.0e15 { (v as i64) as f64 } else { v } }
+fn floor(v: f64) -> f64 { let c = cut(v); if c > v { c - 1.0 } else { c } }
+fn remainder(a: f64, b: f64) -> f64 { if b == 0.0 || a - a != 0.0 || b != b { return not_a_number(); } if b - b != 0.0 { return a; } a - b * cut(a / b) }
+fn found_in(w: Wide, part: Wide) -> Option<u64> {
+    let mut i = 0u64;
+    while i + part.count <= w.count { if equal(w.from(i).first(part.count), part) { return Some(i); } i += 1; }
+    None
+}
+fn called<S: Sys>(s: &S, e: &Search, p: u64, n: u64, position: u64, size: u64) -> Found {
+    let f = peek(p + TEST);
+    if f == 0 { return numeric(size as f64); }
+    if f == 1 { return numeric(position as f64); }
+    if f == 19 || f == 20 { return truth(f == 19); }
+    if f == 27 { return truth(position == size); }
+    if f == 28 { return numeric((position - 1) as f64); }
+    let first = peek(p + A);
+    // Without an argument it is about the node itself.
+    let v = if first != 0 { evaluated(s, e, first, n, position, size) } else { let one = scratch(s, 16); poke(one, n); set(one, 1) };
+    if f == 2 { return numeric(if v.kind == SET { v.text.count as f64 } else { 0.0 }); }
+    if f == 3 { return set(0, 0); }
+    if f == 4 || f == 5 || f == 6 || f == 30 {
+        if v.kind != SET || v.text.count == 0 { return wordy(NOTHING); }
+        let o = node_at(v, 0);
+        let kind = peek(o + KIND);
+        if kind != ELEMENT && kind != ATTR && kind != PROCESSING { return wordy(NOTHING); }
+        let name = wide_at(o + NAME);
+        return wordy(if f == 4 { name.from(own_part(name)) } else if f == 5 { space_of(s, o) } else { name });
+    }
+    if f == 17 { return truth(as_truth(v)); }
+    if f == 18 { return truth(!as_truth(v)); }
+    if f == 22 { return numeric(as_number(s, e, v)); }
+    if f == 23 {
+        let mut sum = 0.0;
+        if v.kind == SET { for i in 0..v.text.count { let w = text_of_node(s, e, node_at(v, i)); sum = sum + number_of(s, w); } }
+        return numeric(sum);
+    }
+    if f == 24 { return numeric(floor(as_number(s, e, v))); }
+    if f == 25 { return numeric(0.0 - floor(0.0 - as_number(s, e, v))); }
+    if f == 26 { return numeric(floor(as_number(s, e, v) + 0.5)); }
+    let text = as_text(s, e, v);
+    if f == 7 || f == 29 { return wordy(text); }
+    if f == 14 {
+        // A pair of surrogates is one character.
+        let mut count = 0u64;
+        for i in 0..text.count { if text.get(i) & 0xFC00 != 0xDC00 { count += 1; } }
+        return numeric(count as f64);
+    }
+    if f == 21 {
+        let name = crate::own::ascii(s, b"xml:lang");
+        let mut o = n;
+        while o != 0 {
+            let a = if peek(o + KIND) == ELEMENT { attribute(o, name) } else { 0 };
+            if a != 0 { let has = wide_at(a + VALUE); return truth(crate::text::same(has.first(text.count), text) && (has.count == text.count || has.get(text.count) == 45)); }
+            o = peek(o + PARENT);
+        }
+        return truth(false);
+    }
+    let mut b = Buffer::new(s);
+    if f == 15 {
+        let mut gap = false;
+        for i in 0..text.count {
+            let c = text.get(i);
+            if blank(c) { gap = b.size != 0; continue; }
+            if gap { b.unit(32); gap = false; }
+            b.unit(c);
+        }
+        return wordy(b.done());
+    }
+    let second_part = peek(first + NEXT);
+    if f == 8 {
+        b.wide(text);
+        let mut next = second_part;
+        while next != 0 { let v = evaluated(s, e, next, n, position, size); let w = as_text(s, e, v); b.wide(w); next = peek(next + NEXT); }
+        return wordy(b.done());
+    }
+    let v = evaluated(s, e, second_part, n, position, size);
+    let third = peek(second_part + NEXT);
+    if f == 13 {
+        // The places are rounded, and the first is 1.
+        let from = floor(as_number(s, e, v) + 0.5);
+        let mut to = 1.0e18;
+        if third != 0 { let v = evaluated(s, e, third, n, position, size); to = from + floor(as_number(s, e, v) + 0.5); }
+        for i in 0..text.count { let at = (i + 1) as f64; if at >= from && at < to { b.unit(text.get(i)); } }
+        return wordy(b.done());
+    }
+    let other = as_text(s, e, v);
+    if f == 9 { return truth(equal(text.first(other.count), other)); }
+    if f == 16 {
+        let v = evaluated(s, e, third, n, position, size);
+        let into = as_text(s, e, v);
+        for i in 0..text.count { let c = text.get(i); let at = other.find(c); if at == other.count { b.unit(c); } else if at < into.count { b.unit(into.get(at)); } }
+        return wordy(b.done());
+    }
+    let at = found_in(text, other);
+    if f == 10 { return match at { Some(_) => truth(true), None => truth(false) }; }
+    match at { None => wordy(NOTHING), Some(i) => wordy(if f == 11 { text.first(i) } else { text.from(i + other.count) }) }
+}
+
+/// The nodes that an expression finds from a node, or None for one that is no expression of nodes.
+pub fn select<S: Sys>(s: &S, tree: u64, n: u64, w: Wide) -> Option<Wide> {
+    let old = peek(tree + XPATH) == 0;
+    let mut r = Reader { w, i: 0, depth: 0, old, spaces: wide_at(tree + SPACES) };
+    let p = expression(s, &mut r, 0)?;
+    if r.unit() != 0 || r.i < w.count { return None; }
+    let v = evaluated(s, &Search { tree, old }, p, n, 1, 1);
+    if v.kind == SET { Some(v.text) } else { None }
+}

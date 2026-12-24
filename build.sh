@@ -2,7 +2,7 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# build.sh [test]: builds build/mast.framework from nothing but this repository and the tools that README.md
+# build.sh [test]: builds build/mast.framework from nothing but this repository and the tools that docs/technical.md
 # names, and with `test` runs every test after it. MAST_IDENTITY and MAST_PROFILE name the signing certificate and
 # the provisioning profile, see host/build.sh. The first build takes about half an hour, most of it for Rattle.
 set -euo pipefail

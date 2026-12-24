@@ -46,9 +46,24 @@ fn said(r: Result<(), u64>) -> Answer { match r { Ok(()) => Ok(0), Err(e) => Ok(
 pub fn code(status: u64) -> u64 { match status { KEY_DELETED => 1018, NO_MORE_ENTRIES => 259, OBJECT_TYPE_MISMATCH => 6, CANNOT_DELETE => 5, e => win32(e) } }
 fn name_of<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
 
+/// SAPI's voices and sound devices are keys that sapi.dll makes for the process, as its DllRegisterServer does. A program may
+/// read them without it.
+fn put_voices<S: Sys>(s: &S, h: u64, path: Wide) -> Result<(), Fault> {
+    let below: &[u8] = b"software\\microsoft\\speech";
+    let n = below.len() as u64;
+    if h & 0xFFFFFFFF != 0x80000002 || !path.starts(below) || (path.count != n && path.get(n) != 92) { return Ok(()); }
+    let name = { let mut b = Buffer::new(s); b.ascii(b"sapi.dll"); b.done() };
+    if crate::module::loaded(s, name).is_some() { return Ok(()); }
+    let base = crate::k_base::load_library(s, name, 0)?;
+    let Some(m) = crate::module::at_base(s, base) else { return Ok(()); };
+    let export = { let mut b = Buffer::new(s); b.text(b"DllRegisterServer"); b.ended() };
+    if let Ok(f) = crate::module::by_name(s, m, export, 17, 0) { crate::comobj::call_as(s, f, &[], 0, 0)?; }
+    Ok(())
+}
 fn open_key<S: Sys>(s: &S, h: u64, path: Wide, access: u64, to: u64) -> Answer {
     if to == 0 { return Ok(ERROR_BAD_PARAMETER); }
     if path.get(0) == 92 { return Ok(161); }
+    put_voices(s, h, path)?;
     if path.count == 0 && h & 0xFFFFFFF0 == 0x80000000 { s.w64(to, signed32(h))?; return Ok(0); }
     s.set_t(KEY_VIEW, access & 0x300);
     let found = match node(s, h, path, 0) { Ok(base) => registry::open(s, base, path), Err(e) => Err(e) };
@@ -73,6 +88,42 @@ pub fn RegCreateKeyExW<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64,
 pub fn RegCreateKeyExA<S: Sys>(s: &S, h: u64, path: u64, zero: u64, _class: u64, options: u64, access: u64, _security: u64, to: u64, did: u64) -> Answer { if path == 0 || zero != 0 { return Ok(ERROR_BAD_PARAMETER); } let w = name_of(s, path, true)?; create_key(s, h, w, options, access, to, did) }
 pub fn RegCreateKeyW<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { let w = name_of(s, path, false)?; create_key(s, h, w, 0, ALL_RIGHTS, to, 0) }
 pub fn RegCreateKeyA<S: Sys>(s: &S, h: u64, path: u64, to: u64) -> Answer { let w = name_of(s, path, true)?; create_key(s, h, w, 0, ALL_RIGHTS, to, 0) }
+/// RegLoadAppKey: a program's own hive in a file. The file has Mast's mark and a number of 16 bytes, and the keys are in the
+/// container's hive below `\Registry\A\Apps`, where no other path leads. A new or an empty file is a hive with nothing in it. One
+/// of Windows' own hives can't be read.
+fn load_app<S: Sys>(s: &S, file: u64, to: u64, access: u64, options: u64, zero: u64) -> Answer {
+    if file == 0 || to == 0 || zero & 0xFFFFFFFF != 0 || options & 0xFFFFFFFE != 0 { return Ok(ERROR_BAD_PARAMETER); }
+    // GENERIC_READ and _WRITE, shared, OPEN_ALWAYS.
+    let h = crate::k_files::CreateFileW(s, file, 0xC0000000, 3, 0, 4, 0x80, 0)?;
+    if h == 0xFFFFFFFFFFFFFFFF { return crate::k_base::GetLastError(s); }
+    let block = crate::shellapi::guest_alloc(s, 40);
+    let mut good = crate::k_files::ReadFile(s, h, block, 24, block + 32, 0)? != 0;
+    let size = s.r32(block + 32)?;
+    if good && size == 0 {
+        s.w64(block, HIVE_MARK)?;
+        s.random(s.span(block + 8, 16, WRITE)?, 16);
+        good = crate::k_files::WriteFile(s, h, block, 24, block + 32, 0)? != 0;
+    } else if good { good = size == 24 && s.r64(block)? == HIVE_MARK; }
+    let (a, b) = (s.r64(block + 8)?, s.r64(block + 16)?);
+    crate::shellapi::guest_free(s, block);
+    crate::k_files::CloseHandle(s, h)?;
+    if !good { return Ok(1009); }
+    let mut path = Buffer::new(s);
+    path.ascii(b"\\Registry\\A\\Apps\\");
+    crate::comobj::guid_text(&mut path, (a, b));
+    match registry::create(s, 0, path.done(), false) { Ok((k, _)) => { let h = registry::handle(s, k, access)?; s.w64(to, h)?; Ok(0) } Err(e) => Ok(code(e)) }
+}
+/// `MASTHIVE`.
+const HIVE_MARK: u64 = 0x455649485453414D;
+pub fn RegLoadAppKeyW<S: Sys>(s: &S, file: u64, to: u64, access: u64, options: u64, zero: u64) -> Answer { load_app(s, file, to, access, options, zero) }
+pub fn RegLoadAppKeyA<S: Sys>(s: &S, file: u64, to: u64, access: u64, options: u64, zero: u64) -> Answer {
+    if file == 0 { return Ok(ERROR_BAD_PARAMETER); }
+    let w = narrow_in(s, file)?;
+    let g = crate::shellapi::guest_text(s, w);
+    let r = load_app(s, g, to, access, options, zero);
+    crate::shellapi::guest_free(s, g);
+    r
+}
 pub fn RegCloseKey<S: Sys>(s: &S, h: u64) -> Answer {
     if h & 0xFFFFFFF0 == 0x80000000 { return Ok(0); }
     match object::get(s, h, KEY) { Ok(_) => { object::close(s, h); Ok(0) } Err(_) => Ok(6) }
@@ -412,7 +463,7 @@ const W_FILTER: u64 = 24;
 const W_EVENT: u64 = 32;
 
 /// RegNotifyChangeKeyValue: the event is set at the next change of the kinds asked for, once. Without an event
-/// it waits for that change. Partial: changes that other processes make aren't seen.
+/// it waits for that change.
 pub fn RegNotifyChangeKeyValue<S: Sys>(s: &S, h: u64, tree: u64, filter: u64, event: u64, asynchronous: u64) -> Answer {
     let filter = filter & 0xFFFFFFFF;
     if filter & !0x1000000F != 0 || filter & 0xF == 0 { return Ok(ERROR_BAD_PARAMETER); }
@@ -432,6 +483,7 @@ pub fn RegNotifyChangeKeyValue<S: Sys>(s: &S, h: u64, tree: u64, filter: u64, ev
     poke(w + W_FILTER, filter & 0xF);
     poke(w + W_EVENT, o);
     s.set_p(REGISTRY_WATCHES, w);
+    registry::watch(s);
     if own {
         let _ = crate::k_base::WaitForSingleObject(s, h_event, 0xFFFFFFFF)?;
         object::close(s, h_event);

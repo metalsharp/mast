@@ -45,6 +45,9 @@ NtClearEvent                status(handle) implemented -
 NtPulseEvent                status(handle,ptr) implemented -
 NtCreateMutant              status(ptr,u32,ptr,u32) implemented -
 NtReleaseMutant             status(handle,ptr) implemented -
+NtCreateKeyedEvent          status(ptr,u32,ptr,u32) partial -
+NtWaitForKeyedEvent         status(handle,ptr,u32,ptr) partial -
+NtReleaseKeyedEvent         status(handle,ptr,u32,ptr) partial -
 NtCreateSemaphore           status(ptr,u32,ptr,u32,u32) implemented -
 NtReleaseSemaphore          status(handle,u32,ptr) implemented -
 NtWaitForMultipleObjects    status(u32,ptr,u32,u32,ptr) implemented -
@@ -80,6 +83,7 @@ RtlAppendUnicodeStringToString status(ptr,ptr) implemented wdm
 RtlUpcaseUnicodeChar        u16(u16) implemented ntifs
 RtlDowncaseUnicodeChar      u16(u16) implemented ntifs
 RtlGetVersion               status(ptr) implemented wdm
+RtlVerifyVersionInfo        status(ptr,u32,u64) implemented wdm
 RtlQueryElevationFlags      status(ptr) implemented -
 RtlGetDeviceFamilyInfoEnum  void(ptr,ptr,ptr) implemented winnt
 RtlGetNtVersionNumbers      void(ptr,ptr,ptr) implemented -
@@ -162,12 +166,14 @@ RtlCompareMemory            u64(ptr,ptr,u64) implemented wdm
 RtlRandomEx                 u32(ptr) implemented ntifs
 RtlGetFullPathName_U        u32(wstr,u32,ptr,ptr) implemented -
 RtlDosPathNameToNtPathName_U u8(wstr,ptr,ptr,ptr) implemented -
+RtlDosPathNameToNtPathName_U_WithStatus status(wstr,ptr,ptr,ptr) implemented -
 RtlGetCurrentPeb            ptr() implemented -
 LdrLoadDll                  status(wstr,ptr,ptr,ptr) implemented -
 LdrGetDllHandle             status(wstr,ptr,ptr,ptr) implemented -
 LdrGetProcedureAddress      status(ptr,ptr,u32,ptr) implemented -
 LdrUnloadDll                status(ptr) implemented -
 DbgBreakPoint               guest implemented wdm
+DbgUserBreakPoint           guest implemented -
 MastCallbackReturn          guest implemented -
 MastConsolidateReturn       guest implemented -
 __C_specific_handler        u32(ptr,ptr,ptr,ptr) implemented winnt
@@ -228,6 +234,9 @@ RtlGetProcessHeaps u32(u32,ptr) implemented -
 RtlUTF8ToUnicodeN status(ptr,u32,ptr,str,u32) implemented ntifs
 RtlUnicodeToUTF8N status(ptr,u32,ptr,ptr,u32) implemented ntifs
 RtlQueryEnvironmentVariable status(ptr,ptr,u64,ptr,u64,ptr) implemented -
+RtlQueryEnvironmentVariable_U status(ptr,ptr,ptr) implemented -
+RtlExpandEnvironmentStrings status(ptr,ptr,u64,ptr,u64,ptr) implemented -
+RtlExpandEnvironmentStrings_U status(ptr,ptr,ptr,ptr) implemented -
 NtCreateSection status(ptr,u32,ptr,ptr,u32,u32,handle) partial ntifs
 NtMapViewOfSection status(handle,handle,ptr,u64,u64,ptr,ptr,u32,u32,u32) partial wdm
 NtUnmapViewOfSection status(handle,ptr) implemented wdm
@@ -259,11 +268,21 @@ NtOpenSection status(ptr,u32,ptr) implemented wdm
 NtSetInformationProcess status(handle,u32,ptr,u32) partial -
 NtRaiseHardError status(u32,u32,u32,ptr,u32,ptr) partial -
 
+module placeholders ntifs
+NtAllocateVirtualMemoryEx status(handle,ptr,ptr,u32,u32,ptr,u32) partial
+NtMapViewOfSectionEx status(handle,handle,ptr,ptr,ptr,u32,u32,ptr,u32) partial -
+NtUnmapViewOfSectionEx status(handle,ptr,u32) partial -
+
 module loader_lock ntdef
 LdrRegisterDllNotification status(u32,ptr,ptr,ptr) partial https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrregisterdllnotification
 LdrUnregisterDllNotification status(handle) implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrunregisterdllnotification
 
+# A program can't turn the Mac off: STATUS_PRIVILEGE_NOT_HELD, as for one without SeShutdownPrivilege.
+NtShutdownSystem status(u32) stub 0xC0000061 -
+
 # Each Nt function has its second name. This line comes last, since it is about those above it.
+module native_start
+NtCreateUserProcess status(ptr,ptr,u32,u32,ptr,ptr,u32,u32,ptr,ptr,ptr) partial -
 alias Zw Nt
 
 module net_rest ip2string
@@ -287,3 +306,237 @@ RtlIpv6AddressToStringA ptr(ptr,ptr) implemented
 RtlIpv6AddressToStringExA status(ptr,u32,u16,ptr,ptr) implemented
 RtlEthernetAddressToStringA ptr(ptr,ptr) implemented
 RtlEthernetStringToAddressA status(str,ptr,ptr) implemented
+
+module rtl ntifs
+RtlInitializeBitMap void(ptr,ptr,u32) implemented
+RtlSetBits void(ptr,u32,u32) implemented
+RtlClearBits void(ptr,u32,u32) implemented
+RtlSetBit void(ptr,u32) implemented
+RtlClearBit void(ptr,u32) implemented
+RtlSetAllBits void(ptr) implemented
+RtlClearAllBits void(ptr) implemented
+RtlTestBit u8(ptr,u32) implemented
+RtlFindClearBits u32(ptr,u32,u32) implemented
+RtlFindSetBits u32(ptr,u32,u32) implemented
+RtlFindClearBitsAndSet u32(ptr,u32,u32) implemented
+RtlFindSetBitsAndClear u32(ptr,u32,u32) implemented
+RtlAreBitsClear u8(ptr,u32,u32) implemented
+RtlAreBitsSet u8(ptr,u32,u32) implemented
+RtlNumberOfSetBits u32(ptr) implemented
+RtlNumberOfClearBits u32(ptr) implemented
+module rtl wdm
+DbgPrint status(str) implemented
+DbgPrintEx status(u32,u32,str) implemented
+vDbgPrintEx status(u32,u32,str,ptr) implemented
+DbgPrompt u32(str,ptr,u32) implemented
+module rtl
+DbgUiRemoteBreakin void(ptr) implemented -
+RtlUserThreadStart void(ptr,ptr) implemented -
+RtlFindMessage status(ptr,u32,u32,u32,ptr) implemented -
+RtlFindCharInUnicodeString status(u32,ptr,ptr,ptr) partial -
+module odds
+# The digests, which advapi32 passes on to here.
+MD5Init void(ptr) implemented
+MD5Update void(ptr,ptr,u32) implemented
+MD5Final void(ptr) implemented
+MD4Update void(ptr,ptr,u32) implemented
+MD4Final void(ptr) implemented
+MD4Init = ntdll.MD5Init
+# The C runtime's functions that need nothing of a program's own runtime.
+__isascii = msvcrt.__isascii
+__iscsym = msvcrt.__iscsym
+__iscsymf = msvcrt.__iscsymf
+__toascii = msvcrt.__toascii
+_atoi64 = msvcrt._atoi64
+_errno = msvcrt._errno
+_i64toa = msvcrt._i64toa
+_i64toa_s = msvcrt._i64toa_s
+_i64tow = msvcrt._i64tow
+_i64tow_s = msvcrt._i64tow_s
+_itoa = msvcrt._itoa
+_itoa_s = msvcrt._itoa_s
+_itow = msvcrt._itow
+_itow_s = msvcrt._itow_s
+_lfind = msvcrt._lfind
+_ltoa = msvcrt._ltoa
+_ltoa_s = msvcrt._ltoa_s
+_ltow = msvcrt._ltow
+_ltow_s = msvcrt._ltow_s
+_makepath_s = msvcrt._makepath_s
+_memccpy = msvcrt._memccpy
+_memicmp = msvcrt._memicmp
+_setjmp = msvcrt._setjmp
+_setjmpex = msvcrt._setjmpex
+_snprintf = msvcrt._snprintf
+_snprintf_s = msvcrt._snprintf_s
+_snscanf_s = msvcrt._snscanf_s
+_snwprintf = msvcrt._snwprintf
+_snwprintf_s = msvcrt._snwprintf_s
+_snwscanf_s = msvcrt._snwscanf_s
+_splitpath = msvcrt._splitpath
+_splitpath_s = msvcrt._splitpath_s
+_strcmpi = msvcrt._strcmpi
+_stricmp = msvcrt._stricmp
+_strlwr = msvcrt._strlwr
+_strlwr_s = msvcrt._strlwr_s
+_strnicmp = msvcrt._strnicmp
+_strnset_s = msvcrt._strnset_s
+_strset_s = msvcrt._strset_s
+_strupr = msvcrt._strupr
+_strupr_s = msvcrt._strupr_s
+_swprintf = msvcrt._swprintf
+_ui64toa = msvcrt._ui64toa
+_ui64toa_s = msvcrt._ui64toa_s
+_ui64tow = msvcrt._ui64tow
+_ui64tow_s = msvcrt._ui64tow_s
+_ultoa = msvcrt._ultoa
+_ultoa_s = msvcrt._ultoa_s
+_ultow = msvcrt._ultow
+_ultow_s = msvcrt._ultow_s
+_vscprintf = msvcrt._vscprintf
+_vscwprintf = msvcrt._vscwprintf
+_vsnprintf = msvcrt._vsnprintf
+_vsnprintf_s = msvcrt._vsnprintf_s
+_vsnwprintf = msvcrt._vsnwprintf
+_vsnwprintf_s = msvcrt._vsnwprintf_s
+_vswprintf = msvcrt._vswprintf
+_wcsicmp = msvcrt._wcsicmp
+_wcslwr = msvcrt._wcslwr
+_wcslwr_s = msvcrt._wcslwr_s
+_wcsnicmp = msvcrt._wcsnicmp
+_wcsnset_s = msvcrt._wcsnset_s
+_wcsset_s = msvcrt._wcsset_s
+_wcstoi64 = msvcrt._wcstoi64
+_wcstoui64 = msvcrt._wcstoui64
+_wcsupr = msvcrt._wcsupr
+_wcsupr_s = msvcrt._wcsupr_s
+_wmakepath_s = msvcrt._wmakepath_s
+_wsplitpath_s = msvcrt._wsplitpath_s
+_wtoi = msvcrt._wtoi
+_wtoi64 = msvcrt._wtoi64
+_wtol = msvcrt._wtol
+abs = msvcrt.abs
+atan = msvcrt.atan
+atan2 = msvcrt.atan2
+atoi = msvcrt.atoi
+atol = msvcrt.atol
+bsearch = msvcrt.bsearch
+bsearch_s = msvcrt.bsearch_s
+ceil = msvcrt.ceil
+cos = msvcrt.cos
+fabs = msvcrt.fabs
+floor = msvcrt.floor
+isalnum = msvcrt.isalnum
+isalpha = msvcrt.isalpha
+iscntrl = msvcrt.iscntrl
+isdigit = msvcrt.isdigit
+isgraph = msvcrt.isgraph
+islower = msvcrt.islower
+isprint = msvcrt.isprint
+ispunct = msvcrt.ispunct
+isspace = msvcrt.isspace
+isupper = msvcrt.isupper
+iswalnum = msvcrt.iswalnum
+iswalpha = msvcrt.iswalpha
+iswascii = msvcrt.iswascii
+iswctype = msvcrt.iswctype
+iswdigit = msvcrt.iswdigit
+iswgraph = msvcrt.iswgraph
+iswlower = msvcrt.iswlower
+iswprint = msvcrt.iswprint
+iswspace = msvcrt.iswspace
+iswxdigit = msvcrt.iswxdigit
+isxdigit = msvcrt.isxdigit
+labs = msvcrt.labs
+log = msvcrt.log
+longjmp = msvcrt.longjmp
+mbstowcs = msvcrt.mbstowcs
+memchr = msvcrt.memchr
+memcmp = msvcrt.memcmp
+memcpy = msvcrt.memcpy
+memcpy_s = msvcrt.memcpy_s
+memmove = msvcrt.memmove
+memmove_s = msvcrt.memmove_s
+memset = msvcrt.memset
+pow = msvcrt.pow
+qsort = msvcrt.qsort
+qsort_s = msvcrt.qsort_s
+sin = msvcrt.sin
+sprintf = msvcrt.sprintf
+sprintf_s = msvcrt.sprintf_s
+sqrt = msvcrt.sqrt
+sscanf = msvcrt.sscanf
+sscanf_s = msvcrt.sscanf_s
+strcat = msvcrt.strcat
+strcat_s = msvcrt.strcat_s
+strchr = msvcrt.strchr
+strcmp = msvcrt.strcmp
+strcpy = msvcrt.strcpy
+strcpy_s = msvcrt.strcpy_s
+strcspn = msvcrt.strcspn
+strlen = msvcrt.strlen
+strncat = msvcrt.strncat
+strncat_s = msvcrt.strncat_s
+strncmp = msvcrt.strncmp
+strncpy = msvcrt.strncpy
+strncpy_s = msvcrt.strncpy_s
+strnlen = msvcrt.strnlen
+strpbrk = msvcrt.strpbrk
+strrchr = msvcrt.strrchr
+strspn = msvcrt.strspn
+strstr = msvcrt.strstr
+strtok_s = msvcrt.strtok_s
+strtol = msvcrt.strtol
+strtoul = msvcrt.strtoul
+swprintf = msvcrt.swprintf
+swprintf_s = msvcrt.swprintf_s
+swscanf_s = msvcrt.swscanf_s
+tan = msvcrt.tan
+tolower = msvcrt.tolower
+toupper = msvcrt.toupper
+towlower = msvcrt.towlower
+towupper = msvcrt.towupper
+vsprintf = msvcrt.vsprintf
+vsprintf_s = msvcrt.vsprintf_s
+vswprintf_s = msvcrt.vswprintf_s
+wcscat = msvcrt.wcscat
+wcscat_s = msvcrt.wcscat_s
+wcschr = msvcrt.wcschr
+wcscmp = msvcrt.wcscmp
+wcscpy = msvcrt.wcscpy
+wcscpy_s = msvcrt.wcscpy_s
+wcscspn = msvcrt.wcscspn
+wcslen = msvcrt.wcslen
+wcsncat = msvcrt.wcsncat
+wcsncat_s = msvcrt.wcsncat_s
+wcsncmp = msvcrt.wcsncmp
+wcsncpy = msvcrt.wcsncpy
+wcsncpy_s = msvcrt.wcsncpy_s
+wcsnlen = msvcrt.wcsnlen
+wcspbrk = msvcrt.wcspbrk
+wcsrchr = msvcrt.wcsrchr
+wcsspn = msvcrt.wcsspn
+wcsstr = msvcrt.wcsstr
+wcstok_s = msvcrt.wcstok_s
+wcstol = msvcrt.wcstol
+wcstombs = msvcrt.wcstombs
+wcstoul = msvcrt.wcstoul
+
+module nt_more
+RtlSetUnhandledExceptionFilter ptr(ptr) implemented -
+RtlHashUnicodeString status(ptr,u8,u32,ptr) implemented wdm
+LdrEnumerateLoadedModules status(u32,ptr,ptr) implemented -
+
+# The native way to start a process.
+module native_start
+RtlCreateEnvironment status(u32,ptr) implemented -
+RtlCreateEnvironmentEx status(ptr,ptr,u32) partial -
+RtlDestroyEnvironment status(ptr) implemented -
+RtlSetEnvironmentVariable status(ptr,ptr,ptr) implemented -
+RtlSetEnvironmentVar status(ptr,ptr,u64,ptr,u64) implemented -
+RtlCreateProcessParameters status(ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr) implemented -
+RtlCreateProcessParametersEx status(ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,u32) partial -
+RtlNormalizeProcessParams ptr(ptr) implemented -
+RtlDeNormalizeProcessParams ptr(ptr) implemented -
+RtlDestroyProcessParameters status(ptr) implemented -
+RtlCreateUserProcess status(ptr,u32,ptr,ptr,ptr,handle,u32,handle,handle,ptr) partial -

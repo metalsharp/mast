@@ -6,22 +6,23 @@
 //! A DC draws into a window's surface (its client area, or the whole window), into the bitmap selected into a
 //! memory DC, or nowhere, for the screen's DC. What it may draw on is the window's visible region in its surface
 //! (`paint::visible`), less what BeginPaint didn't ask for, less the program's clip region. Logical coordinates
-//! become the device's by the mapping mode's origins and extents.
+//! become the device's by the world transform, the mapping mode's origins and extents, and the mirror of a layout from
+//! right to left: `matrix`. Lines, shapes and paths are in `gdi_shapes`, fonts of programs and lists of fonts in `gdi_fonts`.
 //!
 //! Bitmaps are 32-bit pixels of the runtime's. A DIB section's pixels are the guest's, in the format it asked for:
 //! a 32-bit one is drawn on directly, others through 32-bit pixels that are converted before and after drawing.
 
 use crate::effects::*;
+use crate::gdi_shapes::{self, Map, length, near};
+use crate::printing;
 use crate::own::{Wide, copy, fill, give_back, keep, keep_wide, scratch};
 use crate::region::{self, Rect};
 use crate::state::*;
-use crate::window::{self, W_FLAGS, W_PIXELS, W_SW, W_SH, W_CL, W_CT, W_CR, W_CB, W_W, W_H, F_DIRTY};
+use crate::window::{self, W_FLAGS, W_PIXELS, W_SW, W_SH, W_CL, W_CT, W_CR, W_CB, W_W, W_H};
 
 // What host/draw.c's mast_gdi does.
 const G_FILL: u64 = 1;
 const G_BLIT: u64 = 2;
-const G_LINE: u64 = 3;
-const G_SHAPE: u64 = 4;
 const G_FONT_NEW: u64 = 5;
 const G_FONT_METRICS: u64 = 6;
 const G_TEXT_EXTENT: u64 = 7;
@@ -29,6 +30,8 @@ const G_TEXT: u64 = 8;
 const G_CONVERT: u64 = 9;
 const G_FONT_FREE: u64 = 10;
 const G_FONT_NAME: u64 = 11;
+const G_TEXT_PATH: u64 = 21;
+const G_BLIT_MAPPED: u64 = 22;
 
 // Kinds of objects, as GetObjectType names them.
 pub const OBJ_PEN: u64 = 1;
@@ -42,16 +45,22 @@ pub const OBJ_MEMDC: u64 = 10;
 pub const OBJ_EXTPEN: u64 = 11;
 
 // Every object's record starts with its kind, whether it is a stock object, and how many DCs have it selected.
-const O_TYPE: u64 = 0;
+pub const O_TYPE: u64 = 0;
 const O_STOCK: u64 = 8;
 const O_USED: u64 = 16;
-// A pen: host/draw.c's Pen at 24 (style, width, colour), then an extended pen's brush.
-const P_HOST: u64 = 24;
-const P_STYLE: u64 = 24;
-const P_WIDTH: u64 = 32;
-const P_COLOR: u64 = 40;
-const P_EXT_STYLE: u64 = 48;
-const P_SIZE: u64 = 64;
+// A pen: its style without the bits of ExtCreatePen, its width and colour; then for an extended pen all of the style, a brush
+// object of its own for a pattern or 0, and the style, the hatch and the lengths of dashes that the program gave.
+pub const P_STYLE: u64 = 24;
+pub const P_WIDTH: u64 = 32;
+pub const P_COLOR: u64 = 40;
+pub const P_EXT_STYLE: u64 = 48;
+pub const P_BRUSH: u64 = 56;
+pub const P_COUNT: u64 = 64;
+pub const P_STYLES: u64 = 72;
+const P_HATCH: u64 = 80;
+const P_BRUSH_STYLE: u64 = 88;
+const P_SIZE: u64 = 96;
+pub const PS_GEOMETRIC: u64 = 0x10000;
 // A brush: host/draw.c's Brush at 24 (kind, colour, pattern, width, height, origin x and y, hatch, background,
 // transparent), then the style that LOGBRUSH gives it and its pattern's bitmap.
 const B_HOST: u64 = 24;
@@ -63,12 +72,18 @@ const B_PH: u64 = 56;
 const B_HATCH: u64 = 80;
 const B_STYLE: u64 = 104;
 const B_BITMAP: u64 = 112;
+/// Whether the pattern is a monochrome bitmap's, which gets the DC's colours.
+const B_MONO: u64 = 120;
 const B_SIZE: u64 = 128;
-const BRUSH_HOST_SIZE: u64 = 80;
-// A font: its LOGFONTW, then the host's font once it is made.
-const F_LOG: u64 = 24;
+pub const BRUSH_HOST_SIZE: u64 = 80;
+// A font: its LOGFONTW, then the host's font once it is made; and the one for a DC that enlarges what is drawn, with the
+// scales across and up that it was made for.
+pub const F_LOG: u64 = 24;
 const F_HOST: u64 = 120;
-const F_SIZE: u64 = 128;
+const F_SCALED: u64 = 128;
+const F_ACROSS: u64 = 136;
+const F_UP: u64 = 144;
+const F_SIZE: u64 = 152;
 // A bitmap: width, height, the bits a pixel it was made with, its 32-bit pixels; for a DIB section, the guest's
 // bits, their stride (negative bottom up), bits a pixel, its colour table and masks, and its BITMAPINFOHEADER.
 const M_WIDTH: u64 = 24;
@@ -102,18 +117,18 @@ const L_SIZE: u64 = 40;
 const D_KIND: u64 = 24;
 const D_WINDOW: u64 = 32;
 const D_BITMAP: u64 = 40;
-const D_PEN: u64 = 48;
-const D_BRUSH: u64 = 56;
+pub const D_PEN: u64 = 48;
+pub const D_BRUSH: u64 = 56;
 pub const D_FONT: u64 = 64;
 const D_PALETTE: u64 = 72;
 const D_TEXT_COLOR: u64 = 80;
-const D_BK_COLOR: u64 = 88;
-const D_BK_MODE: u64 = 96;
-const D_ROP2: u64 = 104;
+pub const D_BK_COLOR: u64 = 88;
+pub const D_BK_MODE: u64 = 96;
+pub const D_ROP2: u64 = 104;
 const D_STRETCH: u64 = 112;
 const D_ALIGN: u64 = 120;
-const D_POS_X: u64 = 128;
-const D_POS_Y: u64 = 136;
+pub const D_POS_X: u64 = 128;
+pub const D_POS_Y: u64 = 136;
 const D_MAPMODE: u64 = 144;
 const D_WORG_X: u64 = 152;
 const D_WORG_Y: u64 = 160;
@@ -132,24 +147,38 @@ const D_META: u64 = 240;
 /// What the DC may draw on, worked out when the windows or the clip last changed: the surface's coordinates.
 const D_EFFECTIVE: u64 = 248;
 const D_GEN: u64 = 256;
-const D_ORIGIN_X: u64 = 264;
-const D_ORIGIN_Y: u64 = 272;
+pub const D_ORIGIN_X: u64 = 264;
+pub const D_ORIGIN_Y: u64 = 272;
 const D_SAVED: u64 = 280;
 const D_CHAR_EXTRA: u64 = 288;
-const D_POLYFILL: u64 = 296;
-const D_GRAPHICS: u64 = 304;
-const D_ARCDIR: u64 = 312;
+pub const D_POLYFILL: u64 = 296;
+pub const D_GRAPHICS: u64 = 304;
+pub const D_ARCDIR: u64 = 312;
 const D_LAYOUT: u64 = 320;
 const D_CLIP_VERSION: u64 = 328;
 const D_EFF_VERSION: u64 = 336;
 const D_DC_BRUSH: u64 = 344;
-const D_DC_PEN: u64 = 352;
+pub const D_DC_PEN: u64 = 352;
 const D_FLAGS: u64 = 360;
 const D_SAVE_LEVEL: u64 = 368;
 const D_XFORM: u64 = 376;
 /// The miter limit, a float's bits.
-const D_MITER: u64 = 400;
-const D_SIZE: u64 = 432;
+pub const D_MITER: u64 = 400;
+/// How wide a DC whose layout goes from right to left is, which mirrors it; 0 for the others.
+pub const D_MIRROR: u64 = 408;
+/// SetTextJustification's: what is added to a line, and among how many spaces.
+const D_BREAK_EXTRA: u64 = 416;
+const D_BREAKS: u64 = 424;
+/// The program's path, see `gdi_shapes`; whether there is none 0, one that is being made 1, or one that is done 2; and
+/// whether the next line begins a figure.
+pub const D_PATH: u64 = 432;
+pub const D_PATH_STATE: u64 = 440;
+pub const D_PATH_FRESH: u64 = 448;
+/// SetMetaRgn's region, as D_CLIP, or 0.
+const D_META_CLIP: u64 = 456;
+/// A printer's: its record of `printing`. D_BITMAP is its page, between StartPage and EndPage.
+const D_PRINTER: u64 = 464;
+const D_SIZE: u64 = 472;
 /// How many bytes of a DC SaveDC keeps: all from D_KIND on, but the saved list and the cache.
 const D_STATE: u64 = D_SIZE;
 
@@ -158,11 +187,14 @@ pub const DC_CLIENT: u64 = 1;
 pub const DC_WINDOW: u64 = 2;
 pub const DC_MEMORY: u64 = 3;
 pub const DC_SCREEN: u64 = 4;
+pub const DC_PRINTER: u64 = 5;
 // D_FLAGS.
 const DF_OWN: u64 = 1;
 const DF_PAINT: u64 = 2;
 const DF_CLIP_CHILDREN: u64 = 4;
 const DF_CLIP_SIBLINGS: u64 = 8;
+/// GetDCEx's DCX_LOCKWINDOWUPDATE: LockWindowUpdate doesn't hold it back.
+const DF_THROUGH_LOCK: u64 = 16;
 
 const HANDLE_BASE: u64 = 0x01000000;
 
@@ -310,7 +342,7 @@ fn bitmap_record(w: u64, h: u64, depth: u64) -> u64 {
 }
 
 /// A COLORREF's RGB: palette indices and PALETTERGB's mark taken off.
-fn rgb<S: Sys>(s: &S, dc: u64, color: u64) -> u64 {
+pub fn rgb<S: Sys>(s: &S, dc: u64, color: u64) -> u64 {
     let c = color & 0xFFFFFFFF;
     if c >> 24 == 1 {
         let pal = if dc != 0 { object(s, peek(dc + D_PALETTE)) } else { 0 };
@@ -366,7 +398,7 @@ pub fn window_dc<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64
     poke(d + D_FLAGS, f);
     // A class's own DC keeps its objects; this one starts as Windows' do.
     let cls = window::class_of_window(w);
-    let font = if cls != 0 && peek(cls + window::C_BUILTIN) != 0 && peek(w + window::W_FONT) != 0 { peek(w + window::W_FONT) } else { stock_handle(13) };
+    let font = if cls != 0 && window::builtin_of(w) != 0 && peek(w + window::W_FONT) != 0 { peek(w + window::W_FONT) } else { stock_handle(13) };
     poke(d + D_FONT, font);
     h
 }
@@ -400,6 +432,7 @@ pub fn get_dc<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64 {
     if w == 0 || w == window::desktop(s) { let (h, _) = new_dc(s, DC_SCREEN, 0); return h; }
     own_or_new(s, w, whole, clip_children)
 }
+pub fn through_lock<S: Sys>(s: &S, h: u64) { let d = dc_of(s, h); if d != 0 { poke(d + D_FLAGS, peek(d + D_FLAGS) | DF_THROUGH_LOCK); } }
 /// Ends a DC that GetDC or BeginPaint gave; a class's own DC stays.
 pub fn release<S: Sys>(s: &S, h: u64) -> bool {
     let d = dc_of(s, h);
@@ -415,14 +448,25 @@ pub fn release<S: Sys>(s: &S, h: u64) -> bool {
     true
 }
 fn free_dc<S: Sys>(s: &S, h: u64, d: u64) {
+    if peek(d + D_PRINTER) != 0 { drop_page(s, h); printing::gone(s, peek(d + D_PRINTER)); }
     for f in [D_PEN, D_BRUSH, D_FONT, D_BITMAP, D_PALETTE].iter() { unselect(s, peek(d + *f)); }
     if peek(d + D_CLIP) != 0 { region::free(peek(d + D_CLIP)); }
     if peek(d + D_META) != 0 { region::free(peek(d + D_META)); }
     if peek(d + D_EFFECTIVE) != 0 { region::free(peek(d + D_EFFECTIVE)); }
+    region::free(peek(d + D_META_CLIP));
+    gdi_shapes::free_path(peek(d + D_PATH));
     let mut saved = peek(d + D_SAVED);
-    while saved != 0 { let next = peek(saved); give_back(saved); saved = next; }
+    while saved != 0 { let next = peek(saved); end_saved(saved); saved = next; }
     remove(s, h);
     give_back(d);
+}
+/// A saved state with its regions and its path.
+fn end_saved(saved: u64) {
+    let d = saved + 8;
+    region::free(peek(d + D_CLIP));
+    region::free(peek(d + D_META_CLIP));
+    gdi_shapes::free_path(peek(d + D_PATH));
+    give_back(saved);
 }
 fn unselect<S: Sys>(s: &S, h: u64) { let o = object(s, h); if o != 0 && peek(o + O_USED) > 0 { poke(o + O_USED, peek(o + O_USED) - 1); } }
 /// The DCs of a window that is gone draw nowhere.
@@ -445,10 +489,11 @@ pub fn window_of_dc<S: Sys>(s: &S, h: u64) -> u64 { let d = dc_of(s, h); if d ==
 
 /// The pixels a DC draws on and what of them it may: host/draw.c's Target, in scratch memory, or None for a DC
 /// that draws nowhere. `done` must follow the drawing.
-fn target<S: Sys>(s: &S, d: u64) -> Option<u64> {
+pub fn target<S: Sys>(s: &S, d: u64) -> Option<u64> {
     let kind = peek(d + D_KIND);
+    refresh(s, d);
     let t = scratch(s, 48);
-    if kind == DC_MEMORY {
+    if kind == DC_MEMORY || kind == DC_PRINTER {
         let b = object(s, peek(d + D_BITMAP));
         if b == 0 { return None; }
         let (w, h) = (peek(b + M_WIDTH), peek(b + M_HEIGHT));
@@ -491,19 +536,22 @@ fn effective<S: Sys>(s: &S, d: u64, bounds: Rect, generation: u64) -> u64 {
         let meta = peek(d + D_META);
         if meta != 0 { region::combine(eff, eff, meta, 1); }
     }
-    let clip = peek(d + D_CLIP);
-    if clip != 0 {
+    for f in [D_CLIP, D_META_CLIP].iter() {
+        let clip = peek(d + *f);
+        if clip == 0 { continue; }
         let c = region::copied(clip);
         region::offset(c, peek(d + D_ORIGIN_X) as i64, peek(d + D_ORIGIN_Y) as i64);
         region::combine(eff, eff, c, 1);
         region::free(c);
     }
+    if generation != 0 && s.p(LOCKED_WINDOW) != 0 && peek(d + D_FLAGS) & DF_THROUGH_LOCK == 0 { crate::paint::hold_back(s, peek(d + D_WINDOW), eff); }
     poke(d + D_GEN, generation);
     poke(d + D_EFF_VERSION, peek(d + D_CLIP_VERSION));
     eff
 }
 /// After drawing: a window's surface is to be shown again; a DIB section's guest bits get what was drawn.
-fn done<S: Sys>(s: &S, d: u64) {
+pub fn done<S: Sys>(s: &S, d: u64) {
+    if peek(d + D_PRINTER) != 0 { return; }
     if peek(d + D_KIND) == DC_MEMORY {
         let b = object(s, peek(d + D_BITMAP));
         if b != 0 { sync_out(s, b); }
@@ -511,8 +559,7 @@ fn done<S: Sys>(s: &S, d: u64) {
     }
     let w = peek(d + D_WINDOW);
     if w != 0 {
-        let top = window::top_of(s, w);
-        poke(top + W_FLAGS, peek(top + W_FLAGS) | F_DIRTY);
+        window::changed(s, window::top_of(s, w));
     }
 }
 /// A bitmap's 32-bit pixels and their stride: a 32-bit DIB section's own, top down or bottom up.
@@ -561,10 +608,41 @@ fn sync_out<S: Sys>(s: &S, b: u64) {
 
 // Coordinates.
 
-fn abs_i(v: i64) -> i64 { if v < 0 { -v } else { v } }
+pub fn abs_i(v: i64) -> i64 { if v < 0 { -v } else { v } }
 fn scale(v: i64, num: i64, den: i64) -> i64 { if den == 0 { v } else { v * num / den } }
+/// Whether only the mapping mode is between the program's coordinates and the device's.
+fn plain(d: u64) -> bool { peek(d + D_XFORM) | peek(d + D_XFORM + 8) | peek(d + D_XFORM + 16) | peek(d + D_MIRROR) == 0 }
+fn world(d: u64) -> Map {
+    if peek(d + D_XFORM) | peek(d + D_XFORM + 8) | peek(d + D_XFORM + 16) == 0 { return Map::plain(); }
+    let f = |i: u64| -> f64 { f32::from_bits(peek32(d + D_XFORM + 4 * i) as u32) as f64 };
+    Map { a: f(0), b: f(1), c: f(2), d: f(3), e: f(4), f: f(5) }
+}
+/// The mapping mode's scales across and up.
+fn page(d: u64) -> (f64, f64) {
+    if peek(d + D_MAPMODE) == 1 || peek(d + D_WEXT_X) == 0 || peek(d + D_WEXT_Y) == 0 { return (1.0, 1.0); }
+    ((peek(d + D_VEXT_X) as i64) as f64 / (peek(d + D_WEXT_X) as i64) as f64, (peek(d + D_VEXT_Y) as i64) as f64 / (peek(d + D_WEXT_Y) as i64) as f64)
+}
+/// From logical coordinates to the device's without the DC's origin, for a DC that `refresh` has seen.
+pub fn matrix(d: u64) -> Map {
+    let (x, y) = page(d);
+    let p = Map { a: x, b: 0.0, c: 0.0, d: y, e: (peek(d + D_VORG_X) as i64) as f64 - (peek(d + D_WORG_X) as i64) as f64 * x, f: (peek(d + D_VORG_Y) as i64) as f64 - (peek(d + D_WORG_Y) as i64) as f64 * y };
+    let m = world(d).then(p);
+    let wide = peek(d + D_MIRROR);
+    if wide == 0 { m } else { m.then(Map { a: -1.0, b: 0.0, c: 0.0, d: 1.0, e: wide as f64 - 1.0, f: 0.0 }) }
+}
+fn turned(d: u64) -> bool { !plain(d) && matrix(d).turned() }
+/// A mirrored DC is as wide as its window or bitmap is now.
+pub fn refresh<S: Sys>(s: &S, d: u64) {
+    if peek(d + D_LAYOUT) & 1 == 0 || peek(d + D_LAYOUT) == 0xFFFFFFFF { return; }
+    let wide = device_bounds(s, d).width();
+    poke(d + D_MIRROR, if wide > 0 { wide as u64 } else { 1 });
+}
 /// A logical point's place in the target.
 pub fn to_device(d: u64, x: i64, y: i64) -> (i64, i64) {
+    if !plain(d) {
+        let (x, y) = matrix(d).of(x as f64, y as f64);
+        return (near(x) + peek(d + D_ORIGIN_X) as i64, near(y) + peek(d + D_ORIGIN_Y) as i64);
+    }
     let (wx, wy, vx, vy) = (peek(d + D_WORG_X) as i64, peek(d + D_WORG_Y) as i64, peek(d + D_VORG_X) as i64, peek(d + D_VORG_Y) as i64);
     let (mut dx, mut dy) = if peek(d + D_MAPMODE) == 1 { (x - wx + vx, y - wy + vy) } else {
         (scale(x - wx, peek(d + D_VEXT_X) as i64, peek(d + D_WEXT_X) as i64) + vx, scale(y - wy, peek(d + D_VEXT_Y) as i64, peek(d + D_WEXT_Y) as i64) + vy)
@@ -575,44 +653,62 @@ pub fn to_device(d: u64, x: i64, y: i64) -> (i64, i64) {
 }
 /// A device point, without the DC's origin, as a logical one.
 pub fn to_logical(d: u64, x: i64, y: i64) -> (i64, i64) {
+    if !plain(d) { let (x, y) = matrix(d).back().of(x as f64, y as f64); return (near(x), near(y)); }
     let (wx, wy, vx, vy) = (peek(d + D_WORG_X) as i64, peek(d + D_WORG_Y) as i64, peek(d + D_VORG_X) as i64, peek(d + D_VORG_Y) as i64);
     if peek(d + D_MAPMODE) == 1 { return (x - vx + wx, y - vy + wy); }
     (scale(x - vx, peek(d + D_WEXT_X) as i64, peek(d + D_VEXT_X) as i64) + wx, scale(y - vy, peek(d + D_WEXT_Y) as i64, peek(d + D_VEXT_Y) as i64) + wy)
 }
-fn width_to_device(d: u64, v: i64) -> i64 { if peek(d + D_MAPMODE) == 1 { v } else { abs_i(scale(v, peek(d + D_VEXT_X) as i64, peek(d + D_WEXT_X) as i64)) } }
-fn rect_to_device(d: u64, r: Rect) -> Rect {
+/// An upright rectangle's place in the target; of one that is turned, the box around it.
+pub fn rect_to_device(d: u64, r: Rect) -> Rect {
+    if turned(d) {
+        let m = matrix(d);
+        let (x0, y0, x1, y1) = (r.l as f64, r.t as f64, r.r as f64, r.b as f64);
+        let c = [m.of(x0, y0), m.of(x1, y0), m.of(x1, y1), m.of(x0, y1)];
+        let (mut l, mut t, mut rr, mut b) = (c[0].0, c[0].1, c[0].0, c[0].1);
+        let mut i = 1usize;
+        while i < 4 { if c[i].0 < l { l = c[i].0; } if c[i].0 > rr { rr = c[i].0; } if c[i].1 < t { t = c[i].1; } if c[i].1 > b { b = c[i].1; } i += 1; }
+        return Rect::new(near(l - 0.5), near(t - 0.5), near(rr + 0.5), near(b + 0.5)).moved(peek(d + D_ORIGIN_X) as i64, peek(d + D_ORIGIN_Y) as i64);
+    }
     let (l, t) = to_device(d, r.l, r.t);
     let (rr, b) = to_device(d, r.r, r.b);
-    Rect::new(if l < rr { l } else { rr }, if t < b { t } else { b }, if l < rr { rr } else { l }, if t < b { b } else { t })
+    // The mirror takes the pixels from l up to r to those after r's place and up to l's.
+    let k = if peek(d + D_MIRROR) != 0 { 1 } else { 0 };
+    Rect::new((if l < rr { l } else { rr }) + k, if t < b { t } else { b }, (if l < rr { rr } else { l }) + k, if t < b { b } else { t })
 }
 
 // Pens and brushes for host/draw.c.
 
 /// The DC's brush with its origin set, in scratch memory, or 0 for none.
-fn brush_for<S: Sys>(s: &S, d: u64, h: u64) -> u64 {
+pub fn brush_for<S: Sys>(s: &S, d: u64, h: u64) -> u64 {
+    let b = brush_ready(s, d, h);
+    if b != 0 && h == stock_handle(18) { poke(b + 8, rgb(s, d, peek(d + D_DC_BRUSH))); }
+    b
+}
+pub fn brush_ready<S: Sys>(s: &S, d: u64, h: u64) -> u64 {
     let o = of_type(s, h, OBJ_BRUSH);
     if o == 0 { return 0; }
     let b = scratch(s, BRUSH_HOST_SIZE);
     copy(b, o + B_HOST, BRUSH_HOST_SIZE);
-    if h == stock_handle(18) { poke(b + 8, rgb(s, d, peek(d + D_DC_BRUSH))); }
     poke(b + 40, (peek(d + D_BORG_X) as i64 + peek(d + D_ORIGIN_X) as i64) as u64);
     poke(b + 48, (peek(d + D_BORG_Y) as i64 + peek(d + D_ORIGIN_Y) as i64) as u64);
     poke(b + 64, rgb(s, d, peek(d + D_BK_COLOR)));
     poke(b + 72, if peek(d + D_BK_MODE) == 1 { 1 } else { 0 });
     if peek(b) == 3 { return 0; }
+    let n = peek(b + 24) * peek(b + 32);
+    if peek(o + B_MONO) != 0 && n <= 4096 {
+        // Black gets the text's colour, and white the background's.
+        let swap = |c: u64| -> u64 { ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF) };
+        let (front, back) = (swap(rgb(s, d, peek(d + D_TEXT_COLOR))), swap(rgb(s, d, peek(d + D_BK_COLOR))));
+        if front != 0 || back != 0xFFFFFF {
+            let p = scratch(s, 4 * n);
+            let mut i = 0u64;
+            while i < n { poke32(p + 4 * i, if peek32(peek(b + 16) + 4 * i) & 0xFFFFFF == 0 { front } else { back }); i += 1; }
+            poke(b + 16, p);
+        }
+    }
     b
 }
-fn pen_for<S: Sys>(s: &S, d: u64) -> u64 {
-    let h = peek(d + D_PEN);
-    let o = of_type(s, h, OBJ_PEN);
-    let p = scratch(s, 24);
-    if o == 0 { poke(p, 0); poke(p + 8, 0); poke(p + 16, 0); return p; }
-    copy(p, o + P_HOST, 24);
-    if h == stock_handle(19) { poke(p + 16, rgb(s, d, peek(d + D_DC_PEN))); } else { poke(p + 16, rgb(s, d, peek(p + 16))); }
-    poke(p + 8, width_to_device(d, peek(p + 8) as i64) as u64);
-    p
-}
-fn null_pen<S: Sys>(s: &S, d: u64) -> bool { let o = of_type(s, peek(d + D_PEN), OBJ_PEN); o == 0 || peek(o + P_STYLE) == 5 }
+fn null_pen<S: Sys>(s: &S, d: u64) -> bool { let o = of_type(s, peek(d + D_PEN), OBJ_PEN); o == 0 || peek(o + P_STYLE) & 0xF == 5 }
 
 // Objects: making, selecting and ending.
 
@@ -641,15 +737,18 @@ pub fn CreatePatternBrush<S: Sys>(s: &S, bitmap: u64) -> Answer {
     poke(o + B_PATTERN, p); poke(o + B_PW, w); poke(o + B_PH, h);
     poke(o + B_STYLE, 3);
     poke(o + B_BITMAP, bitmap);
+    poke(o + B_MONO, if peek(b + M_DEPTH) == 1 { 1 } else { 0 });
     Ok(insert(s, o))
 }
 /// CreateDIBPatternBrushPt: a packed DIB, its header then its colours and bits.
 pub fn CreateDIBPatternBrushPt<S: Sys>(s: &S, packed: u64, usage: u64) -> Answer {
     let info = parse_info(s, packed, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let (w, h) = (info.width, abs_i(info.height) as u64);
-    let o = brush_record(1, 0, 0);
+    if info.compression != 1 && info.compression != 2 && w * h != 0 { s.span(info.bits_after, dib_stride(w, info.depth) * h, READ)?; }
     let p = keep(4 * w * h + 4);
-    convert_dib_to(s, info, info.bits_after, p, w, h);
+    if let Err(e) = convert_dib_to(s, info, info.bits_after, p, w, h) { give_back(p); return Err(e); }
+    let o = brush_record(1, 0, 0);
     poke(o + B_PATTERN, p); poke(o + B_PW, w); poke(o + B_PH, h);
     poke(o + B_STYLE, 6);
     Ok(insert(s, o))
@@ -672,21 +771,48 @@ pub fn CreatePen<S: Sys>(s: &S, style: u64, width: u64, color: u64) -> Answer {
     let style = style & 0xFFFFFFFF;
     let width = signed32(width) as i64;
     if style > 6 { return crate::k_base::fail(s, 87); }
-    // Dashes and dots are for pens one pixel wide; wider ones are solid.
-    let style = if width > 1 && style >= 1 && style <= 4 { 0 } else if style == 6 { 0 } else { style };
-    let o = pen_record(style, if width < 0 { 0 } else { width as u64 }, color);
+    // Dashes and dots are for pens one pixel wide: wider ones are solid, and round.
+    let o = pen_record(style, if width < 0 { (-width) as u64 } else { width as u64 }, color);
     Ok(insert(s, o))
 }
 /// LOGPEN: lopnStyle 0, lopnWidth's x 4, lopnColor 12.
 pub fn CreatePenIndirect<S: Sys>(s: &S, at: u64) -> Answer { CreatePen(s, s.r32(at)?, s.r32(at + 4)?, s.r32(at + 12)?) }
-/// ExtCreatePen. Partial: cosmetic and geometric pens are drawn alike, styles of the program's own as solid.
-pub fn ExtCreatePen<S: Sys>(s: &S, style: u64, width: u64, brush: u64, _count: u64, _styles: u64) -> Answer {
-    let color = if brush != 0 { s.r32(brush + 4)? } else { 0 };
-    let kind = if brush != 0 { s.r32(brush)? } else { 0 };
-    let h = CreatePen(s, if kind == 1 { 5 } else { style & 0xF }, width, color)?;
-    let o = object(s, h);
-    if o != 0 { poke(o + O_TYPE, OBJ_EXTPEN); poke(o + P_EXT_STYLE, style & 0xFFFFFFFF); }
-    Ok(h)
+/// ExtCreatePen: PS_COSMETIC, a pixel wide, or PS_GEOMETRIC 0x10000, of a width in logical units, with a LOGBRUSH, ends
+/// (0xF00) and joins (0xF000). PS_USERSTYLE 7 has the lengths of dashes and gaps, PS_ALTERNATE 8 every other pixel.
+pub fn ExtCreatePen<S: Sys>(s: &S, style: u64, width: u64, brush: u64, count: u64, styles: u64) -> Answer {
+    ready(s);
+    let (all, count) = (style & 0xFFFFFFFF, count & 0xFFFFFFFF);
+    let (line, geometric) = (all & 0xF, all & PS_GEOMETRIC != 0);
+    let width = signed32(width) as i64;
+    if brush == 0 || line > 8 || (line == 7) != (count != 0) || count > 16 || all >> 8 & 0xF > 2 || all >> 12 & 0xF > 2 { return crate::k_base::fail(s, 87); }
+    let (kind, color, hatch) = (s.r32(brush)?, s.r32(brush + 4)?, s.r64(brush + 8)?);
+    // Cosmetic pens are a pixel wide and of one colour, and only they have every other pixel; only geometric ones have a frame.
+    if if geometric { line == 8 } else { width != 1 || (kind != 0 && kind != 1) || line == 6 } { return crate::k_base::fail(s, 87); }
+    let o = keep(P_SIZE);
+    if line == 7 {
+        let from = s.span(styles, 4 * count, READ)?;
+        let mut sum = 0u64;
+        let mut i = 0u64;
+        while i < count { let v = peek32(from + 4 * i); if v >= 0x80000000 { sum = 0; break; } sum += v; i += 1; }
+        if sum == 0 { give_back(o); return crate::k_base::fail(s, 87); }
+        let k = keep(4 * count);
+        copy(k, from, 4 * count);
+        poke(o + P_STYLES, k);
+        poke(o + P_COUNT, count);
+    }
+    if kind > 1 {
+        let b = CreateBrushIndirect(s, brush)?;
+        if b == 0 { if peek(o + P_STYLES) != 0 { give_back(peek(o + P_STYLES)); } give_back(o); return Ok(0); }
+        poke(o + P_BRUSH, b);
+    }
+    poke(o + O_TYPE, OBJ_EXTPEN);
+    poke(o + P_STYLE, if kind == 1 { 5 } else { line });
+    poke(o + P_WIDTH, abs_i(width) as u64);
+    poke(o + P_COLOR, color);
+    poke(o + P_EXT_STYLE, all);
+    poke(o + P_BRUSH_STYLE, kind);
+    poke(o + P_HATCH, hatch);
+    Ok(insert(s, o))
 }
 /// CreateFontIndirectW: LOGFONTW's 92 bytes kept; Core Text's font is made when it is first drawn with.
 pub fn CreateFontIndirectW<S: Sys>(s: &S, at: u64) -> Answer {
@@ -734,17 +860,61 @@ pub fn host_font<S: Sys>(s: &S, h: u64) -> u64 {
     let o = if o == 0 { of_type(s, stock_handle(13), OBJ_FONT) } else { o };
     let f = peek(o + F_HOST);
     if f != 0 { return f; }
+    let f = made_font(s, o, 1.0, 1.0);
+    poke(o + F_HOST, f);
+    f
+}
+fn made_font<S: Sys>(s: &S, o: u64, across: f64, up: f64) -> u64 {
     let l = o + F_LOG;
-    let a = scratch(s, 72);
-    poke(a, signed32(peek32(l))); poke(a + 8, signed32(peek32(l + 4))); poke(a + 16, peek32(l + 16));
+    let a = scratch(s, 80);
+    let scaled = |v: u64, by: f64| -> u64 { let v = signed32(v) as i64; let n = near(v as f64 * by); (if n == 0 && v != 0 { if v < 0 { -1 } else { 1 } } else { n }) as u64 };
+    poke(a, scaled(peek32(l), up)); poke(a + 8, scaled(peek32(l + 4), across)); poke(a + 16, peek32(l + 16));
+    poke(a + 72, (across / up).to_bits());
     poke(a + 24, peek8(l + 20)); poke(a + 32, peek8(l + 21)); poke(a + 40, peek8(l + 22)); poke(a + 48, peek8(l + 27) & 3);
     let mut n = 0u64;
     while n < 31 && peek16(l + 28 + 2 * n) != 0 { n += 1; }
     poke(a + 56, l + 28); poke(a + 64, n);
-    let f = s.gdi(G_FONT_NEW, a, 0, 0, 0, 0, 0);
-    poke(o + F_HOST, f);
-    f
+    s.gdi(G_FONT_NEW, a, 0, 0, 0, 0, 0)
 }
+/// How a DC's font is drawn: the host's font, by how much larger than in logical units it is across and up, and the way that
+/// its lines go on the device, a turn without a size. Text stands upright whatever the mapping mode does to y, and is never
+/// mirrored.
+pub fn dc_font<S: Sys>(s: &S, d: u64) -> (u64, f64, f64, Map) {
+    let h = peek(d + D_FONT);
+    let o = of_type(s, h, OBJ_FONT);
+    let o = if o == 0 { of_type(s, stock_handle(13), OBJ_FONT) } else { o };
+    // The escapement, tenths of a degree counterclockwise.
+    let angle = signed32(peek32(o + F_LOG + 8)) as i64;
+    let mut turn = Map::plain();
+    if angle != 0 { let (sn, cs) = sin_cos(angle as f64 * 0.0017453292519943295); turn = Map { a: cs, b: -sn, c: sn, d: cs, e: 0.0, f: 0.0 }; }
+    if plain(d) && peek(d + D_MAPMODE) == 1 { return (host_font(s, h), 1.0, 1.0, turn); }
+    let (px, py) = page(d);
+    let w = world(d);
+    // The page's own turns are undone before the world's.
+    let (fx, fy) = (if px < 0.0 { -1.0 } else { 1.0 }, if py < 0.0 { -1.0 } else { 1.0 });
+    let m = Map { a: fx * w.a, b: fx * w.b, c: fy * w.c, d: fy * w.d, e: 0.0, f: 0.0 }.then(Map { a: px, b: 0.0, c: 0.0, d: py, e: 0.0, f: 0.0 });
+    let (across, up) = (length(m.a, m.b), length(m.c, m.d));
+    if across < 0.0001 || up < 0.0001 { return (host_font(s, h), 1.0, 1.0, turn); }
+    let way = turn.then(Map { a: m.a / across, b: m.b / across, c: m.c / up, d: m.d / up, e: 0.0, f: 0.0 });
+    let f = if across == 1.0 && up == 1.0 { host_font(s, h) } else {
+        if peek(o + F_SCALED) == 0 || peek(o + F_ACROSS) != across.to_bits() || peek(o + F_UP) != up.to_bits() {
+            if peek(o + F_SCALED) != 0 { s.gdi(G_FONT_FREE, peek(o + F_SCALED), 0, 0, 0, 0, 0); }
+            poke(o + F_SCALED, made_font(s, o, across, up));
+            poke(o + F_ACROSS, across.to_bits());
+            poke(o + F_UP, up.to_bits());
+        }
+        peek(o + F_SCALED)
+    };
+    (f, across, up, way)
+}
+/// The host's font as a DC draws with it, and a text's width in it, in the device's pixels.
+pub fn drawn_font<S: Sys>(s: &S, d: u64) -> u64 { dc_font(s, d).0 }
+pub fn drawn_width<S: Sys>(s: &S, d: u64, t: Wide) -> i64 { let f = drawn_font(s, d); s.gdi(G_TEXT_EXTENT, f, t.at, t.count, 0, 0, 0) as i64 }
+/// How many of the device's pixels one of a DC's logical units is, along its text.
+pub fn across<S: Sys>(s: &S, d: u64) -> f64 { dc_font(s, d).1 }
+/// A device's length in a DC's logical units.
+pub fn shorter(v: i64, by: f64) -> i64 { if by == 1.0 { v } else { near(v as f64 / by) } }
+fn charset_of<S: Sys>(s: &S, d: u64) -> u64 { let o = of_type(s, peek(d + D_FONT), OBJ_FONT); let c = if o == 0 { 1 } else { peek8(o + F_LOG + 23) }; if c == 1 { 0 } else { c } }
 
 pub fn SelectObject<S: Sys>(s: &S, dc: u64, h: u64) -> Answer {
     let d = dc_of(s, dc);
@@ -793,8 +963,12 @@ pub fn DeleteObject<S: Sys>(s: &S, h: u64) -> Answer {
     // An object that a DC has selected stays until it is unselected, as Windows' does: it is only marked.
     if peek(o + O_USED) != 0 && kind != OBJ_REGION { return Ok(1); }
     match kind {
+        OBJ_EXTPEN => {
+            if peek(o + P_STYLES) != 0 { give_back(peek(o + P_STYLES)); }
+            if peek(o + P_BRUSH) != 0 { let _ = DeleteObject(s, peek(o + P_BRUSH)); }
+        }
         OBJ_BRUSH => { if peek(o + B_PATTERN) != 0 { give_back(peek(o + B_PATTERN)); } }
-        OBJ_FONT => { let f = peek(o + F_HOST); if f != 0 { s.gdi(G_FONT_FREE, f, 0, 0, 0, 0, 0); } }
+        OBJ_FONT => { let f = peek(o + F_HOST); if f != 0 { s.gdi(G_FONT_FREE, f, 0, 0, 0, 0, 0); } if peek(o + F_SCALED) != 0 { s.gdi(G_FONT_FREE, peek(o + F_SCALED), 0, 0, 0, 0, 0); } }
         OBJ_BITMAP => {
             if peek(o + M_PIXELS) != 0 { give_back(peek(o + M_PIXELS)); }
             if peek(o + M_TABLE) != 0 { give_back(peek(o + M_TABLE)); }
@@ -826,7 +1000,15 @@ fn get_object<S: Sys>(s: &S, h: u64, size: u64, to: u64, narrow: bool) -> Answer
     let thin = word == 4;
     let n = match peek(o + O_TYPE) {
         OBJ_PEN => { poke32(b, peek(o + P_STYLE)); poke32(b + 4, peek(o + P_WIDTH)); poke32(b + 12, peek(o + P_COLOR)); 16 }
-        OBJ_EXTPEN => { poke32(b, peek(o + P_EXT_STYLE)); poke32(b + 4, peek(o + P_WIDTH)); poke32(b + 12, peek(o + P_COLOR)); if thin { 28 } else { 32 } }
+        OBJ_EXTPEN => {
+            // EXTLOGPEN: the style, the width, the brush's style, colour and hatch, how many lengths, and them.
+            let (count, at) = (peek(o + P_COUNT), if thin { 24 } else { 28 });
+            poke32(b, peek(o + P_EXT_STYLE)); poke32(b + 4, peek(o + P_WIDTH)); poke32(b + 8, peek(o + P_BRUSH_STYLE)); poke32(b + 12, peek(o + P_COLOR));
+            crate::layout::put_word(b + 16, word, peek(o + P_HATCH));
+            poke32(b + at - 4, count);
+            if count != 0 { copy(b + at, peek(o + P_STYLES), 4 * count); }
+            most(at + 4 * count, if thin { 28 } else { 32 })
+        }
         OBJ_BRUSH => { poke32(b, peek(o + B_STYLE)); poke32(b + 4, peek(o + B_COLOR)); crate::layout::put_word(b + 8, word, if peek(o + B_STYLE) == 3 { peek(o + B_BITMAP) } else { peek(o + B_HATCH) }); if thin { 12 } else { 16 } }
         OBJ_FONT => {
             if narrow {
@@ -868,11 +1050,41 @@ pub fn GetObjectA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer { get_obj
 // DCs of the program's.
 
 pub fn CreateCompatibleDC<S: Sys>(s: &S, _dc: u64) -> Answer { let (h, _) = new_dc(s, DC_MEMORY, 0); Ok(h) }
-/// CreateDC: only the display's, which draws nowhere.
-pub fn CreateDCW<S: Sys>(s: &S, _driver: u64, _device: u64, _port: u64, _mode: u64) -> Answer { let (h, _) = new_dc(s, DC_SCREEN, 0); Ok(h) }
-pub fn CreateDCA<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCW(s, driver, device, port, mode) }
+/// CreateDC: a printer's, or the display's, which draws nowhere.
+fn create_dc<S: Sys>(s: &S, driver: u64, device: u64, mode: u64, narrow: bool) -> Answer {
+    if let Some(h) = printing::create(s, driver, device, mode, narrow)? { return Ok(h); }
+    let (h, _) = new_dc(s, DC_SCREEN, 0);
+    Ok(h)
+}
+pub fn CreateDCW<S: Sys>(s: &S, driver: u64, device: u64, _port: u64, mode: u64) -> Answer { create_dc(s, driver, device, mode, false) }
+pub fn CreateDCA<S: Sys>(s: &S, driver: u64, device: u64, _port: u64, mode: u64) -> Answer { create_dc(s, driver, device, mode, true) }
+/// A context for a record of `printing`'s, which draws nowhere until its first page.
+pub fn printer_dc<S: Sys>(s: &S, record: u64) -> u64 { let (h, d) = new_dc(s, DC_PRINTER, 0); poke(d + D_PRINTER, record); h }
+pub fn printer_of(d: u64) -> u64 { peek(d + D_PRINTER) }
+/// A white page for a printer's context.
+pub fn new_page<S: Sys>(s: &S, h: u64, width: u64, height: u64) -> bool {
+    let d = dc_of(s, h);
+    let page = match CreateBitmap(s, width, height, 1, 32, 0) { Ok(p) => p, Err(_) => 0 };
+    let b = object(s, page);
+    if b == 0 { return false; }
+    let (pixels, _) = bitmap_pixels(b);
+    crate::own::fill(pixels, 0xFF, 4 * width * height);
+    poke(b + M_DC, d);
+    poke(d + D_BITMAP, page);
+    true
+}
+pub fn page_pixels<S: Sys>(s: &S, h: u64) -> u64 { let b = object(s, peek(dc_of(s, h) + D_BITMAP)); if b == 0 { 0 } else { bitmap_pixels(b).0 } }
+pub fn drop_page<S: Sys>(s: &S, h: u64) {
+    let d = dc_of(s, h);
+    let page = peek(d + D_BITMAP);
+    if page == 0 { return; }
+    poke(d + D_BITMAP, 0);
+    let b = object(s, page);
+    if b != 0 { poke(b + M_DC, 0); }
+    let _ = DeleteObject(s, page);
+}
 pub fn CreateICW<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCW(s, driver, device, port, mode) }
-pub fn CreateICA<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCW(s, driver, device, port, mode) }
+pub fn CreateICA<S: Sys>(s: &S, driver: u64, device: u64, port: u64, mode: u64) -> Answer { CreateDCA(s, driver, device, port, mode) }
 pub fn DeleteDC<S: Sys>(s: &S, h: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
@@ -880,13 +1092,15 @@ pub fn DeleteDC<S: Sys>(s: &S, h: u64) -> Answer {
     free_dc(s, h, d);
     Ok(1)
 }
-/// SaveDC: a copy of the DC's state, with its clip region's copy.
+/// SaveDC: a copy of the DC's state, with copies of its clip regions and its path.
 pub fn SaveDC<S: Sys>(s: &S, h: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
     let copy_at = keep(D_STATE + 8);
     copy(copy_at + 8, d, D_STATE);
     if peek(d + D_CLIP) != 0 { poke(copy_at + 8 + D_CLIP, region::copied(peek(d + D_CLIP))); }
+    if peek(d + D_META_CLIP) != 0 { poke(copy_at + 8 + D_META_CLIP, region::copied(peek(d + D_META_CLIP))); }
+    poke(copy_at + 8 + D_PATH, gdi_shapes::copied_path(peek(d + D_PATH)));
     poke(copy_at + 8 + D_EFFECTIVE, 0);
     poke(copy_at + 8 + D_META, 0);
     poke(copy_at, peek(d + D_SAVED));
@@ -909,22 +1123,29 @@ pub fn RestoreDC<S: Sys>(s: &S, h: u64, level: u64) -> Answer {
         poke(d + D_SAVED, peek(saved));
         if n == wanted {
             let (meta, eff, kind, window) = (peek(d + D_META), peek(d + D_EFFECTIVE), peek(d + D_KIND), peek(d + D_WINDOW));
-            if peek(d + D_CLIP) != 0 { region::free(peek(d + D_CLIP)); }
+            // A page that began or ended since stays as it is.
+            let page = if peek(d + D_PRINTER) != 0 { peek(d + D_BITMAP) } else { peek(saved + 8 + D_BITMAP) };
+            region::free(peek(d + D_CLIP));
+            region::free(peek(d + D_META_CLIP));
+            gdi_shapes::free_path(peek(d + D_PATH));
             let rest = peek(d + D_SAVED);
             copy(d, saved + 8, D_STATE);
             poke(d + D_SAVED, rest);
             poke(d + D_META, meta); poke(d + D_EFFECTIVE, eff); poke(d + D_KIND, kind); poke(d + D_WINDOW, window);
+            poke(d + D_BITMAP, page);
             poke(d + D_CLIP_VERSION, peek(d + D_CLIP_VERSION) + 1000);
-        } else if peek(saved + 8 + D_CLIP) != 0 { region::free(peek(saved + 8 + D_CLIP)); }
-        give_back(saved);
+            give_back(saved);
+        } else { end_saved(saved); }
         n -= 1;
     }
     poke(d + D_SAVE_LEVEL, (wanted - 1) as u64);
     Ok(1)
 }
 
-/// GetDeviceCaps: of a display of 32-bit colour at 96 dots an inch.
-pub fn GetDeviceCaps<S: Sys>(s: &S, _dc: u64, index: u64) -> Answer {
+/// GetDeviceCaps: of a display of 32-bit colour at 96 dots an inch, or a printer's.
+pub fn GetDeviceCaps<S: Sys>(s: &S, dc: u64, index: u64) -> Answer {
+    let d = if dc == 0 { 0 } else { dc_of(s, dc) };
+    if d != 0 && peek(d + D_PRINTER) != 0 { return Ok(printing::caps(peek(d + D_PRINTER), index)); }
     let (w, h) = window::screen_size(s);
     Ok(match index & 0xFFFFFFFF {
         0 => 0x4000, 2 => 1,
@@ -963,19 +1184,41 @@ pub fn SetPolyFillMode<S: Sys>(s: &S, h: u64, m: u64) -> Answer { set_field(s, h
 pub fn GetPolyFillMode<S: Sys>(s: &S, h: u64) -> Answer { get_field(s, h, D_POLYFILL, 0) }
 pub fn SetTextCharacterExtra<S: Sys>(s: &S, h: u64, v: u64) -> Answer { set_field(s, h, D_CHAR_EXTRA, signed32(v), 0x80000000) }
 pub fn GetTextCharacterExtra<S: Sys>(s: &S, h: u64) -> Answer { Ok(get_field(s, h, D_CHAR_EXTRA, 0x80000000)? & 0xFFFFFFFF) }
-pub fn SetGraphicsMode<S: Sys>(s: &S, h: u64, m: u64) -> Answer { set_field(s, h, D_GRAPHICS, m & 0xFFFFFFFF, 0) }
+/// SetGraphicsMode: GM_COMPATIBLE 1, which a DC can't go back to while it has a world transform, or GM_ADVANCED 2.
+pub fn SetGraphicsMode<S: Sys>(s: &S, h: u64, m: u64) -> Answer {
+    let m = m & 0xFFFFFFFF;
+    let d = dc_of(s, h);
+    if d == 0 || m < 1 || m > 2 || (m == 1 && peek(d + D_XFORM) | peek(d + D_XFORM + 8) | peek(d + D_XFORM + 16) != 0) { return crate::k_base::fail(s, 87); }
+    set_field(s, h, D_GRAPHICS, m, 0)
+}
 pub fn GetGraphicsMode<S: Sys>(s: &S, h: u64) -> Answer { get_field(s, h, D_GRAPHICS, 0) }
-pub fn SetArcDirection<S: Sys>(s: &S, h: u64, m: u64) -> Answer { set_field(s, h, D_ARCDIR, m & 0xFFFFFFFF, 0) }
+pub fn SetArcDirection<S: Sys>(s: &S, h: u64, m: u64) -> Answer { let m = m & 0xFFFFFFFF; if m != 1 && m != 2 { return crate::k_base::fail(s, 87); } set_field(s, h, D_ARCDIR, m & 0xFFFFFFFF, 0) }
 pub fn GetArcDirection<S: Sys>(s: &S, h: u64) -> Answer { get_field(s, h, D_ARCDIR, 0) }
-/// SetLayout. Partial: LAYOUT_RTL is kept but drawing stays left to right.
-pub fn SetLayout<S: Sys>(s: &S, h: u64, m: u64) -> Answer { set_field(s, h, D_LAYOUT, m & 0xFFFFFFFF, 0xFFFFFFFF) }
+/// SetLayout: LAYOUT_RTL 1 mirrors the DC, whose x then goes to the left from its right edge. Text stays readable, and so do
+/// pictures if the layout has LAYOUT_BITMAPORIENTATIONPRESERVED 8 or the raster operation NOMIRRORBITMAP 0x80000000.
+pub fn SetLayout<S: Sys>(s: &S, h: u64, m: u64) -> Answer {
+    let old = set_field(s, h, D_LAYOUT, m & 0xFFFFFFFF, 0xFFFFFFFF)?;
+    let d = dc_of(s, h);
+    if d != 0 { poke(d + D_MIRROR, 0); refresh(s, d); }
+    Ok(old)
+}
 pub fn GetLayout<S: Sys>(s: &S, h: u64) -> Answer { get_field(s, h, D_LAYOUT, 0xFFFFFFFF) }
+/// SetMapperFlags. Partial: it is about bitmap fonts for one shape of pixels, of which there are none.
 pub fn SetMapperFlags<S: Sys>(_s: &S, _h: u64, _f: u64) -> Answer { Ok(0) }
-pub fn SetTextJustification<S: Sys>(_s: &S, _h: u64, _extra: u64, _count: u64) -> Answer { Ok(1) }
+/// SetTextJustification: so many logical units more, shared among so many of a line's spaces, in what is measured and drawn.
+pub fn SetTextJustification<S: Sys>(s: &S, h: u64, extra: u64, count: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return crate::k_base::fail(s, 6); }
+    let count = signed32(count) as i64;
+    poke(d + D_BREAK_EXTRA, if count > 0 { signed32(extra) } else { 0 });
+    poke(d + D_BREAKS, if count > 0 { count as u64 } else { 0 });
+    Ok(1)
+}
 pub fn SetDCBrushColor<S: Sys>(s: &S, h: u64, c: u64) -> Answer { set_field(s, h, D_DC_BRUSH, c & 0xFFFFFFFF, 0xFFFFFFFF) }
 pub fn GetDCBrushColor<S: Sys>(s: &S, h: u64) -> Answer { get_field(s, h, D_DC_BRUSH, 0xFFFFFFFF) }
 pub fn SetDCPenColor<S: Sys>(s: &S, h: u64, c: u64) -> Answer { set_field(s, h, D_DC_PEN, c & 0xFFFFFFFF, 0xFFFFFFFF) }
 pub fn GetDCPenColor<S: Sys>(s: &S, h: u64) -> Answer { get_field(s, h, D_DC_PEN, 0xFFFFFFFF) }
+/// GetNearestColor. Partial: the color itself, also for a bitmap with a palette.
 pub fn GetNearestColor<S: Sys>(_s: &S, _h: u64, c: u64) -> Answer { Ok(c & 0xFFFFFF) }
 fn give_point<S: Sys>(s: &S, to: u64, x: i64, y: i64) -> Result<(), Fault> {
     if to != 0 { s.w32(to, x as u64)?; s.w32(to + 4, y as u64)?; }
@@ -1010,7 +1253,7 @@ pub fn GetDCOrgEx<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     Ok(1)
 }
 /// SetMapMode: MM_TEXT 1, MM_LOMETRIC 2, MM_HIMETRIC 3, MM_LOENGLISH 4, MM_HIENGLISH 5, MM_TWIPS 6, MM_ISOTROPIC 7,
-/// MM_ANISOTROPIC 8. The fixed ones get their extents at 96 dots an inch, with y going up.
+/// MM_ANISOTROPIC 8. The fixed ones get their extents at the device's dots an inch, with y going up.
 pub fn SetMapMode<S: Sys>(s: &S, h: u64, mode: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
@@ -1018,7 +1261,8 @@ pub fn SetMapMode<S: Sys>(s: &S, h: u64, mode: u64) -> Answer {
     if mode < 1 || mode > 8 { return Ok(0); }
     let old = peek(d + D_MAPMODE);
     poke(d + D_MAPMODE, mode);
-    let (wx, vx) = match mode { 2 => (254u64, 96u64), 3 => (2540, 96), 4 => (100, 96), 5 => (1000, 96), 6 => (1440, 96), _ => (1, 1) };
+    let dots = if peek(d + D_PRINTER) != 0 { printing::dots() } else { 96 };
+    let (wx, vx) = match mode { 2 => (254u64, dots), 3 => (2540, dots), 4 => (100, dots), 5 => (1000, dots), 6 => (1440, dots), _ => (1, 1) };
     if mode >= 2 && mode <= 6 {
         poke(d + D_WEXT_X, wx); poke(d + D_WEXT_Y, wx);
         poke(d + D_VEXT_X, vx); poke(d + D_VEXT_Y, (0u64).wrapping_sub(vx));
@@ -1072,6 +1316,7 @@ fn convert_points<S: Sys>(s: &S, h: u64, at: u64, count: u64, to_dev: bool) -> A
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
     let count = count & 0xFFFFFFFF;
+    refresh(s, d);
     let p = s.span(at, 8 * count, WRITE)?;
     let (ox, oy) = (peek(d + D_ORIGIN_X) as i64, peek(d + D_ORIGIN_Y) as i64);
     let mut i = 0u64;
@@ -1085,27 +1330,46 @@ fn convert_points<S: Sys>(s: &S, h: u64, at: u64, count: u64, to_dev: bool) -> A
 }
 pub fn LPtoDP<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer { convert_points(s, h, at, count, true) }
 pub fn DPtoLP<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer { convert_points(s, h, at, count, false) }
-/// The world transform. Partial: kept and given back, but drawing uses only the mapping mode.
-pub fn SetWorldTransform<S: Sys>(s: &S, h: u64, at: u64) -> Answer { let d = dc_of(s, h); if d == 0 { return Ok(0); } copy(d + D_XFORM, s.span(at, 24, READ)?, 24); Ok(1) }
+/// Keeps a world transform, six floats at `at` in the runtime's memory: one that changes nothing as zeros.
+pub fn set_world(d: u64, at: u64) {
+    let same = peek32(at) == 0x3F800000 && peek32(at + 12) == 0x3F800000 && (peek32(at + 4) | peek32(at + 8) | peek32(at + 16) | peek32(at + 20)) & 0x7FFFFFFF == 0;
+    if same { fill(d + D_XFORM, 0, 24); } else { copy(d + D_XFORM, at, 24); }
+}
+/// The world transform, by which all that is drawn goes: XFORM's six floats. Only in the mode GM_ADVANCED.
+pub fn SetWorldTransform<S: Sys>(s: &S, h: u64, at: u64) -> Answer { ModifyWorldTransform(s, h, at, 4) }
+pub fn world_of(d: u64) -> Map { world(d) }
+fn give_floats(m: Map, to: u64) {
+    let v = [m.a, m.b, m.c, m.d, m.e, m.f];
+    let mut i = 0u64;
+    while i < 6 { poke32(to + 4 * i, (v[i as usize] as f32).to_bits() as u64); i += 1; }
+}
 pub fn GetWorldTransform<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     let d = dc_of(s, h);
-    if d == 0 { return Ok(0); }
-    if peek(d + D_XFORM) == 0 && peek(d + D_XFORM + 8) == 0 {
-        let p = s.span(to, 24, WRITE)?;
-        fill(p, 0, 24);
-        poke32(p, 0x3F800000); poke32(p + 12, 0x3F800000);
-        return Ok(1);
-    }
-    s.give(to, d + D_XFORM, 24)?;
+    if d == 0 || to == 0 { return crate::k_base::fail(s, 87); }
+    give_floats(world(d), s.span(to, 24, WRITE)?);
     Ok(1)
 }
+/// ModifyWorldTransform: MWT_IDENTITY 1, MWT_LEFTMULTIPLY 2, by which the new transform comes before the one there is, and
+/// MWT_RIGHTMULTIPLY 3, by which it comes after; and MWT_SET 4 of Windows' own.
 pub fn ModifyWorldTransform<S: Sys>(s: &S, h: u64, at: u64, mode: u64) -> Answer {
     let d = dc_of(s, h);
-    if d == 0 { return Ok(0); }
-    if mode & 0xFFFFFFFF == 1 { fill(d + D_XFORM, 0, 24); return Ok(1); }
-    if at != 0 { copy(d + D_XFORM, s.span(at, 24, READ)?, 24); }
+    let mode = mode & 0xFFFFFFFF;
+    if d == 0 { return crate::k_base::fail(s, 6); }
+    if peek(d + D_GRAPHICS) != 2 || mode < 1 || mode > 4 || (mode != 1 && at == 0) { return crate::k_base::fail(s, 87); }
+    if mode == 1 { fill(d + D_XFORM, 0, 24); return Ok(1); }
+    let from = s.span(at, 24, READ)?;
+    let f = |i: u64| -> f64 { f32::from_bits(peek32(from + 4 * i) as u32) as f64 };
+    let m = Map { a: f(0), b: f(1), c: f(2), d: f(3), e: f(4), f: f(5) };
+    // One that makes everything flat has no way back.
+    if m.size() == 0.0 { return crate::k_base::fail(s, 87); }
+    let all = match mode { 2 => m.then(world(d)), 3 => world(d).then(m), _ => m };
+    let b = scratch(s, 24);
+    give_floats(all, b);
+    set_world(d, b);
     Ok(1)
 }
+/// The world transform for the runtime's own player of metafiles, in any mode.
+pub fn replace_world<S: Sys>(s: &S, d: u64, m: Map) { let b = scratch(s, 24); give_floats(m, b); set_world(d, b); }
 pub fn GetCurrentPositionEx<S: Sys>(s: &S, h: u64, to: u64) -> Answer { let d = dc_of(s, h); if d == 0 { return Ok(0); } give_point(s, to, peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64)?; Ok(1) }
 
 // Clipping.
@@ -1119,26 +1383,28 @@ pub fn ExtSelectClipRgn<S: Sys>(s: &S, h: u64, rgn: u64, mode: u64) -> Answer {
     let mode = mode & 0xFFFFFFFF;
     let r = if rgn != 0 { of_type(s, rgn, OBJ_REGION) } else { 0 };
     if rgn != 0 && r == 0 { return Ok(0); }
-    let old = peek(d + D_CLIP);
     if r == 0 {
         if mode != 5 { return Ok(0); }
-        if old != 0 { region::free(old); }
+        region::free(peek(d + D_CLIP));
         poke(d + D_CLIP, 0);
-    } else {
-        let given = region::copied(peek(r + R_REGION));
-        let base = if old != 0 { old } else { region::of(device_bounds(s, d)) };
-        let out = region::new();
-        if mode == 5 { region::assign(out, given); } else { region::combine(out, base, given, mode); }
-        if old == 0 { region::free(base); } else { region::free(old); }
-        region::free(given);
-        poke(d + D_CLIP, out);
-    }
-    poke(d + D_CLIP_VERSION, peek(d + D_CLIP_VERSION) + 1);
+        poke(d + D_CLIP_VERSION, peek(d + D_CLIP_VERSION) + 1);
+    } else { clip_to(s, d, peek(r + R_REGION), mode); }
     Ok(clip_kind(peek(d + D_CLIP)))
+}
+/// Puts a region of device coordinates together with the program's clip region, or without one with all of the DC.
+pub fn clip_to<S: Sys>(s: &S, d: u64, given: u64, mode: u64) {
+    let old = peek(d + D_CLIP);
+    let base = if old != 0 { old } else { region::of(device_bounds(s, d)) };
+    let out = region::new();
+    if mode == 5 { region::assign(out, given); } else { region::combine(out, base, given, mode); }
+    region::free(base);
+    poke(d + D_CLIP, out);
+    poke(d + D_CLIP_VERSION, peek(d + D_CLIP_VERSION) + 1);
 }
 fn clip_kind(r: u64) -> u64 { if r == 0 { 2 } else if region::is_empty(r) { 1 } else if region::count(r) == 1 { 2 } else { 3 } }
 /// The DC's whole drawing area in device coordinates without its origin.
 fn device_bounds<S: Sys>(s: &S, d: u64) -> Rect {
+    if peek(d + D_PRINTER) != 0 { let (w, h) = printing::size_of(peek(d + D_PRINTER)); return Rect::new(0, 0, w as i64, h as i64); }
     if peek(d + D_KIND) == DC_MEMORY {
         let b = object(s, peek(d + D_BITMAP));
         return if b == 0 { Rect::new(0, 0, 0, 0) } else { Rect::new(0, 0, peek(b + M_WIDTH) as i64, peek(b + M_HEIGHT) as i64) };
@@ -1152,8 +1418,16 @@ fn clip_rect_op<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, exclude: 
     if d == 0 { return Ok(0); }
     let (ox, oy) = (peek(d + D_ORIGIN_X), peek(d + D_ORIGIN_Y));
     poke(d + D_ORIGIN_X, 0); poke(d + D_ORIGIN_Y, 0);
-    let rect = rect_to_device(d, Rect::new(signed32(l) as i64, signed32(t) as i64, signed32(r) as i64, signed32(b) as i64));
+    refresh(s, d);
+    let given = Rect::new(signed32(l) as i64, signed32(t) as i64, signed32(r) as i64, signed32(b) as i64);
+    let rect = rect_to_device(d, given);
     poke(d + D_ORIGIN_X, ox); poke(d + D_ORIGIN_Y, oy);
+    if turned(d) {
+        let part = gdi_shapes::box_region(s, matrix(d), given);
+        clip_to(s, d, part, if exclude { 4 } else { 1 });
+        region::free(part);
+        return Ok(clip_kind(peek(d + D_CLIP)));
+    }
     let mut clip = peek(d + D_CLIP);
     if clip == 0 { clip = region::of(device_bounds(s, d)); poke(d + D_CLIP, clip); }
     if exclude { region::cut(clip, rect); } else { region::and_rect(clip, rect); }
@@ -1268,8 +1542,17 @@ pub fn GetClipBox<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
         None => (device_bounds(s, d), 2),
     };
     s.set_t(crate::own::SCRATCH, mark);
-    let (l, t) = to_logical(d, b.l, b.t);
-    let (r, bb) = to_logical(d, b.r, b.b);
+    refresh(s, d);
+    let k = if peek(d + D_MIRROR) != 0 { 1 } else { 0 };
+    let ((mut l, mut t), (mut r, mut bb)) = (to_logical(d, b.l - k, b.t), to_logical(d, b.r - k, b.b));
+    if turned(d) {
+        // The box around all four corners.
+        let (p, q) = (to_logical(d, b.r, b.t), to_logical(d, b.l, b.b));
+        let (x, y) = ([l, r, p.0, q.0], [t, bb, p.1, q.1]);
+        let mut i = 0usize;
+        l = x[0]; r = x[0]; t = y[0]; bb = y[0];
+        while i < 4 { if x[i] < l { l = x[i]; } if x[i] > r { r = x[i]; } if y[i] < t { t = y[i]; } if y[i] > bb { bb = y[i]; } i += 1; }
+    }
     window::write_rect(s, to, Rect::new(if l < r { l } else { r }, if t < bb { t } else { bb }, if l < r { r } else { l }, if t < bb { bb } else { t }))?;
     Ok(kind)
 }
@@ -1282,7 +1565,44 @@ pub fn GetClipRgn<S: Sys>(s: &S, h: u64, rgn: u64) -> Answer {
     region::assign(peek(r + R_REGION), clip);
     Ok(1)
 }
-pub fn GetRandomRgn<S: Sys>(s: &S, h: u64, rgn: u64, _which: u64) -> Answer { GetClipRgn(s, h, rgn) }
+/// GetRandomRgn: the clip region 1, SetMetaRgn's 2, both together 3, each in the DC's coordinates, or SYSRGN 4, what can be
+/// seen of the window, in the screen's.
+pub fn GetRandomRgn<S: Sys>(s: &S, h: u64, rgn: u64, which: u64) -> Answer {
+    let which = which & 0xFFFFFFFF;
+    let d = dc_of(s, h);
+    let r = region_of(s, rgn);
+    if d == 0 || r == 0 || which < 1 || which > 4 { return Ok(0xFFFFFFFF); }
+    if which == 4 {
+        let w = peek(d + D_WINDOW);
+        if w == 0 { region::set_rect(r, device_bounds(s, d)); return Ok(1); }
+        let whole = peek(d + D_KIND) == DC_WINDOW;
+        let v = crate::paint::visible(s, w, whole, peek(d + D_FLAGS) & DF_CLIP_CHILDREN != 0);
+        let (x, y, _) = window::surface_origin(s, w);
+        let (sx, sy) = window::window_origin(s, w);
+        region::offset(v, sx - x, sy - y);
+        region::assign(r, v);
+        region::free(v);
+        return Ok(1);
+    }
+    let (clip, meta) = (if which == 2 { 0 } else { peek(d + D_CLIP) }, if which == 1 { 0 } else { peek(d + D_META_CLIP) });
+    if clip == 0 && meta == 0 { return Ok(0); }
+    region::assign(r, if clip != 0 { clip } else { meta });
+    if clip != 0 && meta != 0 { region::combine(r, r, meta, 1); }
+    Ok(1)
+}
+/// SetMetaRgn: the clip region goes into the DC's other one, which only gets smaller, and is gone.
+pub fn SetMetaRgn<S: Sys>(s: &S, h: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    let (clip, meta) = (peek(d + D_CLIP), peek(d + D_META_CLIP));
+    if clip != 0 {
+        if meta != 0 { region::combine(meta, meta, clip, 1); region::free(clip); } else { poke(d + D_META_CLIP, clip); }
+        poke(d + D_CLIP, 0);
+        poke(d + D_CLIP_VERSION, peek(d + D_CLIP_VERSION) + 1);
+    }
+    Ok(clip_kind(peek(d + D_META_CLIP)))
+}
+pub fn GetMetaRgn<S: Sys>(s: &S, h: u64, rgn: u64) -> Answer { Ok(if GetRandomRgn(s, h, rgn, 2)? == 1 { 1 } else { 0 }) }
 pub fn PtVisible<S: Sys>(s: &S, h: u64, x: u64, y: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0xFFFFFFFF); }
@@ -1295,6 +1615,13 @@ pub fn RectVisible<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
     if d == 0 { return Ok(0); }
     let r = window::read_rect(s, at)?;
     let Some(_) = target(s, d) else { return Ok(1); };
+    if turned(d) {
+        let part = gdi_shapes::box_region(s, matrix(d).moved((peek(d + D_ORIGIN_X) as i64) as f64, (peek(d + D_ORIGIN_Y) as i64) as f64), r);
+        region::combine(part, part, peek(d + D_EFFECTIVE), 1);
+        let some = !region::is_empty(part);
+        region::free(part);
+        return Ok(if some { 1 } else { 0 });
+    }
     Ok(if region::touches(peek(d + D_EFFECTIVE), rect_to_device(d, r)) { 1 } else { 0 })
 }
 
@@ -1338,7 +1665,7 @@ fn ellipse_region(r: Rect, rw: i64, rh: i64) -> u64 {
     }
     out
 }
-fn sqrt(v: f64) -> f64 { if v <= 0.0 { return 0.0; } let mut x = if v > 1.0 { v } else { 1.0 }; let mut i = 0; while i < 30 { x = 0.5 * (x + v / x); i += 1; } x }
+pub fn sqrt(v: f64) -> f64 { if v <= 0.0 { return 0.0; } let mut x = if v > 1.0 { v } else { 1.0 }; let mut i = 0; while i < 30 { x = 0.5 * (x + v / x); i += 1; } x }
 pub fn CreateEllipticRgn<S: Sys>(s: &S, l: u64, t: u64, r: u64, b: u64) -> Answer {
     let rect = Rect::new(signed32(l) as i64, signed32(t) as i64, signed32(r) as i64, signed32(b) as i64);
     Ok(new_region(s, ellipse_region(rect, rect.width(), rect.height())))
@@ -1468,11 +1795,32 @@ pub fn GetRegionData<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
     while i < n { window::write_rect(s, to + 32 + 16 * i, region::get(r, i))?; i += 1; }
     Ok(need)
 }
-pub fn ExtCreateRegion<S: Sys>(s: &S, _xform: u64, _size: u64, at: u64) -> Answer {
-    let n = s.r32(at + 8)?;
+/// ExtCreateRegion: GetRegionData's rectangles, put elsewhere by an XFORM if there is one.
+pub fn ExtCreateRegion<S: Sys>(s: &S, xform: u64, size: u64, at: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    if at == 0 || size < 32 { return crate::k_base::fail(s, 87); }
+    let (head, n) = (s.r32(at)?, s.r32(at + 8)?);
+    if head < 32 || s.r32(at + 4)? != 1 || n > 0x4000000 || head + 16 * n > size { return crate::k_base::fail(s, 87); }
+    let mut m = Map::plain();
+    if xform != 0 {
+        let p = s.span(xform, 24, READ)?;
+        let f = |i: u64| -> f64 { f32::from_bits(peek32(p + 4 * i) as u32) as f64 };
+        m = Map { a: f(0), b: f(1), c: f(2), d: f(3), e: f(4), f: f(5) };
+    }
     let out = region::new();
     let mut i = 0u64;
-    while i < n { region::add(out, window::read_rect(s, at + 32 + 16 * i)?); i += 1; }
+    while i < n {
+        let r = window::read_rect(s, at + head + 16 * i)?;
+        i += 1;
+        if m.turned() {
+            let part = gdi_shapes::box_region(s, m, r);
+            region::combine(out, out, part, 2);
+            region::free(part);
+            continue;
+        }
+        let ((x0, y0), (x1, y1)) = (m.of(r.l as f64, r.t as f64), m.of(r.r as f64, r.b as f64));
+        region::add(out, Rect::new(near(if x0 < x1 { x0 } else { x1 }), near(if y0 < y1 { y0 } else { y1 }), near(if x0 < x1 { x1 } else { x0 }), near(if y0 < y1 { y1 } else { y0 })));
+    }
     Ok(new_region(s, out))
 }
 
@@ -1487,6 +1835,10 @@ fn fill_device<S: Sys>(s: &S, d: u64, r: Rect, brush: u64, rop2: u64) {
     s.gdi(G_FILL, t, rect, brush, rop2, 0, 0);
     done(s, d);
 }
+/// The same for a rectangle of logical coordinates, wherever the DC's transform puts it.
+fn fill_logical<S: Sys>(s: &S, d: u64, r: Rect, brush: u64, rop2: u64) {
+    if turned(d) { gdi_shapes::fill_turned(s, d, r, brush, rop2); } else { fill_device(s, d, rect_to_device(d, r), brush, rop2); }
+}
 /// Fills a rectangle of logical coordinates with a brush, as FillRect does.
 pub fn fill_rect<S: Sys>(s: &S, h: u64, r: Rect, brush_h: u64) -> bool {
     let d = dc_of(s, h);
@@ -1494,7 +1846,7 @@ pub fn fill_rect<S: Sys>(s: &S, h: u64, r: Rect, brush_h: u64) -> bool {
     let mark = s.t(crate::own::SCRATCH);
     let _ = target(s, d);
     let b = brush_for(s, d, brush_h);
-    fill_device(s, d, rect_to_device(d, r), b, 13);
+    fill_logical(s, d, r, b, 13);
     s.set_t(crate::own::SCRATCH, mark);
     true
 }
@@ -1507,7 +1859,7 @@ pub fn fill_color<S: Sys>(s: &S, h: u64, r: Rect, color: u64) {
     let b = scratch(s, BRUSH_HOST_SIZE);
     fill(b, 0, BRUSH_HOST_SIZE);
     poke(b + 8, rgb(s, d, color));
-    fill_device(s, d, rect_to_device(d, r), b, 13);
+    fill_logical(s, d, r, b, 13);
     s.set_t(crate::own::SCRATCH, mark);
 }
 /// Inverts a rectangle of a window's client area, as the caret is drawn.
@@ -1518,7 +1870,7 @@ pub fn invert_client<S: Sys>(s: &S, w: u64, r: Rect) {
     let _ = target(s, d);
     let b = scratch(s, BRUSH_HOST_SIZE);
     fill(b, 0, BRUSH_HOST_SIZE);
-    fill_device(s, d, rect_to_device(d, r), b, 6);
+    fill_logical(s, d, r, b, 6);
     s.set_t(crate::own::SCRATCH, mark);
     release(s, h);
 }
@@ -1529,45 +1881,39 @@ pub fn invert_rect<S: Sys>(s: &S, h: u64, r: Rect) {
     let _ = target(s, d);
     let b = scratch(s, BRUSH_HOST_SIZE);
     fill(b, 0, BRUSH_HOST_SIZE);
-    fill_device(s, d, rect_to_device(d, r), b, 6);
+    fill_logical(s, d, r, b, 6);
     s.set_t(crate::own::SCRATCH, mark);
 }
 
 /// PatBlt: the brush with a raster operation of the pattern and the destination.
 pub fn PatBlt<S: Sys>(s: &S, h: u64, x: u64, y: u64, w: u64, hh: u64, rop: u64) -> Answer {
-    let d = dc_of(s, h);
-    if d == 0 { return Ok(0); }
-    let mark = s.t(crate::own::SCRATCH);
-    if let Some(t) = target(s, d) {
-        let (x, y) = to_device(d, signed32(x) as i64, signed32(y) as i64);
-        let (w, hh) = (width_to_device(d, signed32(w) as i64) * if (signed32(w) as i64) < 0 { -1 } else { 1 }, signed32(hh) as i64);
-        let bl = scratch(s, 128);
-        fill(bl, 0, 128);
-        poke(bl, x as u64); poke(bl + 8, y as u64); poke(bl + 16, w as u64); poke(bl + 24, hh as u64);
-        poke(bl + 72, rop & 0xFFFFFFFF);
-        poke(bl + 80, brush_for(s, d, peek(d + D_BRUSH)));
-        s.gdi(G_BLIT, t, bl, 0, 0, 0, 0);
-        done(s, d);
-    }
-    s.set_t(crate::own::SCRATCH, mark);
-    Ok(1)
+    if dc_of(s, h) == 0 { return Ok(0); }
+    // Without a source, whatever the operation says.
+    blit_with(s, h, Place::upright(signed32(x) as i64, signed32(y) as i64, signed32(w) as i64, signed32(hh) as i64), 0, (0, 0, 0, 0), rop, 0, 0, 0, 0, 0, 0, 0)
 }
+/// Where a blit goes in logical coordinates: the corner of the source's upper left, of its upper right and of its lower left.
+#[derive(Clone, Copy)]
+struct Place { a: (i64, i64), b: (i64, i64), c: (i64, i64), upright: bool }
+impl Place { fn upright(x: i64, y: i64, w: i64, h: i64) -> Place { Place { a: (x, y), b: (x + w, y), c: (x, y + h), upright: true } } }
 /// The blits: BitBlt, StretchBlt and TransparentBlt and AlphaBlend's kind, from one DC's pixels to another's.
 fn blit<S: Sys>(s: &S, to: u64, x: i64, y: i64, w: i64, hh: i64, from: u64, sx: i64, sy: i64, sw: i64, sh: i64, rop: u64, flags: u64, key: u64, blend: u64) -> Answer {
+    blit_with(s, to, Place::upright(x, y, w, hh), from, (sx, sy, sw, sh), rop, flags, key, blend, 0, 0, 0, 0)
+}
+/// A blit with all it may have: `mask` is a monochrome bitmap or 0, whose pixels from (mx, my) on lie over the source's or the
+/// destination's; where they are black, the raster operation is `other`, or nothing is drawn if that is 0xFFFFFFFF.
+fn blit_with<S: Sys>(s: &S, to: u64, place: Place, from: u64, source: (i64, i64, i64, i64), rop: u64, flags: u64, key: u64, blend: u64, mask: u64, mx: i64, my: i64, other: u64) -> Answer {
     let d = dc_of(s, to);
     if d == 0 { return Ok(0); }
+    let (sx, sy, sw, sh) = source;
     let mark = s.t(crate::own::SCRATCH);
     let Some(t) = target(s, d) else { s.set_t(crate::own::SCRATCH, mark); return Ok(1); };
-    let (dx, dy) = to_device(d, x, y);
-    let (dx2, dy2) = to_device(d, x + w, y + hh);
-    let bl = scratch(s, 128);
-    fill(bl, 0, 128);
-    poke(bl, dx as u64); poke(bl + 8, dy as u64); poke(bl + 16, (dx2 - dx) as u64); poke(bl + 24, (dy2 - dy) as u64);
-    let rop_code = (rop >> 16) & 0xFF;
+    let bl = scratch(s, 232);
+    fill(bl, 0, 232);
     // Raster operations that use the source.
-    let uses_source = ((rop_code >> 2) ^ rop_code) & 0x33 != 0;
+    let uses = |rop: u64| -> bool { let c = (rop >> 16) & 0xFF; ((c >> 2) ^ c) & 0x33 != 0 };
     let mut f = flags;
-    if uses_source || flags & 0xC != 0 {
+    let mut flips = peek(d + D_MIRROR) != 0;
+    if from != 0 && (uses(rop) || flags & 0xC != 0 || (mask != 0 && other != 0xFFFFFFFF && uses(other))) {
         let sd = dc_of(s, from);
         if sd == 0 { s.set_t(crate::own::SCRATCH, mark); return Ok(0); }
         let source = if sd == d { t } else {
@@ -1585,20 +1931,58 @@ fn blit<S: Sys>(s: &S, to: u64, x: i64, y: i64, w: i64, hh: i64, from: u64, sx: 
             }
         };
         if source == 0 { s.set_t(crate::own::SCRATCH, mark); return Ok(1); }
+        // A source can't be turned.
+        if turned(sd) { s.set_t(crate::own::SCRATCH, mark); return crate::k_base::fail(s, 87); }
         let (ox, oy) = to_device(sd, sx, sy);
         let (ox2, oy2) = to_device(sd, sx + sw, sy + sh);
+        flips = flips != (peek(sd + D_MIRROR) != 0);
         poke(bl + 32, source);
         poke(bl + 40, ox as u64); poke(bl + 48, oy as u64); poke(bl + 56, (ox2 - ox) as u64); poke(bl + 64, (oy2 - oy) as u64);
         // Monochrome bitmaps take the destination's text and background colours.
         if mono(s, sd) { f |= 1; }
         if mono(s, d) { f |= 2; }
-    }
+    } else if from == 0 && flags & 0xC == 0 && mono(s, d) { f |= 2; }
     poke(bl + 72, rop & 0xFFFFFFFF);
     poke(bl + 80, brush_for(s, d, peek(d + D_BRUSH)));
     poke(bl + 88, f); poke(bl + 96, key); poke(bl + 104, blend);
     poke(bl + 112, rgb(s, d, peek(d + D_TEXT_COLOR)));
     poke(bl + 120, rgb(s, d, peek(d + D_BK_COLOR)));
-    s.gdi(G_BLIT, t, bl, 0, 0, 0, 0);
+    let unflipped = flips && (rop & 0x80000000 != 0 && mask == 0 || peek(d + D_LAYOUT) & 8 != 0);
+    if place.upright && mask == 0 && !turned(d) {
+        let (dx, dy) = to_device(d, place.a.0, place.a.1);
+        let (dx2, dy2) = to_device(d, place.b.0, place.c.1);
+        // The mirror takes the pixels from x up to x + w to those after x + w's place and up to x's.
+        let k = if peek(d + D_MIRROR) != 0 { 1 } else { 0 };
+        let (l, w) = if unflipped { (dx2 + k, dx - dx2) } else { (dx + k, dx2 - dx) };
+        poke(bl, l as u64); poke(bl + 8, dy as u64); poke(bl + 16, w as u64); poke(bl + 24, (dy2 - dy) as u64);
+        s.gdi(G_BLIT, t, bl, 0, 0, 0, 0);
+    } else {
+        // The source's rectangle as a square of 1 by 1, to the device's edges between pixels.
+        let shift = if peek(d + D_MIRROR) != 0 { 1.0 } else { 0.0 };
+        let m = matrix(d).moved((peek(d + D_ORIGIN_X) as i64) as f64 + shift, (peek(d + D_ORIGIN_Y) as i64) as f64);
+        let (mut a, mut b, c) = (m.of(place.a.0 as f64, place.a.1 as f64), m.of(place.b.0 as f64, place.b.1 as f64), m.of(place.c.0 as f64, place.c.1 as f64));
+        let mut c = c;
+        if unflipped { let (p, q) = (a, b); a = q; b = p; c = (c.0 + q.0 - p.0, c.1 + q.1 - p.1); }
+        // Whole pixels, for what isn't turned.
+        if !m.turned() { a = (near(a.0) as f64, near(a.1) as f64); b = (near(b.0) as f64, near(b.1) as f64); c = (near(c.0) as f64, near(c.1) as f64); }
+        // A source that goes to the left or up is a turned square, not a negative size.
+        let (mut l, mut tp, mut w, mut hh) = (peek(bl + 40) as i64, peek(bl + 48) as i64, peek(bl + 56) as i64, peek(bl + 64) as i64);
+        if w < 0 { l += w + if l < peek(peek(bl + 32) + 8) as i64 { 1 } else { 0 }; w = -w; let q = b; c = (c.0 + b.0 - a.0, c.1 + b.1 - a.1); b = a; a = q; }
+        if hh < 0 { tp += hh + if tp < peek(peek(bl + 32) + 16) as i64 { 1 } else { 0 }; hh = -hh; let q = c; b = (b.0 + c.0 - a.0, b.1 + c.1 - a.1); c = a; a = q; }
+        poke(bl + 40, l as u64); poke(bl + 48, tp as u64); poke(bl + 56, w as u64); poke(bl + 64, hh as u64);
+        Map { a: b.0 - a.0, b: b.1 - a.1, c: c.0 - a.0, d: c.1 - a.1, e: a.0, f: a.1 }.put(bl + 128);
+        if mask != 0 {
+            let o = of_type(s, mask, OBJ_BITMAP);
+            sync_in(s, o);
+            let (pixels, stride) = bitmap_pixels(o);
+            let k = scratch(s, 48);
+            fill(k, 0, 48);
+            poke(k, pixels); poke(k + 8, peek(o + M_WIDTH)); poke(k + 16, peek(o + M_HEIGHT)); poke(k + 24, stride);
+            poke(bl + 176, k); poke(bl + 184, mx as u64); poke(bl + 192, my as u64); poke(bl + 200, abs_i(sw) as u64); poke(bl + 208, abs_i(sh) as u64);
+            poke(bl + 216, other); poke(bl + 224, if other == 0xFFFFFFFF { 1 } else { 0 });
+        }
+        s.gdi(G_BLIT_MAPPED, t, bl, 0, 0, 0, 0);
+    }
     done(s, d);
     s.set_t(crate::own::SCRATCH, mark);
     Ok(1)
@@ -1626,11 +2010,30 @@ pub fn GdiAlphaBlend<S: Sys>(s: &S, to: u64, x: u64, y: u64, w: u64, h: u64, fro
     blit(s, to, signed32(x) as i64, signed32(y) as i64, signed32(w) as i64, signed32(h) as i64, from,
          signed32(sx) as i64, signed32(sy) as i64, signed32(sw) as i64, signed32(sh) as i64, 0xCC0020, 8, 0, blend & 0xFFFFFFFF)
 }
-/// MaskBlt. Partial: the mask is ignored unless it is 0, which makes it a BitBlt of the foreground operation.
-pub fn MaskBlt<S: Sys>(s: &S, to: u64, x: u64, y: u64, w: u64, h: u64, from: u64, sx: u64, sy: u64, _mask: u64, _mx: u64, _my: u64, rop: u64) -> Answer {
-    BitBlt(s, to, x, y, w, h, from, sx, sy, rop & 0xFFFFFF)
+/// Whether a bitmap can be a mask: a monochrome one that has the rectangle asked for.
+fn masks<S: Sys>(s: &S, mask: u64, x: i64, y: i64, w: i64, h: i64) -> bool {
+    let o = of_type(s, mask, OBJ_BITMAP);
+    o != 0 && peek(o + M_DEPTH) == 1 && x >= 0 && y >= 0 && x + abs_i(w) <= peek(o + M_WIDTH) as i64 && y + abs_i(h) <= peek(o + M_HEIGHT) as i64
 }
-pub fn PlgBlt<S: Sys>(_s: &S, _to: u64, _points: u64, _from: u64, _sx: u64, _sy: u64, _w: u64, _h: u64, _mask: u64, _mx: u64, _my: u64) -> Answer { Ok(0) }
+/// MaskBlt: the raster operation of the lower three bytes where the mask is 1, and of the upper byte where it is 0. Without a
+/// mask it is BitBlt.
+pub fn MaskBlt<S: Sys>(s: &S, to: u64, x: u64, y: u64, w: u64, h: u64, from: u64, sx: u64, sy: u64, mask: u64, mx: u64, my: u64, rop: u64) -> Answer {
+    let front = rop & 0xFFFFFF;
+    if mask == 0 { return BitBlt(s, to, x, y, w, h, from, sx, sy, front); }
+    let (w, h, mx, my) = (signed32(w) as i64, signed32(h) as i64, signed32(mx) as i64, signed32(my) as i64);
+    if !masks(s, mask, mx, my, w, h) { return crate::k_base::fail(s, 87); }
+    blit_with(s, to, Place::upright(signed32(x) as i64, signed32(y) as i64, w, h), from, (signed32(sx) as i64, signed32(sy) as i64, w, h), front, 0, 0, 0, mask, mx, my, rop >> 8 & 0xFF0000)
+}
+/// PlgBlt: a rectangle of the source onto a parallelogram, given by where its upper left, upper right and lower left corners go.
+/// Where the mask is 0, what is there stays.
+pub fn PlgBlt<S: Sys>(s: &S, to: u64, points: u64, from: u64, sx: u64, sy: u64, w: u64, h: u64, mask: u64, mx: u64, my: u64) -> Answer {
+    let p = s.span(points, 24, READ)?;
+    let at = |i: u64| -> (i64, i64) { (signed32(peek32(p + 8 * i)) as i64, signed32(peek32(p + 8 * i + 4)) as i64) };
+    let (w, h, mx, my) = (signed32(w) as i64, signed32(h) as i64, signed32(mx) as i64, signed32(my) as i64);
+    if dc_of(s, to) == 0 || dc_of(s, from) == 0 { return crate::k_base::fail(s, 6); }
+    if mask != 0 && !masks(s, mask, mx, my, w, h) { return crate::k_base::fail(s, 87); }
+    blit_with(s, to, Place { a: at(0), b: at(1), c: at(2), upright: false }, from, (signed32(sx) as i64, signed32(sy) as i64, w, h), 0xCC0020, 0, 0, 0, mask, mx, my, 0xFFFFFFFF)
+}
 
 pub fn SetPixel<S: Sys>(s: &S, h: u64, x: u64, y: u64, color: u64) -> Answer {
     let d = dc_of(s, h);
@@ -1648,6 +2051,7 @@ pub fn SetPixel<S: Sys>(s: &S, h: u64, x: u64, y: u64, color: u64) -> Answer {
     Ok(c)
 }
 pub fn SetPixelV<S: Sys>(s: &S, h: u64, x: u64, y: u64, color: u64) -> Answer { let r = SetPixel(s, h, x, y, color)?; Ok(if r == 0xFFFFFFFF { 0 } else { 1 }) }
+/// GetPixel: CLR_INVALID for a pixel that the DC can't draw on.
 pub fn GetPixel<S: Sys>(s: &S, h: u64, x: u64, y: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0xFFFFFFFF); }
@@ -1655,7 +2059,7 @@ pub fn GetPixel<S: Sys>(s: &S, h: u64, x: u64, y: u64) -> Answer {
     let mut c = 0xFFFFFFFFu64;
     if let Some(t) = target(s, d) {
         let (dx, dy) = to_device(d, signed32(x) as i64, signed32(y) as i64);
-        if dx >= 0 && dy >= 0 && (dx as u64) < peek(t + 8) && (dy as u64) < peek(t + 16) {
+        if dx >= 0 && dy >= 0 && (dx as u64) < peek(t + 8) && (dy as u64) < peek(t + 16) && region::has(peek(d + D_EFFECTIVE), dx, dy) {
             let p = peek32(peek(t).wrapping_add((dy as u64).wrapping_mul(peek(t + 24))) + 4 * dx as u64);
             c = ((p >> 16) & 0xFF) | (p & 0xFF00) | ((p & 0xFF) << 16);
         }
@@ -1670,168 +2074,98 @@ pub fn MoveToEx<S: Sys>(s: &S, h: u64, x: u64, y: u64, to: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
     give_point(s, to, peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64)?;
-    poke(d + D_POS_X, signed32(x)); poke(d + D_POS_Y, signed32(y));
+    gdi_shapes::move_to(d, signed32(x) as i64, signed32(y) as i64);
     Ok(1)
-}
-fn line_to_device<S: Sys>(s: &S, d: u64, t: u64, x0: i64, y0: i64, x1: i64, y1: i64) {
-    let (a, b) = to_device(d, x0, y0);
-    let (c, e) = to_device(d, x1, y1);
-    let p = scratch(s, 32);
-    poke(p, a as u64); poke(p + 8, b as u64); poke(p + 16, c as u64); poke(p + 24, e as u64);
-    let pen = pen_for(s, d);
-    let back = if peek(d + D_BK_MODE) == 2 {
-        let bb = scratch(s, BRUSH_HOST_SIZE);
-        fill(bb, 0, BRUSH_HOST_SIZE);
-        poke(bb + 8, rgb(s, d, peek(d + D_BK_COLOR)));
-        bb
-    } else { 0 };
-    s.gdi(G_LINE, t, p, pen, peek(d + D_ROP2), back, 0);
 }
 pub fn LineTo<S: Sys>(s: &S, h: u64, x: u64, y: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
-    let (x, y) = (signed32(x) as i64, signed32(y) as i64);
     let mark = s.t(crate::own::SCRATCH);
-    if let Some(t) = target(s, d) {
-        line_to_device(s, d, t, peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64, x, y);
-        done(s, d);
-    }
+    let p = scratch(s, 8);
+    poke32(p, x); poke32(p + 4, y);
+    gdi_shapes::lines(s, d, p, 1, true);
     s.set_t(crate::own::SCRATCH, mark);
-    poke(d + D_POS_X, x as u64); poke(d + D_POS_Y, y as u64);
     Ok(1)
 }
 fn polyline<S: Sys>(s: &S, h: u64, at: u64, count: u64, from_current: bool) -> Answer {
-    let count = count & 0xFFFFFFFF;
-    let p = s.span(at, 8 * count, READ)?;
-    polyline_points(s, h, p, count, from_current)
-}
-/// Lines through points in the runtime's memory.
-fn polyline_points<S: Sys>(s: &S, h: u64, p: u64, count: u64, from_current: bool) -> Answer {
     let d = dc_of(s, h);
+    let count = count & 0xFFFFFFFF;
     if d == 0 { return Ok(0); }
-    let mark = s.t(crate::own::SCRATCH);
-    if let Some(t) = target(s, d) {
-        let (mut px, mut py) = if from_current { (peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64) } else { (signed32(peek32(p)) as i64, signed32(peek32(p + 4)) as i64) };
-        let mut i = if from_current { 0 } else { 1 };
-        while i < count {
-            let (x, y) = (signed32(peek32(p + 8 * i)) as i64, signed32(peek32(p + 8 * i + 4)) as i64);
-            let m2 = s.t(crate::own::SCRATCH);
-            line_to_device(s, d, t, px, py, x, y);
-            s.set_t(crate::own::SCRATCH, m2);
-            px = x; py = y;
-            i += 1;
-        }
-        done(s, d);
-    }
-    s.set_t(crate::own::SCRATCH, mark);
-    if from_current && count > 0 { poke(d + D_POS_X, signed32(peek32(p + 8 * (count - 1)))); poke(d + D_POS_Y, signed32(peek32(p + 8 * (count - 1) + 4))); }
+    if count < 2 && !from_current { return crate::k_base::fail(s, 87); }
+    let p = s.span(at, 8 * count, READ)?;
+    gdi_shapes::lines(s, d, p, count, from_current);
     Ok(1)
 }
 pub fn Polyline<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer { polyline(s, h, at, count, false) }
 pub fn PolylineTo<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer { polyline(s, h, at, count, true) }
+/// How many points several figures have together, their counts being 32-bit numbers at `counts`.
+fn together<S: Sys>(s: &S, counts: u64, n: u64) -> Result<(u64, u64), Fault> {
+    let c = s.span(counts, 4 * n, READ)?;
+    let (mut sum, mut i) = (0u64, 0u64);
+    while i < n { sum += peek32(c + 4 * i); i += 1; }
+    Ok((c, sum))
+}
 pub fn PolyPolyline<S: Sys>(s: &S, h: u64, at: u64, counts: u64, n: u64) -> Answer {
-    let mut offset = 0u64;
-    let mut i = 0u64;
-    while i < n & 0xFFFFFFFF { let c = s.r32(counts + 4 * i)?; polyline(s, h, at + 8 * offset, c, false)?; offset += c; i += 1; }
+    let d = dc_of(s, h);
+    let n = n & 0xFFFFFFFF;
+    if d == 0 || n == 0 { return Ok(0); }
+    let (c, all) = together(s, counts, n)?;
+    let p = s.span(at, 8 * all, READ)?;
+    gdi_shapes::poly_lines(s, d, p, c, n);
     Ok(1)
 }
 
 // Shapes, with the DC's pen and brush.
 
-fn shape<S: Sys>(s: &S, h: u64, kind: u64, r: Rect, rw: i64, rh: i64, points: u64, count: u64, e0: i64, e1: i64, e2: i64, e3: i64) -> Answer {
-    let d = dc_of(s, h);
-    if d == 0 { return Ok(0); }
-    let mark = s.t(crate::own::SCRATCH);
-    if let Some(t) = target(s, d) {
-        let sh = scratch(s, 128);
-        fill(sh, 0, 128);
-        poke(sh, kind);
-        let dr = rect_to_device(d, r);
-        poke(sh + 8, dr.l as u64); poke(sh + 16, dr.t as u64); poke(sh + 24, dr.r as u64); poke(sh + 32, dr.b as u64);
-        poke(sh + 40, width_to_device(d, rw) as u64); poke(sh + 48, width_to_device(d, rh) as u64);
-        if count != 0 {
-            let p = scratch(s, 16 * count);
-            let mut i = 0u64;
-            while i < count {
-                let (x, y) = to_device(d, signed32(peek32(points + 8 * i)) as i64, signed32(peek32(points + 8 * i + 4)) as i64);
-                poke(p + 16 * i, x as u64); poke(p + 16 * i + 8, y as u64);
-                i += 1;
-            }
-            poke(sh + 56, p); poke(sh + 64, count);
-        }
-        poke(sh + 72, if null_pen(s, d) { 0 } else { pen_for(s, d) });
-        poke(sh + 80, if kind == 4 || kind == 7 { 0 } else { brush_for(s, d, peek(d + D_BRUSH)) });
-        poke(sh + 88, peek(d + D_POLYFILL));
-        let (a, b) = to_device(d, e0, e1);
-        let (c, e) = to_device(d, e2, e3);
-        poke(sh + 96, a as u64); poke(sh + 104, b as u64); poke(sh + 112, c as u64); poke(sh + 120, e as u64);
-        s.gdi(G_SHAPE, t, sh, 0, 0, 0, 0);
-        done(s, d);
-    }
-    s.set_t(crate::own::SCRATCH, mark);
-    Ok(1)
-}
 fn rect_of(l: u64, t: u64, r: u64, b: u64) -> Rect { Rect::new(signed32(l) as i64, signed32(t) as i64, signed32(r) as i64, signed32(b) as i64) }
 /// Rectangle: the brush inside and the pen around, the right and bottom edges left out as GDI's are.
 pub fn Rectangle<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
-    let rect = rect_of(l, t, r, b);
-    let rect = Rect::new(if rect.l < rect.r { rect.l } else { rect.r }, if rect.t < rect.b { rect.t } else { rect.b }, if rect.l < rect.r { rect.r } else { rect.l }, if rect.t < rect.b { rect.b } else { rect.t });
+    gdi_shapes::rectangle(s, d, rect_of(l, t, r, b));
+    Ok(1)
+}
+pub fn Ellipse<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64) -> Answer { let d = dc_of(s, h); if d == 0 { return Ok(0); } gdi_shapes::ellipse(s, d, rect_of(l, t, r, b)); Ok(1) }
+pub fn RoundRect<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, w: u64, hh: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    gdi_shapes::round_rect(s, d, rect_of(l, t, r, b), signed32(w) as i64, signed32(hh) as i64);
+    Ok(1)
+}
+pub fn Polygon<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer {
+    let d = dc_of(s, h);
+    let count = count & 0xFFFFFFFF;
+    if d == 0 { return Ok(0); }
+    if count < 2 { return crate::k_base::fail(s, 87); }
+    let p = s.span(at, 8 * count, READ)?;
     let mark = s.t(crate::own::SCRATCH);
-    if let Some(t) = target(s, d) {
-        let pen_null = null_pen(s, d);
-        let inner = if pen_null { Rect::new(rect.l, rect.t, rect.r - 1, rect.b - 1) } else { rect };
-        let b = brush_for(s, d, peek(d + D_BRUSH));
-        fill_device(s, d, rect_to_device(d, inner), b, peek(d + D_ROP2));
-        if !pen_null {
-            let pen = object(s, peek(d + D_PEN));
-            if peek(pen + P_WIDTH) <= 1 {
-                let (x0, y0, x1, y1) = (rect.l, rect.t, rect.r - 1, rect.b - 1);
-                let m2 = s.t(crate::own::SCRATCH);
-                line_to_device(s, d, t, x0, y0, x1, y0);
-                line_to_device(s, d, t, x1, y0, x1, y1);
-                line_to_device(s, d, t, x1, y1, x0, y1);
-                line_to_device(s, d, t, x0, y1, x0, y0);
-                s.set_t(crate::own::SCRATCH, m2);
-            } else {
-                s.set_t(crate::own::SCRATCH, mark);
-                let pts = scratch(s, 40);
-                poke32(pts, rect.l as u64); poke32(pts + 4, rect.t as u64);
-                poke32(pts + 8, (rect.r - 1) as u64); poke32(pts + 12, rect.t as u64);
-                poke32(pts + 16, (rect.r - 1) as u64); poke32(pts + 20, (rect.b - 1) as u64);
-                poke32(pts + 24, rect.l as u64); poke32(pts + 28, (rect.b - 1) as u64);
-                let saved = peek(d + D_BRUSH);
-                poke(d + D_BRUSH, stock_handle(5));
-                let _ = shape(s, h, 3, rect, 0, 0, pts, 4, 0, 0, 0, 0)?;
-                poke(d + D_BRUSH, saved);
-            }
-        }
-        done(s, d);
-    }
+    let c = scratch(s, 8);
+    poke32(c, count);
+    gdi_shapes::polygons(s, d, p, c, 1);
     s.set_t(crate::own::SCRATCH, mark);
     Ok(1)
 }
-pub fn Ellipse<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64) -> Answer { shape(s, h, 1, rect_of(l, t, r, b), 0, 0, 0, 0, 0, 0, 0, 0) }
-pub fn RoundRect<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, w: u64, hh: u64) -> Answer { shape(s, h, 2, rect_of(l, t, r, b), signed32(w) as i64, signed32(hh) as i64, 0, 0, 0, 0, 0, 0) }
-pub fn Polygon<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer {
-    let count = count & 0xFFFFFFFF;
-    let p = s.span(at, 8 * count, READ)?;
-    shape(s, h, 3, Rect::new(0, 0, 0, 0), 0, 0, p, count, 0, 0, 0, 0)
-}
+/// PolyPolygon: one figure of several, where the fill mode says what is inside.
 pub fn PolyPolygon<S: Sys>(s: &S, h: u64, at: u64, counts: u64, n: u64) -> Answer {
-    let mut offset = 0u64;
-    let mut i = 0u64;
-    while i < n & 0xFFFFFFFF { let c = s.r32(counts + 4 * i)?; Polygon(s, h, at + 8 * offset, c)?; offset += c; i += 1; }
+    let d = dc_of(s, h);
+    let n = n & 0xFFFFFFFF;
+    if d == 0 || n == 0 { return Ok(0); }
+    let (c, all) = together(s, counts, n)?;
+    let p = s.span(at, 8 * all, READ)?;
+    gdi_shapes::polygons(s, d, p, c, n);
     Ok(1)
 }
 fn arc_kind<S: Sys>(s: &S, h: u64, kind: u64, l: u64, t: u64, r: u64, b: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> Answer {
-    shape(s, h, kind, rect_of(l, t, r, b), 0, 0, 0, 0, signed32(x1) as i64, signed32(y1) as i64, signed32(x2) as i64, signed32(y2) as i64)
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    gdi_shapes::arc(s, d, kind, rect_of(l, t, r, b), signed32(x1) as i64, signed32(y1) as i64, signed32(x2) as i64, signed32(y2) as i64);
+    Ok(1)
 }
 pub fn Pie<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> Answer { arc_kind(s, h, 5, l, t, r, b, x1, y1, x2, y2) }
 pub fn Chord<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> Answer { arc_kind(s, h, 6, l, t, r, b, x1, y1, x2, y2) }
 pub fn Arc<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> Answer { arc_kind(s, h, 7, l, t, r, b, x1, y1, x2, y2) }
-pub fn ArcTo<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> Answer { arc_kind(s, h, 7, l, t, r, b, x1, y1, x2, y2) }
+/// ArcTo: a line from the current position to the arc's start, then the arc, at whose end the position is then.
+pub fn ArcTo<S: Sys>(s: &S, h: u64, l: u64, t: u64, r: u64, b: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> Answer { arc_kind(s, h, 8, l, t, r, b, x1, y1, x2, y2) }
 /// Sine and cosine of an angle in radians, by its series after taking it to within a quarter turn.
 fn sin_cos(v: f64) -> (f64, f64) {
     let tau = 6.283185307179586;
@@ -1855,80 +2189,38 @@ fn sin_cos(v: f64) -> (f64, f64) {
     }
     (sin, cos)
 }
-fn round(v: f64) -> i64 { if v >= 0.0 { (v + 0.5) as i64 } else { -((-v + 0.5) as i64) } }
-fn put_point(at: u64, x: i64, y: i64) { poke32(at, (x as u64) & 0xFFFFFFFF); poke32(at + 4, (y as u64) & 0xFFFFFFFF); }
 /// AngleArc: a line from the current position to the arc's start, then the arc, counterclockwise for a positive
 /// sweep whatever the arc direction; the current position ends at the arc's end.
 pub fn AngleArc<S: Sys>(s: &S, h: u64, x: u64, y: u64, r: u64, a: u64, b: u64) -> Answer {
-    if dc_of(s, h) == 0 { return Ok(0); }
-    let (cx, cy, radius) = (signed32(x) as f64, signed32(y) as f64, (r & 0xFFFFFFFF) as f64);
-    let start = f32::from_bits(a as u32) as f64 * 0.017453292519943295;
-    let sweep = f32::from_bits(b as u32) as f64 * 0.017453292519943295;
-    // One point for each 3 degrees, at least 2.
-    let mut steps = (if sweep < 0.0 { -sweep } else { sweep } / 0.05235987755982988) as u64 + 2;
-    if steps > 4000 { steps = 4000; }
-    let buf = crate::own::scratch(s, 8 * (steps + 1));
-    let mut i = 0u64;
-    while i <= steps {
-        let t = start + sweep * i as f64 / steps as f64;
-        let (sn, cs) = sin_cos(t);
-        put_point(buf + 8 * i, round(cx + radius * cs), round(cy - radius * sn));
-        i += 1;
-    }
-    polyline_points(s, h, buf, steps + 1, true)
-}
-/// The points of cubic Bezier curves, each flattened to 24 segments.
-fn bezier_points<S: Sys>(s: &S, at: u64, count: u64, start: (i64, i64)) -> Result<(u64, u64), Fault> {
-    let count = count & 0xFFFFFFFF;
-    let p = s.span(at, 8 * count, READ)?;
-    let curves = count / 3;
-    let per = 24u64;
-    let buf = crate::own::scratch(s, 8 * (curves * per + 1));
-    put_point(buf, start.0, start.1);
-    let mut n = 1u64;
-    let (mut x0, mut y0) = (start.0 as f64, start.1 as f64);
-    let mut c = 0u64;
-    while c < curves {
-        let q = p + 24 * c;
-        let (x1, y1) = (signed32(peek32(q)) as f64, signed32(peek32(q + 4)) as f64);
-        let (x2, y2) = (signed32(peek32(q + 8)) as f64, signed32(peek32(q + 12)) as f64);
-        let (x3, y3) = (signed32(peek32(q + 16)) as f64, signed32(peek32(q + 20)) as f64);
-        let mut i = 1u64;
-        while i <= per {
-            let t = i as f64 / per as f64;
-            let u = 1.0 - t;
-            let (a, b, cc, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            put_point(buf + 8 * n, round(a * x0 + b * x1 + cc * x2 + d * x3), round(a * y0 + b * y1 + cc * y2 + d * y3));
-            n += 1;
-            i += 1;
-        }
-        x0 = x3; y0 = y3;
-        c += 1;
-    }
-    Ok((buf, n))
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    gdi_shapes::angle_arc(s, d, signed32(x) as i64, signed32(y) as i64, r & 0xFFFFFFFF, f32::from_bits(a as u32) as f64, f32::from_bits(b as u32) as f64);
+    Ok(1)
 }
 /// PolyBezier: a first point, then three for each curve, its two control points and its end.
 pub fn PolyBezier<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer {
+    let d = dc_of(s, h);
     let count = count & 0xFFFFFFFF;
-    if dc_of(s, h) == 0 || count < 1 || (count - 1) % 3 != 0 { return Ok(0); }
-    let p = s.span(at, 8, READ)?;
-    let start = (signed32(peek32(p)) as i64, signed32(peek32(p + 4)) as i64);
-    let mark = s.t(crate::own::SCRATCH);
-    let (buf, n) = bezier_points(s, at + 8, count - 1, start)?;
-    let r = polyline_points(s, h, buf, n, false);
-    s.set_t(crate::own::SCRATCH, mark);
-    r
+    if d == 0 || count < 4 || (count - 1) % 3 != 0 { return Ok(0); }
+    gdi_shapes::curves(s, d, s.span(at, 8 * count, READ)?, count, false);
+    Ok(1)
 }
 /// PolyBezierTo: curves from the current position, which ends at the last one's end.
 pub fn PolyBezierTo<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer {
     let d = dc_of(s, h);
     let count = count & 0xFFFFFFFF;
-    if d == 0 || count % 3 != 0 { return Ok(0); }
-    let mark = s.t(crate::own::SCRATCH);
-    let (buf, n) = bezier_points(s, at, count, (signed32(peek(d + D_POS_X)) as i64, signed32(peek(d + D_POS_Y)) as i64))?;
-    let r = polyline_points(s, h, buf + 8, n - 1, true);
-    s.set_t(crate::own::SCRATCH, mark);
-    r
+    if d == 0 || count == 0 || count % 3 != 0 { return Ok(0); }
+    gdi_shapes::curves(s, d, s.span(at, 8 * count, READ)?, count, true);
+    Ok(1)
+}
+/// PolyDraw: lines and curves by the kinds of their points. False without anything drawn if the kinds don't fit together.
+pub fn poly_draw<S: Sys>(s: &S, h: u64, at: u64, kinds: u64, count: u64) -> Answer {
+    let d = dc_of(s, h);
+    let count = count & 0xFFFFFFFF;
+    if d == 0 { return Ok(0); }
+    if count == 0 { return Ok(1); }
+    let (p, k) = (s.span(at, 8 * count, READ)?, s.span(kinds, count, READ)?);
+    Ok(if gdi_shapes::poly_draw(s, d, p, k, count) { 1 } else { 0 })
 }
 
 // Regions drawn.
@@ -1938,7 +2230,7 @@ fn fill_region_device<S: Sys>(s: &S, d: u64, r: u64, brush: u64, rop2: u64) {
     let mut i = 0u64;
     while i < n {
         let x = region::get(r, i);
-        fill_device(s, d, rect_to_device(d, x), brush, rop2);
+        fill_logical(s, d, x, brush, rop2);
         i += 1;
     }
 }
@@ -1993,11 +2285,15 @@ pub fn FrameRgn<S: Sys>(s: &S, h: u64, rgn: u64, brush: u64, w: u64, hh: u64) ->
 
 // Text.
 
-/// TEXTMETRICW of a font: 60 bytes; TEXTMETRICA's characters are bytes and it is 56.
-fn text_metrics<S: Sys>(s: &S, font: u64, to: u64, narrow: bool) -> Result<(), Fault> {
+/// TEXTMETRICW of a DC's font, 60 bytes in the runtime's memory; TEXTMETRICA's characters are bytes and it is 56.
+pub fn text_metrics<S: Sys>(s: &S, d: u64, narrow: bool) -> u64 {
     let m = scratch(s, 96);
     fill(m, 0, 96);
+    let (font, across, up, _) = dc_font(s, d);
     s.gdi(G_FONT_METRICS, font, m, 0, 0, 0, 0);
+    let mut i = 0u64;
+    while i < 7 { poke(m + 8 * i, shorter(peek(m + 8 * i) as i64, if i < 5 { up } else { across }) as u64); i += 1; }
+    let charset = charset_of(s, d);
     let b = scratch(s, 64);
     fill(b, 0, 64);
     poke32(b, peek(m)); poke32(b + 4, peek(m + 8)); poke32(b + 8, peek(m + 16)); poke32(b + 12, peek(m + 24)); poke32(b + 16, peek(m + 32));
@@ -2006,27 +2302,23 @@ fn text_metrics<S: Sys>(s: &S, font: u64, to: u64, narrow: bool) -> Result<(), F
     let pitch = if peek(m + 88) == 1 { 0x30 | 6 } else { 0x20 | 7 };
     if narrow {
         poke8(b + 44, 0x20); poke8(b + 45, 0xFF); poke8(b + 46, 0x1F); poke8(b + 47, 0x20);
-        poke8(b + 48, peek(m + 64)); poke8(b + 49, peek(m + 72)); poke8(b + 50, peek(m + 80)); poke8(b + 51, pitch); poke8(b + 52, 0);
-        s.give(to, b, 56)?;
+        poke8(b + 48, peek(m + 64)); poke8(b + 49, peek(m + 72)); poke8(b + 50, peek(m + 80)); poke8(b + 51, pitch); poke8(b + 52, charset);
     } else {
         poke16(b + 44, 0x20); poke16(b + 46, 0xFFFC); poke16(b + 48, 0x1F); poke16(b + 50, 0x20);
-        poke8(b + 52, peek(m + 64)); poke8(b + 53, peek(m + 72)); poke8(b + 54, peek(m + 80)); poke8(b + 55, pitch); poke8(b + 56, 0);
-        s.give(to, b, 60)?;
+        poke8(b + 52, peek(m + 64)); poke8(b + 53, peek(m + 72)); poke8(b + 54, peek(m + 80)); poke8(b + 55, pitch); poke8(b + 56, charset);
     }
-    Ok(())
+    b
 }
 pub fn GetTextMetricsW<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
-    let f = host_font(s, peek(d + D_FONT));
-    text_metrics(s, f, to, false)?;
+    s.give(to, text_metrics(s, d, false), 60)?;
     Ok(1)
 }
 pub fn GetTextMetricsA<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
-    let f = host_font(s, peek(d + D_FONT));
-    text_metrics(s, f, to, true)?;
+    s.give(to, text_metrics(s, d, true), 56)?;
     Ok(1)
 }
 /// The font's height and ascent, for the runtime's own drawing.
@@ -2042,19 +2334,55 @@ pub fn text_width<S: Sys>(s: &S, font: u64, t: Wide, ends: u64) -> i64 {
     let f = host_font(s, font);
     s.gdi(G_TEXT_EXTENT, f, t.at, t.count, ends, 0, 0) as i64
 }
+/// Where each character ends in a DC's font, in the device's pixels, with what SetTextCharacterExtra and SetTextJustification
+/// add; and the whole width. `ends` has room for all.
+fn measure<S: Sys>(s: &S, d: u64, font: u64, across: f64, t: Wide, ends: u64) -> i64 {
+    let w = s.gdi(G_TEXT_EXTENT, font, t.at, t.count, ends, 0, 0) as i64;
+    let extra = near((peek(d + D_CHAR_EXTRA) as i64) as f64 * across);
+    let (more, breaks) = (near((peek(d + D_BREAK_EXTRA) as i64) as f64 * across), peek(d + D_BREAKS) as i64);
+    if (extra == 0 && breaks == 0) || t.count == 0 { return w; }
+    let (mut i, mut spaces) = (0u64, 0i64);
+    while i < t.count {
+        if t.get(i) == 32 { spaces += 1; }
+        let added = extra * (i as i64 + 1) + if breaks != 0 { more * spaces / breaks } else { 0 };
+        poke(ends + 8 * i, (peek(ends + 8 * i) as i64 + added) as u64);
+        i += 1;
+    }
+    peek(ends + 8 * (t.count - 1)) as i64
+}
+/// A text's width in a DC in logical units, with each character's end into `ends` (i64s) if it isn't 0.
 pub fn text_extent_of<S: Sys>(s: &S, d: u64, t: Wide, ends: u64) -> i64 {
-    let w = text_width(s, peek(d + D_FONT), t, ends);
-    let extra = peek(d + D_CHAR_EXTRA) as i64;
-    if extra != 0 && ends != 0 { let mut i = 0u64; while i < t.count { poke(ends + 8 * i, (peek(ends + 8 * i) as i64 + extra * (i as i64 + 1)) as u64); i += 1; } }
-    w + extra * t.count as i64
+    let mark = s.t(crate::own::SCRATCH);
+    let (font, across, _, _) = dc_font(s, d);
+    let at = if ends != 0 { ends } else { scratch(s, 8 * t.count + 8) };
+    let w = measure(s, d, font, across, t, at);
+    if ends != 0 && across != 1.0 { let mut i = 0u64; while i < t.count { poke(ends + 8 * i, shorter(peek(ends + 8 * i) as i64, across) as u64); i += 1; } }
+    s.set_t(crate::own::SCRATCH, mark);
+    shorter(w, across)
+}
+/// The height of a DC's font in logical units.
+fn line_height<S: Sys>(s: &S, d: u64) -> i64 {
+    let (font, _, up, _) = dc_font(s, d);
+    let m = scratch(s, 96);
+    s.gdi(G_FONT_METRICS, font, m, 0, 0, 0, 0);
+    shorter(peek(m) as i64, up)
+}
+/// A character's width in a DC in logical units.
+pub fn char_width<S: Sys>(s: &S, d: u64, c: u64) -> i64 {
+    let mark = s.t(crate::own::SCRATCH);
+    let b = scratch(s, 2);
+    poke16(b, c);
+    let (font, across, _, _) = dc_font(s, d);
+    let w = s.gdi(G_TEXT_EXTENT, font, b, 1, 0, 0, 0) as i64;
+    s.set_t(crate::own::SCRATCH, mark);
+    shorter(w, across)
 }
 fn give_size<S: Sys>(s: &S, to: u64, w: i64, h: i64) -> Result<(), Fault> { s.w32(to, w as u64)?; s.w32(to + 4, h as u64) }
 fn extent_point<S: Sys>(s: &S, h: u64, t: Wide, to: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
     let w = text_extent_of(s, d, t, 0);
-    let (height, _, _) = font_height(s, peek(d + D_FONT));
-    give_size(s, to, w, height)?;
+    give_size(s, to, w, line_height(s, d))?;
     Ok(1)
 }
 fn wide_of<S: Sys>(s: &S, at: u64, count: u64, narrow: bool) -> Result<Wide, Fault> {
@@ -2079,8 +2407,7 @@ fn extent_ex<S: Sys>(s: &S, h: u64, t: Wide, most: u64, fit: u64, dx: u64, to: u
         s.w32(fit, n)?;
     }
     if dx != 0 { let mut i = 0u64; while i < t.count { s.w32(dx + 4 * i, peek(ends + 8 * i))?; i += 1; } }
-    let (height, _, _) = font_height(s, peek(d + D_FONT));
-    give_size(s, to, w, height)?;
+    give_size(s, to, w, line_height(s, d))?;
     Ok(1)
 }
 pub fn GetTextExtentExPointW<S: Sys>(s: &S, h: u64, at: u64, count: u64, most: u64, fit: u64, dx: u64, to: u64) -> Answer { let t = wide_of(s, at, count, false)?; extent_ex(s, h, t, most, fit, dx, to) }
@@ -2090,11 +2417,9 @@ pub fn GetCharWidth32W<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) ->
     if d == 0 { return Ok(0); }
     let (first, last) = (first & 0xFFFF, last & 0xFFFF);
     if last < first { return Ok(0); }
-    let b = scratch(s, 2);
     let mut c = first;
     while c <= last {
-        poke16(b, c);
-        s.w32(to + 4 * (c - first), text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0) as u64)?;
+        s.w32(to + 4 * (c - first), char_width(s, d, c) as u64)?;
         c += 1;
     }
     Ok(1)
@@ -2106,33 +2431,32 @@ pub fn GetCharWidth32A<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) ->
     let mut c = first;
     while c <= last {
         let wc = crate::window::wide_char(s, c);
-        let b = scratch(s, 2);
-        poke16(b, wc);
-        s.w32(to + 4 * (c - first), text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0) as u64)?;
+        s.w32(to + 4 * (c - first), char_width(s, d, wc) as u64)?;
         c += 1;
     }
     Ok(1)
 }
 pub fn GetCharWidthW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { GetCharWidth32W(s, h, first, last, to) }
 pub fn GetCharWidthA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { GetCharWidth32A(s, h, first, last, to) }
-/// ABC widths: the advance as B, with A and C 0.
-pub fn GetCharABCWidthsW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer {
+/// GetCharABCWidths: a character's space before, its black box, and its space after, see `glyphs::abc`.
+fn abc_widths<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: bool) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
-    let (first, last) = (first & 0xFFFF, last & 0xFFFF);
-    let b = scratch(s, 2);
+    let mask = if narrow { 0xFF } else { 0xFFFF };
+    let (first, last) = (first & mask, last & mask);
     let mut c = first;
     while c <= last {
-        poke16(b, c);
         let at = to + 12 * (c - first);
-        s.w32(at, 0)?;
-        s.w32(at + 4, text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0) as u64)?;
-        s.w32(at + 8, 0)?;
+        let (x, y, z) = crate::glyphs::abc(s, d, if narrow { crate::window::wide_char(s, c) } else { c })?;
+        s.w32(at, x as u64)?;
+        s.w32(at + 4, y as u64)?;
+        s.w32(at + 8, z as u64)?;
         c += 1;
     }
     Ok(1)
 }
-pub fn GetCharABCWidthsA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { GetCharABCWidthsW(s, h, first, last, to) }
+pub fn GetCharABCWidthsW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { abc_widths(s, h, first, last, to, false) }
+pub fn GetCharABCWidthsA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { abc_widths(s, h, first, last, to, true) }
 pub fn GetTextFaceW<S: Sys>(s: &S, h: u64, room: u64, to: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
@@ -2153,8 +2477,8 @@ pub fn GetTextFaceA<S: Sys>(s: &S, h: u64, room: u64, to: u64) -> Answer {
     if to == 0 { return Ok(n + 1); }
     Ok(window::give_text(s, to, room, face, true)? + 1)
 }
-pub fn GetTextCharset<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(0) }
-pub fn GetTextCharsetInfo<S: Sys>(s: &S, _h: u64, to: u64, _flags: u64) -> Answer { if to != 0 { s.clear(to, 24)?; } Ok(0) }
+pub fn GetTextCharset<S: Sys>(s: &S, h: u64) -> Answer { let d = dc_of(s, h); if d == 0 { return Ok(1); } Ok(charset_of(s, d)) }
+pub fn GetTextCharsetInfo<S: Sys>(s: &S, h: u64, to: u64, _flags: u64) -> Answer { if to != 0 { s.clear(to, 24)?; } GetTextCharset(s, h) }
 /// GetGlyphIndices: the characters themselves stand for glyphs.
 pub fn GetGlyphIndicesW<S: Sys>(s: &S, _h: u64, at: u64, count: u64, to: u64, _flags: u64) -> Answer {
     let count = count & 0xFFFFFFFF;
@@ -2162,76 +2486,110 @@ pub fn GetGlyphIndicesW<S: Sys>(s: &S, _h: u64, at: u64, count: u64, to: u64, _f
     while i < count { s.w16(to + 2 * i, s.r16(at + 2 * i)?)?; i += 1; }
     Ok(count)
 }
-pub fn GetFontData<S: Sys>(_s: &S, _h: u64, _table: u64, _offset: u64, _to: u64, _size: u64) -> Answer { Ok(0xFFFFFFFF) }
-pub fn GetKerningPairsW<S: Sys>(_s: &S, _h: u64, _n: u64, _to: u64) -> Answer { Ok(0) }
+/// GetFontLanguageInfo. Partial: 0 for each font, a plain one without ligatures or characters that are put in another order.
 pub fn GetFontLanguageInfo<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(0) }
-/// GetOutlineTextMetricsW. Partial: its TEXTMETRIC and a few of its sizes, without the faces' names.
-pub fn GetOutlineTextMetricsW<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
-    // Four pointers at the end, of 4 bytes each in a 32-bit program.
-    let whole = 200 + 4 * s.word(to);
-    if to == 0 { return Ok(whole); }
-    if size & 0xFFFFFFFF < whole { return Ok(0); }
-    s.clear(to, whole)?;
-    s.w32(to, whole)?;
-    GetTextMetricsW(s, h, to + 4)?;
-    Ok(whole)
-}
-
 /// TextOut and ExtTextOut: by the text's alignment, its background, ETO_OPAQUE 2 and ETO_CLIPPED 4, and lpDx's
-/// advances (ETO_PDY 0x2000 has pairs of them).
+/// advances. Of ETO_PDY's (0x2000) pairs only the steps along the line are used.
 fn text_out<S: Sys>(s: &S, h: u64, x: i64, y: i64, flags: u64, rect: u64, t: Wide, dx: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
     let mark = s.t(crate::own::SCRATCH);
+    refresh(s, d);
     let align = peek(d + D_ALIGN);
-    let (mut x, mut y) = if align & 1 != 0 { (peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64) } else { (x, y) };
+    let (x, y) = if align & 1 != 0 { (peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64) } else { (x, y) };
+    let (font, across, _, way) = dc_font(s, d);
     let ends = scratch(s, 8 * t.count + 8);
-    let mut width = text_extent_of(s, d, t, ends);
-    let advances = if dx != 0 && t.count != 0 {
+    let mut width = measure(s, d, font, across, t, ends);
+    let given = dx != 0 && t.count != 0;
+    let advances = if t.count != 0 && (given || peek(d + D_CHAR_EXTRA) != 0 || peek(d + D_BREAKS) != 0) {
         let a = scratch(s, 4 * t.count);
-        let pairs = flags & 0x2000 != 0;
-        let mut i = 0u64;
-        let mut total = 0i64;
+        let step = if flags & 0x2000 != 0 { 8 } else { 4 };
+        let (mut i, mut sum, mut last) = (0u64, 0i64, 0i64);
         while i < t.count {
-            let v = signed32(s.r32(dx + if pairs { 8 * i } else { 4 * i })?) as i64;
-            poke32(a + 4 * i, width_to_device(d, v) as u64);
-            total += v;
+            // The ends are rounded, not the steps, which would add up.
+            let e = if given { sum += signed32(s.r32(dx + step * i)?) as i64; if across == 1.0 { sum } else { near(sum as f64 * across) } } else { peek(ends + 8 * i) as i64 };
+            poke32(a + 4 * i, (e - last) as u64);
+            last = e;
             i += 1;
         }
-        width = total;
-        a
-    } else if peek(d + D_CHAR_EXTRA) != 0 && t.count != 0 {
-        let a = scratch(s, 4 * t.count);
-        let mut i = 0u64;
-        let mut last = 0i64;
-        while i < t.count { let e = peek(ends + 8 * i) as i64; poke32(a + 4 * i, (e - last) as u64); last = e; i += 1; }
+        width = last;
         a
     } else { 0 };
-    let (height, ascent, _) = font_height(s, peek(d + D_FONT));
-    // TA_RIGHT 2, TA_CENTER 6; TA_BOTTOM 8, TA_BASELINE 24.
-    let start_x = x;
-    if align & 6 == 6 { x -= width / 2; } else if align & 6 == 2 { x -= width; }
-    if align & 24 == 24 { y -= ascent; } else if align & 24 == 8 { y -= height; }
-    if align & 1 != 0 { poke(d + D_POS_X, (if align & 6 == 2 { start_x - width } else { start_x + width }) as u64); }
-    if let Some(tg) = target(s, d) {
-        let tx = scratch(s, 112);
-        fill(tx, 0, 112);
-        poke(tx, host_font(s, peek(d + D_FONT)));
+    let m = scratch(s, 96);
+    fill(m, 0, 96);
+    s.gdi(G_FONT_METRICS, font, m, 0, 0, 0, 0);
+    let (height, ascent) = (peek(m) as i64, peek(m + 8) as i64);
+    // TA_RIGHT 2, TA_CENTER 6; TA_BOTTOM 8, TA_BASELINE 24. In a mirrored DC a line begins on the right.
+    let side = if peek(d + D_MIRROR) == 0 || align & 6 == 6 { align & 6 } else { 2 - (align & 2) };
+    let ox = if side == 6 { -(width / 2) } else if side == 2 { -width } else { 0 };
+    let oy = if align & 24 == 24 { -ascent } else if align & 24 == 8 { -height } else { 0 };
+    // The way of a line, and the place of its cell's upper left corner.
+    let shift = if peek(d + D_MIRROR) != 0 { 1 } else { 0 };
+    let straight = way.a == 1.0 && way.b == 0.0 && way.c == 0.0 && way.d == 1.0;
+    if align & 1 != 0 {
+        let v = if align & 6 == 6 { 0 } else if align & 6 == 2 { -shorter(width, across) } else { shorter(width, across) };
+        let angle = signed32(peek32(of_type(s, peek(d + D_FONT), OBJ_FONT) + F_LOG + 8)) as i64;
+        if angle == 0 { poke(d + D_POS_X, (x + v) as u64); } else {
+            let (sn, cs) = sin_cos(angle as f64 * 0.0017453292519943295);
+            poke(d + D_POS_X, (x + near(v as f64 * cs)) as u64); poke(d + D_POS_Y, (y - near(v as f64 * sn)) as u64);
+        }
+        poke(d + D_PATH_FRESH, 1);
+    }
+    let open = peek(d + D_PATH_STATE) == 1;
+    let some = target(s, d);
+    if some.is_none() && open { poke(d + D_ORIGIN_X, 0); poke(d + D_ORIGIN_Y, 0); }
+    let tg = some.unwrap_or(0);
+    if tg != 0 || open {
+        let (px, py) = to_device(d, x, y);
+        let tx = scratch(s, 120);
+        fill(tx, 0, 120);
+        poke(tx, font);
         poke(tx + 8, t.at); poke(tx + 16, t.count);
-        let (dx0, dy0) = to_device(d, x, y);
-        poke(tx + 24, dx0 as u64); poke(tx + 32, dy0 as u64);
+        poke(tx + 24, (px + shift + ox) as u64); poke(tx + 32, (py + oy) as u64);
         poke(tx + 40, rgb(s, d, peek(d + D_TEXT_COLOR)));
         poke(tx + 48, rgb(s, d, peek(d + D_BK_COLOR)));
         poke(tx + 56, if peek(d + D_BK_MODE) == 2 { 1 } else { 0 });
-        let mut f = 0u64;
-        if rect != 0 && flags & 6 != 0 {
-            let r = rect_to_device(d, window::read_rect(s, rect)?);
-            poke(tx + 64, r.l as u64); poke(tx + 72, r.t as u64); poke(tx + 80, r.r as u64); poke(tx + 88, r.b as u64);
-            f = flags & 6;
-        }
-        poke(tx + 96, f);
         poke(tx + 104, advances);
-        s.gdi(G_TEXT, tg, tx, 0, 0, 0, 0);
+        if !straight {
+            let k = scratch(s, 48);
+            let (mx, my) = way.of(ox as f64, oy as f64);
+            Map { a: way.a, b: way.b, c: way.c, d: way.d, e: mx + (px + shift) as f64, f: my + py as f64 }.put(k);
+            poke(tx + 112, k);
+        }
+        let boxed = rect != 0 && flags & 6 != 0;
+        let r = if boxed { window::read_rect(s, rect)? } else { Rect::new(0, 0, 0, 0) };
+        if open {
+            let out = scratch(s, 16);
+            fill(out, 0, 16);
+            s.gdi(G_TEXT_PATH, tx, out, 0, 0, 0, 0);
+            gdi_shapes::add_outline(d, peek(out), peek(out + 8));
+            s.set_t(crate::own::SCRATCH, mark);
+            return Ok(1);
+        }
+        if boxed && straight && !turned(d) {
+            let r = rect_to_device(d, r);
+            poke(tx + 64, r.l as u64); poke(tx + 72, r.t as u64); poke(tx + 80, r.r as u64); poke(tx + 88, r.b as u64);
+            poke(tx + 96, flags & 6);
+            s.gdi(G_TEXT, tg, tx, 0, 0, 0, 0);
+        } else {
+            let mut part = 0u64;
+            if boxed && flags & 2 != 0 {
+                let b = scratch(s, BRUSH_HOST_SIZE);
+                fill(b, 0, BRUSH_HOST_SIZE);
+                poke(b + 8, peek(tx + 48));
+                fill_logical(s, d, r, b, 13);
+                poke(tx + 56, 0);
+            }
+            if boxed && flags & 4 != 0 {
+                // What the rectangle leaves of the clip.
+                part = if turned(d) { gdi_shapes::box_region(s, matrix(d).moved((peek(d + D_ORIGIN_X) as i64) as f64, (peek(d + D_ORIGIN_Y) as i64) as f64), r) } else { region::of(rect_to_device(d, r)) };
+                region::combine(part, part, peek(d + D_EFFECTIVE), 1);
+                let (at, n) = region::list(part);
+                poke(tg + 32, n); poke(tg + 40, at);
+            }
+            s.gdi(G_TEXT, tg, tx, 0, 0, 0, 0);
+            region::free(part);
+        }
         done(s, d);
     }
     s.set_t(crate::own::SCRATCH, mark);
@@ -2263,61 +2621,12 @@ pub fn PolyTextOutW<S: Sys>(s: &S, h: u64, at: u64, count: u64) -> Answer {
     Ok(1)
 }
 
-/// The font families that EnumFontFamiliesEx gives: those that the substitution table gives a Mac face for, and
-/// the Mac's own that programs know. LOGFONTW, then NEWTEXTMETRICW, to the callback with FONTTYPE TRUETYPE 4.
-const FAMILIES: [&[u8]; 12] = [b"Arial", b"Courier New", b"Times New Roman", b"Segoe UI", b"Tahoma", b"Verdana",
-    b"Consolas", b"Lucida Console", b"MS Shell Dlg", b"Georgia", b"Trebuchet MS", b"Microsoft Sans Serif"];
-fn enum_fonts<S: Sys>(s: &S, h: u64, want: u64, proc: u64, lp: u64, narrow: bool) -> Answer {
-    let wanted = if want != 0 { let p = s.span(want + 28, 64, READ)?; Wide { at: p, count: 0 } } else { Wide { at: 0, count: 0 } };
-    let mut want_name = wanted;
-    if want != 0 && !narrow { let mut n = 0u64; while n < 31 && peek16(wanted.at + 2 * n) != 0 { n += 1; } want_name.count = n; }
-    if want != 0 && narrow { let w = crate::k_base::narrow_in(s, want + 28)?; want_name = w; }
-    let mut last = 1u64;
-    for i in 0..FAMILIES.len() {
-        let name = crate::own::ascii(s, FAMILIES[i]);
-        if want_name.count != 0 && !crate::text::same(name, want_name) { continue; }
-        let mark = window::room_mark(s);
-        // Neither has a pointer in it, so a 32-bit program gets them as they are.
-        let lf = window::room_low(s, 92);
-        let tm = window::room_low(s, 80);
-        poke32(lf, 0xFFFFFFF3);
-        poke32(lf + 16, 400);
-        poke8(lf + 27, if i == 1 || i == 6 || i == 7 { 0x31 } else { 0x22 });
-        if narrow {
-            let mut j = 0usize;
-            let f = FAMILIES[i];
-            while j < f.len() { poke8(lf + 28 + j as u64, f[j] as u64); j += 1; }
-        } else { copy(lf + 28, name.at, 2 * name.count); }
-        poke32(tm, 13); poke32(tm + 4, 11); poke32(tm + 8, 2); poke32(tm + 20, 6); poke32(tm + 24, 13); poke32(tm + 28, 400);
-        last = s.call(proc, &[lf, tm, 4, lp])? & 0xFFFFFFFF;
-        window::room_back(s, mark);
-        if last == 0 { break; }
-    }
-    let _ = h;
-    Ok(last)
-}
-pub fn EnumFontFamiliesExW<S: Sys>(s: &S, h: u64, want: u64, proc: u64, lp: u64, _flags: u64) -> Answer { enum_fonts(s, h, want, proc, lp, false) }
-pub fn EnumFontFamiliesExA<S: Sys>(s: &S, h: u64, want: u64, proc: u64, lp: u64, _flags: u64) -> Answer { enum_fonts(s, h, want, proc, lp, true) }
-pub fn EnumFontFamiliesW<S: Sys>(s: &S, h: u64, _face: u64, proc: u64, lp: u64) -> Answer { enum_fonts(s, h, 0, proc, lp, false) }
-pub fn EnumFontFamiliesA<S: Sys>(s: &S, h: u64, _face: u64, proc: u64, lp: u64) -> Answer { enum_fonts(s, h, 0, proc, lp, true) }
-pub fn EnumFontsW<S: Sys>(s: &S, h: u64, _face: u64, proc: u64, lp: u64) -> Answer { enum_fonts(s, h, 0, proc, lp, false) }
-pub fn EnumFontsA<S: Sys>(s: &S, h: u64, _face: u64, proc: u64, lp: u64) -> Answer { enum_fonts(s, h, 0, proc, lp, true) }
-/// Fonts that programs add for themselves. Partial: the Mac can't use their files through Core Text's names yet,
-/// so they count as added and draw in the substitutes.
-pub fn AddFontResourceExW<S: Sys>(_s: &S, _path: u64, _flags: u64, _reserved: u64) -> Answer { Ok(1) }
-pub fn AddFontResourceExA<S: Sys>(_s: &S, _path: u64, _flags: u64, _reserved: u64) -> Answer { Ok(1) }
-pub fn AddFontResourceW<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
-pub fn AddFontResourceA<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
-pub fn RemoveFontResourceExW<S: Sys>(_s: &S, _path: u64, _flags: u64, _reserved: u64) -> Answer { Ok(1) }
-pub fn AddFontMemResourceEx<S: Sys>(s: &S, _at: u64, _size: u64, _reserved: u64, count: u64) -> Answer { s.want32(count, 1)?; Ok(0x46) }
-pub fn RemoveFontMemResourceEx<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-
 // Bitmaps.
 
 pub fn CreateBitmap<S: Sys>(s: &S, w: u64, h: u64, planes: u64, depth: u64, bits: u64) -> Answer {
     ready(s);
     let (w, h) = (signed32(w) as i64, signed32(h) as i64);
-    if w < 0 || h < 0 || w > 0x10000 || h > 0x10000 { return crate::k_base::fail(s, 87); }
+    if w < 0 || h < 0 || w > 0x10000 || h > 0x10000 || w * h > 1 << 29 { return crate::k_base::fail(s, 87); }
     if w == 0 || h == 0 { return Ok(stock_handle(20)); }
     let given = (depth & 0xFFFF) * (planes & 0xFFFF);
     let depth = if given == 1 { 1 } else { 32 };
@@ -2393,14 +2702,19 @@ fn parse_info<S: Sys>(s: &S, at: u64, usage: u64) -> Result<Info, Fault> {
     if compression == 3 && depth == 16 && red == 0x7C00 && green == 0x3E0 && blue == 0x1F { red = 0; green = 0; blue = 0; }
     Ok(Info { width: w, height: h, depth, compression, table: t, colors, red, green, blue, header: size, bits_after: table + entry * colors, pal })
 }
+/// Whether a DIB's header is of one that can be: a file may say anything. A depth of 0 is for a JPEG or PNG that goes to a printer.
+fn sound(info: Info) -> bool {
+    let rows = abs_i(info.height) as u64;
+    let depth = match info.depth { 1 | 4 | 8 | 16 | 24 | 32 => true, _ => false };
+    depth && info.compression != 4 && info.compression != 5 && info.width < 1 << 24 && rows < 1 << 24 && info.width * rows <= 1 << 29
+}
 fn dib_stride(width: u64, depth: u64) -> u64 { ((width * depth + 31) / 32) * 4 }
 /// A DIB's pixels into 32-bit ones, top down, `w` by `h`: RLE ones are decoded.
-fn convert_dib_to<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
+fn convert_dib_to<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) -> Result<(), Fault> {
     let rows = abs_i(info.height) as u64;
     let stride = dib_stride(info.width, info.depth);
     if info.compression == 1 || info.compression == 2 {
-        rle(s, info, bits, to, w, h);
-        return;
+        return rle(s, info, bits, to, w, h);
     }
     let from = scratch(s, 80);
     fill(from, 0, 80);
@@ -2413,9 +2727,10 @@ fn convert_dib_to<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64)
     fill(out, 0, 80);
     poke(out, to); poke(out + 8, w); poke(out + 16, h); poke(out + 24, 4 * w); poke(out + 32, 32);
     s.gdi(G_CONVERT, from, out, 0, 0, 0, 0);
+    Ok(())
 }
-/// BI_RLE8 and BI_RLE4's runs, bottom up.
-fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
+/// BI_RLE8 and BI_RLE4's runs, bottom up. They end where they say, so each byte is looked for on its own.
+fn rle<S: Sys>(s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) -> Result<(), Fault> {
     let four = info.compression == 2;
     let (mut x, mut y) = (0u64, 0u64);
     let mut p = bits;
@@ -2424,7 +2739,7 @@ fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
     let mut guard = 0u64;
     while y < h && guard < 0x4000000 {
         guard += 1;
-        let (n, v) = (peek8(p), peek8(p + 1));
+        let (n, v) = (s.r8(p)?, s.r8(p + 1)?);
         p += 2;
         if n != 0 {
             let mut i = 0u64;
@@ -2434,11 +2749,11 @@ fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
         match v {
             0 => { x = 0; y += 1; }
             1 => break,
-            2 => { x += peek8(p); y += peek8(p + 1); p += 2; }
+            2 => { x += s.r8(p)?; y += s.r8(p + 1)?; p += 2; }
             _ => {
                 let mut i = 0u64;
                 while i < v {
-                    let idx = if four { let b = peek8(p + i / 2); if i & 1 == 0 { b >> 4 } else { b & 15 } } else { peek8(p + i) };
+                    let idx = if four { let b = s.r8(p + i / 2)?; if i & 1 == 0 { b >> 4 } else { b & 15 } } else { s.r8(p + i)? };
                     let _ = put(x, y, color(idx));
                     x += 1;
                     i += 1;
@@ -2448,6 +2763,7 @@ fn rle<S: Sys>(_s: &S, info: Info, bits: u64, to: u64, w: u64, h: u64) {
             }
         }
     }
+    Ok(())
 }
 /// CreateDIBSection: the guest's memory for its bits, in the format asked for. A section's view is not mapped;
 /// with a section the memory is the runtime's.
@@ -2455,7 +2771,7 @@ pub fn CreateDIBSection<S: Sys>(s: &S, _dc: u64, at: u64, usage: u64, bits_to: u
     ready(s);
     let info = parse_info(s, at, usage)?;
     let (w, rows) = (info.width, abs_i(info.height) as u64);
-    if w == 0 || rows == 0 || w > 0x10000 || rows > 0x10000 || info.compression == 1 || info.compression == 2 { return crate::k_base::fail(s, 87); }
+    if !sound(info) || w == 0 || rows == 0 || w > 0x10000 || rows > 0x10000 || info.compression == 1 || info.compression == 2 { return crate::k_base::fail(s, 87); }
     let stride = dib_stride(w, info.depth);
     let size = stride * rows;
     let offset = offset & 0xFFFFFFFF;
@@ -2559,12 +2875,13 @@ pub fn SetDIBits<S: Sys>(s: &S, _dc: u64, bitmap: u64, start: u64, lines: u64, b
     let o = of_type(s, bitmap, OBJ_BITMAP);
     if o == 0 { return Ok(0); }
     let info = parse_info(s, at, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let (w, h) = (peek(o + M_WIDTH), peek(o + M_HEIGHT));
     let rows = abs_i(info.height) as u64;
-    let tmp = keep(4 * info.width * rows + 4);
     let bits_size = if info.compression == 1 || info.compression == 2 { s.r32(at + 20)? } else { dib_stride(info.width, info.depth) * rows };
     let p = s.span(bits, if bits_size == 0 { 1 } else { bits_size }, READ)?;
-    convert_dib_to(s, info, p, tmp, info.width, rows);
+    let tmp = keep(4 * info.width * rows + 4);
+    if let Err(e) = convert_dib_to(s, info, p, tmp, info.width, rows) { give_back(tmp); return Err(e); }
     sync_in(s, o);
     let (pixels, stride) = bitmap_pixels(o);
     let (start, lines) = (start & 0xFFFFFFFF, lines & 0xFFFFFFFF);
@@ -2605,6 +2922,7 @@ pub fn GetDIBits<S: Sys>(s: &S, _dc: u64, bitmap: u64, start: u64, lines: u64, b
         return Ok(h);
     }
     let info = parse_info(s, at, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let rows = abs_i(info.height) as u64;
     let stride = dib_stride(info.width, info.depth);
     sync_in(s, o);
@@ -2718,12 +3036,13 @@ pub fn StretchDIBits<S: Sys>(s: &S, h: u64, x: u64, y: u64, w: u64, hh: u64, sx:
     let d = dc_of(s, h);
     if d == 0 || bits == 0 { return Ok(0); }
     let info = parse_info(s, at, usage)?;
+    if !sound(info) { return crate::k_base::fail(s, 87); }
     let rows = abs_i(info.height) as u64;
     let bits_size = if info.compression == 1 || info.compression == 2 { s.r32(at + 20)? } else { dib_stride(info.width, info.depth) * rows };
     let p = s.span(bits, if bits_size == 0 { 1 } else { bits_size }, READ)?;
     let mem = keep(4 * info.width * rows + 4);
     let mark = s.t(crate::own::SCRATCH);
-    convert_dib_to(s, info, p, mem, info.width, rows);
+    if let Err(e) = convert_dib_to(s, info, p, mem, info.width, rows) { give_back(mem); return Err(e); }
     // A memory DC of the runtime's for the pixels.
     let o = keep(M_SIZE);
     poke(o + O_TYPE, OBJ_BITMAP);
@@ -2815,23 +3134,15 @@ pub fn GetNearestPaletteIndex<S: Sys>(s: &S, pal: u64, color: u64) -> Answer {
 }
 pub fn UnrealizeObject<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
 pub fn GdiFlush<S: Sys>(s: &S) -> Answer { crate::foreign::shown(s); Ok(1) }
+/// Partial: each call is drawn at once, so the limit is always 1.
 pub fn GdiSetBatchLimit<S: Sys>(_s: &S, _n: u64) -> Answer { Ok(1) }
 pub fn GdiGetBatchLimit<S: Sys>(_s: &S) -> Answer { Ok(1) }
 
-// Paths. Partial: a path is not kept; StrokePath and FillPath draw nothing.
-pub fn BeginPath<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn EndPath<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn AbortPath<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn StrokePath<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn FillPath<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn StrokeAndFillPath<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn CloseFigure<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-pub fn SelectClipPath<S: Sys>(_s: &S, _h: u64, _mode: u64) -> Answer { Ok(1) }
-pub fn PathToRegion<S: Sys>(s: &S, _h: u64) -> Answer { CreateRectRgn(s, 0, 0, 0, 0) }
-/// SetMiterLimit: kept, and given back; joins are drawn by Core Graphics with its own limit.
+/// SetMiterLimit: how long the point of two lines of a geometric pen may be, in widths of it. At least 1.
 pub fn SetMiterLimit<S: Sys>(s: &S, h: u64, v: u64, old: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
+    if !(f32::from_bits(v as u32) >= 1.0f32) { return crate::k_base::fail(s, 87); }
     if old != 0 { s.w32(old, peek(d + D_MITER) & 0xFFFFFFFF)?; }
     poke(d + D_MITER, v & 0xFFFFFFFF);
     Ok(1)
@@ -2850,21 +3161,20 @@ pub fn keep_text(w: Wide) -> Wide { keep_wide(w) }
 // Widths as floats, the placement of characters, the charsets, and printing.
 
 fn float_bits(v: i64) -> u64 { (v as f32).to_bits() as u64 }
-/// ABCFLOAT: the advance as B, with A and C 0.
+/// ABCFLOAT: the whole numbers of GetCharABCWidths.
 fn abc_floats<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: bool) -> Answer {
     let d = dc_of(s, h);
     if d == 0 || to == 0 { return Ok(0); }
     let mask = if narrow { 0xFF } else { 0xFFFF };
     let (first, last) = (first & mask, last & mask);
     if last < first { return Ok(0); }
-    let b = scratch(s, 2);
     let mut c = first;
     while c <= last {
-        poke16(b, if narrow { crate::window::wide_char(s, c) } else { c });
+        let (x, y, z) = crate::glyphs::abc(s, d, if narrow { crate::window::wide_char(s, c) } else { c })?;
         let at = to + 12 * (c - first);
-        s.w32(at, 0)?;
-        s.w32(at + 4, float_bits(text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0)))?;
-        s.w32(at + 8, 0)?;
+        s.w32(at, float_bits(x))?;
+        s.w32(at + 4, float_bits(y))?;
+        s.w32(at + 8, float_bits(z))?;
         c += 1;
     }
     Ok(1)
@@ -2877,29 +3187,16 @@ fn width_floats<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64, narrow: b
     let mask = if narrow { 0xFF } else { 0xFFFF };
     let (first, last) = (first & mask, last & mask);
     if last < first { return Ok(0); }
-    let b = scratch(s, 2);
     let mut c = first;
     while c <= last {
-        poke16(b, if narrow { crate::window::wide_char(s, c) } else { c });
-        s.w32(to + 4 * (c - first), float_bits(text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0)))?;
+        let w = char_width(s, d, if narrow { crate::window::wide_char(s, c) } else { c });
+        s.w32(to + 4 * (c - first), float_bits(w))?;
         c += 1;
     }
     Ok(1)
 }
 pub fn GetCharWidthFloatW<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { width_floats(s, h, first, last, to, false) }
 pub fn GetCharWidthFloatA<S: Sys>(s: &S, h: u64, first: u64, last: u64, to: u64) -> Answer { width_floats(s, h, first, last, to, true) }
-/// OUTLINETEXTMETRICA: as the W one, 232 bytes, with TEXTMETRICA at 4.
-pub fn GetOutlineTextMetricsA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer {
-    // The numbers end at 196, and the four pointers follow, at a multiple of their size.
-    let whole = if s.small(to) { 212 } else { 232 };
-    if to == 0 { return Ok(whole); }
-    if size & 0xFFFFFFFF < whole { return Ok(0); }
-    s.clear(to, whole)?;
-    s.w32(to, whole)?;
-    GetTextMetricsA(s, h, to + 4)?;
-    Ok(whole)
-}
-
 /// GetCharacterPlacement: left to right, a glyph for each character, which is the character. GCP_RESULTS:
 /// lStructSize 0, lpOutString 8, lpOrder 16, lpDx 24, lpCaretPos 32, lpClass 40, lpGlyphs 48, nGlyphs 56,
 /// nMaxFit 60. GCP_MAXEXTENT 0x100000 stops at the width `most`. The answer: the height above, the width below.
@@ -2942,7 +3239,7 @@ fn placement<S: Sys>(s: &S, h: u64, t: Wide, most: u64, results: u64, flags: u64
         s.w32(results + 56, n)?;
         s.w32(results + 60, fit)?;
     }
-    let (height, _, _) = font_height(s, peek(d + D_FONT));
+    let height = line_height(s, d);
     Ok(((height as u64 & 0xFFFF) << 16) | (width as u64 & 0xFFFF))
 }
 pub fn GetCharacterPlacementW<S: Sys>(s: &S, h: u64, at: u64, count: u64, most: u64, results: u64, flags: u64) -> Answer {
@@ -2987,12 +3284,3 @@ pub fn TranslateCharsetInfo<S: Sys>(s: &S, src: u64, to: u64, flags: u64) -> Ans
 }
 /// A palette's colours already are the screen's.
 pub fn UpdateColors<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
-
-// Printing: no printer is offered (PrintDlg says there is no default one), so a document is never started.
-pub fn StartDocW<S: Sys>(s: &S, _h: u64, _doc: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn StartDocA<S: Sys>(s: &S, h: u64, doc: u64) -> Answer { StartDocW(s, h, doc) }
-pub fn EndDoc<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn StartPage<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn EndPage<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn AbortDoc<S: Sys>(s: &S, _h: u64) -> Answer { crate::rtl::set_last_error(s, 6); Ok(0xFFFFFFFF) }
-pub fn SetAbortProc<S: Sys>(_s: &S, _h: u64, _proc: u64) -> Answer { Ok(1) }

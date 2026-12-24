@@ -113,6 +113,41 @@ Lface:
     ldp x29, x30, [sp], #16
     ret
 
+// The doors between native code and an ARM64 program. Both are code of the Mac's processor, so either could jump to a
+// function of the other's and nothing would tell. What stands in the vtables of the objects that both know is a door for
+// that reason: it sees by the return address who calls. mast_doors has two addresses for each: where native code goes on,
+// with the second in x16, and the second, where the program goes on. Only x16, x17 and the flags change, which no call keeps.
+#define DOORS 32768
+    .p2align 2
+.globl _mast_first_door
+_mast_first_door:
+.set number, 0
+.rept DOORS
+    mov w17, #number
+    b Ldoor
+    .set number, number + 1
+.endr
+Ldoor:
+    // The program has what is below 0x110000000, from 0x140000000 to 0x160000000, and from 0x10000000000 on, see guests() in
+    // bridge.c. Libraries of the Mac's are between those.
+    lsr x16, x30, #28
+    sub x16, x16, #0x11
+    cmp x16, #(0x1000 - 0x11)
+    b.hs 1f
+    sub x16, x16, #3
+    cmp x16, #2
+    b.lo 1f
+    adrp x16, _mast_doors@PAGE
+    add x16, x16, _mast_doors@PAGEOFF
+    add x16, x16, x17, lsl #4
+    ldp x17, x16, [x16]
+    br x17
+1:  adrp x16, _mast_doors@PAGE
+    add x16, x16, _mast_doors@PAGEOFF
+    add x16, x16, x17, lsl #4
+    ldr x17, [x16, #8]
+    br x17
+
 .section __DATA_CONST,__const
 .p2align 3
 .globl _mast_faces

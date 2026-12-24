@@ -143,6 +143,40 @@ extern "C" void entry() {
     for (int i = 0; i < 2000; i++) { try { throw_e(i & 7); } catch (E &e) { sum += e.v; } }
     CHECK(sum == 7000 && destroyed == 2000, "many", sum);
 
+    // So many that a stack that didn't come back after each would be full.
+    sum = 0;
+    for (int i = 0; i < 30000; i++) { try { throw_int(1); } catch (int v) { sum += v; } }
+    CHECK(sum == 30000, "a stack that comes back", sum);
+
+    // The same with a catch block in a catch block, after which the outer one goes on with its exception, and with one that
+    // an exception leaves for a try block around it.
+    sum = 0;
+    made = copied = destroyed = 0;
+    int early = 0;
+    for (int i = 0; i < 10000; i++) {
+        int before = destroyed;
+        try { throw_e(2); }
+        catch (E &e) {
+            try { throw_int(3); } catch (int v) { sum += v; }
+            if (destroyed != before) early++;
+            sum += e.v;
+        }
+    }
+    CHECK(sum == 50000 && made == 10000 && destroyed == 10000, "a catch block in a catch block", sum);
+    CHECK(early == 0, "the outer exception stays meanwhile", early);
+    sum = 0;
+    made = copied = destroyed = 0;
+    for (int i = 0; i < 10000; i++) {
+        try {
+            try { throw_e(2); }
+            catch (E &e) {
+                try { throw_int(3); } catch (int v) { sum += v; }
+                throw_int(e.v);
+            }
+        } catch (int v) { sum += v; }
+    }
+    CHECK(sum == 50000 && made == 10000 && destroyed == 10000, "out of a catch block", sum);
+
     // Through the runtime's qsort, which calls the program's comparison.
     int numbers[8] = {5, 3, 13, 1, 8, 2, 9, 4};
     got = 0;

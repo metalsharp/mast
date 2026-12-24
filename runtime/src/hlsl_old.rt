@@ -1,0 +1,491 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a shader does, in the operations that Direct3D 9's shaders have: comparisons and choices by the sign of a number,
+//! whole numbers as others, loops that count. This comes before the registers are given.
+
+use crate::hlsl::Bytes;
+use crate::hlsl_base::*;
+use crate::hlsl_calls::*;
+use crate::hlsl_code::*;
+use crate::hlsl_entry::*;
+use crate::hlsl_eval::*;
+use crate::hlsl_tree::*;
+use crate::state::*;
+
+/// The kinds of `WIDE` that read a register of truths or of whole numbers.
+pub const TRUTH_BANK: u64 = 900;
+pub const COUNT_BANK: u64 = 901;
+
+// How two numbers are compared in `if` and `break`.
+pub const IS_EQUAL: u64 = 2;
+pub const IS_NOT_LESS: u64 = 3;
+pub const IS_LESS: u64 = 4;
+pub const IS_NOT_EQUAL: u64 = 5;
+/// By a register of truths, whose number is in the instruction.
+pub const IS_TRUE: u64 = 7;
+
+/// What a comparison was: whether it is so where a number is less than 0 (1) or where it isn't (2), those numbers, and the
+/// comparison itself.
+const W_SENSE: u64 = 0;
+const W_NUMBERS: u64 = 1;
+const W_OP: u64 = 2;
+const W_LEFT: u64 = 3;
+const W_RIGHT: u64 = 4;
+const W_WORDS: u64 = 5;
+
+/// How Direct3D 9 calls a semantic, or 99. 100 and 101 are a pixel's place and side.
+pub fn usage(b: Bytes) -> u64 {
+    if b.alike(b"POSITION") || b.alike(b"SV_Position") { 0 } else if b.alike(b"BLENDWEIGHT") { 1 } else if b.alike(b"BLENDINDICES") { 2 } else if b.alike(b"NORMAL") { 3 } else if b.alike(b"PSIZE") { 4 }
+    else if b.alike(b"TEXCOORD") { 5 } else if b.alike(b"TANGENT") { 6 } else if b.alike(b"BINORMAL") { 7 } else if b.alike(b"TESSFACTOR") { 8 } else if b.alike(b"POSITIONT") { 9 } else if b.alike(b"COLOR") || b.alike(b"SV_Target") { 10 }
+    else if b.alike(b"FOG") { 11 } else if b.alike(b"DEPTH") || b.alike(b"SV_Depth") { 12 } else if b.alike(b"SAMPLE") { 13 } else if b.alike(b"VPOS") { 100 } else if b.alike(b"VFACE") { 101 } else { 99 }
+}
+
+impl Hl {
+    /// Whether a stage of Direct3D 9 knows a semantic.
+    pub fn old_semantic(&self, name: Bytes, index: u64, input: bool) -> bool {
+        let u = usage(name);
+        let two = self.model < 30;
+        if self.stage == VS {
+            if input { return u < 14 && index < 16; }
+            return if two { u == 0 && index == 0 || u == 4 || u == 11 || u == 10 && index < 2 || u == 5 && index < 8 } else { u < 14 && index < 16 };
+        }
+        if !input { return u == 10 && index < 4 || u == 12; }
+        if two { return u == 10 && index < 2 || u == 5 && index < 8; }
+        // The place on the target is the system's, not a vertex's.
+        if u == 0 && index == 0 { return name.alike(b"SV_Position"); }
+        u != 99 && index < 16
+    }
+
+    /// The variable of Direct3D 9 that a register of a buffer belongs to, or 0.
+    pub fn old_variable(&self, b: u64, row: u64) -> u64 {
+        let mut d = g(b, B_FIRST);
+        while d != 0 {
+            let from = g(d, D_OFFSET) / 4;
+            let mut none = 0u64;
+            let end = laid(g(d, D_TYPE), LINES, 4 * from, &mut none);
+            if row >= from && 4 * row < end { return d; }
+            d = g(d, D_NEXT);
+        }
+        0
+    }
+    /// The number of `register(…)` with this letter.
+    pub fn old_place(&self, places: u64, letter: u64) -> Option<u64> {
+        let mut r = places;
+        let own = if self.stage == VS { b"vs" } else { b"ps" };
+        while r != 0 {
+            let p = g(r, R_PROFILE);
+            if g(r, R_LETTER) == letter && (p == 0 || word(p).starts(own)) { return Some(g(r, R_NUMBER)); }
+            r = g(r, R_NEXT);
+        }
+        None
+    }
+    /// A letter and a number, as a register is written.
+    pub fn register_name(&mut self, letter: u64, n: u64) -> Bytes {
+        let mut x = Text::new();
+        x.byte(letter);
+        x.number(n);
+        let b = copy_in(&mut self.a, x.whole());
+        x.release();
+        b
+    }
+
+    // New instructions, at the end of the order.
+
+    fn fresh(&mut self, op: u64, n: u64, args: &[u64]) -> u64 {
+        let i = self.x.make(&mut self.a, op, n);
+        for (k, l) in args.iter().enumerate() { self.x.operand(&mut self.a, i << 2, k as u64, *l, n); }
+        self.x.order.add(&mut self.a, i);
+        let l = self.a.words(4);
+        let mut k = 0u64;
+        while k < 4 { put(l, k, i << 2 | least(k, n - 1)); k += 1; }
+        l
+    }
+    /// Makes an instruction another one, with the same results.
+    fn instead_of(&mut self, i: u64, op: u64, args: &[u64]) {
+        let n = g(i, I_N);
+        put(i, I_OP, op);
+        put(i, I_COUNTS, 0);
+        let mut k = 0u64;
+        while k < 6 { put(i, I_A + k, 0); k += 1; }
+        for (k, l) in args.iter().enumerate() {
+            let q = self.a.words(n);
+            crate::own::copy(q, *l, 8 * n);
+            put(i, I_A + k as u64, q);
+            put(i, I_COUNTS, g(i, I_COUNTS) | n << (4 * k as u64) as u32);
+        }
+    }
+    fn bits_for(&mut self, bits: u64, n: u64) -> u64 { let r = self.x.number(&mut self.a, bits); self.many_of(r, n) }
+    fn all_are(&self, l: u64, n: u64, bits: u64) -> bool { let mut k = 0u64; while k < n { if g(l, k) == UNKNOWN || !self.x.is(g(l, k), bits) { return false; } k += 1; } true }
+    fn less_than_nothing(&mut self, l: u64, n: u64) -> u64 {
+        // Of numbers it is known.
+        let mut k = 0u64;
+        while k < n { if self.x.value(g(l, k)).is_none() { return self.fresh(NEG, n, &[l]); } k += 1; }
+        let q = self.a.words(4);
+        k = 0;
+        while k < n { let v = self.x.value(g(l, k)).unwrap_or(0); let r = self.x.number(&mut self.a, if v == 0 { 0 } else { v ^ 0x80000000 }); put(q, k, r); k += 1; }
+        q
+    }
+    fn difference(&mut self, a: u64, b: u64, n: u64) -> u64 {
+        if self.all_are(b, n, 0) { return a; }
+        let m = self.less_than_nothing(b, n);
+        if self.all_are(a, n, 0) { return m; }
+        self.fresh(ADD, n, &[a, m])
+    }
+
+    fn not_there(&mut self) -> Got<()> {
+        let n = self.node(E_NAME, self.tokens.record(0), 0, 0, 0, 0);
+        let t = self.target_name();
+        self.bad(n, 3535, &[said(b"Bitwise operations not supported on target "), t, said(b".")])
+    }
+
+    /// Everything in Direct3D 9's operations.
+    pub fn old_shape(&mut self) -> Got<()> {
+        let from = self.x.order;
+        self.banks(&from)?;
+        self.unasked(&from);
+        self.counted_loops(&from);
+        self.only_places(&from);
+        // Comparisons are looked up by the number of their instruction.
+        let limit = self.x.all.count;
+        let was = self.a.words(W_WORDS * limit);
+        self.x.order = List::new(8);
+        let pixel = self.stage == PS;
+        let mut k = 0u64;
+        while k < from.count {
+            let m = from.get(k);
+            k += 1;
+            let i = self.x.all.get(m);
+            let op = g(i, I_OP);
+            let n = g(i, I_N);
+            let (a, b, c) = (g(i, I_A), g(i, I_A + 1), g(i, I_A + 2));
+            if op == GONE { continue; }
+            if op == INCOMING && usage(Bytes { at: g(self.io.inputs.get(g(i, I_Y)), S_NAME), size: g(self.io.inputs.get(g(i, I_Y)), S_SIZE) }) == 101 {
+                // Any number tells the side by its sign.
+                let v = self.fresh(INCOMING, n, &[]);
+                let j = self.x.at(g(v, 0));
+                put(j, I_X, g(i, I_X));
+                put(j, I_Y, g(i, I_Y));
+                let (o, m1) = (self.bits_for(ONE, n), self.bits_for(0xBF800000, n));
+                self.instead_of(i, CMP, &[v, o, m1]);
+                self.x.order.add(&mut self.a, m);
+                continue;
+            }
+            if op == DIV && self.all_are(a, n, ONE) { self.instead_of(i, RCP, &[b]); }
+            else if op == DIV { let r = self.fresh(RCP, n, &[b]); self.instead_of(i, MUL, &[a, r]); }
+            else if op == SQRT { let r = self.fresh(RSQ, n, &[a]); self.instead_of(i, RCP, &[r]); }
+            else if op == FLOOR { let f = self.fresh(FRC, n, &[a]); let f = self.less_than_nothing(f, n); self.instead_of(i, ADD, &[a, f]); }
+            else if op == CEIL { let f = self.less_than_nothing(a, n); let f = self.fresh(FRC, n, &[f]); self.instead_of(i, ADD, &[a, f]); }
+            else if op == NEAR { let h = self.bits_for(0x3F000000, n); let h = self.fresh(ADD, n, &[a, h]); let f = self.fresh(FRC, n, &[h]); let f = self.less_than_nothing(f, n); self.instead_of(i, ADD, &[h, f]); }
+            else if op == TRUNC {
+                // Of its size, and the sign is put back.
+                let size = self.sized(a, n);
+                let f = self.fresh(FRC, n, &[size]);
+                let f = self.less_than_nothing(f, n);
+                let w = self.fresh(ADD, n, &[size, f]);
+                if pixel { let t = self.less_than_nothing(w, n); self.instead_of(i, CMP, &[a, w, t]); }
+                else {
+                    let z = self.bits_for(0, n);
+                    let s = self.fresh(LT, n, &[a, z]);
+                    let two = self.bits_for(0xC0000000, n);
+                    let t = self.fresh(MUL, n, &[s, two]);
+                    self.instead_of(i, MAD, &[t, w, w]);
+                }
+            } else if op == SIN || op == COS {
+                // The cosine of an angle within half a turn, by a polynomial of its square.
+                let (part, start) = (self.bits_for(0x3E22F983, n), self.bits_for(if op == SIN { 0x3E800000 } else { 0x3F000000 }, n));
+                let t = self.fresh(MAD, n, &[a, part, start]);
+                let f = self.fresh(FRC, n, &[t]);
+                let (turn, half) = (self.bits_for(0x40C90FDB, n), self.bits_for(0xC0490FDB, n));
+                let u = self.fresh(MAD, n, &[f, turn, half]);
+                let y = self.fresh(MUL, n, &[u, u]);
+                let mut s = self.bits_for(0xB46CF516, n);
+                for v in [0x37CB3E49u64, 0xBAB5AEB0, 0x3D2AA489, 0xBEFFFF79].iter() { let v = self.bits_for(*v, n); s = self.fresh(MAD, n, &[s, y, v]); }
+                let v = self.bits_for(ONE, n);
+                self.instead_of(i, MAD, &[s, y, v]);
+            } else if op == ABS && self.model < 20 { let t = self.less_than_nothing(a, n); self.instead_of(i, MAX, &[a, t]); }
+            else if op == SAT && !pixel && self.model < 30 {
+                let (z, o) = (self.bits_for(0, n), self.bits_for(ONE, n));
+                let t = self.fresh(MAX, n, &[a, z]);
+                self.instead_of(i, MIN, &[t, o]);
+            } else if op == LT || op == GE || op == EQ || op == NE { self.old_compared(m, was, op, a, b, n, pixel); }
+            else if op == SELECT {
+                // By the number that was compared, if it is one kind of comparison for all.
+                let mut sense = 0u64;
+                let l = self.a.words(4);
+                let mut j = 0u64;
+                while j < n && pixel {
+                    let r = g(a, j);
+                    let s = if r >> 2 < limit { g(was, W_WORDS * (r >> 2) + W_SENSE) } else { 0 };
+                    if s == 0 || j > 0 && s != sense { sense = 0; break; }
+                    sense = s;
+                    put(l, j, g(g(was, W_WORDS * (r >> 2) + W_NUMBERS), r & 3));
+                    j += 1;
+                }
+                if sense == 1 { self.instead_of(i, CMP, &[l, c, b]); }
+                else if sense == 2 { self.instead_of(i, CMP, &[l, b, c]); }
+                else if pixel { let t = self.less_than_nothing(a, n); self.instead_of(i, CMP, &[t, c, b]); }
+                else if self.all_are(c, n, 0) { if self.all_are(b, n, ONE) { self.instead_of(i, MOVE, &[a]); } else { self.instead_of(i, MUL, &[a, b]); } }
+                else { let d = self.difference(b, c, n); self.instead_of(i, MAD, &[a, d, c]); }
+            } else if op == DISCARD {
+                let r = g(a, 0);
+                let at = W_WORDS * (r >> 2);
+                let s = if r >> 2 < limit { g(was, at + W_SENSE) } else { 0 };
+                let l = self.many_of(if s == 1 || s == 2 { g(g(was, at + W_NUMBERS), r & 3) } else { r }, 1);
+                let v = if s == 1 { l } else if s == 2 { let (x, y) = (self.bits_for(0xBF800000, 1), self.bits_for(ONE, 1)); self.fresh(CMP, 1, &[l, x, y]) } else { self.less_than_nothing(l, 1) };
+                put(i, I_A, v);
+            } else if op == IF && g(i, I_Y) != IS_TRUE {
+                let r = g(a, 0);
+                let at = W_WORDS * (r >> 2);
+                let l = self.many_of(r, 1);
+                let (x, y, how);
+                if r >> 2 < limit && g(was, at + W_SENSE) != 0 {
+                    x = self.many_of(g(g(was, at + W_LEFT), r & 3), 1);
+                    y = self.many_of(g(g(was, at + W_RIGHT), r & 3), 1);
+                    let o = g(was, at + W_OP);
+                    how = if o == LT { IS_LESS } else if o == GE { IS_NOT_LESS } else if o == EQ { IS_EQUAL } else { IS_NOT_EQUAL };
+                } else { x = l; y = self.less_than_nothing(l, 1); how = IS_NOT_EQUAL; }
+                put(i, I_A, x);
+                put(i, I_A + 1, y);
+                put(i, I_COUNTS, 0x11);
+                put(i, I_Y, how);
+            } else if op >= DDX && op <= DDY_FINE {
+                if !pixel || self.model == 20 || self.model == 22 { return self.not_there(); }
+                put(i, I_OP, if op == DDX || op == DDX_COARSE || op == DDX_FINE { DDX } else { DDY });
+            } else if op == DOT && !pixel && g(i, I_COUNTS) & 15 == 2 {
+                let t = self.fresh(MUL, 2, &[a, b]);
+                let (x, y) = (self.many_of(g(t, 0), 1), self.many_of(g(t, 1), 1));
+                self.instead_of(i, ADD, &[x, y]);
+            } else if op == FETCH {
+                let x = g(i, I_X) & 0xFFFF;
+                let good = if x == TEXLDL { self.model >= 30 } else if !pixel { false } else if x == TEXLDD { self.model >= 30 || self.model == 21 } else { x >= TEXLD && x <= TEXLDL };
+                if !good {
+                    let n = self.node(E_NAME, self.tokens.record(0), 0, 0, 0, 0);
+                    let t = if x == TEXLDL { said(b"texlod not supported on this target") } else if x == TEXLDD { said(b"gradient texture functions not supported on this target") } else { said(b"texture functions not supported on this target") };
+                    return self.bad(n, 4532, &[t]);
+                }
+            } else if op <= LAST_SINGLE && !(op >= ADD && op <= MAX || op == RCP || op >= RSQ && op <= FRC || op >= NEG && op <= SAT || op == MOVE) || op == WIDE && g(i, I_X) < TRUTH_BANK || op == EFFECT || op == LOAD_ARRAY || op == STORE_ARRAY || op == SWITCH { return self.not_there(); }
+            self.x.order.add(&mut self.a, m);
+        }
+        Ok(())
+    }
+    fn sized(&mut self, a: u64, n: u64) -> u64 { if self.model < 20 { let t = self.less_than_nothing(a, n); self.fresh(MAX, n, &[a, t]) } else { self.fresh(ABS, n, &[a]) } }
+    /// A comparison: 1 or 0.
+    fn old_compared(&mut self, m: u64, was: u64, op: u64, a: u64, b: u64, n: u64, pixel: bool) {
+        let i = self.x.all.get(m);
+        let at = W_WORDS * m;
+        put(was, at + W_OP, op);
+        put(was, at + W_LEFT, a);
+        put(was, at + W_RIGHT, b);
+        put(was, at + W_SENSE, 3);
+        if !pixel {
+            if op == EQ { let (u, v) = (self.fresh(GE, n, &[a, b]), self.fresh(GE, n, &[b, a])); self.instead_of(i, MUL, &[u, v]); }
+            else if op == NE { let (u, v) = (self.fresh(LT, n, &[a, b]), self.fresh(LT, n, &[b, a])); self.instead_of(i, ADD, &[u, v]); }
+            return;
+        }
+        let mut d = self.difference(a, b, n);
+        if op == EQ || op == NE {
+            // Its size, or its square, is above 0 where they differ.
+            d = if self.model >= 30 { self.fresh(ABS, n, &[d]) } else { self.fresh(MUL, n, &[d, d]) };
+            d = self.less_than_nothing(d, n);
+        }
+        let less = op == LT || op == NE;
+        put(was, at + W_SENSE, if less { 1 } else { 2 });
+        put(was, at + W_NUMBERS, d);
+        let (z, o) = (self.bits_for(0, n), self.bits_for(ONE, n));
+        if less { self.instead_of(i, CMP, &[d, z, o]); } else { self.instead_of(i, CMP, &[d, o, z]); }
+    }
+
+    /// What nobody asks for goes away, so that it doesn't count as a use of anything.
+    fn unasked(&mut self, from: &List) {
+        let asked = self.a.words(self.x.all.count);
+        let mut todo = List::new(8);
+        let mut k = 0u64;
+        while k < from.count {
+            let n = from.get(k);
+            k += 1;
+            let op = g(self.x.all.get(n), I_OP);
+            if !(op <= LAST_SINGLE || op == DOT || op == CONSTANT || op == INCOMING || op == WIDE || op == FETCH || op == PHI || op == NUMBER) { put(asked, n, 1); todo.add(&mut self.a, n); }
+        }
+        while todo.count > 0 {
+            let i = self.x.all.get(todo.last());
+            todo.count -= 1;
+            let phi = g(i, I_OP) == PHI;
+            let mut a = 0u64;
+            while a < if phi { g(i, I_Y) } else { 6 } {
+                let l = if phi { g(g(i, I_Z), a) } else { g(i, I_A + a) };
+                let c = if phi { g(i, I_N) } else { (g(i, I_COUNTS) >> (4 * a) as u32) & 15 };
+                a += 1;
+                let mut j = 0u64;
+                while j < c { let r = g(l, j); j += 1; if r != UNKNOWN && g(asked, r >> 2) == 0 { put(asked, r >> 2, 1); todo.add(&mut self.a, r >> 2); } }
+            }
+        }
+        k = 0;
+        while k < from.count { let n = from.get(k); k += 1; if g(asked, n) == 0 { put(self.x.all.get(n), I_OP, GONE); } }
+    }
+    /// Whole numbers that only say which row of an array is meant aren't below 0: to leave the fraction away is enough.
+    fn only_places(&mut self, from: &List) {
+        let other = self.a.words(self.x.all.count);
+        let mut k = from.count;
+        while k > 0 {
+            k -= 1;
+            let n = from.get(k);
+            let i = self.x.all.get(n);
+            let op = g(i, I_OP);
+            let phi = op == PHI;
+            let place = op == CONSTANT || (op == ADD || op == MUL || op == MAD) && g(other, n) == 0;
+            if op == TRUNC && g(other, n) == 0 { put(i, I_OP, FLOOR); }
+            let mut a = 0u64;
+            while a < if phi { g(i, I_Y) } else { 6 } {
+                let l = if phi { g(g(i, I_Z), a) } else { g(i, I_A + a) };
+                let c = if phi { g(i, I_N) } else { (g(i, I_COUNTS) >> (4 * a) as u32) & 15 };
+                a += 1;
+                let mut j = 0u64;
+                while j < c && !place { let r = g(l, j); j += 1; if r != UNKNOWN { put(other, r >> 2, 1); } }
+            }
+        }
+    }
+
+    /// Variables that the program put into the registers for truths and whole numbers.
+    fn banks(&mut self, from: &List) -> Got<()> {
+        let mut k = 0u64;
+        while k < from.count {
+            let i = self.x.all.get(from.get(k));
+            k += 1;
+            if g(i, I_OP) != CONSTANT { continue; }
+            let d = self.old_variable(g(i, I_X), g(i, I_Y));
+            if d == 0 || self.old_place(g(d, D_PLACES), 99).is_some() { continue; }
+            let (mut letter, mut place) = (98u64, self.old_place(g(d, D_PLACES), 98));
+            if place.is_none() { letter = 105; place = self.old_place(g(d, D_PLACES), 105); }
+            let Some(r) = place else { continue; };
+            if g(i, I_COUNTS) != 0 || self.stage == PS && self.model < 30 || self.model < 20 {
+                let n = self.node(E_NAME, g(d, D_TOKEN), 0, 0, 0, 0);
+                let t = self.register_name(letter, r);
+                return self.bad(n, 4509, &[said(b"invalid register semantic '"), t, said(b"', or variable must be bound to multiple register banks (c register binding required)")]);
+            }
+            put(i, I_OP, WIDE);
+            put(i, I_N, 1);
+            put(i, I_X, if letter == 98 { TRUTH_BANK } else { COUNT_BANK });
+            put(i, I_Y, r + g(i, I_Y) - g(d, D_OFFSET) / 4);
+            put(i, I_Z, d);
+        }
+        // An `if` can ask such a truth itself.
+        k = 0;
+        while k < from.count {
+            let i = self.x.all.get(from.get(k));
+            k += 1;
+            if g(i, I_OP) != IF { continue; }
+            let w = self.x.at(g(g(i, I_A), 0));
+            if g(w, I_OP) != WIDE || g(w, I_X) != TRUTH_BANK { continue; }
+            put(i, I_COUNTS, 0);
+            put(i, I_A, 0);
+            put(i, I_Y, IS_TRUE);
+            put(i, I_Z, g(w, I_Y));
+            put(i, I_WEB, g(w, I_Z));
+        }
+        Ok(())
+    }
+
+    /// Loops that only count to a number, or to a variable, do so by themselves: their test goes away.
+    fn counted_loops(&mut self, from: &List) {
+        let mut found = List::new(8 * 4);
+        let mut k = 0u64;
+        while k < from.count {
+            let l = self.x.all.get(from.get(k));
+            k += 1;
+            if g(l, I_OP) != LOOP { continue; }
+            put(l, I_Y, 0);
+            let mut t = k;
+            while t < from.count { let o = g(self.x.all.get(from.get(t)), I_OP); if o <= WIDE || o == GONE || o == CONSTANT || o == INCOMING || o == PHI || o == NUMBER { t += 1; } else { break; } }
+            if t + 3 >= from.count { continue; }
+            let (test, way) = (self.x.all.get(from.get(t)), self.x.all.get(from.get(t + 1)));
+            if g(test, I_OP) != IF || g(way, I_OP) != WAY || g(self.x.all.get(from.get(t + 2)), I_OP) != BREAK || g(self.x.all.get(from.get(t + 3)), I_OP) != ENDIF { continue; }
+            // Nobody else leaves, or what is after the loop would have to be told who did.
+            if g(test, I_Y) == IS_TRUE || g(g(way, I_X), J_WAYS_COUNT) != 1 { continue; }
+            let r = g(g(test, I_A), 0);
+            let c = self.x.at(r);
+            let op = g(c, I_OP);
+            if op != GE && op != LT { continue; }
+            // i >= n, or n < i for `<=`.
+            let (u, v) = (g(g(c, I_A), r & 3), g(g(c, I_A + 1), r & 3));
+            let (i, n) = if op == GE { (u, v) } else { (v, u) };
+            let f = self.x.at(i);
+            if g(f, I_OP) != PHI || g(f, I_Y) < 2 { continue; }
+            let mut even = false;
+            let mut j = k;
+            while j < t { if self.x.all.get(from.get(j)) == f { even = true; } j += 1; }
+            let first = g(g(g(f, I_Z), 0), i & 3);
+            if first == UNKNOWN { continue; }
+            j = 1;
+            while even && j < g(f, I_Y) {
+                let r = g(g(g(f, I_Z), j), i & 3);
+                let s = self.x.at(r);
+                if g(s, I_OP) != ADD { even = false; break; }
+                let (u, v) = (g(g(s, I_A), r & 3), g(g(s, I_A + 1), r & 3));
+                if !(u == i && self.x.is(v, ONE) || v == i && self.x.is(u, ONE)) { even = false; }
+                j += 1;
+            }
+            if !even { continue; }
+            let Some(first) = self.x.value(first) else { continue; };
+            let start = real(of_single(first));
+            if let Some(v) = self.x.value(n) {
+                // Counted as the loop would.
+                let v = real(of_single(v));
+                let mut rounds = 0u64;
+                let mut x = start;
+                while rounds <= 255 && !(if op == GE { x >= v } else { v < x }) { rounds += 1; x += 1.0; }
+                if rounds > 255 { continue; }
+                put(l, I_Y, 1);
+                put(l, I_Z, rounds);
+                j = 0;
+                while j < 4 { put(self.x.all.get(from.get(t + j)), I_OP, GONE); j += 1; }
+                continue;
+            }
+            if op != GE || start != 0.0 { continue; }
+            let q = self.x.at(n);
+            let d = if g(q, I_OP) == CONSTANT && g(q, I_COUNTS) == 0 && n & 3 == 0 { self.old_variable(g(q, I_X), g(q, I_Y)) } else if g(q, I_OP) == WIDE && g(q, I_X) == COUNT_BANK { g(q, I_Z) } else { 0 };
+            if d == 0 || self.model < 20 { continue; }
+            let y = g(d, D_TYPE);
+            if g(y, Y_KIND) != SCALAR || is_real(g(y, Y_BASE)) || g(y, Y_BASE) == BOOL { continue; }
+            let e = found.push(&mut self.a);
+            put(e, 0, l);
+            put(e, 1, d);
+            put(e, 2, c);
+            put(e, 3, t);
+        }
+        // Where there is a choice a variable is in the registers for whole numbers only if nothing else needs it.
+        let mut e = 0u64;
+        while e < found.count {
+            let r = found.record(e);
+            e += 1;
+            let d = g(r, 1);
+            let mut alone = self.model < 30 || self.old_place(g(d, D_PLACES), 105).is_some();
+            if !alone && self.old_place(g(d, D_PLACES), 99).is_none() { alone = !self.asked_elsewhere(from, &found, d); }
+            if !alone { continue; }
+            put(g(r, 0), I_Y, 2);
+            put(g(r, 0), I_Z, d);
+            k = 0;
+            while k < 4 { put(self.x.all.get(from.get(g(r, 3) + k)), I_OP, GONE); k += 1; }
+        }
+    }
+    /// Whether an instruction that isn't a loop's own test reads a variable.
+    fn asked_elsewhere(&self, from: &List, found: &List, d: u64) -> bool {
+        let mut k = 0u64;
+        while k < from.count {
+            let i = self.x.all.get(from.get(k));
+            k += 1;
+            let mut j = 0u64;
+            while j < found.count && g(found.record(j), 2) != i { j += 1; }
+            if j < found.count || g(i, I_OP) == GONE { continue; }
+            if g(i, I_OP) == PHI { let mut w = 0u64; while w < g(i, I_Y) { if self.has_of(g(g(i, I_Z), w), g(i, I_N), d) { return true; } w += 1; } }
+            let mut a = 0u64;
+            while a < 6 { if self.has_of(g(i, I_A + a), (g(i, I_COUNTS) >> (4 * a) as u32) & 15, d) { return true; } a += 1; }
+        }
+        false
+    }
+    fn has_of(&self, l: u64, n: u64, d: u64) -> bool {
+        let mut k = 0u64;
+        while k < n { let r = g(l, k); k += 1; if r != UNKNOWN { let i = self.x.at(r); if g(i, I_OP) == CONSTANT && self.old_variable(g(i, I_X), g(i, I_Y)) == d { return true; } } }
+        false
+    }
+}

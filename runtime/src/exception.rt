@@ -7,6 +7,7 @@
 //!
 //! Handlers are guest code. When one unwinds, it never returns here: `resume` leaves this call behind.
 
+use crate::arm;
 use crate::effects::*;
 use crate::module;
 use crate::own::{Buffer, copy, fill, scratch};
@@ -21,8 +22,8 @@ pub const CONTEXT_SIZE: u64 = 0x4D0;
 const C_FLAGS: u64 = 0x30;
 const C_MXCSR: u64 = 0x34;
 const C_EFLAGS: u64 = 0x44;
-const C_RAX: u64 = 0x78;
-const C_RSP: u64 = 0x98;
+pub const C_RAX: u64 = 0x78;
+pub const C_RSP: u64 = 0x98;
 pub const C_RIP: u64 = 0xF8;
 const C_FLOAT: u64 = 0x100;
 const C_XMM: u64 = 0x1A0;
@@ -47,10 +48,22 @@ const NESTED: u64 = 0x10;
 /// Where a frame of `stand` or of `s.call` has its mark.
 const MARK: u64 = 0xA8;
 
+/// Where a program goes on by its CONTEXT, and its stack pointer.
+fn at_pc<S: Sys>(s: &S) -> u64 { if s.arm() { arm::C_PC } else { C_RIP } }
+fn at_sp<S: Sys>(s: &S) -> u64 { if s.arm() { arm::C_SP } else { C_RSP } }
+pub fn pc_of<S: Sys>(s: &S, context: u64) -> u64 { peek(context + at_pc(s)) }
+pub fn sp_of<S: Sys>(s: &S, context: u64) -> u64 { peek(context + at_sp(s)) }
+pub fn set_pc<S: Sys>(s: &S, context: u64, pc: u64) { poke(context + at_pc(s), pc); }
+/// Where the thread itself stands.
+fn stack_of<S: Sys>(s: &S) -> u64 { if s.arm() { s.t(A_SP) } else { s.t(RSP) } }
+/// What a call gives back.
+fn set_result<S: Sys>(s: &S, context: u64, value: u64) { if s.arm() { poke(context + 8, value); } else { set_reg(context, 0, value); } }
+
 /// Writes the processor's state as a CONTEXT into memory that was checked.
 pub fn capture<S: Sys>(s: &S, to: u64) { capture_at(s.thread(), to) }
 /// The same for the thread of these records.
 pub fn capture_at(t: u64, to: u64) {
+    if peek(t + ARM) != 0 { return arm::capture_at(t, to); }
     poke32(to + C_FLAGS, FULL);
     poke32(to + C_MXCSR, peek(t + MXCSR));
     poke16(to + 0x38, 0x33);
@@ -77,9 +90,10 @@ pub fn capture_at(t: u64, to: u64) {
 }
 
 /// Takes the processor's state from a CONTEXT, as far as its flags say.
-pub fn restore<S: Sys>(s: &S, from: u64) { restore_at(s.thread(), from) }
+pub fn restore<S: Sys>(s: &S, from: u64) { restore_at(s.thread(), from); if s.arm() { return; } crate::k_process::take_upper(s, s.thread(), from); }
 /// The same for the thread of these records.
 pub fn restore_at(t: u64, from: u64) {
+    if peek(t + ARM) != 0 { return arm::restore_at(t, from); }
     let flags = peek32(from + C_FLAGS);
     if flags & 1 != 0 {
         poke(t + RIP, peek(from + C_RIP));
@@ -116,6 +130,7 @@ pub fn tell<S: Sys>(s: &S, record: u64, context: u64) {
     say(s, b"exception 0x", peek32(record + R_CODE), peek(record + R_ADDRESS), record, context);
     if context == 0 { return; }
     let mut b = Buffer::new(s);
+    if s.arm() { arm::describe(&mut b, context); s.tell(b.at, b.size); return; }
     let mut i = 0u64;
     while i < 16 { b.text(if i == 0 { b"rax " } else { b" " }); b.hex(reg(context, i), 12, false); i += 1; }
     s.tell(b.at, b.size);
@@ -144,8 +159,8 @@ fn say<S: Sys>(s: &S, start: &[u8], code: u64, address: u64, record: u64, contex
     // With MAST_TRACE, where it was called from too.
     if s.p(TELL_FAULTS) != 0 {
         let mut b = Buffer::new(s);
-        let sp = if context != 0 { peek(context + C_RSP) } else { s.t(RSP) };
-        b.text(b"rsp 0x");
+        let sp = if context != 0 { sp_of(s, context) } else { stack_of(s) };
+        b.text(if s.arm() { b"sp 0x" } else { b"rsp 0x" });
         b.hex(sp, 12, false);
         let mut i = 0u64;
         while i < 6 {
@@ -172,6 +187,7 @@ pub fn tell_stack<S: Sys>(s: &S, sp: u64) {
 
 /// Ends the process for an exception that nothing took.
 pub fn fatal<S: Sys>(s: &S, record: u64, context: u64) -> ! {
+    if crate::debug::raised(s, record, false) { s.resume(); }
     // A program that asks for no fault box gets no word, unless MAST_TRACE is on.
     if crate::threads::error_mode(s) & 2 == 0 || s.p(TRACE) != 0 { say(s, b"the program stopped with exception 0x", peek32(record + R_CODE), peek(record + R_ADDRESS), record, context); }
     let mut b = crate::own::Buffer::new(s);
@@ -190,12 +206,22 @@ pub fn fatal<S: Sys>(s: &S, record: u64, context: u64) -> ! {
         None => {}
     }
     s.event(b"crash", b.at, b.size);
+    crate::crash::report(s, record, context);
     process::leave(s, peek32(record + R_CODE))
 }
 
 /// The entry for an address: its place and the image's base.
 fn lookup<S: Sys>(s: &S, address: u64) -> Option<(u64, u64)> {
-    let m = match module::containing(s, address) { Some(m) => m, None => return crate::unwind_tables::find(s, address) };
+    let m = match module::containing(s, address) {
+        Some(m) => m,
+        None => {
+            let found = crate::unwind_tables::find(s, address);
+            if found.is_some() { return found; }
+            // An image that the program put there as a view of its section has a table of its own, as a DLL has.
+            let Some((base, size)) = crate::vm::image_view(s, address) else { return None; };
+            return match pe::function_entry(s, pe::Image { base, size }, address) { Some(e) => Some((e, base)), None => None };
+        }
+    };
     match pe::function_entry(s, module::image(m), address) { Some(e) => Some((e, peek(m + module::BASE))), None => None }
 }
 pub fn function_entry<S: Sys>(s: &S, address: u64) -> Option<(u64, u64)> { lookup(s, address) }
@@ -206,6 +232,7 @@ fn set_reg(context: u64, number: u64, value: u64) { poke(context + C_RAX + 8 * (
 /// Undoes one frame, as RtlVirtualUnwind does: the context becomes the caller's. It gives the handler's address
 /// or 0, its data, and the frame. `context` is memory of the runtime's.
 pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64) -> Result<(u64, u64, u64), Fault> {
+    if s.arm() { return arm::unwind(s, kind, base, pc, entry, context); }
     let mut e = entry;
     let mut offset = pc - base - peek32(e);
     let mut chained = false;
@@ -323,7 +350,8 @@ fn epilogue<S: Sys>(s: &S, pc: u64, context: u64, fp: u64) -> Result<bool, Fault
 fn short(value: u64) -> u64 { if value & 0x80 != 0 { value | 0xFFFFFFFFFFFFFF00 } else { value } }
 
 /// One step from a context to its caller's. A function without an entry is a leaf: it has only its return address.
-fn step<S: Sys>(s: &S, kind: u64, context: u64) -> Result<(u64, u64, u64, u64, u64), Fault> {
+pub fn step<S: Sys>(s: &S, kind: u64, context: u64) -> Result<(u64, u64, u64, u64, u64), Fault> {
+    if s.arm() { return arm::step(s, kind, context); }
     let pc = peek(context + C_RIP);
     match lookup(s, pc) {
         Some((entry, base)) => {
@@ -354,7 +382,7 @@ fn dispatcher(at: u64, pc: u64, base: u64, entry: u64, frame: u64, target: u64, 
 }
 
 /// Where the processor stands while the runtime calls handlers.
-struct Stand { pc: u64, sp: u64, at: u64 }
+struct Stand { pc: u64, sp: u64, at: u64, arm: (u64, u64, u64) }
 
 /// Makes room on the guest's stack below its stack pointer, for what handlers get to see, and lets the thread stand
 /// below that, in the same frame that `s.call` makes: an unwinder that comes by finds the way to where it stood.
@@ -362,12 +390,22 @@ struct Stand { pc: u64, sp: u64, at: u64 }
 fn stand<S: Sys>(s: &S, size: u64, mark: u64) -> Result<Stand, Fault> {
     let (pc, sp) = (s.t(RIP), s.t(RSP));
     let at = sp.wrapping_sub(size) & !63;
-    let low = at.wrapping_sub(0xC0);
+    let frame = if s.arm() { arm::FRAME } else { 0xC0 };
+    let low = at.wrapping_sub(frame) & !15;
     if low < s.t(STACK_LOW) + 0x4000 && sp >= s.t(STACK_LOW) && sp < s.t(STACK_HIGH) { return Err(Fault::Raise(STACK_OVERFLOW)); }
     // The stack grows a page at a time, as it would if the program touched it.
     let mut page = sp & !0xFFF;
     while page >= low & !0xFFF { vm::grow(s, page); page -= 4096; }
-    s.span(low, size + 0xC0, WRITE)?;
+    s.span(low, size + frame, WRITE)?;
+    if s.arm() {
+        let stood = arm::standing(s);
+        arm::frame(s, low);
+        poke(low + MARK, if mark == 0 { 0 } else { at + mark });
+        arm::stand_at(s, low);
+        s.set_t(RIP, s.p(CALL_RETURN));
+        s.set_t(RSP, low);
+        return Ok(Stand { pc, sp, at, arm: stood });
+    }
     poke(low + 0x80, pc);
     poke(low + 0x88, 0x33);
     poke(low + 0x90, s.t(FLAGS));
@@ -376,14 +414,14 @@ fn stand<S: Sys>(s: &S, size: u64, mark: u64) -> Result<Stand, Fault> {
     poke(low + MARK, if mark == 0 { 0 } else { at + mark });
     s.set_t(RIP, s.p(CALL_RETURN));
     s.set_t(RSP, low);
-    Ok(Stand { pc, sp, at })
+    Ok(Stand { pc, sp, at, arm: (0, 0, 0) })
 }
-fn back_from<S: Sys>(s: &S, from: &Stand) { s.set_t(RIP, from.pc); s.set_t(RSP, from.sp); }
+fn back_from<S: Sys>(s: &S, from: &Stand) { if s.arm() { arm::stand_again(s, from.arm); } s.set_t(RIP, from.pc); s.set_t(RSP, from.sp); }
 
 /// The DISPATCHER_CONTEXT of a search or an unwinding whose frame this is, or 0.
 fn under_way<S: Sys>(s: &S, pc: u64, sp: u64) -> Result<u64, Fault> {
     if pc != s.p(CALL_RETURN) { return Ok(0); }
-    let mark = s.r64(sp + MARK)?;
+    let mark = s.r64(sp + MARK - if s.arm() { 64 } else { 0 })?;
     if mark == 0 || s.r64((mark & !1) + 0x28)? == 0 { Ok(0) } else { Ok(mark) }
 }
 
@@ -406,27 +444,34 @@ pub fn raise_with<S: Sys>(s: &S, code: u64, flags: u64, list: u64, count: u64) -
     let c = scratch(s, CONTEXT_SIZE);
     fill(c, 0, CONTEXT_SIZE);
     capture(s, c);
+    if s.arm() { arm::behind(s, code, c); }
     dispatch(s, r, c)
 }
 
 /// Asks the handlers about a record and a context that the runtime has.
 pub fn dispatch<S: Sys>(s: &S, record: u64, context: u64) -> ! {
     tell(s, record, if s.narrow() { 0 } else { context });
+    if crate::debug::on(s) {
+        if !s.narrow() { restore(s, context); }
+        if crate::debug::raised(s, record, true) { s.resume(); }
+    }
     if s.narrow() { crate::narrow_exception::dispatch(s, record); }
     match ask(s, record, context) {
         Ok(at) => { restore(s, at); s.resume() }
         // The stack itself can't be used, or handlers fail in turn.
-        Err(_) => fatal(s, record, context),
+        Err(_) => { restore(s, context); fatal(s, record, context) }
     }
 }
 
 /// Gives the context to go on with.
 fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
     // The kernel puts both on the thread's stack, the context first.
-    let pointers_at = CONTEXT_SIZE + 0x20 + RECORD_SIZE + 8;
-    let at = stand(s, pointers_at + 0x80, pointers_at + 16 + 1)?.at;
-    let (context, record) = (at, at + CONTEXT_SIZE + 0x20);
+    let record_at = CONTEXT_SIZE + round_up(crate::k_process::EXTRA, 16);
+    let pointers_at = record_at + RECORD_SIZE + 8;
+    let at = stand(s, pointers_at + 0x80 + arm::KEPT, pointers_at + 16 + 1)?.at;
+    let (context, record) = (at, at + record_at);
     copy(context, c, CONTEXT_SIZE);
+    crate::k_process::put_upper(s, context);
     copy(record, r, RECORD_SIZE);
     let pointers = at + pointers_at;
     poke(pointers, record);
@@ -447,8 +492,8 @@ fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
     let mut steps = 0u64;
     let mut nested = 0u64;
     loop {
-        let pc = peek(walk + C_RIP);
-        let sp = peek(walk + C_RSP);
+        let pc = pc_of(s, walk);
+        let sp = sp_of(s, walk);
         if pc == 0 || sp & 7 != 0 || sp < s.t(STACK_LOW) || sp >= s.t(STACK_HIGH) || steps > 100000 { break; }
         steps += 1;
         let before = sp;
@@ -457,11 +502,13 @@ fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
             poke32(record + R_FLAGS, peek32(record + R_FLAGS) | NESTED);
             nested = most(nested, s.r64((mark & !1) + 0x18)?);
         } }
+        let called = keep_frame(s, walk, own);
         let found = step(s, 1, walk);
         let Ok((handler, data, frame, entry, base)) = found else { break; };
         if handler != 0 {
             if frame < s.t(STACK_LOW) || frame >= s.t(STACK_HIGH) { break; }
             dispatcher(own, pc, base, entry, frame, 0, context, handler, data, 0);
+            poke32(own + 0x4C, called);
             let answer = s.call(handler, &[record, frame, context, own])? & 0xFFFFFFFF;
             poke(own + 0x28, 0);
             if nested == frame { poke32(record + R_FLAGS, peek32(record + R_FLAGS) & !NESTED); nested = 0; }
@@ -472,10 +519,11 @@ fn ask<S: Sys>(s: &S, r: u64, c: u64) -> Answer {
                 _ => raise(s, INVALID_DISPOSITION, NONCONTINUABLE, &[]),
             }
         }
-        if peek(walk + C_RSP) <= before { break; }
+        if no_further(s, walk, pc, before) { break; }
     }
 
-    let filter = s.p(TOP_FILTER);
+    // With a debugger the filter isn't asked: SetUnhandledExceptionFilter's page says so.
+    let filter = if crate::debug::on(s) { 0 } else if s.p(NT_FILTER) != 0 { s.p(NT_FILTER) } else { s.p(TOP_FILTER) };
     if filter != 0 && code != STACK_BUFFER_OVERRUN {
         let answer = signed32(s.call(filter, &[pointers])?);
         if answer == 0xFFFFFFFFFFFFFFFF { return go_on(s, record, context); }
@@ -518,12 +566,22 @@ pub fn consolidate<S: Sys>(s: &S, target: u64, pc: u64, parameters: &[u64]) -> R
 /// the callback goes straight to the target's frame, past those that were unwound.
 fn call_consolidated<S: Sys>(s: &S, function: u64, record: u64, target: u64) -> Answer {
     let sp = s.t(RSP);
-    let size = 0xC0 + CONTEXT_SIZE;
+    let frame = if s.arm() { arm::FRAME } else { 0xC0 };
+    let size = frame + CONTEXT_SIZE;
     let top = sp.wrapping_sub(size + 0x40) & !63;
     if top < s.t(STACK_LOW) + 0x4000 && sp >= s.t(STACK_LOW) && sp < s.t(STACK_HIGH) { return Err(Fault::Raise(STACK_OVERFLOW)); }
     let mut page = sp & !0xFFF;
     while page >= (top - 8) & !0xFFF { vm::grow(s, page); page -= 4096; }
     s.span(top - 8, size + 8, WRITE)?;
+    if s.arm() {
+        // The funclet gets the registers that its function keeps.
+        arm::frame(s, top);
+        copy(top + arm::FRAME, target, CONTEXT_SIZE);
+        let own = scratch(s, arm::KEPT);
+        arm::keep_of(target, own);
+        arm::swap(s, own);
+        return s.call_framed(function, &[record], s.p(CONSOLIDATE_RETURN), top);
+    }
     poke(top + 0x80, peek(target + C_RIP));
     poke(top + 0x88, 0x33);
     poke(top + 0x90, peek32(target + C_EFLAGS));
@@ -540,11 +598,11 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
     let from = scratch(s, CONTEXT_SIZE);
     fill(from, 0, CONTEXT_SIZE);
     capture(s, from);
-    let back = s.r64(s.t(RSP))?;
+    let back = if s.arm() { s.t(A_X + 8 * 30) } else { s.r64(s.t(RSP))? };
     let own_at = CONTEXT_SIZE + 0x20;
-    let here = stand(s, own_at + 0x60 + RECORD_SIZE + 0x20, own_at)?;
+    let here = stand(s, own_at + 0x60 + arm::KEPT + RECORD_SIZE + 0x20, own_at)?;
     let (context, own) = (here.at, here.at + own_at);
-    let spare = own + 0x60;
+    let spare = own + 0x60 + arm::KEPT;
     copy(context, from, CONTEXT_SIZE);
     poke(own + 0x28, 0);
     let record = if given != 0 { s.span(given, RECORD_SIZE, WRITE)? } else {
@@ -559,29 +617,33 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
     let mut collided = 0u64;
     loop {
         copy(walk, context, CONTEXT_SIZE);
-        let pc = peek(walk + C_RIP);
-        let start = peek(walk + C_RSP);
+        let pc = pc_of(s, walk);
+        let start = sp_of(s, walk);
         if pc == 0 || start < s.t(STACK_LOW) || start >= s.t(STACK_HIGH) { break; }
         // An exception in a termination handler ends the unwinding that called it, and this one goes on from there.
         let mark = under_way(s, pc, start)?;
         if mark != 0 && mark & 1 == 0 {
             let old = s.span(s.r64(mark + 0x28)?, CONTEXT_SIZE, READ)?;
-            if peek(old + C_RSP) > start {
+            if sp_of(s, old) > start {
                 copy(context, old, CONTEXT_SIZE);
                 index = s.r32(mark + 0x48)?;
                 collided = COLLIDED;
                 continue;
             }
         }
+        let called = keep_frame(s, walk, own);
         let (handler, data, frame, entry, base) = step(s, 2, walk)?;
+        // A function without an entry has no frame that could be meant.
+        let frame = if s.arm() && entry == 0 { 1 } else { frame };
         if target != 0 && frame > target { raise(s, INVALID_UNWIND_TARGET, NONCONTINUABLE, &[]); }
         if handler != 0 {
             let mut more = collided | if frame == target { TARGET_UNWIND } else { 0 };
             loop {
                 dispatcher(own, pc, base, entry, frame, target_pc, context, handler, data, 0);
                 poke32(own + 0x48, index);
+                poke32(own + 0x4C, called);
                 poke32(record + R_FLAGS, (peek32(record + R_FLAGS) & !(TARGET_UNWIND | COLLIDED)) | more);
-                if frame == target { set_reg(context, 0, value); }
+                if frame == target { set_result(s, context, value); }
                 let answer = s.call(handler, &[record, frame, context, own])? & 0xFFFFFFFF;
                 poke(own + 0x28, 0);
                 match answer {
@@ -592,22 +654,22 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
             }
         }
         if frame == target && target != 0 {
-            set_reg(context, 0, value);
-            if target_pc != 0 { poke(context + C_RIP, target_pc); }
+            set_result(s, context, value);
+            if target_pc != 0 { set_pc(s, context, target_pc); }
             // The C++ catches that ran in the frames it left are over.
             crate::cxx::unwound(s, target, record);
             // A C++ catch block runs as a function of its own, which gives the place to go on at.
             if peek32(record + R_CODE) == 0x80000029 && peek32(record + R_COUNT) != 0 {
                 let next = call_consolidated(s, peek(record + R_PARAMETERS), record, context)?;
-                poke(context + C_RIP, next);
+                set_pc(s, context, next);
             }
             if output != 0 { s.give(output, context, CONTEXT_SIZE)?; }
             restore(s, context);
             // longjmp: the registers are those that setjmp kept.
-            if peek32(record + R_CODE) == 0x80000026 && peek32(record + R_COUNT) != 0 { crate::vcrt::load(s, peek(record + R_PARAMETERS))?; s.set_t(RAX, value); }
+            if peek32(record + R_CODE) == 0x80000026 && peek32(record + R_COUNT) != 0 { crate::vcrt::load(s, peek(record + R_PARAMETERS), value)?; }
             s.resume();
         }
-        if peek(walk + C_RSP) <= start { break; }
+        if no_further(s, walk, pc, start) { break; }
         index = 0;
         collided = 0;
         copy(context, walk, CONTEXT_SIZE);
@@ -618,10 +680,28 @@ pub fn unwind_to<S: Sys>(s: &S, target: u64, target_pc: u64, given: u64, value: 
     Ok(())
 }
 
+/// For the handlers of an ARM64 program: the registers that the frame in `walk` keeps go behind the DISPATCHER_CONTEXT. It tells
+/// whether the place in it is where a call returns to.
+fn keep_frame<S: Sys>(s: &S, walk: u64, own: u64) -> u64 {
+    if !s.arm() { return 0; }
+    arm::keep_of(walk, own + 0x60);
+    poke(own + 0x50, own + 0x60);
+    if arm::to_call(walk) { 1 } else { 0 }
+}
+/// Whether a step led to no frame further up. An ARM64 function may need no stack at all.
+pub fn no_further<S: Sys>(s: &S, walk: u64, pc: u64, before: u64) -> bool {
+    let sp = sp_of(s, walk);
+    if s.arm() { sp < before || (sp == before && pc_of(s, walk) == pc) } else { sp <= before }
+}
+
 /// __C_specific_handler, which compilers name for `__try`: the scope table after its address in `.xdata`.
 pub fn c_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64) -> Answer {
     let base = s.r64(own + 8)?;
-    let pc = s.r64(own)? - base;
+    let mut pc = s.r64(own)? - base;
+    // Where a call returns to may be in the next scope already.
+    if s.arm() && s.r32(own + 0x4C)? & 0xFF != 0 { pc -= 4; }
+    // What the blocks' functions get to find their function's variables with: on ARM64 it is that one's x29.
+    let place = if s.arm() { s.r64(s.r64(own + 0x50)? + 80)? } else { frame };
     let table = s.r64(own + 0x38)?;
     let count = s.r32(table)?;
     let flags = s.r32(record + R_FLAGS)?;
@@ -637,7 +717,7 @@ pub fn c_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64)
                 let here = stand(s, 0x20, 0)?;
                 poke(here.at, record);
                 poke(here.at + 8, context);
-                let answer = signed32(s.call(base + handler, &[here.at, frame])?);
+                let answer = signed32(arm::call_part(s, base + handler, &[here.at, place], own)?);
                 back_from(s, &here);
                 answer
             };
@@ -652,7 +732,7 @@ pub fn c_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64)
             if flags & TARGET_UNWIND != 0 && target >= start && target < end && (jump == 0 || jump != target) { return Ok(1); }
             if jump != 0 { if flags & TARGET_UNWIND != 0 && jump == target { return Ok(1); } continue; }
             s.w32(own + 0x48, i)?;
-            s.call(base + handler, &[1, frame])?;
+            arm::call_part(s, base + handler, &[1, place], own)?;
         }
     }
     Ok(1)
@@ -661,6 +741,7 @@ pub fn c_handler<S: Sys>(s: &S, record: u64, frame: u64, context: u64, own: u64)
 /// What the interpreter's stop means to the program. A page of the thread's stack that isn't there yet comes to
 /// be, and everything else is an exception.
 pub fn stopped<S: Sys>(s: &S, stop: u64) {
+    if s.arm() { return arm::stopped(s, stop); }
     if (stop == 4 || stop == 10 || stop == 12) && crate::narrow_gate::crossed(s) { return; }
     // An exception in 64-bit code of a 32-bit program is one of the program's.
     crate::narrow_gate::leave(s);
@@ -699,6 +780,12 @@ pub fn stopped<S: Sys>(s: &S, stop: u64) {
             let mut b = Buffer::new(s);
             b.text(b"the program uses an instruction that Mast can't run yet, at 0x");
             b.hex(pc, 12, false);
+            // What it is, as far as the page goes.
+            let mut i = 0u64;
+            while i < 15 {
+                match s.r8(pc + i) { Ok(byte) => { b.text(if i == 0 { b":" } else { b"" }); b.text(b" "); b.hex(byte, 2, false); } Err(_) => i = 15 }
+                i += 1;
+            }
             s.tell(b.at, b.size);
             raise(s, ILLEGAL_INSTRUCTION, 0, &[])
         }
@@ -742,17 +829,19 @@ pub fn walk<S: Sys>(s: &S, skip: u64, count: u64, to: u64) -> Answer {
     let c = scratch(s, CONTEXT_SIZE);
     fill(c, 0, CONTEXT_SIZE);
     capture(s, c);
-    let sp = s.t(RSP);
-    poke(c + C_RIP, s.r64(sp)?);
-    poke(c + C_RSP, sp + 8);
+    if s.arm() { arm::returned(c); } else {
+        let sp = s.t(RSP);
+        poke(c + C_RIP, s.r64(sp)?);
+        poke(c + C_RSP, sp + 8);
+    }
     let (mut i, mut n) = (0u64, 0u64);
     while n < count {
-        let pc = peek(c + C_RIP);
-        let before = peek(c + C_RSP);
+        let pc = pc_of(s, c);
+        let before = sp_of(s, c);
         if pc == 0 || before < s.t(STACK_LOW) || before >= s.t(STACK_HIGH) { break; }
         if i >= skip { s.w64(to + 8 * n, pc)?; n += 1; }
         i += 1;
-        if step(s, 0, c).is_err() || peek(c + C_RSP) <= before { break; }
+        if step(s, 0, c).is_err() || no_further(s, c, pc, before) { break; }
     }
     Ok(n)
 }

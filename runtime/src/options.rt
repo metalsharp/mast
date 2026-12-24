@@ -1,0 +1,162 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a person set for a game beside its engine, see app/CORE.md: variables of the program's own, where its DLLs come from,
+//! more arguments, the Windows that it is told, how many processors it sees, and how it is shown. `choices` reads them from the
+//! file and hands them to the new process as variables of the host's that begin with MAST_GAME_, which the guest doesn't see. Of
+//! several for one thing the last counts. The screen's size, the display mode and the priority are the host's, see
+//! `mast_option` in host/ui.m.
+
+use crate::effects::*;
+use crate::launch::starts;
+use crate::own::{ascii, keep, keep_wide, size_of_text, Buffer, Wide};
+use crate::state::*;
+use crate::text;
+
+// The record that OPTIONS leads to.
+const MAJOR: u64 = 0;
+const MINOR: u64 = 8;
+const BUILD: u64 = 16;
+const PACK: u64 = 24;
+const CORES: u64 = 32;
+const FULL: u64 = 40;
+/// The overrides: the name's text and its length, and the order; up to one without a name.
+const OVERRIDES: u64 = 48;
+const SIZE: u64 = 56;
+const MOST_OVERRIDES: u64 = 256;
+
+/// What Mast says that it is when nobody chose another: Windows 11 25H2, whose first number is still 10.
+pub const NEWEST: u64 = 26200;
+/// The versions that can be chosen: major, minor, build and service pack.
+fn version_of(at: u64) -> Option<(u64, u64, u64, u64)> {
+    let is = |t: &[u8]| -> bool { size_of_text(at) == t.len() as u64 && starts(at, t) };
+    if is(b"11") { Some((10, 0, NEWEST, 0)) } else if is(b"10") { Some((10, 0, 19045, 0)) } else if is(b"8.1") { Some((6, 3, 9600, 0)) }
+    else if is(b"8") { Some((6, 2, 9200, 0)) } else if is(b"7") { Some((6, 1, 7601, 1)) } else if is(b"vista") { Some((6, 0, 6002, 2)) }
+    else if is(b"xp") { Some((5, 1, 2600, 3)) } else { None }
+}
+
+/// How a DLL is found that a person has said it for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Order { Usual, Native, Own, NativeFirst, OwnFirst, Never }
+fn order_of(at: u64) -> u64 {
+    // `n`, `b`, `n,b`, `b,n` and `d`, or the words that they stand for.
+    let n = size_of_text(at);
+    let mut second = 0u64;
+    let mut i = 0u64;
+    while i < n { if peek8(at + i) == 44 && i + 1 < n { second = peek8(at + i + 1); if second == 32 && i + 2 < n { second = peek8(at + i + 2); } } i += 1; }
+    match (if n == 0 { 0 } else { peek8(at) }, second) { (110, 98) => 3, (98, 110) => 4, (110, _) => 1, (98, _) => 2, (100, _) if !starts(at, b"default") => 5, _ => 0 }
+}
+/// DLLs that are the core's own: no program works without Mast's.
+const CORE: [&[u8]; 15] = [b"ntdll.dll", b"kernel32.dll", b"kernelbase.dll", b"user32.dll", b"win32u.dll", b"gdi32.dll", b"gdi32full.dll", b"advapi32.dll",
+    b"sechost.dll", b"rpcrt4.dll", b"combase.dll", b"ole32.dll", b"ucrtbase.dll", b"msvcrt.dll", b"ws2_32.dll"];
+fn of_core<S: Place>(s: &S, name: Wide) -> bool {
+    if name.count > 11 && text::same(name.first(11), ascii(s, b"api-ms-win-")) || name.count > 7 && text::same(name.first(7), ascii(s, b"ext-ms-")) { return true; }
+    let mut i = 0usize;
+    while i < CORE.len() { if text::same(name, ascii(s, CORE[i])) { return true; } i += 1; }
+    false
+}
+
+/// The value of this option in one text of the host's environment.
+fn value(at: u64, name: &[u8]) -> Option<u64> { if starts(at, name) { Some(at + name.len() as u64) } else { None } }
+fn wide<S: Sys>(s: &S, at: u64) -> Wide { text::widen(s, text::UTF8, at, size_of_text(at)).0 }
+
+/// Reads the options, before anything of the guest's is there.
+pub fn read<S: Sys>(s: &S, environment: u64) {
+    let mut o = 0u64;
+    let mut overrides = Buffer::new(s);
+    let mut p = environment;
+    while p != 0 && peek(p) != 0 {
+        let at = peek(p);
+        p += 8;
+        if !starts(at, b"MAST_GAME_") { continue; }
+        if o == 0 { o = keep(SIZE); poke(o + MAJOR, 10); poke(o + BUILD, NEWEST); }
+        if let Some(v) = value(at, b"MAST_GAME_WINDOWS=") {
+            let (major, minor, build, pack) = match version_of(v) { Some(x) => x, None => (10, 0, NEWEST, 0) };
+            poke(o + MAJOR, major); poke(o + MINOR, minor); poke(o + BUILD, build); poke(o + PACK, pack);
+        } else if let Some(v) = value(at, b"MAST_GAME_CORES=") {
+            let n = text::number(wide(s, v), 10).0;
+            poke(o + CORES, if n <= 64 { n } else { 0 });
+        } else if let Some(v) = value(at, b"MAST_GAME_DISPLAY=") {
+            poke(o + FULL, if starts(v, b"full\0") { 1 } else { 0 });
+        } else if let Some(v) = value(at, b"MAST_GAME_OVERRIDE=") {
+            let mut n = 0u64;
+            while peek8(v + n) != 0 && peek8(v + n) != 61 { n += 1; }
+            if n == 0 || peek8(v + n) == 0 || overrides.size >= 24 * MOST_OVERRIDES { continue; }
+            let mut b = Buffer::new(s);
+            let name = text::widen(s, text::UTF8, v, n).0;
+            b.wide(name);
+            if name.after_last(46) == 0 { b.ascii(b".dll"); }
+            let name = b.done();
+            if of_core(s, name) || name.find(92) < name.count || name.find(47) < name.count { continue; }
+            let kept = keep_wide(name);
+            overrides.u64(kept.at);
+            overrides.u64(kept.count);
+            overrides.u64(order_of(v + n + 1));
+        }
+    }
+    if o == 0 { return; }
+    if overrides.size != 0 {
+        overrides.u64(0);
+        let kept = keep(overrides.size);
+        crate::own::copy(kept, overrides.at, overrides.size);
+        poke(o + OVERRIDES, kept);
+    }
+    s.set_p(OPTIONS, o);
+}
+
+fn field<S: Place>(s: &S, at: u64, usual: u64) -> u64 { let o = s.p(OPTIONS); if o == 0 { usual } else { peek(o + at) } }
+/// The version of Windows that the program is told: its two numbers, the build and the service pack.
+pub fn major<S: Place>(s: &S) -> u64 { field(s, MAJOR, 10) }
+pub fn minor<S: Place>(s: &S) -> u64 { field(s, MINOR, 0) }
+pub fn build<S: Place>(s: &S) -> u64 { field(s, BUILD, NEWEST) }
+pub fn pack<S: Place>(s: &S) -> u64 { field(s, PACK, 0) }
+/// How many processors the program sees, or 0 for all.
+pub fn cores<S: Place>(s: &S) -> u64 { field(s, CORES, 0) }
+/// Whether the program's window fills the screen though it doesn't ask for that.
+pub fn full<S: Place>(s: &S) -> bool { field(s, FULL, 0) != 0 }
+/// How a DLL of this name, without a folder, is found.
+pub fn order<S: Place>(s: &S, name: Wide) -> Order {
+    let mut at = field(s, OVERRIDES, 0);
+    let mut r = 0u64;
+    while at != 0 && peek(at) != 0 {
+        if text::same(name, Wide { at: peek(at), count: peek(at + 8) }) { r = peek(at + 16); }
+        at += 24;
+    }
+    match r { 1 => Order::Native, 2 => Order::Own, 3 => Order::NativeFirst, 4 => Order::OwnFirst, 5 => Order::Never, _ => Order::Usual }
+}
+
+/// The program's variables that a person set or took away, once it has the others.
+pub fn variables<S: Sys>(s: &S) {
+    if s.p(OPTIONS) == 0 { return; }
+    let n = cores(s);
+    if n != 0 && n < s.processors() + 1 {
+        let mut b = Buffer::new(s);
+        b.number(s.processors(), true);
+        let count = b.done();
+        crate::process::set_variable(s, ascii(s, b"NUMBER_OF_PROCESSORS"), Some(count));
+    }
+    let mut p = s.p(HOST_ENVIRONMENT);
+    while p != 0 && peek(p) != 0 {
+        let at = peek(p);
+        p += 8;
+        if let Some(v) = value(at, b"MAST_GAME_WITHOUT=") { if peek8(v) != 0 { crate::process::set_variable(s, wide(s, v), None); } }
+        if let Some(v) = value(at, b"MAST_GAME_VARIABLE=") {
+            let both = wide(s, v);
+            let split = both.find(61);
+            if split != 0 && split < both.count { crate::process::set_variable(s, both.first(split), Some(both.from(split + 1))); }
+        }
+    }
+}
+/// The program's command line with the arguments that a person added.
+pub fn line<S: Sys>(s: &S, given: Wide) -> Wide {
+    if s.p(OPTIONS) == 0 { return given; }
+    let mut more = 0u64;
+    let mut p = s.p(HOST_ENVIRONMENT);
+    while p != 0 && peek(p) != 0 { if let Some(v) = value(peek(p), b"MAST_GAME_ARGUMENTS=") { more = v; } p += 8; }
+    if more == 0 || peek8(more) == 0 { return given; }
+    let mut b = Buffer::new(s);
+    b.wide(given);
+    b.unit(32);
+    b.wide(wide(s, more));
+    b.done()
+}

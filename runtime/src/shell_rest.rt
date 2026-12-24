@@ -27,7 +27,7 @@ fn put_text<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Result<
     Ok(n < room)
 }
 fn exists<S: Sys>(s: &S, w: Wide) -> Result<bool, Fault> { Ok(crate::k_files::get_attributes(s, w)? != 0xFFFFFFFF) }
-fn joined<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
+pub fn joined<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
     let mut b = Buffer::new(s);
     b.wide(folder);
     if folder.count != 0 && !sep(folder.get(folder.count - 1)) { b.unit(92); }
@@ -35,7 +35,7 @@ fn joined<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
     b.done()
 }
 /// Calls a function that gives a pointer or a handle by its place, in 8 bytes, and gives that on in the program's size.
-fn through<S: Sys, F: Fn(u64) -> Answer>(s: &S, to: u64, call: F) -> Answer {
+pub fn through<S: Sys, F: Fn(u64) -> Answer>(s: &S, to: u64, call: F) -> Answer {
     let p = guest_keep(s, 8);
     if p == 0 { return Ok(E_OUTOFMEMORY); }
     let r = call(p);
@@ -45,7 +45,7 @@ fn through<S: Sys, F: Fn(u64) -> Answer>(s: &S, to: u64, call: F) -> Answer {
     r
 }
 
-// Item lists. Mast's have one item each, with the whole path, see `shellapi`.
+// Item lists, see `shellapi`.
 
 pub fn ILGetNext<S: Sys>(s: &S, list: u64) -> Answer { if list == 0 { return Ok(0); } let n = s.r16(list)?; Ok(if n == 0 { 0 } else { list + n }) }
 /// Whether a path is in a folder, and where its rest begins.
@@ -56,12 +56,15 @@ fn within(folder: Wide, w: Wide) -> Option<u64> {
     if sep(w.get(folder.count)) { Some(folder.count + 1) } else { None }
 }
 fn both<S: Sys>(s: &S, a: u64, b: u64) -> Result<Option<(Wide, Wide)>, Fault> { let (x, y) = (path_of_list(s, a)?, path_of_list(s, b)?); Ok(match (x, y) { (Some(x), Some(y)) => Some((x, y)), _ => None }) }
-/// ILFindChild: the part of the child's list that is below the parent, which is the whole list here.
+/// ILFindChild: the part of the child's list that is below the parent.
 pub fn ILFindChild<S: Sys>(s: &S, parent: u64, child: u64) -> Answer {
     if parent == 0 || child == 0 { return Ok(0); }
     if s.r16(parent)? == 0 { return Ok(child); }
     let Some((x, y)) = both(s, parent, child)? else { return Ok(0); };
-    Ok(match within(x, y) { Some(n) => if n == y.count { child + s.r16(child)? } else { child }, None => 0 })
+    if within(x, y).is_none() { return Ok(0); }
+    let (mut p, mut c) = (parent, child);
+    while s.r16(p)? != 0 && s.r16(c)? != 0 { p += s.r16(p)?; c += s.r16(c)?; }
+    Ok(c)
 }
 pub fn ILIsParent<S: Sys>(s: &S, parent: u64, child: u64, direct: u64) -> Answer {
     if parent == 0 || child == 0 { return Ok(0); }
@@ -107,36 +110,38 @@ pub fn SHILCreateFromPath<S: Sys>(s: &S, path: u64, to: u64, attributes: u64) ->
     Ok(0)
 }
 pub fn SHGetRealIDL<S: Sys>(s: &S, _folder: u64, list: u64, to: u64) -> Answer { let p = shellapi::ILClone(s, list)?; s.wp(to, p)?; Ok(if p == 0 { E_OUTOFMEMORY } else { 0 }) }
-/// SHBindToParent: every item of Mast's has its whole path, so it is below the desktop's folder by its own list.
-/// Partial: it fails as long as SHGetDesktopFolder does, which has no folder to give.
-pub fn SHBindToParent<S: Sys>(s: &S, list: u64, iid: u64, to: u64, last: u64) -> Answer {
+/// Binds to the folder that a list's last item is in, below `root` or the desktop.
+fn to_parent<S: Sys>(s: &S, root: u64, list: u64, context: u64, iid: u64, to: u64, last: u64) -> Answer {
     s.wp(to, 0)?;
     s.wantp(last, 0)?;
     if list == 0 || s.r16(list)? == 0 { return Ok(E_INVALIDARG); }
-    let p = guest_keep(s, 8);
-    let r = shellapi::SHGetDesktopFolder(s, p)?;
-    let folder = s.r64(p)?;
-    free_guest(s, p);
-    if bad(r) { return Ok(r); }
-    let r = s.call(method(s, folder, 0)?, &[folder, iid, to])?;
-    s.call(method(s, folder, 2)?, &[folder])?;
-    if !bad(r) { s.wantp(last, list)?; }
+    let parent = shellapi::ILClone(s, list)?;
+    if parent == 0 { return Ok(E_OUTOFMEMORY); }
+    shellapi::ILRemoveLastID(s, parent)?;
+    let r = if s.r16(parent)? != 0 { SHBindToObject(s, root, parent, context, iid, to)? }
+        else if root != 0 { s.call(method(s, root, 0)?, &[root, iid, to])? }
+        else {
+            let f = crate::folders::new_folder(s, None);
+            if f == 0 { return Ok(E_OUTOFMEMORY); }
+            let r = through(s, to, |p: u64| crate::folders::MastFolder_QueryInterface(s, f, iid, p))?;
+            crate::folders::MastFolder_Release(s, f)?;
+            r
+        };
+    crate::ole::CoTaskMemFree(s, parent)?;
+    if !bad(r) { let l = shellapi::ILFindLastID(s, list)?; s.wantp(last, l)?; }
     Ok(r)
 }
-/// The folder that a list is from is of no matter for a list with a whole path.
-pub fn SHBindToFolderIDListParent<S: Sys>(s: &S, _root: u64, list: u64, iid: u64, to: u64, last: u64) -> Answer { SHBindToParent(s, list, iid, to, last) }
-pub fn SHBindToFolderIDListParentEx<S: Sys>(s: &S, _root: u64, list: u64, _context: u64, iid: u64, to: u64, last: u64) -> Answer { SHBindToParent(s, list, iid, to, last) }
+pub fn SHBindToParent<S: Sys>(s: &S, list: u64, iid: u64, to: u64, last: u64) -> Answer { to_parent(s, 0, list, 0, iid, to, last) }
+pub fn SHBindToFolderIDListParent<S: Sys>(s: &S, root: u64, list: u64, iid: u64, to: u64, last: u64) -> Answer { to_parent(s, root, list, 0, iid, to, last) }
+pub fn SHBindToFolderIDListParentEx<S: Sys>(s: &S, root: u64, list: u64, context: u64, iid: u64, to: u64, last: u64) -> Answer { to_parent(s, root, list, context, iid, to, last) }
 /// SHBindToObject: IShellFolder's BindToObject, of the desktop if no folder is given.
 pub fn SHBindToObject<S: Sys>(s: &S, folder: u64, list: u64, context: u64, iid: u64, to: u64) -> Answer {
     s.wp(to, 0)?;
     if folder != 0 { return s.call(method(s, folder, 5)?, &[folder, list, context, iid, to]); }
-    let p = guest_keep(s, 8);
-    let r = shellapi::SHGetDesktopFolder(s, p)?;
-    let f = s.r64(p)?;
-    free_guest(s, p);
-    if bad(r) { return Ok(r); }
-    let r = s.call(method(s, f, 5)?, &[f, list, context, iid, to]);
-    s.call(method(s, f, 2)?, &[f])?;
+    let f = crate::folders::new_folder(s, None);
+    if f == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = through(s, to, |p: u64| crate::folders::MastFolder_BindToObject(s, f, list, context, iid, p));
+    crate::folders::MastFolder_Release(s, f)?;
     r
 }
 /// SHGetNameFromIDList: as an item gives it, IShellItem's GetDisplayName. IID_IShellItem is {43826D1E-E718-42EE-BC55-A1E261C37BFE}.
@@ -153,10 +158,15 @@ pub fn SHGetNameFromIDList<S: Sys>(s: &S, list: u64, form: u64, to: u64) -> Answ
     s.call(method(s, item, 2)?, &[item])?;
     r
 }
-pub fn SHCreateItemWithParent<S: Sys>(s: &S, parent: u64, _folder: u64, child: u64, iid: u64, to: u64) -> Answer {
+pub fn SHCreateItemWithParent<S: Sys>(s: &S, parent: u64, folder: u64, child: u64, iid: u64, to: u64) -> Answer {
     if child == 0 { return Ok(E_INVALIDARG); }
-    let list = if s.r16(child)? == 0 && parent != 0 { parent } else { child };
-    through(s, to, |p: u64| crate::com::SHCreateItemFromIDList(s, list, iid, p))
+    let w = if parent != 0 {
+        let l = shellapi::ILCombine(s, parent, child)?;
+        let w = path_of_list(s, l)?;
+        crate::ole::CoTaskMemFree(s, l)?;
+        w
+    } else { crate::folders::below_any(s, folder, child)? };
+    match w { Some(w) => item_at(s, w, 0, iid, to), None => Ok(E_INVALIDARG) }
 }
 /// SHCreateShellItemArrayFromIDLists: an array of an item for each list.
 pub fn SHCreateShellItemArrayFromIDLists<S: Sys>(s: &S, count: u64, lists: u64, to: u64) -> Answer {
@@ -177,7 +187,7 @@ pub fn SHCreateShellItemArrayFromIDLists<S: Sys>(s: &S, count: u64, lists: u64, 
     Ok(0)
 }
 /// An item of a path of the runtime's.
-fn item_at<S: Sys>(s: &S, w: Wide, context: u64, iid: u64, to: u64) -> Answer {
+pub fn item_at<S: Sys>(s: &S, w: Wide, context: u64, iid: u64, to: u64) -> Answer {
     let p = guest_wide(s, w)?;
     let r = through(s, to, |q: u64| crate::com::SHCreateItemFromParsingName(s, p, context, iid, q));
     free_guest(s, p);
@@ -220,9 +230,9 @@ fn known<S: Sys>(s: &S, id: u64, flags: u64, name: Wide, iid: u64, to: u64) -> A
 pub fn SHCreateItemInKnownFolder<S: Sys>(s: &S, id: u64, flags: u64, name: u64, iid: u64, to: u64) -> Answer { let w = maybe_wide(s, name)?; known(s, id, flags, w, iid, to) }
 pub fn SHGetKnownFolderItem<S: Sys>(s: &S, id: u64, flags: u64, _token: u64, iid: u64, to: u64) -> Answer { known(s, id, flags, Wide { at: 0, count: 0 }, iid, to) }
 /// SHGetDataFromIDList: SHGDFIL_FINDDATA 1, a WIN32_FIND_DATA of 592 bytes, or of 320 in the A form. Partial: nothing else.
-fn find_data<S: Sys>(s: &S, list: u64, form: u64, to: u64, size: u64, narrow: bool) -> Answer {
+fn find_data<S: Sys>(s: &S, folder: u64, list: u64, form: u64, to: u64, size: u64, narrow: bool) -> Answer {
     if form & 0xFFFFFFFF != 1 || size & 0xFFFFFFFF < if narrow { 318 } else { 592 } { return Ok(E_INVALIDARG); }
-    let Some(w) = path_of_list(s, list)? else { return Ok(E_INVALIDARG); };
+    let Some(w) = crate::folders::below_any(s, folder, list)? else { return Ok(E_INVALIDARG); };
     let p = guest_wide(s, w)?;
     let h = if narrow {
         let q = guest_keep(s, 3 * w.count + 2);
@@ -237,8 +247,8 @@ fn find_data<S: Sys>(s: &S, list: u64, form: u64, to: u64, size: u64, narrow: bo
     crate::k_files::FindClose(s, h)?;
     Ok(0)
 }
-pub fn SHGetDataFromIDListW<S: Sys>(s: &S, _folder: u64, list: u64, form: u64, to: u64, size: u64) -> Answer { find_data(s, list, form, to, size, false) }
-pub fn SHGetDataFromIDListA<S: Sys>(s: &S, _folder: u64, list: u64, form: u64, to: u64, size: u64) -> Answer { find_data(s, list, form, to, size, true) }
+pub fn SHGetDataFromIDListW<S: Sys>(s: &S, folder: u64, list: u64, form: u64, to: u64, size: u64) -> Answer { find_data(s, folder, list, form, to, size, false) }
+pub fn SHGetDataFromIDListA<S: Sys>(s: &S, folder: u64, list: u64, form: u64, to: u64, size: u64) -> Answer { find_data(s, folder, list, form, to, size, true) }
 pub fn SHCoCreateInstance<S: Sys>(s: &S, name: u64, class: u64, outer: u64, iid: u64, to: u64) -> Answer {
     if name == 0 { return through(s, to, |p: u64| crate::classes::CoCreateInstance(s, class, outer, 1, iid, p)); }
     let p = guest_keep(s, 16);
@@ -607,3 +617,4 @@ pub fn VerInstallFileA<S: Sys>(s: &S, flags: u64, from: u64, name: u64, source: 
 }
 pub fn GetFileVersionInfoSizeExA<S: Sys>(s: &S, _flags: u64, name: u64, zero: u64) -> Answer { crate::k_reg::GetFileVersionInfoSizeA(s, name, zero) }
 pub fn GetFileVersionInfoExA<S: Sys>(s: &S, _flags: u64, name: u64, zero: u64, size: u64, to: u64) -> Answer { crate::k_reg::GetFileVersionInfoA(s, name, zero, size, to) }
+pub fn DllGetVersion<S: Sys>(s: &S, to: u64) -> Answer { crate::shl_more::give_version(s, to, 10, 26100) }

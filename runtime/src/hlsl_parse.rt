@@ -1,0 +1,716 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The parser: tokens into the records of `hlsl_tree`, after Microsoft's "Language Syntax (HLSL)". What a name means, and
+//! whether types fit, is found when a function is evaluated, see `hlsl_eval`.
+
+use crate::hlsl::Bytes;
+use crate::hlsl_base::*;
+use crate::hlsl_pre::*;
+use crate::hlsl_tree::*;
+use crate::state::*;
+
+const OPEN: u64 = 40;
+const CLOSE: u64 = 41;
+const COMMA: u64 = 44;
+const SEMICOLON: u64 = 59;
+const COLON: u64 = 58;
+const LESS: u64 = 60;
+const EQUALS: u64 = 61;
+const MORE: u64 = 62;
+const SQUARE: u64 = 91;
+const SQUARE_END: u64 = 93;
+const CURLY: u64 = 123;
+const CURLY_END: u64 = 125;
+
+/// Where a list of linked records begins and ends.
+#[derive(Clone, Copy)]
+pub struct Chain { pub first: u64, pub last: u64, pub count: u64 }
+impl Chain {
+    pub fn new() -> Chain { Chain { first: 0, last: 0, count: 0 } }
+    /// `next` is the word that links them.
+    pub fn add(&mut self, r: u64, next: u64) { if self.last == 0 { self.first = r; } else { put(self.last, next, r); } self.last = r; self.count += 1; }
+}
+
+impl Hl {
+    pub fn token(&self, more: u64) -> u64 { let i = self.at + more; self.tokens.record(least(i, self.tokens.count - 1)) }
+    pub fn next_is(&self, s: u64) -> bool { self.ahead_is(0, s) }
+    pub fn ahead_is(&self, more: u64, s: u64) -> bool { let t = self.token(more); g(t, T_KIND) == SIGN && g(t, T_VALUE) == s }
+    fn key_ahead(&self, more: u64) -> u64 { let t = self.token(more); if g(t, T_KIND) == NAME { g(g(t, T_VALUE), W_KEY) } else { 0 } }
+    fn takes(&mut self, s: u64) -> bool { if self.next_is(s) { self.at += 1; true } else { false } }
+    fn takes_key(&mut self, k: u64) -> bool { if self.key_ahead(0) == k { self.at += 1; true } else { false } }
+    pub fn unexpected<T>(&mut self) -> Got<T> {
+        let t = self.token(0);
+        let p = token_place(t);
+        if g(t, T_KIND) == END { return Err(self.log.error(p, 3000, &[said(b"syntax error: unexpected end of file")])); }
+        let what = token_text(t);
+        Err(self.log.error(p, 3000, &[said(b"syntax error: unexpected token '"), what, said(b"'")]))
+    }
+    fn wants(&mut self, s: u64) -> Got<()> {
+        if self.takes(s) { return Ok(()); }
+        // `>>` closes two lists.
+        if s == MORE && self.next_is(sign(b">>")) { let t = self.token(0); put(t, T_VALUE, MORE); put(t, T_AT, g(t, T_AT) + 1); put(t, T_SIZE, 1); return Ok(()); }
+        self.unexpected()
+    }
+    fn wants_name(&mut self) -> Got<u64> { let t = self.token(0); if g(t, T_KIND) != NAME { return self.unexpected(); } self.at += 1; Ok(g(t, T_VALUE)) }
+    /// Goes past everything up to what closes the bracket that is next.
+    fn past(&mut self, open: u64, close: u64) -> Got<()> {
+        let mut deep = 0u64;
+        loop {
+            if g(self.token(0), T_KIND) == END { return self.unexpected(); }
+            if self.next_is(open) { deep += 1; } else if self.next_is(close) { deep -= 1; }
+            self.at += 1;
+            if deep == 0 { return Ok(()); }
+        }
+    }
+    fn inside(&mut self, name: u64) -> u64 {
+        if self.within.size == 0 { return name; }
+        let mut x = Text::new();
+        x.bytes(self.within);
+        x.bytes(word(name));
+        let b = copy_in(&mut self.a, x.whole());
+        x.release();
+        self.intern(b)
+    }
+
+    /// The whole source.
+    pub fn unit(&mut self) -> Got<()> {
+        let mut i = 0u64;
+        while i < self.tokens.count { let t = self.tokens.record(i); if g(t, T_KIND) == NAME { let n = self.intern(token_text(t)); put(t, T_VALUE, n); } i += 1; }
+        self.many(END)
+    }
+    fn many(&mut self, end: u64) -> Got<()> {
+        loop {
+            let t = self.token(0);
+            if g(t, T_KIND) == END { if end == END { return Ok(()); } return self.unexpected(); }
+            if end != END && self.takes(end) { return Ok(()); }
+            self.outer()?;
+        }
+    }
+    fn outer(&mut self) -> Got<()> {
+        if self.takes(SEMICOLON) { return Ok(()); }
+        let k = self.key_ahead(0);
+        if k == K_PACK { self.at += 2; let b = token_text(self.token(0)); self.rows_first = b.is(b"row_major"); self.at += 2; return Ok(()); }
+        if k == K_CBUFFER || k == K_TBUFFER { return self.constants(k == K_TBUFFER); }
+        if k == K_TECHNIQUE {
+            while !self.next_is(CURLY) { if g(self.token(0), T_KIND) == END { return self.unexpected(); } self.at += 1; }
+            return self.past(CURLY, CURLY_END);
+        }
+        if k == K_NAMESPACE {
+            self.at += 1;
+            let name = self.wants_name()?;
+            self.wants(CURLY)?;
+            let old = self.within;
+            let mut x = Text::new();
+            x.bytes(old);
+            x.bytes(word(name));
+            x.text(b"::");
+            self.within = copy_in(&mut self.a, x.whole());
+            x.release();
+            self.many(CURLY_END)?;
+            self.within = old;
+            return Ok(());
+        }
+        if k == K_TYPEDEF { return self.alias(); }
+        let marks = self.marks()?;
+        self.declared(marks, 0)
+    }
+    /// `[…]` before a function: records of a name, the first argument and the next.
+    fn marks(&mut self) -> Got<u64> {
+        let mut c = Chain::new();
+        while self.next_is(SQUARE) {
+            self.at += 1;
+            let twice = self.takes(SQUARE);
+            let token = self.token(0);
+            let name = self.wants_name()?;
+            let r = self.a.words(4);
+            put(r, 1, name);
+            put(r, 3, token);
+            if self.takes(OPEN) { let l = self.arguments(CLOSE)?; put(r, 2, l.first); }
+            self.wants(SQUARE_END)?;
+            if twice { self.wants(SQUARE_END)?; }
+            c.add(r, 0);
+        }
+        Ok(c.first)
+    }
+    fn alias(&mut self) -> Got<()> {
+        self.at += 1;
+        let modes = self.modes(0);
+        let y = self.kind(modes)?;
+        loop {
+            let name = self.wants_name()?;
+            let sizes = self.sizes()?;
+            let y = self.settled(y, sizes, 0)?;
+            let name = self.inside(name);
+            put(name, W_TYPE, y);
+            if !self.takes(COMMA) { break; }
+        }
+        self.wants(SEMICOLON)
+    }
+    fn modes(&mut self, modes: u64) -> u64 {
+        let mut m = modes;
+        loop {
+            let k = self.key_ahead(0);
+            if k & 0xFF != K_MODE { return m; }
+            // `sample`, `point` and others are names too where no type follows.
+            let t = self.token(1);
+            if g(t, T_KIND) != NAME { return m; }
+            m |= k >> 8;
+            self.at += 1;
+        }
+    }
+
+    // Types.
+
+    /// What a name stands for as a type, in the namespaces around it.
+    fn type_of(&mut self, name: u64) -> u64 {
+        if self.within.size != 0 { let n = self.inside(name); if g(n, W_TYPE) != 0 { return g(n, W_TYPE); } }
+        g(name, W_TYPE)
+    }
+    /// Whether a type begins here; a type's name before a sign that isn't `<`, `::` or `(` is something else's name.
+    fn type_ahead(&mut self, more: u64) -> bool {
+        let t = self.token(more);
+        if g(t, T_KIND) != NAME { return false; }
+        let k = self.key_ahead(more);
+        if k == K_STRUCT || k == K_CLASS { return true; }
+        if k & 0xFF == K_MODE { let n = self.token(more + 1); return g(n, T_KIND) == NAME; }
+        if self.ahead_is(more + 1, sign(b"::")) { let (n, m) = self.qualified(more); return g(n, W_TYPE) != 0 && g(self.token(more + m), T_KIND) == NAME; }
+        let name = g(t, T_VALUE);
+        self.type_of(name) != 0
+    }
+    /// The name `A::B` from a token on, and how many tokens it has.
+    fn qualified(&mut self, more: u64) -> (u64, u64) {
+        let mut name = g(self.token(more), T_VALUE);
+        let mut n = 1u64;
+        while self.ahead_is(more + n, sign(b"::")) && g(self.token(more + n + 1), T_KIND) == NAME {
+            let mut x = Text::new();
+            x.bytes(word(name));
+            x.text(b"::");
+            x.bytes(token_text(self.token(more + n + 1)));
+            let b = copy_in(&mut self.a, x.whole());
+            x.release();
+            name = self.intern(b);
+            n += 2;
+        }
+        (name, n)
+    }
+    fn number(&mut self, n: u64, what: u64) -> Got<u64> {
+        let v = self.constant(n)?;
+        if v == 0 || v > 0xFFFF && what == 0 || what != 0 && v > what { let p = token_place(g(n, N_TOKEN)); return Err(self.log.error(p, 3053, &[said(b"dimensions out of range")])); }
+        Ok(v)
+    }
+    pub fn kind(&mut self, modes: u64) -> Got<u64> {
+        let k = self.key_ahead(0);
+        if k == K_STRUCT || k == K_CLASS || k == K_INTERFACE { return self.structured(); }
+        if g(self.token(0), T_KIND) != NAME { return self.unexpected(); }
+        let (name, n) = self.qualified(0);
+        let w = if n == 1 { self.type_of(name) } else { g(name, W_TYPE) };
+        if w == 0 { let t = self.token(0); let p = token_place(t); return Err(self.log.error(p, 3000, &[said(b"unrecognized identifier '"), word(name), said(b"'")])); }
+        self.at += n;
+        let first = if modes & ROW_MAJOR != 0 { true } else if modes & COLUMN_MAJOR != 0 { false } else { self.rows_first };
+        if w >> 32 != 0 {
+            if g(w, Y_KIND) == MATRIX && modes & (ROW_MAJOR | COLUMN_MAJOR) != 0 { return Ok(self.matrix(g(w, Y_BASE), g(w, Y_ROWS), g(w, Y_COLS), first)); }
+            return Ok(w);
+        }
+        let tag = w & 0xFF;
+        if tag == 1 { return Ok(self.matrix((w >> 8) & 0xFF, (w >> 16) & 0xFF, w >> 24, first)); }
+        if tag == 5 { if g(self.token(0), T_KIND) == NAME && word(g(self.token(0), T_VALUE)).is(b"int") { self.at += 1; } return Ok(self.scalar(UINT)); }
+        if tag == 3 || tag == 4 {
+            let mut base = FLOAT;
+            let (mut a, mut b) = (4u64, 4u64);
+            if self.takes(LESS) {
+                let y = self.kind(0)?;
+                base = g(y, Y_BASE);
+                if self.takes(COMMA) { let e = self.binary(8)?; a = self.number(e, 4)?; }
+                if tag == 4 && self.takes(COMMA) { let e = self.binary(8)?; b = self.number(e, 4)?; }
+                self.wants(MORE)?;
+            }
+            return Ok(if tag == 3 { self.vector(base, a) } else { self.matrix(base, a, b, first) });
+        }
+        let o = (w >> 8) & 0xFF;
+        let mut element = 0u64;
+        let mut more = if (w >> 8) & ORDERED != 0 { ORDERED } else { 0 };
+        if self.takes(LESS) {
+            let m = self.modes(0);
+            element = self.kind(m)?;
+            if m & (SNORM | UNORM) != 0 {
+                // The type is one of its own, so that others of its shape stay as they are.
+                let e = self.a.words(Y_INTERFACE + 1);
+                crate::own::copy(e, element, 8 * (Y_INTERFACE + 1));
+                put(e, Y_NORM, if m & SNORM != 0 { 1 } else { 2 });
+                element = e;
+            }
+            if self.takes(COMMA) { let e = self.binary(8)?; more = self.constant(e)?; }
+            self.wants(MORE)?;
+        } else if o >= O_TEXTURE1 && o <= O_BUFFER || o >= O_RW_TEXTURE1 && o <= O_RW_BUFFER { element = self.vector(FLOAT, 4); }
+        Ok(self.object(o, element, more))
+    }
+    fn structured(&mut self) -> Got<u64> {
+        let interface = self.key_ahead(0) == K_INTERFACE;
+        self.at += 1;
+        let mut name = 0u64;
+        if g(self.token(0), T_KIND) == NAME { name = self.wants_name()?; name = self.inside(name); }
+        // `struct S x;` names one that is there.
+        if !self.next_is(CURLY) && !self.next_is(COLON) { if name != 0 && g(name, W_TYPE) >> 32 != 0 { return Ok(g(name, W_TYPE)); } if self.next_is(SEMICOLON) { let y = self.structure(name); return Ok(y); } return self.unexpected(); }
+        let y = self.structure(name);
+        if interface { put(y, Y_INTERFACE, 1); }
+        if self.takes(COLON) {
+            loop {
+                if g(self.token(0), T_KIND) != NAME { return self.unexpected(); }
+                let (p, n) = self.qualified(0);
+                self.at += n;
+                let p = self.type_of(p);
+                if p >> 32 != 0 && g(p, Y_INTERFACE) == 0 {
+                    put(y, Y_PARENT, p);
+                    let mut d = g(p, Y_FIELDS);
+                    while d != 0 { let c = self.a.words(D_WORDS); crate::own::copy(c, d, 8 * D_WORDS); put(c, D_NEXT, 0); self.add_field(y, c); d = g(d, D_NEXT); }
+                }
+                if !self.takes(COMMA) { break; }
+            }
+        }
+        if name != 0 { put(name, W_TYPE, y); }
+        self.wants(CURLY)?;
+        let old = self.within;
+        while !self.takes(CURLY_END) {
+            if self.takes(SEMICOLON) { continue; }
+            let marks = self.marks()?;
+            self.declared(marks, y)?;
+            self.within = old;
+        }
+        Ok(y)
+    }
+    /// `[2][3]`, as linked expressions, the outermost first. `[]` is the number 0.
+    fn sizes(&mut self) -> Got<u64> {
+        let mut c = Chain::new();
+        while self.next_is(SQUARE) {
+            let t = self.token(0);
+            self.at += 1;
+            let e = if self.next_is(SQUARE_END) { self.node(E_NUMBER, t, LITERAL_INT, 0, 0, 0) } else { self.expression()? };
+            // The same expression isn't in two lists.
+            let n = self.a.words(8);
+            crate::own::copy(n, e, 64);
+            put(n, N_NEXT, 0);
+            self.wants(SQUARE_END)?;
+            c.add(n, N_NEXT);
+        }
+        Ok(c.first)
+    }
+    /// The type with its arrays. `whole` is how many numbers its initializer has, for `[]`.
+    pub fn settled(&mut self, y: u64, sizes: u64, whole: u64) -> Got<u64> {
+        if sizes == 0 { return Ok(y); }
+        let inner = self.settled(y, g(sizes, N_NEXT), whole)?;
+        let open = g(sizes, N_KIND) == E_NUMBER && g(sizes, N_B) == 0;
+        let n = if open { if whole == 0 || g(inner, Y_FLAT) == 0 { 0 } else { whole / g(inner, Y_FLAT) } } else { self.number(sizes, 0)? };
+        Ok(self.array(inner, n))
+    }
+
+    /// Only arrays of textures and the like may be without a size in the end.
+    pub fn has_sizes(&mut self, y: u64, d: u64) -> Got<()> {
+        let mut inner = y;
+        let mut open = false;
+        while g(inner, Y_KIND) == ARRAY { let e = g(inner, Y_ELEMENT); if g(inner, Y_FLAT) == 0 && g(e, Y_FLAT) != 0 { open = true; } inner = e; }
+        if !open || g(inner, Y_KIND) == OBJECT { return Ok(()); }
+        let p = token_place(g(d, D_TOKEN));
+        Err(self.log.error(p, 3072, &[said(b"array dimensions of type must be explicit")]))
+    }
+
+    // Declarations.
+
+    /// `: SEMANTIC`, `: register(…)`, `: packoffset(…)`, and annotations.
+    fn after_name(&mut self, d: u64) -> Got<()> {
+        while self.takes(COLON) {
+            let k = self.key_ahead(0);
+            if k != K_REGISTER && k != K_PACKOFFSET { let n = self.wants_name()?; put(d, D_SEMANTIC, n); continue; }
+            self.at += 1;
+            self.wants(OPEN)?;
+            let r = self.a.words(6);
+            let mut n = self.wants_name()?;
+            // A profile that it's for comes before the register, a space after it.
+            let mut space = 0u64;
+            if self.takes(COMMA) { let more = self.wants_name()?; if word(more).starts(b"space") { space = more; } else { put(r, R_PROFILE, n); n = more; } }
+            let (letter, number) = numbered(word(n));
+            put(r, R_LETTER, if k == K_PACKOFFSET { 112 } else { crate::own::lower(letter.get(0)) });
+            put(r, R_NUMBER, number);
+            put(r, R_COMPONENT, 0);
+            if self.takes(SQUARE) { let e = self.expression()?; let more = self.constant(e)?; put(r, R_NUMBER, number + more); self.wants(SQUARE_END)?; }
+            if self.takes(46) { let c = self.wants_name()?; put(r, R_COMPONENT, component(word(c).get(0))); }
+            if self.takes(COMMA) { space = self.wants_name()?; }
+            if space != 0 { put(r, R_SPACE, numbered(word(space)).1); }
+            self.wants(CLOSE)?;
+            put(r, R_NEXT, g(d, D_PLACES));
+            put(d, D_PLACES, r);
+        }
+        if self.next_is(LESS) {
+            while !self.takes(MORE) { if g(self.token(0), T_KIND) == END { return self.unexpected(); } self.at += 1; }
+            put(d, D_ANNOTATED, 1);
+        }
+        Ok(())
+    }
+    /// A variable from its name on.
+    fn variable(&mut self, y: u64, modes: u64) -> Got<u64> {
+        let d = self.a.words(D_WORDS);
+        put(d, D_TOKEN, self.token(0));
+        let name = self.wants_name()?;
+        put(d, D_NAME, name);
+        put(d, D_MODES, modes);
+        put(d, D_TYPE, y);
+        let sizes = self.sizes()?;
+        put(d, D_SIZES, sizes);
+        self.after_name(d)?;
+        let state = g(y, Y_KIND) == OBJECT && g(y, Y_OBJECT) != O_TEXT;
+        if self.next_is(CURLY) { self.past(CURLY, CURLY_END)?; put(d, D_STATES, 1); }
+        else if self.takes(EQUALS) {
+            if state {
+                while !self.next_is(SEMICOLON) && !self.next_is(COMMA) {
+                    if g(self.token(0), T_KIND) == END { return self.unexpected(); }
+                    if self.next_is(CURLY) { self.past(CURLY, CURLY_END)?; } else if self.next_is(OPEN) { self.past(OPEN, CLOSE)?; } else { self.at += 1; }
+                }
+                put(d, D_STATES, 1);
+            } else { let e = self.initial()?; put(d, D_INIT, e); }
+        }
+        Ok(d)
+    }
+    fn initial(&mut self) -> Got<u64> {
+        let t = self.token(0);
+        if !self.takes(CURLY) { return self.assignment(); }
+        let mut c = Chain::new();
+        while !self.takes(CURLY_END) { let e = self.initial()?; c.add(e, N_NEXT); if !self.takes(COMMA) { self.wants(CURLY_END)?; break; } }
+        Ok(self.node(E_LIST, t, c.first, c.count, 0, 0))
+    }
+    /// Something at the outside, or in the struct `class`.
+    fn declared(&mut self, marks: u64, class: u64) -> Got<()> {
+        let modes = self.modes(0);
+        let y = self.kind(modes)?;
+        if self.takes(SEMICOLON) { return Ok(()); }
+        // A function's name may have its class before it.
+        let (name, n) = self.qualified(0);
+        if g(self.token(0), T_KIND) == NAME && self.ahead_is(n, OPEN) { let t = self.token(n - 1); self.at += n; return self.function(name, y, modes, marks, class, t); }
+        loop {
+            let d = self.variable(y, modes)?;
+            if class != 0 {
+                let whole = self.settled(y, g(d, D_SIZES), 0)?;
+                self.has_sizes(whole, d)?;
+                put(d, D_TYPE, whole);
+                if modes & STATIC == 0 { self.add_field(class, d); }
+            } else { let n = self.inside(g(d, D_NAME)); put(d, D_NAME, n); self.global(d)?; }
+            if !self.takes(COMMA) { break; }
+        }
+        self.wants(SEMICOLON)
+    }
+    fn constants(&mut self, texture: bool) -> Got<()> {
+        self.at += 1;
+        let mut name = 0u64;
+        if g(self.token(0), T_KIND) == NAME { name = self.wants_name()?; }
+        let b = self.a.words(B_WORDS);
+        put(b, B_NAME, name);
+        put(b, B_TEXTURE, if texture { 1 } else { 0 });
+        let d = self.a.words(D_WORDS);
+        self.after_name(d)?;
+        put(b, B_PLACES, g(d, D_PLACES));
+        self.buffers.add(&mut self.a, b);
+        self.wants(CURLY)?;
+        while !self.takes(CURLY_END) {
+            if self.takes(SEMICOLON) { continue; }
+            let k = self.key_ahead(0);
+            if k == K_PACK { self.outer()?; continue; }
+            let modes = self.modes(0);
+            let y = self.kind(modes)?;
+            if self.takes(SEMICOLON) { continue; }
+            // A function inside of a buffer's braces is one like others.
+            let (name, n) = self.qualified(0);
+            if g(self.token(0), T_KIND) == NAME && self.ahead_is(n, OPEN) { let t = self.token(0); self.at += n; self.function(name, y, modes, 0, 0, t)?; continue; }
+            loop {
+                let d = self.variable(y, modes)?;
+                let n = self.inside(g(d, D_NAME));
+                put(d, D_NAME, n);
+                put(d, D_BUFFER, b);
+                self.global(d)?;
+                if !self.takes(COMMA) { break; }
+            }
+            self.wants(SEMICOLON)?;
+        }
+        Ok(())
+    }
+    fn function(&mut self, name: u64, y: u64, modes: u64, marks: u64, class: u64, token: u64) -> Got<()> {
+        let f = self.a.words(F_WORDS);
+        let mut class = class;
+        let mut name = name;
+        if class != 0 {
+            let mut x = Text::new();
+            x.bytes(word(g(class, Y_NAME)));
+            x.text(b"::");
+            x.bytes(word(name));
+            let b = copy_in(&mut self.a, x.whole());
+            x.release();
+            name = self.intern(b);
+        } else {
+            name = self.inside(name);
+            let w = word(name);
+            let mut i = w.size;
+            while i > 1 && w.get(i - 1) != 58 { i -= 1; }
+            if i > 2 { let n = self.intern(w.first(i - 2)); if g(n, W_TYPE) >> 32 != 0 { class = g(n, W_TYPE); } }
+        }
+        put(f, F_NAME, name);
+        put(f, F_TYPE, y);
+        put(f, F_MARKS, marks);
+        put(f, F_CLASS, class);
+        put(f, F_MODES, modes);
+        put(f, F_TOKEN, token);
+        if self.within.size != 0 { let n = self.intern(self.within); put(f, F_WITHIN, n); }
+        self.wants(OPEN)?;
+        let mut c = Chain::new();
+        if g(self.token(0), T_KIND) == NAME && word(g(self.token(0), T_VALUE)).is(b"void") && self.ahead_is(1, CLOSE) { self.at += 1; }
+        while !self.takes(CLOSE) {
+            let modes = self.modes(0);
+            let y = self.kind(modes)?;
+            let modes = IS_PARAMETER | if modes & (IN | OUT) == 0 { modes | IN } else { modes };
+            let d;
+            if g(self.token(0), T_KIND) == NAME { d = self.variable(y, modes)?; }
+            else { d = self.a.words(D_WORDS); put(d, D_TOKEN, self.token(0)); put(d, D_MODES, modes); let s = self.sizes()?; put(d, D_SIZES, s); self.after_name(d)?; }
+            let whole = self.settled(y, g(d, D_SIZES), 0)?;
+            self.has_sizes(whole, d)?;
+            put(d, D_TYPE, whole);
+            put(d, D_SIZES, 0);
+            c.add(d, D_NEXT);
+            if !self.takes(COMMA) { self.wants(CLOSE)?; break; }
+        }
+        put(f, F_PARAMETERS, c.first);
+        put(f, F_COUNT, c.count);
+        if self.takes(COLON) { let n = self.wants_name()?; put(f, F_SEMANTIC, n); }
+        if self.next_is(LESS) { while !self.takes(MORE) { if g(self.token(0), T_KIND) == END { return self.unexpected(); } self.at += 1; } }
+        // One that was only announced gets its body.
+        let mut o = g(name, W_FUNCTION);
+        while o != 0 && !same_parameters(o, f) { o = g(o, F_NEXT); }
+        if self.takes(SEMICOLON) { if o == 0 { put(f, F_NEXT, g(name, W_FUNCTION)); put(name, W_FUNCTION, f); } return Ok(()); }
+        if o != 0 {
+            if g(o, F_BODY) != 0 { let p = token_place(token); return Err(self.log.error(p, 3003, &[said(b"redefinition of '"), word(name), said(b"'")])); }
+            let (mut a, mut b) = (g(o, F_PARAMETERS), c.first);
+            while a != 0 { if g(b, D_INIT) == 0 { put(b, D_INIT, g(a, D_INIT)); } a = g(a, D_NEXT); b = g(b, D_NEXT); }
+            let next = g(o, F_NEXT);
+            crate::own::copy(o, f, 8 * F_WORDS);
+            put(o, F_NEXT, next);
+        } else { put(f, F_NEXT, g(name, W_FUNCTION)); put(name, W_FUNCTION, f); }
+        if !self.next_is(CURLY) { return self.unexpected(); }
+        let body = self.statement()?;
+        put(if o != 0 { o } else { f }, F_BODY, body);
+        Ok(())
+    }
+
+    // Statements.
+
+    fn statements(&mut self) -> Got<u64> {
+        let mut c = Chain::new();
+        while !self.takes(CURLY_END) { if g(self.token(0), T_KIND) == END { return self.unexpected(); } let s = self.statement()?; c.add(s, N_NEXT); }
+        Ok(c.first)
+    }
+    pub fn statement(&mut self) -> Got<u64> {
+        let t = self.token(0);
+        if self.takes(CURLY) { let l = self.statements()?; return Ok(self.node(S_BLOCK, t, l, 0, 0, 0)); }
+        if self.takes(SEMICOLON) { return Ok(self.node(S_BLOCK, t, 0, 0, 0, 0)); }
+        // What it says of the loop or the branch: a number of `A_…`, and [unroll(n)]'s number over it.
+        let mut says = 0u64;
+        let mut m = self.marks()?;
+        while m != 0 {
+            let w = word(g(m, 1));
+            let what = if w.alike(b"unroll") { A_UNROLL } else if w.alike(b"loop") || w.alike(b"fastopt") { A_LOOP } else if w.alike(b"flatten") { A_FLATTEN } else if w.alike(b"branch") || w.alike(b"call") || w.alike(b"forcecase") { A_BRANCH } else { 0 };
+            if what != 0 { says = what; }
+            if what == A_UNROLL && g(m, 2) != 0 { let n = self.constant(g(m, 2))?; says |= n << 8; }
+            m = g(m, 0);
+        }
+        let k = self.key_ahead(0);
+        let s;
+        if k == K_IF {
+            self.at += 1;
+            self.wants(OPEN)?;
+            let c = self.expression()?;
+            self.wants(CLOSE)?;
+            let a = self.statement()?;
+            let b = if self.takes_key(K_ELSE) { self.statement()? } else { 0 };
+            return Ok(self.node(S_IF, t, c, a, b, says));
+        } else if k == K_FOR {
+            self.at += 1;
+            self.wants(OPEN)?;
+            let first = if self.next_is(SEMICOLON) { self.at += 1; 0 } else { self.simple()? };
+            let c = if self.next_is(SEMICOLON) { 0 } else { self.expression()? };
+            self.wants(SEMICOLON)?;
+            let step = if self.next_is(CLOSE) { 0 } else { self.expression()? };
+            self.wants(CLOSE)?;
+            let body = self.statement()?;
+            let n = self.node(S_FOR, t, first, c, step, body);
+            put(n, N_E, says);
+            return Ok(n);
+        } else if k == K_WHILE {
+            self.at += 1;
+            self.wants(OPEN)?;
+            let c = self.expression()?;
+            self.wants(CLOSE)?;
+            let body = self.statement()?;
+            return Ok(self.node(S_WHILE, t, c, body, 0, says));
+        } else if k == K_DO {
+            self.at += 1;
+            let body = self.statement()?;
+            if !self.takes_key(K_WHILE) { return self.unexpected(); }
+            self.wants(OPEN)?;
+            let c = self.expression()?;
+            self.wants(CLOSE)?;
+            s = self.node(S_DO, t, c, body, 0, says);
+        } else if k == K_SWITCH {
+            self.at += 1;
+            self.wants(OPEN)?;
+            let v = self.expression()?;
+            self.wants(CLOSE)?;
+            self.wants(CURLY)?;
+            let mut c = Chain::new();
+            let mut inner = Chain::new();
+            while !self.takes(CURLY_END) {
+                let t = self.token(0);
+                if self.takes_key(K_CASE) || self.key_ahead(0) == K_DEFAULT {
+                    let e = if self.takes_key(K_DEFAULT) { 0 } else { self.expression()? };
+                    self.wants(COLON)?;
+                    let n = self.node(S_CASE, t, e, 0, 0, 0);
+                    c.add(n, N_NEXT);
+                    inner = Chain::new();
+                    continue;
+                }
+                if c.count == 0 { return self.unexpected(); }
+                let s = self.statement()?;
+                inner.add(s, N_NEXT);
+                put(c.last, N_B, inner.first);
+            }
+            return Ok(self.node(S_SWITCH, t, v, c.first, says, 0));
+        } else if k == K_RETURN { self.at += 1; let e = if self.next_is(SEMICOLON) { 0 } else { self.expression()? }; s = self.node(S_RETURN, t, e, 0, 0, 0); }
+        else if k == K_BREAK { self.at += 1; s = self.node(S_BREAK, t, 0, 0, 0, 0); }
+        else if k == K_CONTINUE { self.at += 1; s = self.node(S_CONTINUE, t, 0, 0, 0, 0); }
+        else if k == K_DISCARD { self.at += 1; s = self.node(S_DISCARD, t, 0, 0, 0, 0); }
+        else if k == K_TYPEDEF { self.alias()?; return Ok(self.node(S_BLOCK, t, 0, 0, 0, 0)); }
+        else { return self.simple(); }
+        self.wants(SEMICOLON)?;
+        Ok(s)
+    }
+    /// A declaration or an expression, with its semicolon.
+    fn simple(&mut self) -> Got<u64> {
+        let t = self.token(0);
+        let mut is = self.type_ahead(0);
+        if is && self.key_ahead(0) == 0 && !self.ahead_is(1, sign(b"::")) { let n = self.token(1); is = g(n, T_KIND) == NAME || self.ahead_is(1, LESS); }
+        if !is {
+            let e = self.expression()?;
+            self.wants(SEMICOLON)?;
+            return Ok(self.node(S_EXPRESSION, t, e, 0, 0, 0));
+        }
+        let modes = self.modes(0);
+        let y = self.kind(modes)?;
+        let mut c = Chain::new();
+        if !self.next_is(SEMICOLON) { loop { let d = self.variable(y, modes)?; c.add(d, D_NEXT); if !self.takes(COMMA) { break; } } }
+        self.wants(SEMICOLON)?;
+        Ok(self.node(S_DECLARE, t, c.first, 0, 0, 0))
+    }
+
+    // Expressions.
+
+    pub fn expression(&mut self) -> Got<u64> {
+        let mut e = self.assignment()?;
+        while self.next_is(COMMA) { let t = self.token(0); self.at += 1; let r = self.assignment()?; e = self.node(E_BINARY, t, COMMA, e, r, 0); }
+        Ok(e)
+    }
+    fn arguments(&mut self, close: u64) -> Got<Chain> {
+        let mut c = Chain::new();
+        while !self.takes(close) { let e = self.assignment()?; c.add(e, N_NEXT); if !self.takes(COMMA) { self.wants(close)?; break; } }
+        Ok(c)
+    }
+    pub fn assignment(&mut self) -> Got<u64> {
+        let c = self.binary(0)?;
+        let t = self.token(0);
+        if self.takes(63) {
+            let a = self.assignment()?;
+            self.wants(COLON)?;
+            let b = self.assignment()?;
+            return Ok(self.node(E_CHOICE, t, c, a, b, 0));
+        }
+        if g(t, T_KIND) != SIGN { return Ok(c); }
+        let s = g(t, T_VALUE);
+        let size = g(t, T_SIZE);
+        let is = s == EQUALS || (size == 2 && s >> 8 == 61 && binding(s) == 0 && binding(s & 0xFF) != 0) || s == sign(b"<<=") || s == sign(b">>=");
+        if !is { return Ok(c); }
+        self.at += 1;
+        let v = self.assignment()?;
+        let op = if s == EQUALS { 0 } else if size == 3 { s & 0xFFFF } else { s & 0xFF };
+        Ok(self.node(E_ASSIGN, t, op, c, v, 0))
+    }
+    /// What binds more tightly than `level`.
+    pub fn binary(&mut self, level: u64) -> Got<u64> {
+        let mut a = self.unary()?;
+        loop {
+            let t = self.token(0);
+            let binds = if g(t, T_KIND) == SIGN { binding(g(t, T_VALUE)) } else { 0 };
+            if binds == 0 || binds <= level { return Ok(a); }
+            self.at += 1;
+            let b = self.binary(binds)?;
+            a = self.node(E_BINARY, t, g(t, T_VALUE), a, b, 0);
+        }
+    }
+    fn unary(&mut self) -> Got<u64> {
+        let t = self.token(0);
+        if g(t, T_KIND) == SIGN {
+            let s = g(t, T_VALUE);
+            if s == 43 || s == 45 || s == 33 || s == 126 || s == sign(b"++") || s == sign(b"--") { self.at += 1; let e = self.unary()?; return Ok(self.node(E_UNARY, t, s, e, 0, 0)); }
+            if s == OPEN && self.type_ahead(1) {
+                // A cast has nothing but a type in its brackets.
+                let old = self.at;
+                self.at += 1;
+                let modes = self.modes(0);
+                let y = self.kind(modes)?;
+                let sizes = self.sizes()?;
+                if self.takes(CLOSE) { let y = self.settled(y, sizes, 0)?; let e = self.unary()?; return Ok(self.node(E_CAST, t, y, e, 0, 0)); }
+                self.at = old;
+            }
+        }
+        self.postfix()
+    }
+    fn postfix(&mut self) -> Got<u64> {
+        let mut e = self.primary()?;
+        loop {
+            let t = self.token(0);
+            if self.takes(46) { let t = self.token(0); let n = self.wants_name()?; e = self.node(E_MEMBER, t, e, n, 0, 0); }
+            else if self.takes(SQUARE) { let i = self.expression()?; self.wants(SQUARE_END)?; e = self.node(E_INDEX, t, e, i, 0, 0); }
+            else if self.next_is(OPEN) && (g(e, N_KIND) == E_NAME || g(e, N_KIND) == E_MEMBER) { self.at += 1; let l = self.arguments(CLOSE)?; e = self.node(E_CALL, g(e, N_TOKEN), e, l.first, l.count, 0); }
+            else if self.takes(sign(b"++")) { e = self.node(E_AFTER, t, 43, e, 0, 0); }
+            else if self.takes(sign(b"--")) { e = self.node(E_AFTER, t, 45, e, 0, 0); }
+            else { return Ok(e); }
+        }
+    }
+    fn primary(&mut self) -> Got<u64> {
+        let t = self.token(0);
+        let k = g(t, T_KIND);
+        let f = g(t, T_FLAGS);
+        if k == WHOLE { self.at += 1; return Ok(self.node(E_NUMBER, t, if f & UNSIGNED != 0 { UINT } else { LITERAL_INT }, g(t, T_VALUE), 0, 0)); }
+        if k == REAL { self.at += 1; return Ok(self.node(E_NUMBER, t, if f & LONG != 0 { DOUBLE } else if f & SINGLE != 0 { FLOAT } else { LITERAL_FLOAT }, g(t, T_VALUE), 0, 0)); }
+        if k == STRING { self.at += 1; while g(self.token(0), T_KIND) == STRING { self.at += 1; } return Ok(self.node(E_TEXT, t, 0, 0, 0, 0)); }
+        if self.takes(OPEN) { let e = self.expression()?; self.wants(CLOSE)?; return Ok(e); }
+        if self.next_is(CURLY) { return self.initial(); }
+        if k != NAME { return self.unexpected(); }
+        let key = self.key_ahead(0);
+        if key == K_TRUE || key == K_FALSE { self.at += 1; return Ok(self.node(E_NUMBER, t, BOOL, if key == K_TRUE { 1 } else { 0 }, 0, 0)); }
+        if key != 0 && key & 0xFF != K_MODE { return self.unexpected(); }
+        let (name, n) = self.qualified(0);
+        if key == 0 && self.type_ahead(0) {
+            // A type and its arguments; a variable may have a type's name.
+            let old = self.at;
+            if self.ahead_is(n, OPEN) || self.ahead_is(n, LESS) {
+                let y = self.kind(0)?;
+                if self.takes(OPEN) { let l = self.arguments(CLOSE)?; return Ok(self.node(E_MAKE, t, y, l.first, l.count, 0)); }
+                self.at = old;
+            }
+        }
+        self.at += n;
+        Ok(self.node(E_NAME, t, name, 0, 0, 0))
+    }
+}
+
+/// x, y, z, w or r, g, b, a as 0 to 3; else 4.
+pub fn component(c: u64) -> u64 { if c == 120 || c == 114 { 0 } else if c == 121 || c == 103 { 1 } else if c == 122 || c == 98 { 2 } else if c == 119 || c == 97 { 3 } else { 4 } }
+fn same_parameters(a: u64, b: u64) -> bool {
+    if g(a, F_COUNT) != g(b, F_COUNT) { return false; }
+    let (mut p, mut q) = (g(a, F_PARAMETERS), g(b, F_PARAMETERS));
+    while p != 0 { if g(p, D_TYPE) != g(q, D_TYPE) { return false; } p = g(p, D_NEXT); q = g(q, D_NEXT); }
+    true
+}

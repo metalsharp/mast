@@ -488,6 +488,22 @@ static void test_looks(HWND w) {
     CHECK(DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof frame) == S_OK && EqualRect(&r, &frame), "the frame's bounds");
     BOOL dark = TRUE;
     CHECK(DwmSetWindowAttribute(w, 20, &dark, sizeof dark) == S_OK, "DwmSetWindowAttribute");
+    COLORREF color = RGB(0x20, 0x40, 0x60), got = 0;
+    CHECK(DwmSetWindowAttribute(w, 35, &color, sizeof color) == S_OK, "the title's color");
+    CHECK(DwmGetWindowAttribute(w, 35, &got, sizeof got) == S_OK && got == color, "the title's color again: %lx", got);
+    color = 0xFFFFFFFF;
+    CHECK(DwmSetWindowAttribute(w, 35, &color, sizeof color) == S_OK, "the usual color");
+    struct { DWORD what; void *at; SIZE_T size; } data = { 26, &dark, sizeof dark };
+    BOOL (WINAPI *set)(HWND, void *) = (void *)GetProcAddress(GetModuleHandleA("user32"), "SetWindowCompositionAttribute");
+    BOOL (WINAPI *get)(HWND, void *) = (void *)GetProcAddress(GetModuleHandleA("user32"), "GetWindowCompositionAttribute");
+    CHECK(set(w, &data), "SetWindowCompositionAttribute");
+    dark = 7;
+    CHECK(get(w, &data) && dark == 1, "a dark title bar");
+    dark = FALSE;
+    CHECK(set(w, &data) && get(w, &data) && !dark, "a light one");
+    HRESULT (WINAPI *mode)(DWORD *) = (void *)GetProcAddress(LoadLibraryA("wldp.dll"), "WldpQueryWindowsLockdownMode");
+    DWORD locked = 9;
+    CHECK(mode && mode(&locked) == S_OK && locked == 0, "no lockdown");
     CHECK(ImmGetContext(w) == NULL, "no input context");
     CHECK(IsOS(OS_NT) && !IsOS(OS_WOW6432), "IsOS");
     CHECK(ColorHLSToRGB(0, 120, 240) == RGB(255, 0, 0), "ColorHLSToRGB: %06lx", ColorHLSToRGB(0, 120, 240));
@@ -574,6 +590,15 @@ static void test_shortcuts(void) {
     CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\.msttest", NULL, REG_SZ, L"MastTest.Document", 36) == 0, ".msttest");
     CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\MastTest.Document\\shell\\open\\command", NULL, REG_SZ, command,
         (DWORD)(2 * wcslen(command) + 2)) == 0, "its command");
+    // A scheme of links that it opens, with arguments of its own, and one that the Mac has a program for.
+    swprintf(command, MAX_PATH + 16, L"\"%ls\" child -- \"%%1\"", self);
+    for (int i = 0; i < 2; i++) {
+        const wchar_t *key = i ? L"Software\\Classes\\facetime" : L"Software\\Classes\\masttestlink";
+        wchar_t sub[80];
+        swprintf(sub, 80, L"%ls\\shell\\open\\command", key);
+        CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, key, L"URL Protocol", REG_SZ, L"", 2) == 0
+            && RegSetKeyValueW(HKEY_CURRENT_USER, sub, NULL, REG_SZ, command, (DWORD)(2 * wcslen(command) + 2)) == 0, "a scheme");
+    }
     swprintf(command, MAX_PATH + 16, L"\"%ls\",0", gui);
     CHECK(RegSetKeyValueW(HKEY_LOCAL_MACHINE, UNINSTALL_ENTRY, L"DisplayName", REG_SZ, L"Mast GUI Tool", 28) == 0
         && RegSetKeyValueW(HKEY_LOCAL_MACHINE, UNINSTALL_ENTRY, L"DisplayIcon", REG_SZ, command, (DWORD)(2 * wcslen(command) + 2)) == 0, "the uninstall entry");

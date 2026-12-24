@@ -1,0 +1,334 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What describes a shader beside its code: the resources and constants that it reads (RDEF), what goes in and comes out
+//! (ISGN, OSGN, PCSG), the features that it needs (SFI0) and the counts (STAT), and the container of them all.
+
+use crate::hlsl::Bytes;
+use crate::hlsl_base::*;
+use crate::hlsl_entry::*;
+use crate::hlsl_eval::*;
+use crate::hlsl_sm4::*;
+use crate::hlsl_tree::*;
+use crate::state::*;
+
+const NONE: u64 = 0xFFFFFFFF;
+
+/// The part that is being written, and the names and types that are in it already.
+struct Rdef { t: Text, names: List, types: List, five: bool }
+
+fn letters(t: &[u8; 4]) -> u64 { t[0] as u64 | (t[1] as u64) << 8 | (t[2] as u64) << 16 | (t[3] as u64) << 24 }
+/// Direct3D's number for a type of number.
+fn number_type(b: u64) -> u64 {
+    if b == VOID { 0 } else if b == BOOL { 1 } else if b == INT || b == LITERAL_INT { 2 } else if b == UINT { 19 } else if b == DOUBLE { 39 } else if b == MIN16F { 54 } else if b == MIN10F { 53 } else if b == MIN16I { 56 } else if b == MIN12I { 55 } else if b == MIN16U { 57 } else { 3 }
+}
+
+impl Hl {
+    pub fn container(&mut self, s: &mut Sm4, code: &mut Bytes) -> Got<()> {
+        let five = self.model >= 50;
+        let stage = self.stage;
+        let rdef = self.rdef(s);
+        let mut put_in = crate::dxbc::Writer::new();
+        put_in.add(letters(b"RDEF"), rdef.whole());
+        let l = self.io.inputs;
+        let input = self.signature(&l, false, false);
+        put_in.add(letters(b"ISGN"), input.whole());
+        let l = self.io.outputs;
+        let output = self.signature(&l, true, stage == GEOMETRY && five);
+        let l = self.io.patch;
+        let patch = self.signature(&l, stage == HS, false);
+        if stage == DS { put_in.add(letters(b"PCSG"), patch.whole()); }
+        put_in.add(letters(if stage == GEOMETRY && five { b"OSG5" } else { b"OSGN" }), output.whole());
+        if stage == HS { put_in.add(letters(b"PCSG"), patch.whole()); }
+        put_in.add(letters(if five || stage == CS { b"SHEX" } else { b"SHDR" }), s.w.whole());
+        let mut features = Text::new();
+        if s.features != 0 { features.u32(s.features); features.u32(0); put_in.add(letters(b"SFI0"), features.whole()); }
+        let mut stat = Text::new();
+        if stage == GEOMETRY { s.counts[23] = self.io.primitive; s.counts[24] = self.io.topology[0]; s.counts[25] = self.io.vertices; s.counts[29] = self.io.instances; }
+        if stage == HS || stage == DS { s.counts[23] = self.io.points + 7; s.counts[30] = if stage == HS { self.io.made } else { self.io.points }; s.counts[33] = self.io.domain; }
+        if stage == HS { s.counts[31] = self.io.shape; s.counts[32] = self.io.partition; }
+        for i in 0..(if five { 37 } else { 29 }) { stat.u32(s.counts[i as usize]); }
+        put_in.add(letters(b"STAT"), stat.whole());
+        *code = put_in.done();
+        let mut all = [rdef, input, output, patch, features, stat];
+        for t in all.iter_mut() { t.release(); }
+        Ok(())
+    }
+
+    /// A signature: its elements in the order of their registers, then the names.
+    fn signature(&mut self, l: &List, out: bool, streams: bool) -> Text {
+        let mut order = List::new(8);
+        let mut i = 0u64;
+        while i < l.count { let e = l.get(i); if g(e, S_HIDDEN) == 0 { order.add(&mut self.a, e); } i += 1; }
+        // By stream, register and component; what has no register is last, in its own order.
+        let key = |e: u64| -> u64 { g(e, S_STREAM) << 40 | g(e, S_REG) << 2 | g(e, S_COL) };
+        i = 1;
+        while i < order.count { let e = order.get(i); let mut j = i; while j > 0 && key(order.get(j - 1)) > key(e) { put(order.at, j, order.get(j - 1)); j -= 1; } put(order.at, j, e); i += 1; }
+        let mut t = Text::new();
+        t.u32(order.count);
+        t.u32(8);
+        let each = if streams { 28 } else { 24 };
+        t.reserve(each * order.count);
+        i = 0;
+        while i < order.count {
+            let e = order.get(i);
+            i += 1;
+            if streams { t.u32(g(e, S_STREAM)); }
+            t.u32(0);
+            t.u32(g(e, S_INDEX));
+            t.u32(if g(e, S_VALUE) >= 64 { 0 } else { g(e, S_VALUE) });
+            let b = g(e, S_BASE);
+            t.u32(if is_real(b) { 3 } else if is_signed(b) { 2 } else { 1 });
+            t.u32(g(e, S_REG));
+            let mask = ((1 << g(e, S_WIDTH) as u32) - 1) << g(e, S_COL) as u32;
+            t.byte(mask);
+            t.byte(if out { 15 & !g(e, S_USED) } else { g(e, S_USED) & mask });
+            t.u16(0);
+        }
+        i = 0;
+        while i < order.count {
+            let e = order.get(i);
+            let name = Bytes { at: g(e, S_NAME), size: g(e, S_SIZE) };
+            let mut at = 0u64;
+            let mut j = 0u64;
+            while j < i { let o = order.get(j); if (Bytes { at: g(o, S_NAME), size: g(o, S_SIZE) }).same(name) { at = peek32(t.at + 8 + each * j + if streams { 4 } else { 0 }); break; } j += 1; }
+            if at == 0 { at = t.size; t.bytes(name); t.byte(0); }
+            t.set(8 + each * i + if streams { 4 } else { 0 }, at);
+            i += 1;
+        }
+        t.align(4, 0xAB);
+        t
+    }
+
+    // Resources and constants.
+
+    fn name_in(&mut self, r: &mut Rdef, name: Bytes) -> u64 {
+        let mut i = 0u64;
+        while i < r.names.count { let e = r.names.record(i); if (Bytes { at: g(e, 0), size: g(e, 1) }).same(name) { return g(e, 2); } i += 1; }
+        let e = r.names.push(&mut self.a);
+        put(e, 0, name.at);
+        put(e, 1, name.size);
+        put(e, 2, r.t.size);
+        r.t.bytes(name);
+        r.t.byte(0);
+        g(e, 2)
+    }
+    /// A type's record, and before it those of its members.
+    fn type_in(&mut self, r: &mut Rdef, y: u64, how: u64) -> u64 {
+        let mut i = 0u64;
+        while i < r.types.count { let e = r.types.record(i); if g(e, 0) == y && g(e, 1) == how { return g(e, 2); } i += 1; }
+        let (mut inner, mut count) = (y, 0u64);
+        while g(inner, Y_KIND) == ARRAY { count = most(count, 1) * g(inner, Y_COUNT); inner = g(inner, Y_ELEMENT); }
+        let k = g(inner, Y_KIND);
+        let mut members = 0u64;
+        let mut table = 0u64;
+        if k == STRUCT {
+            let n = g(inner, Y_COUNT);
+            let l = self.a.words(3 * most(n, 1));
+            let mut d = g(inner, Y_FIELDS);
+            let (mut at, mut last) = (0u64, 0u64);
+            while d != 0 && members < n {
+                let t = g(d, D_TYPE);
+                if how == PACKED { at = own_register(t, at, &mut last); }
+                let mut none = 0u64;
+                let end = laid(t, how, at, &mut none);
+                let mut e = t;
+                while g(e, Y_KIND) == ARRAY { e = g(e, Y_ELEMENT); }
+                if g(e, Y_KIND) != OBJECT {
+                    let name = self.name_in(r, word(g(d, D_NAME)));
+                    let of = self.type_in(r, t, how);
+                    put(l, 3 * members, name);
+                    put(l, 3 * members + 1, of);
+                    put(l, 3 * members + 2, 4 * place_of(t, how, at));
+                    members += 1;
+                }
+                at = end;
+                d = g(d, D_NEXT);
+            }
+            r.t.align(4, 0xAB);
+            table = r.t.size;
+            let mut j = 0u64;
+            while j < 3 * members { r.t.u32(g(l, j)); j += 1; }
+        }
+        let mut name = 0u64;
+        if r.five { let n = if k == STRUCT && g(inner, Y_NAME) == 0 { said(b"<unnamed>") } else if k == STRUCT { word(g(inner, Y_NAME)) } else { self.type_name(inner) }; name = self.name_in(r, n); }
+        r.t.align(4, 0xAB);
+        let at = r.t.size;
+        let (class, number, rows, cols) = if k == STRUCT { (5, 0, 1, g(inner, Y_FLAT)) } else { (if k == SCALAR { 0 } else if k == VECTOR { 1 } else if g(inner, Y_ROWS_FIRST) != 0 { 2 } else { 3 }, number_type(g(inner, Y_BASE)), g(inner, Y_ROWS), g(inner, Y_COLS)) };
+        r.t.u32(class | number << 16);
+        r.t.u32(rows | cols << 16);
+        r.t.u32(count | members << 16);
+        r.t.u32(table);
+        if r.five { for _ in 0..4 { r.t.u32(0); } r.t.u32(name); }
+        let e = r.types.push(&mut self.a);
+        put(e, 0, y);
+        put(e, 1, how);
+        put(e, 2, at);
+        at
+    }
+    /// A buffer's variables, at `at` in its record.
+    fn variables(&mut self, r: &mut Rdef, at: u64, list: &List, element: u64) {
+        let n = if element != 0 { 1 } else { list.count };
+        r.t.align(4, 0xAB);
+        let table = r.t.size;
+        r.t.set(at + 4, n);
+        r.t.set(at + 8, table);
+        let each = if r.five { 40 } else { 24 };
+        let mut i = 0u64;
+        while i < n * each / 4 { r.t.u32(0); i += 1; }
+        i = 0;
+        while i < n {
+            let v = table + each * i;
+            let (name, y, from, to, used, values, how) = if element != 0 { let mut none = 0u64; (said(b"$Element"), element, 0, laid(element, TIGHT, 0, &mut none), 2, 0, TIGHT) }
+                else { let d = list.get(i); (word(g(d, D_NAME)), g(d, D_TYPE), g(d, D_OFFSET), g(d, D_REGISTER), 2 * g(d, D_USED), g(d, D_VALUES), PACKED) };
+            i += 1;
+            let name = self.name_in(r, name);
+            r.t.set(v, name);
+            r.t.set(v + 4, 4 * from);
+            r.t.set(v + 8, 4 * (to - from));
+            r.t.set(v + 12, used);
+            let of = self.type_in(r, y, how);
+            r.t.set(v + 16, of);
+            if values != 0 {
+                r.t.align(4, 0xAB);
+                let d = r.t.size;
+                r.t.set(v + 20, d);
+                let c = g(y, Y_FLAT);
+                let (order, bases) = (self.a.words(c), self.a.words(c));
+                given_order(y, order, 0);
+                flat_bases(y, bases, 0);
+                let places = self.a.words(c);
+                let mut p = places;
+                laid(y, PACKED, from, &mut p);
+                let mut j = from;
+                while j < to { r.t.u32(0); j += 1; }
+                j = 0;
+                while j < c {
+                    let v = self.x.value(g(values, g(order, j))).unwrap_or(0);
+                    r.t.set(d + 4 * (g(places, j) - from), if g(bases, j) == BOOL && v != 0 { NONE } else { v });
+                    j += 1;
+                }
+            }
+            if r.five { r.t.set(v + 24, NONE); r.t.set(v + 32, NONE); }
+        }
+    }
+    fn rdef(&mut self, s: &Sm4) -> Text {
+        let five = self.model >= 50;
+        let new = self.model >= 51;
+        let mut r = Rdef { t: Text::new(), names: List::new(24), types: List::new(24), five };
+        let stage = self.stage;
+        for _ in 0..7 { r.t.u32(0); }
+        r.t.set(16, if stage == PS { 0xFFFF0000 } else if stage == VS { 0xFFFE0000 } else if stage == GEOMETRY { 0x47530000 } else if stage == HS { 0x48530000 } else if stage == DS { 0x44530000 } else { 0x43530000 } | (self.model / 10) << 8 | self.model % 10);
+        r.t.set(20, self.flags & 0xFFFFFFFF | 0x100);
+        let one = if new { 40 } else { 32 };
+        if five { for v in [if new { 0x25441313 } else { 0x31314452 }, 0x3C, 24, one, 40, 36, 12, 0].iter() { r.t.u32(*v); } }
+        let n = s.binds.count;
+        let table = r.t.size;
+        r.t.set(8, n);
+        r.t.set(12, table);
+        let mut i = 0u64;
+        while i < n * one / 4 { r.t.u32(0); i += 1; }
+        i = 0;
+        // Those with constants or elements to tell of: of `binds`, by number.
+        let mut buffers = List::new(8);
+        while i < n {
+            let e = s.binds.record(i);
+            let at = table + one * i;
+            i += 1;
+            let q = g(e, X_WHAT);
+            let l = g(e, X_LETTER);
+            let name = self.bound_name(e);
+            let name = self.name_in(&mut r, name);
+            r.t.set(at, name);
+            r.t.set(at + 20, g(e, X_SLOT));
+            r.t.set(at + 24, if g(e, X_COUNT) == NONE { 0 } else { g(e, X_COUNT) });
+            if new { r.t.set(at + 32, g(e, X_SPACE)); r.t.set(at + 36, g(e, X_ID)); }
+            if g(e, X_CONSTANTS) != 0 {
+                r.t.set(at + 4, g(q, B_TEXTURE));
+                r.t.set(at + 28, if g(q, B_PLACES) != 0 { 1 } else { 0 });
+                continue;
+            }
+            let y = g(q, Q_TYPE);
+            let o = g(y, Y_OBJECT);
+            let mut flags = if g(q, Q_PLACES) != 0 { 1 } else { 0 };
+            if l == LETTER_S { r.t.set(at + 4, 3); if g(q, Q_FLAGS) & 8 != 0 { flags |= 2; } r.t.set(at + 28, flags); continue; }
+            let d = dimension(o);
+            let u = l == LETTER_U;
+            r.t.set(at + 4, if d == 11 { if u { 8 } else { 7 } } else if d == 12 { if o == O_APPEND { 9 } else if o == O_CONSUME { 10 } else if u { if g(q, Q_FLAGS) & 1 != 0 { 11 } else { 6 } } else { 5 } } else if u { 4 } else { 2 });
+            r.t.set(at + 8, gives(y) & 15);
+            // The dimension's number is another one here.
+            r.t.set(at + 12, if d >= 11 { 1 } else { [1u64, 1, 2, 4, 6, 8, 9, 3, 5, 7, 10][d as usize] });
+            r.t.set(at + 16, if d == 12 { stride(y) } else if d == 11 { 0 } else if d == 4 || d == 9 { g(y, Y_SAMPLES) & 0x7F } else { NONE });
+            if d < 11 && g(y, Y_ELEMENT) != 0 { flags |= (least(most(g(g(y, Y_ELEMENT), Y_FLAT), 1), 4) - 1) << 2; }
+            r.t.set(at + 28, flags);
+            if d == 12 { buffers.add(&mut self.a, i - 1); }
+        }
+        // First the constants.
+        let mut all = List::new(8);
+        i = 0;
+        while i < n { if g(s.binds.record(i), X_LETTER) == LETTER_B { all.add(&mut self.a, i); } i += 1; }
+        i = 0;
+        while i < n { let e = s.binds.record(i); if g(e, X_LETTER) != LETTER_B && g(e, X_CONSTANTS) != 0 { all.add(&mut self.a, i); } i += 1; }
+        i = 0;
+        while i < buffers.count { all.add(&mut self.a, buffers.get(i)); i += 1; }
+        r.t.align(4, 0xAB);
+        let table = r.t.size;
+        r.t.set(0, all.count);
+        r.t.set(4, if all.count == 0 { 0 } else { table });
+        i = 0;
+        while i < 6 * all.count { r.t.u32(0); i += 1; }
+        i = 0;
+        while i < all.count {
+            let e = s.binds.record(all.get(i));
+            let at = table + 24 * i;
+            i += 1;
+            let q = g(e, X_WHAT);
+            let name = self.bound_name(e);
+            let name = self.name_in(&mut r, name);
+            r.t.set(at, name);
+            let mut l = List::new(8);
+            if g(e, X_CONSTANTS) != 0 {
+                r.t.set(at + 12, 4 * round_up(g(q, B_SIZE), 4));
+                r.t.set(at + 20, g(q, B_TEXTURE));
+                let mut d = g(q, B_FIRST);
+                // ConstantBuffer<T> is one variable of that type.
+                if g(q, B_TYPE) != 0 {
+                    let v = self.a.words(D_WORDS);
+                    put(v, D_NAME, g(q, B_NAME));
+                    put(v, D_TYPE, g(q, B_TYPE));
+                    put(v, D_REGISTER, g(q, B_SIZE));
+                    put(v, D_USED, 1);
+                    d = v;
+                }
+                while d != 0 { l.add(&mut self.a, d); d = g(d, D_NEXT); }
+                self.variables(&mut r, at, &l, 0);
+            } else { let y = g(q, Q_TYPE); r.t.set(at + 12, stride(y)); r.t.set(at + 20, 3); self.variables(&mut r, at, &l, g(y, Y_ELEMENT)); }
+        }
+        r.t.set(24, r.t.size);
+        r.t.text(b"Mast HLSL Compiler 10.1");
+        r.t.byte(0);
+        r.t.align(4, 0xAB);
+        r.t
+    }
+}
+/// Which of the given numbers is told of for each of a type's: a matrix has them column by column, however it is kept.
+pub fn given_order(y: u64, to: u64, at: u64) -> u64 {
+    let k = g(y, Y_KIND);
+    let mut at = at;
+    if k == ARRAY { let mut i = 0u64; while i < g(y, Y_COUNT) { at = given_order(g(y, Y_ELEMENT), to, at); i += 1; } return at; }
+    if k == STRUCT { let mut d = g(y, Y_FIELDS); while d != 0 { at = given_order(g(d, D_TYPE), to, at); d = g(d, D_NEXT); } return at; }
+    let n = g(y, Y_FLAT);
+    let (rows, cols) = if k == MATRIX { (g(y, Y_ROWS), g(y, Y_COLS)) } else { (1, most(n, 1)) };
+    let mut i = 0u64;
+    while i < n { put(to, at + i, at + if n == rows * cols { i / cols + i % cols * rows } else { i }); i += 1; }
+    at + n
+}
+/// Where a member's first number is.
+fn place_of(y: u64, how: u64, at: u64) -> u64 {
+    let k = g(y, Y_KIND);
+    if g(y, Y_FLAT) == 0 { return at; }
+    if how == PACKED { return first_of(y, at); }
+    let mut inner = y;
+    while g(inner, Y_KIND) == ARRAY { inner = g(inner, Y_ELEMENT); }
+    if k != STRUCT && g(inner, Y_BASE) == DOUBLE && g(inner, Y_KIND) != STRUCT { round_up(at, 2) } else { at }
+}

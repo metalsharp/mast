@@ -19,10 +19,7 @@ SHGetPathFromIDListEx bool(ptr,ptr,u32,u32) implemented
 SHGetFolderLocation i32(handle,i32,handle,u32,ptr) implemented
 SHGetSpecialFolderLocation i32(handle,i32,ptr) implemented
 SHCloneSpecialIDList ptr(handle,i32,i32) @89 implemented
-SHGetDesktopFolder i32(ptr) partial
 SHParseDisplayName i32(wstr,ptr,ptr,u32,ptr) implemented
-SHBrowseForFolderW ptr(ptr) implemented
-SHBrowseForFolderA ptr(ptr) implemented
 Shell_GetImageLists bool(ptr,ptr) @71 implemented
 SHAddToRecentDocs void(u32,ptr) implemented
 SHChangeNotify void(i32,u32,ptr,ptr) implemented
@@ -44,8 +41,6 @@ SHGetFileInfoW u64(wstr,u32,ptr,u32,u32) partial
 SHGetFileInfoA u64(str,u32,ptr,u32,u32) partial
 SHFileOperationW i32(ptr) partial
 SHFileOperationA i32(ptr) partial
-Shell_NotifyIconW bool(u32,ptr) partial
-Shell_NotifyIconA bool(u32,ptr) partial
 ExtractIconW handle(handle,wstr,u32) partial
 ExtractIconA handle(handle,str,u32) partial
 ExtractIconExW u32(wstr,i32,ptr,ptr,u32) partial
@@ -54,6 +49,7 @@ SHQueryRecycleBinW i32(wstr,ptr) partial
 SHEmptyRecycleBinW i32(handle,wstr,u32) partial
 module shell shlobj_core
 SHGetKnownFolderPath i32(ptr,u32,handle,ptr) implemented
+SHGetFolderPathEx i32(ptr,u32,handle,ptr,u32) implemented
 SHGetFolderPathW i32(handle,i32,handle,u32,ptr) implemented
 SHGetFolderPathA i32(handle,i32,handle,u32,ptr) implemented
 SHGetSpecialFolderPathW bool(handle,ptr,i32,bool) implemented
@@ -71,8 +67,8 @@ MastTaskbar_DeleteTab i32(ptr,handle) partial -
 MastTaskbar_ActivateTab i32(ptr,handle) partial -
 MastTaskbar_SetActiveAlt i32(ptr,handle) partial -
 MastTaskbar_MarkFullscreenWindow i32(ptr,handle,bool) partial -
-MastTaskbar_SetProgressValue i32(ptr,handle,u64,u64) partial -
-MastTaskbar_SetProgressState i32(ptr,handle,u32) partial -
+MastTaskbar_SetProgressValue i32(ptr,handle,u64,u64) implemented -
+MastTaskbar_SetProgressState i32(ptr,handle,u32) implemented -
 MastTaskbar_RegisterTab i32(ptr,handle,handle) partial -
 MastTaskbar_UnregisterTab i32(ptr,handle) partial -
 MastTaskbar_SetTabOrder i32(ptr,handle,handle) partial -
@@ -80,7 +76,7 @@ MastTaskbar_SetTabActive i32(ptr,handle,handle,u32) partial -
 MastTaskbar_ThumbBarAddButtons i32(ptr,handle,u32,ptr) partial -
 MastTaskbar_ThumbBarUpdateButtons i32(ptr,handle,u32,ptr) partial -
 MastTaskbar_ThumbBarSetImageList i32(ptr,handle,handle) partial -
-MastTaskbar_SetOverlayIcon i32(ptr,handle,handle,ptr) partial -
+MastTaskbar_SetOverlayIcon i32(ptr,handle,handle,ptr) implemented -
 MastTaskbar_SetThumbnailTooltip i32(ptr,handle,ptr) partial -
 MastTaskbar_SetThumbnailClip i32(ptr,handle,ptr) partial -
 MastTaskbar_SetTabProperties i32(ptr,handle,u32) partial -
@@ -112,6 +108,13 @@ MastShellItems_GetAttributes i32(ptr,u64,u64,u64) implemented -
 MastShellItems_GetCount i32(ptr,u64) implemented -
 MastShellItems_GetItemAt i32(ptr,u64,u64) implemented -
 MastShellItems_EnumItems i32(ptr,u64) implemented -
+MastEnumItems_QueryInterface i32(ptr,u64,u64) implemented -
+MastEnumItems_AddRef u32(ptr) implemented -
+MastEnumItems_Release u32(ptr) implemented -
+MastEnumItems_Next i32(ptr,u32,u64,u64) implemented -
+MastEnumItems_Skip i32(ptr,u32) implemented -
+MastEnumItems_Reset i32(ptr) implemented -
+MastEnumItems_Clone i32(ptr,u64) implemented -
 MastMalloc_QueryInterface i32(ptr,u64,u64) implemented -
 MastMalloc_AddRef u32(ptr) implemented -
 MastMalloc_Release u32(ptr) implemented -
@@ -238,7 +241,7 @@ MastLinkFile_Save i32(ptr,u64,u64) implemented -
 MastLinkFile_SaveCompleted i32(ptr,u64) implemented -
 MastLinkFile_GetCurFile i32(ptr,u64) implemented -
 module com shobjidl_core
-data MastComTables 3848
+data MastComTables 6408
 # shell32 exports shlwapi's string functions too, and programs link them from either.
 StrChrW = shlwapi.StrChrW
 StrChrIW = shlwapi.StrChrIW
@@ -278,7 +281,6 @@ MastEnumFormats_Clone i32(ptr,u64) implemented -
 module shell_more shellapi
 SHAppBarMessage u64(u32,ptr) partial
 SHGetStockIconInfo i32(u32,u32,ptr) partial
-Shell_NotifyIconGetRect i32(ptr,ptr) stub 0x80004005 -
 SHQueryUserNotificationState i32(ptr) implemented
 
 module shell_more shlobj_core
@@ -314,7 +316,7 @@ ILCreateFromPath = shell32.ILCreateFromPathW @157
 SHSimpleIDListFromPath = shell32.ILCreateFromPathW @162
 SHILCreateFromPath i32(wstr,ptr,ptr) @28 implemented
 SHGetRealIDL i32(ptr,ptr,ptr) @98 implemented
-SHBindToParent i32(ptr,ptr,ptr,ptr) partial
+SHBindToParent i32(ptr,ptr,ptr,ptr) implemented
 SHBindToFolderIDListParent i32(ptr,ptr,ptr,ptr,ptr) partial
 SHBindToFolderIDListParentEx i32(ptr,ptr,ptr,ptr,ptr,ptr) partial
 SHBindToObject i32(ptr,ptr,ptr,ptr,ptr) partial
@@ -353,8 +355,6 @@ SHFormatDrive u32(handle,u32,u32,u32) stub 0xFFFFFFFF -
 SHSetFolderPathW i32(i32,handle,u32,wstr) stub 0x80070005 -
 SHSetFolderPathA i32(i32,handle,u32,str) stub 0x80070005 -
 SHSetKnownFolderPath i32(ptr,u32,handle,wstr) stub 0x80070005 -
-SHGetSetSettings void(ptr,u32,bool) @68 stub 0 -
-SHGetSettings void(ptr,u32) stub 0 -
 SHRestricted u32(i32) @100 stub 0 -
 SHGetIconOverlayIndexW i32(wstr,i32) stub 0xFFFFFFFF -
 SHGetIconOverlayIndexA i32(str,i32) stub 0xFFFFFFFF -
@@ -378,17 +378,13 @@ DAD_ShowDragImage bool(bool) @137 stub 0 -
 SHShellFolderView_Message i64(handle,u32,i64) @73 stub 0 -
 SHCreateShellFolderView i32(ptr,ptr) @256 stub 0x80004001 -
 SHCreateShellFolderViewEx i32(ptr,ptr) @174 stub 0x80004001 -
-SHCreateDataObject i32(ptr,u32,ptr,ptr,ptr,ptr) stub 0x80004001 -
 SHCreateDefaultContextMenu i32(ptr,ptr,ptr) stub 0x80004001 -
 CDefFolderMenu_Create2 i32(ptr,handle,u32,ptr,ptr,ptr,u32,ptr,ptr) @701 stub 0x80004001 -
-CIDLData_CreateFromIDArray i32(ptr,u32,ptr,ptr) @83 stub 0x80004001 -
 SHCreateStdEnumFmtEtc i32(u32,ptr,ptr) @74 stub 0x80004001 -
-SHDoDragDrop i32(handle,ptr,ptr,u32,ptr) @88 stub 0x80004001 -
 SHFindFiles bool(ptr,ptr) @90 stub 0 -
 SHOpenPropSheetW bool(wstr,ptr,u32,ptr,ptr,ptr,wstr) @80 stub 0 -
 SHStartNetConnectionDialogW i32(handle,wstr,u32) stub 1222 -
 SHGetSetFolderCustomSettings i32(ptr,wstr,u32) @709 stub 0x80004005 -
-SHGetAttributesFromDataObject i32(ptr,u32,ptr,ptr) stub 0x80004005 -
 SHChangeNotifySuspendResume bool(bool,ptr,bool,u32) @277 stub 0 -
 SHChangeNotifyRegisterThread void(i32) stub 0 -
 SHChangeNotification_Lock handle(handle,u32,ptr,ptr) @644 stub 0 -
@@ -422,11 +418,7 @@ SHCreateItemFromRelativeName i32(ptr,wstr,ptr,ptr,ptr) implemented
 SHGetItemFromObject i32(ptr,ptr,ptr) implemented
 SHCreateItemInKnownFolder i32(ptr,u32,wstr,ptr,ptr) implemented
 SHGetKnownFolderItem i32(ptr,u32,handle,ptr,ptr) implemented
-SHCreateShellItemArray i32(ptr,ptr,u32,ptr,ptr) stub 0x80004001 -
 SHCreateShellItemArrayFromIDLists i32(u32,ptr,ptr) implemented
-SHCreateShellItemArrayFromDataObject i32(ptr,ptr,ptr) stub 0x80004001 -
-SHGetItemFromDataObject i32(ptr,u32,ptr,ptr) stub 0x80004005 -
-SHGetPropertyStoreFromIDList i32(ptr,u32,ptr,ptr) stub 0x80004005 -
 SHGetTemporaryPropertyForItem i32(ptr,ptr,ptr) stub 0x80004005 -
 SHSetTemporaryPropertyForItem i32(ptr,ptr,ptr) stub 0x80004005 -
 SHAddDefaultPropertiesByExt i32(wstr,ptr) stub 0x80004001 -
@@ -439,6 +431,7 @@ SHShowManageLibraryUI i32(ptr,handle,wstr,wstr,i32) stub 0x80004001 -
 SHGetDriveMedia i32(wstr,ptr) stub 0x80004005 -
 
 module shell_rest shellapi
+DllGetVersion i32(ptr) implemented shlwapi
 DoEnvironmentSubstW u32(ptr,u32) implemented
 DoEnvironmentSubstA u32(ptr,u32) implemented
 ExtractAssociatedIconW handle(handle,ptr,ptr) partial
@@ -496,3 +489,65 @@ SHSetInstanceExplorer void(ptr) stub 0 - shlobj_core
 SHCreateQueryCancelAutoPlayMoniker i32(ptr) stub 0x80004001 - shlobj_core
 AssocCreateForClasses i32(ptr,u32,ptr,ptr) stub 0x80004001 -
 AssocGetDetailsOfPropKey i32(ptr,ptr,ptr,ptr,ptr) stub 0x80004001 - shlobj_core
+
+module tray shellapi
+Shell_NotifyIconW bool(u32,ptr) implemented
+Shell_NotifyIconA bool(u32,ptr) implemented
+Shell_NotifyIconGetRect i32(ptr,ptr) implemented
+
+module shell_data shlobj_core
+SHGetSetSettings void(ptr,u32,bool) @68 partial
+SHGetSettings void(ptr,u32) implemented
+SHCreateDataObject i32(ptr,u32,ptr,ptr,ptr,ptr) implemented
+CIDLData_CreateFromIDArray i32(ptr,u32,ptr,ptr) @83 implemented
+SHDoDragDrop i32(handle,ptr,ptr,u32,ptr) @88 implemented
+SHGetAttributesFromDataObject i32(ptr,u32,ptr,ptr) implemented
+module shell_data shobjidl_core
+SHCreateShellItemArray i32(ptr,ptr,u32,ptr,ptr) implemented
+SHCreateShellItemArrayFromDataObject i32(ptr,ptr,ptr) implemented
+SHGetItemFromDataObject i32(ptr,u32,ptr,ptr) implemented
+SHGetPropertyStoreFromIDList i32(ptr,u32,ptr,ptr) implemented
+module shell_data oleidl
+MastDropSource_QueryInterface i32(ptr,u64,u64) implemented -
+MastDropSource_AddRef u32(ptr) implemented -
+MastDropSource_Release u32(ptr) implemented -
+MastDropSource_QueryContinueDrag i32(ptr,bool,u32) implemented -
+MastDropSource_GiveFeedback i32(ptr,u32) implemented -
+module folders shlobj_core
+SHGetDesktopFolder i32(ptr) implemented
+SHBrowseForFolderW ptr(ptr) partial
+SHBrowseForFolderA ptr(ptr) partial
+MastBrowseProc i64(handle,u32,u64,i64) implemented -
+MastFolder_QueryInterface i32(ptr,u64,u64) implemented -
+MastFolder_AddRef u32(ptr) implemented -
+MastFolder_Release u32(ptr) implemented -
+MastFolder_ParseDisplayName i32(ptr,u64,u64,u64,u64,u64,u64) implemented -
+MastFolder_EnumObjects i32(ptr,u64,u32,u64) implemented -
+MastFolder_BindToObject i32(ptr,u64,u64,u64,u64) implemented -
+MastFolder_BindToStorage i32(ptr,u64,u64,u64,u64) implemented -
+MastFolder_CompareIDs i32(ptr,u64,u64,u64) implemented -
+MastFolder_CreateViewObject i32(ptr,u64,u64,u64) implemented -
+MastFolder_GetAttributesOf i32(ptr,u32,u64,u64) implemented -
+MastFolder_GetUIObjectOf i32(ptr,u64,u32,u64,u64,u64,u64) partial -
+MastFolder_GetDisplayNameOf i32(ptr,u64,u32,u64) implemented -
+MastFolder_SetNameOf i32(ptr,u64,u64,u64,u32,u64) implemented -
+MastFolder_GetDefaultSearchGUID i32(ptr,u64) implemented -
+MastFolder_EnumSearches i32(ptr,u64) implemented -
+MastFolder_GetDefaultColumn i32(ptr,u32,u64,u64) implemented -
+MastFolder_GetDefaultColumnState i32(ptr,u32,u64) implemented -
+MastFolder_GetDetailsEx i32(ptr,u64,u64,u64) partial -
+MastFolder_GetDetailsOf i32(ptr,u64,u32,u64) implemented -
+MastFolder_MapColumnToSCID i32(ptr,u32,u64) implemented -
+MastFolderPersist_QueryInterface i32(ptr,u64,u64) implemented -
+MastFolderPersist_AddRef u32(ptr) implemented -
+MastFolderPersist_Release u32(ptr) implemented -
+MastFolderPersist_GetClassID i32(ptr,u64) implemented -
+MastFolderPersist_Initialize i32(ptr,u64) implemented -
+MastFolderPersist_GetCurFolder i32(ptr,u64) implemented -
+MastEnumLists_QueryInterface i32(ptr,u64,u64) implemented -
+MastEnumLists_AddRef u32(ptr) implemented -
+MastEnumLists_Release u32(ptr) implemented -
+MastEnumLists_Next i32(ptr,u32,u64,u64) implemented -
+MastEnumLists_Skip i32(ptr,u32) implemented -
+MastEnumLists_Reset i32(ptr) implemented -
+MastEnumLists_Clone i32(ptr,u64) implemented -

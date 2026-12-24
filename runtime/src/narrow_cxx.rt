@@ -340,10 +340,24 @@ fn frame_handler<S: Sys>(s: &S, at: u64) -> Answer {
             let c = if what == None || everything { 0 } else { catchable(s, h, ti)? };
             if !everything && c == 0 { continue; }
             if what != None { build(s, h, c, object, frame + 12)?; }
-            x86::unwind(s, frame, record)?;
+            // The function's catch blocks that run are in the list too, see `catch`. One with this try block in it goes on after it,
+            // so it stays. The exception leaves the others, and the function's stack is what it was before them.
+            let own = match crate::module::loaded(s, crate::own::ascii(s, b"ntdll.dll")) { Some(m) => crate::module::own(s, m, b"MastCatchGuard"), None => 0 };
+            let mut stop = s.r32(s.t(TEB32))?;
+            let mut steps = 0u64;
+            while stop != frame && stop != 0xFFFFFFFF && steps < 100000 {
+                if s.r32(stop + 4)? == own && s.r32(stop + 24)? == frame {
+                    if low > signed(s.r32(stop + 28)?) && high <= signed(s.r32(stop + 32)?) { break; }
+                    s.w32(frame - 4, s.r32(stop + 20)?)?;
+                }
+                stop = s.r32(stop)?;
+                steps += 1;
+            }
+            let after = s.r32(e + 8)?;
+            x86::unwind(s, stop, record)?;
             unwind_frame(s, &f, frame, low)?;
             s.w32(frame + 8, (high + 1) as u64 & 0xFFFFFFFF)?;
-            return catch(s, record, object, frame, s.r32(h + 12)?);
+            return catch(s, record, object, frame, s.r32(h + 12)?, high as u64 & 0xFFFFFFFF, after);
         }
     }
     if what != None && f.flags & 4 != 0 { return crt::terminate(s); }
@@ -354,17 +368,24 @@ pub fn __CxxFrameHandler2<S: Sys>(s: &S, at: u64) -> Answer { frame_handler(s, a
 pub fn __CxxFrameHandler<S: Sys>(s: &S, at: u64) -> Answer { frame_handler(s, at) }
 
 /// Runs a catch block and goes on where it says, in the function's frame. A record at the head of the list says that it runs,
-/// so that an exception out of it ends it: the next, `MastCatchGuard`, the exception's record, and the two that were current.
-fn catch<S: Sys>(s: &S, record: u64, object: u64, frame: u64, block: u64) -> Answer {
+/// so that an exception out of it ends it: the next, `MastCatchGuard`, the exception's record, the two that were current, the function's
+/// stack pointer, its frame, and the states of its try block and of its catch blocks, each the last. The block's code writes a
+/// stack pointer of its own over the function's, for what goes on in the block after a catch block in it.
+fn catch<S: Sys>(s: &S, record: u64, object: u64, frame: u64, block: u64, tried: u64, caught: u64) -> Answer {
     let head = s.t(TEB32);
     let mine = crt::mine(s);
-    let guard = (s.t(RSP) - 32) & !15;
-    s.span(guard, 20, WRITE)?;
-    poke32(guard, peek32(head));
+    let guard = (s.t(RSP) - 48) & !15;
+    s.span(guard, 36, WRITE)?;
+    let (next_record, sp) = (peek32(head), s.r32(frame - 4)?);
+    poke32(guard, next_record);
     poke32(guard + 4, match crate::module::loaded(s, crate::own::ascii(s, b"ntdll.dll")) { Some(m) => crate::module::own(s, m, b"MastCatchGuard"), None => 0 });
     poke32(guard + 8, record);
     poke32(guard + 12, peek(mine + CURRENT));
     poke32(guard + 16, peek(mine + CURRENT + 8));
+    poke32(guard + 20, sp);
+    poke32(guard + 24, frame);
+    poke32(guard + 28, tried);
+    poke32(guard + 32, caught);
     s.set_t(RSP, guard);
     poke32(head, guard);
     cxx::begin_catch(s, guard, object, record);
@@ -373,9 +394,10 @@ fn catch<S: Sys>(s: &S, record: u64, object: u64, frame: u64, block: u64) -> Ans
     let uncaught = peek32(mine + crt::UNCAUGHT);
     if uncaught > 0 && object != 0 { poke32(mine + crt::UNCAUGHT, uncaught - 1); }
     let next = part(s, block, frame + 12, &[])? & 0xFFFFFFFF;
-    poke32(head, frame);
+    poke32(head, next_record);
+    s.w32(frame - 4, sp)?;
     end_catch(s, guard, 0)?;
-    enter(s, next, frame + 12, s.r32(frame - 4)?)
+    enter(s, next, frame + 12, sp)
 }
 /// A catch block is over: its exception's object goes, unless another still has it or it is what goes on.
 fn end_catch<S: Sys>(s: &S, guard: u64, going: u64) -> Result<(), Fault> {

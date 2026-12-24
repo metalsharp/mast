@@ -1,7 +1,24 @@
+<sub>[Mast](../README.md) / [Docs](../README.md#docs) / 32-bit programs</sub>
+
 # 32-bit programs
 
-32-bit x86 moved from M6 to M5 on 2026-12-21, by the owner's decision: installers are 32-bit, Steam's among them,
+**How 32-bit x86 programs run on Mast's one 64-bit API.** 32-bit x86 moved from M6 to M5 on 2026-12-21, by the owner's decision: installers are 32-bit, Steam's among them,
 and so are many games. This is the design. What is built and tested stands at the end.
+
+| At a glance | |
+| --- | --- |
+| **State** | Built. Portal 2 and Mirror's Edge run |
+| **A process** | Is 32-bit or 64-bit for its whole life |
+| **The API** | The same functions as for 64-bit programs, with a description of what differs |
+| **Runs** | Steam and its installer, and the redistributables that it runs before games |
+| **Doesn't** | D3DMetal, DLSS, ray tracing |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-space-dark.svg">
+  <img src="../assets/docs/narrow-space-light.svg" width="100%" alt="Where things lie in a 32-bit process. Below 4 GB is what the program can reach: its image and DLLs, heaps, stacks, 32-bit thread and process blocks, stand-ins for objects, and windows onto native memory. Above 4 GB is what it never sees: the runtime's own memory, the 64-bit blocks, converted structures, the bridges and their objects. The limit is 0x7FFE0000, or 0xFFFF0000 for a program marked large address aware.">
+</picture>
+
+**On this page:** [The process](#the-process) · [The boundary](#the-boundary) · [Calls into the guest](#calls-into-the-guest) · [Bridges](#bridges) · [What a bridge has to add](#what-a-bridge-has-to-add) · [Exceptions](#exceptions) · [x87](#x87) · [Order of work](#order-of-work) · [What is built and tested](#what-is-built-and-tested)
 
 ## The process
 
@@ -22,6 +39,11 @@ is 1 in a 32-bit one, and `s.narrow()` asks for it.
   `PROCESSOR_ARCHITECTURE` is x86, `PROCESSOR_ARCHITEW6432` AMD64, `ProgramFiles` is `C:\Program Files (x86)`.
 
 ## The boundary
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-call-dark.svg">
+  <img src="../assets/docs/narrow-call-light.svg" width="100%" alt="A 32-bit call into the 64-bit API. The program pushes its arguments in slots of 4 bytes. The stub does mov eax, number and syscall. narrow.rt reads the slots by the function's description. Structures with pointers in them are copied to the 64-bit layout. The function is the same one that 64-bit programs call. Then the structures are copied back, and the result goes to eax, edx:eax or st(0). A u32, ptr, handle and size take one slot, a u64 and f64 two.">
+</picture>
 
 The API stays one: 64-bit Rattle. A 32-bit stub enters it with an ordinary export number.
 
@@ -77,9 +99,12 @@ send one. `signatures/messages` says which message has which structure, by windo
 **COM.** Objects of Mast's have vtables of 32-bit stubs with 4-byte entries in a narrow process, from the same
 descriptions of methods. An interface of the guest's is called through `Guest::call`.
 
-**Bridges.** See the next section.
-
 ## Bridges
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-objects-dark.svg">
+  <img src="../assets/docs/narrow-objects-light.svg" width="100%" alt="Two stand-ins for objects between program and bridge. A proxy, when the program calls a native object: the program has a 32-bit pointer to 16 bytes below 4 GB with a table of 32-bit stubs, and the native object's method is looked up at each call. A face, when native code calls an object of the program's: the bridge has a 64-bit pointer to a table of 64-bit thunks, one for all interfaces, and the program's object's table is read at each call. There is one stand-in for each address, so comparing pointers works as on Windows.">
+</picture>
 
 A bridge is one arm64 library for both kinds of process. `bridge.conf` says with `narrow yes`, or `narrow` and names of
 DLLs, that 32-bit programs can use it; without such a line it is skipped for them. All conversion is in C on the host's
@@ -180,6 +205,48 @@ EXCEPTION_RECORD in the 32-bit layout, calls the handlers from the newest on, an
 of C and C++ for x86 (`_except_handler3` and `4`, `__CxxFrameHandler3`, `_CxxThrowException`, `_setjmp3`) follows from the
 published behaviour.
 
+## x87
+
+Older 32-bit games do most of their arithmetic with x87, whose registers have 80 bits. The Mac's processor has no such
+numbers. Mast has three ways to compute with them, all with the same result to the last bit, and takes the fastest one that is
+exact:
+
+| Way | For | A multiplication |
+| --- | --- | --- |
+| The processor's own doubles | Numbers that are doubles, and results that are, or that x87 would round to 53 or 24 bits | about 1 ns |
+| The *wide* form: routines on whole numbers of 64 bits, `x86_wide` in `cpu/host.s` | Any other normal number: 64 bits of precision, a sine's result, 80 bits from memory | about 4 ns |
+| The interpreter, `cpu/src/x87.rt` | Infinities, NaNs, denormals, other roundings, exceptions, and the functions such as `fsin` | 45 ns and more |
+
+- **Who sets the precision.** Windows starts a thread with 53 bits, Direct3D 9 may set 24, and some libraries set 64 by themselves:
+  PhysX does.
+- **How an instruction gets its wide form.** It starts with doubles. If it goes to the interpreter 1,024 times within a tenth of a
+  second, its address is noted and its block is translated again, with the wide form from there on. `x86_wide_from` does that for all, for
+  tests.
+- **SSE's rounding.** The Mac's processor has one rounding mode for both units. A program may set SSE's to *toward zero* for its
+  conversions and leave it so, while x87 goes on rounding to the nearest. Mast switches the mode as one unit follows the
+  other. Until 23 December 2026 all x87 in such a thread went to the interpreter; Mirror's Edge is such a program.
+- **Kept translations** carry a digest of the translator's own source, so a new translator never runs what an older one made.
+
+Nanoseconds a pass of small loops, on an M6 (`fsin` and `fpatan`: one call):
+
+| Loop | 53 bits, before | 53 bits, now | SSE truncates, before | SSE truncates, now | 64 bits, before | 64 bits, now |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 × 4 matrix by a vector | 31.4 | 32.7 | 1,408 | 33.1 | 42.3 | 63.5 |
+| Dot product | 6.1 | 6.3 | 259 | 5.9 | 6.3 | 6.3 |
+| Normalize a vector | 8.6 | 8.2 | 754 | 8.8 | 574 | 39.6 |
+| Sums and quotients of doubles | 4.2 | 4.1 | 135 | 3.8 | 203 | 17.1 |
+| `fsin` | 286 | 80 | | 80 | 282 | 81 |
+| `fpatan` | 2,053 | 111 | | 111 | 2,050 | 111 |
+| `pow` of a C runtime | 1,452 | 392 | | 380 | 1,526 | 374 |
+
+The functions are series in fixed point with 126 bits behind the point, so what they give is the true result rounded once, but for
+about one number in 2^50. With 24 bits the matrix took 218 ns and takes 35. The matrix with 64 bits became slower: few of its numbers aren't doubles, but its
+instructions still get the wide form.
+
+`cpu/test/translator.sh` compares both forms with the interpreter, and `cpu/test/run.sh` the interpreter with Rattle's x86 model.
+`MAST_JIT_STATS=10` lists every 10 seconds which instructions of x87 went to the interpreter, by opcode in rows 240 to 247, and
+at which addresses.
+
 ## Order of work
 
 1. The CPU's 32-bit mode; the stub images; the loader; the boundary with plain types: a console program runs.
@@ -189,7 +256,7 @@ published behaviour.
 
 ## What is built and tested
 
-As of 22 December 2026. Steps 1 to 3 are done, and step 4 but for the game: **no real 32-bit game has run yet.**
+As of 23 December 2026. All four steps are done. Of 32-bit games, Portal 2 and Mirror's Edge run through Steam.
 
 | What | How it was tested |
 | --- | --- |
@@ -209,3 +276,7 @@ A process of one kind starts, waits for and shares objects with one of the other
   arguments.
 - 1782 functions aren't in mingw-w64's headers, so `tests/narrow/run.sh` can't compare them.
 - Type libraries aren't read in 32-bit programs. Direct input's force feedback there is untested.
+
+---
+
+← [M5](m5.md) · [Docs](../README.md#docs) · [Blood](blood.md) →

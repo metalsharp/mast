@@ -14,6 +14,7 @@ UiaRaiseNotificationEvent i32(ptr,i32,i32,ptr,ptr) implemented
 UiaRaiseActiveTextPositionChangedEvent i32(ptr,ptr) implemented
 UiaRaiseTextEditTextChangedEvent i32(ptr,i32,ptr) implemented
 UiaRaiseAsyncContentLoadedEvent i32(ptr,i32,f64) implemented
+UiaRaiseChangesEvent i32(ptr,i32,ptr) implemented
 UiaDisconnectProvider i32(ptr) implemented
 UiaDisconnectAllProviders i32() implemented
 

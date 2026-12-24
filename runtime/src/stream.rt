@@ -4,6 +4,7 @@
 //! Streams and byte arrays on memory: CreateStreamOnHGlobal's IStream and CreateILockBytesOnHGlobal's ILockBytes.
 //! The bytes are in the HGLOBAL that the program gave or that Mast made, so that GetHGlobalFromStream gives them.
 //! A clone shares the memory and has a place of its own. As the pages say, there are no transactions and no locks.
+//! A stream of SHCreateStreamOnFile has a file in the place of the memory.
 
 use crate::comobj::*;
 use crate::effects::*;
@@ -33,8 +34,13 @@ const O_SIZE: u64 = 32;
 const M_USERS: u64 = 0;
 const M_HANDLE: u64 = 8;
 const M_LENGTH: u64 = 16;
+/// FILE for a file, whose name and STGM_ follow.
 const M_OWN: u64 = 24;
-const M_SIZE: u64 = 32;
+const M_NAME: u64 = 32;
+const M_MODE: u64 = 48;
+const M_SIZE: u64 = 56;
+const FILE: u64 = 2;
+fn is_file(m: u64) -> bool { peek(m + M_OWN) == FILE }
 
 fn create<S: Sys>(s: &S, class: u64, handle: u64, own: u64, to: u64) -> Answer {
     if to == 0 { return Ok(E_INVALIDARG); }
@@ -60,6 +66,7 @@ fn handle_of<S: Sys>(s: &S, class: u64, o: u64, to: u64) -> Answer {
     // Only a stream that CreateStreamOnHGlobal made has a handle.
     if class_of(s, o)? != class { return Ok(E_INVALIDARG); }
     let m = s.r64(o + O_MEMORY)?;
+    if is_file(m) { return Ok(E_INVALIDARG); }
     // Programs take GlobalSize for the stream's size, so the block is cut to it unless someone has it locked.
     let h = peek(m + M_HANDLE);
     if LocalSize(s, h)? > peek(m + M_LENGTH) && crate::k_base::LocalFlags(s, h)? & 0xFF == 0 {
@@ -91,7 +98,8 @@ pub fn gone<S: Sys>(s: &S, o: u64) -> Result<(), Fault> {
     let users = peek(m + M_USERS) - 1;
     poke(m + M_USERS, users);
     if users != 0 { return Ok(()); }
-    if peek(m + M_OWN) != 0 { LocalFree(s, peek(m + M_HANDLE))?; }
+    if is_file(m) { crate::k_files::CloseHandle(s, peek(m + M_HANDLE))?; give_back(peek(m + M_NAME)); }
+    else if peek(m + M_OWN) != 0 { LocalFree(s, peek(m + M_HANDLE))?; }
     give_back(m);
     Ok(())
 }
@@ -114,6 +122,58 @@ fn set_length<S: Sys>(s: &S, m: u64, size: u64) -> Result<bool, Fault> {
     poke(m + M_LENGTH, size);
     Ok(true)
 }
+/// SHCreateStreamOnFile and its Ex form: a stream that reads and writes a file. `mode`: STGM_WRITE 1, STGM_READWRITE 2,
+/// STGM_SHARE_EXCLUSIVE 0x10, _DENY_WRITE 0x20, _DENY_READ 0x30, STGM_CREATE 0x1000. `new` makes one that isn't there yet, and
+/// fails if it is.
+pub fn on_file<S: Sys>(s: &S, name: crate::own::Wide, mode: u64, attributes: u64, new_one: bool, to: u64) -> Answer {
+    s.w64(to, 0)?;
+    // GENERIC_READ and GENERIC_WRITE.
+    let access = match mode & 3 { 0 => 0x80000000u64, 1 => 0x40000000, _ => 0xC0000000 };
+    // FILE_SHARE_READ 1, WRITE 2 and DELETE 4.
+    let share = match mode & 0x70 { 0x10 => 0u64, 0x20 => 1, 0x30 => 2, _ => 7 };
+    // CREATE_ALWAYS 2, CREATE_NEW 1 and OPEN_EXISTING 3.
+    let how = if mode & 0x1000 != 0 { 2u64 } else if new_one { 1 } else { 3 };
+    let g = crate::k_memory::guest_wide(s, name)?;
+    let h = crate::k_files::CreateFileW(s, g, access, share, 0, how, attributes & 0xFFFFFFFF, 0);
+    crate::k_memory::free_guest(s, g);
+    let h = h?;
+    if h & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(0x80070000 | crate::rtl::last_error(s) & 0xFFFF); }
+    let o = new(s, STREAM, O_SIZE);
+    if o == 0 { crate::k_files::CloseHandle(s, h)?; return Ok(E_OUTOFMEMORY); }
+    let m = keep(M_SIZE);
+    let k = crate::own::keep_wide(name);
+    poke(m + M_USERS, 1);
+    poke(m + M_HANDLE, h);
+    poke(m + M_OWN, FILE);
+    poke(m + M_NAME, k.at);
+    poke(m + M_NAME + 8, k.count);
+    poke(m + M_MODE, mode & 0xFFFFFFFF);
+    poke(o + O_MEMORY, m);
+    s.w64(to, o)?;
+    Ok(S_OK)
+}
+/// Reads or writes the file at a place: how many bytes went, or what failed.
+fn of_file<S: Sys>(s: &S, m: u64, at: u64, memory: u64, count: u64, write: bool) -> Result<Result<u64, u64>, Fault> {
+    let h = peek(m + M_HANDLE);
+    let n = room(s, 8);
+    if n == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    s.w64(n, 0)?;
+    let mut r = crate::k_files::SetFilePointerEx(s, h, at, 0, 0)?;
+    if r != 0 { r = if write { crate::k_files::WriteFile(s, h, memory, count, n, 0)? } else { crate::k_files::ReadFile(s, h, memory, count, n, 0)? }; }
+    let went = s.r32(n)?;
+    free(s, n);
+    Ok(if r == 0 { Err(0x80070000 | crate::rtl::last_error(s) & 0xFFFF) } else { Ok(went) })
+}
+fn length_of<S: Sys>(s: &S, m: u64) -> Answer {
+    if !is_file(m) { return Ok(peek(m + M_LENGTH)); }
+    let n = room(s, 8);
+    if n == 0 { return Ok(0); }
+    s.w64(n, 0)?;
+    crate::k_files::GetFileSizeEx(s, peek(m + M_HANDLE), n)?;
+    let size = s.r64(n)?;
+    free(s, n);
+    Ok(size)
+}
 /// Bytes from a place, to the program: how many.
 fn read_at<S: Sys>(s: &S, m: u64, at: u64, to: u64, count: u64) -> Result<u64, Fault> {
     let length = peek(m + M_LENGTH);
@@ -132,8 +192,14 @@ fn write_at<S: Sys>(s: &S, m: u64, at: u64, from: u64, count: u64) -> Result<boo
 
 pub fn MastStream_Read<S: Sys>(s: &S, o: u64, to: u64, count: u64, got: u64) -> Answer {
     if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
-    let at = s.r64(o + O_AT)?;
-    let n = read_at(s, s.r64(o + O_MEMORY)?, at, to, count & 0xFFFFFFFF)?;
+    let (at, m) = (s.r64(o + O_AT)?, s.r64(o + O_MEMORY)?);
+    if is_file(m) {
+        let (n, r) = match of_file(s, m, at, to, count & 0xFFFFFFFF, false)? { Ok(n) => (n, S_OK), Err(e) => (0, e) };
+        s.want32(got, n)?;
+        s.w64(o + O_AT, at + n)?;
+        return Ok(r);
+    }
+    let n = read_at(s, m, at, to, count & 0xFFFFFFFF)?;
     s.want32(got, n)?;
     s.w64(o + O_AT, at + n)?;
     Ok(S_OK)
@@ -141,8 +207,14 @@ pub fn MastStream_Read<S: Sys>(s: &S, o: u64, to: u64, count: u64, got: u64) -> 
 pub fn MastStream_Write<S: Sys>(s: &S, o: u64, from: u64, count: u64, wrote: u64) -> Answer {
     let count = count & 0xFFFFFFFF;
     if from == 0 && count != 0 { return Ok(STG_E_INVALIDPOINTER); }
-    let at = s.r64(o + O_AT)?;
-    if !write_at(s, s.r64(o + O_MEMORY)?, at, from, count)? { s.want32(wrote, 0)?; return Ok(STG_E_MEDIUMFULL); }
+    let (at, m) = (s.r64(o + O_AT)?, s.r64(o + O_MEMORY)?);
+    if is_file(m) {
+        let (n, r) = match of_file(s, m, at, from, count, true)? { Ok(n) => (n, S_OK), Err(e) => (0, e) };
+        s.want32(wrote, n)?;
+        s.w64(o + O_AT, at + n)?;
+        return Ok(r);
+    }
+    if !write_at(s, m, at, from, count)? { s.want32(wrote, 0)?; return Ok(STG_E_MEDIUMFULL); }
     s.want32(wrote, count)?;
     s.w64(o + O_AT, at + count)?;
     Ok(S_OK)
@@ -158,9 +230,10 @@ pub fn seek_to(origin: u64, by: u64, at: u64, length: u64) -> Option<u64> {
 }
 pub fn MastStream_Seek<S: Sys>(s: &S, o: u64, by: u64, origin: u64, to: u64) -> Answer {
     let at = s.r64(o + O_AT)?;
-    // This stream's place is a number of 32 bits, as its memory's size.
-    let by = if origin & 0xFFFFFFFF == 0 { by & 0xFFFFFFFF } else { signed32(by) };
-    let Some(new) = seek_to(origin, by, at, peek(s.r64(o + O_MEMORY)? + M_LENGTH)) else {
+    let m = s.r64(o + O_MEMORY)?;
+    // A place in memory is a number of 32 bits, as the memory's size.
+    let by = if is_file(m) { by } else if origin & 0xFFFFFFFF == 0 { by & 0xFFFFFFFF } else { signed32(by) };
+    let Some(new) = seek_to(origin, by, at, length_of(s, m)?) else {
         s.want64(to, at)?;
         return Ok(STG_E_INVALIDFUNCTION);
     };
@@ -169,7 +242,13 @@ pub fn MastStream_Seek<S: Sys>(s: &S, o: u64, by: u64, origin: u64, to: u64) -> 
     Ok(S_OK)
 }
 pub fn MastStream_SetSize<S: Sys>(s: &S, o: u64, size: u64) -> Answer {
-    Ok(if set_length(s, s.r64(o + O_MEMORY)?, size)? { S_OK } else { STG_E_MEDIUMFULL })
+    let m = s.r64(o + O_MEMORY)?;
+    if is_file(m) {
+        let h = peek(m + M_HANDLE);
+        let done = crate::k_files::SetFilePointerEx(s, h, size, 0, 0)? != 0 && crate::k_files::SetEndOfFile(s, h)? != 0;
+        return Ok(if done { S_OK } else { 0x80070000 | crate::rtl::last_error(s) & 0xFFFF });
+    }
+    Ok(if set_length(s, m, size)? { S_OK } else { STG_E_MEDIUMFULL })
 }
 /// IStream::CopyTo of any stream of Mast's: reads with its own Read and writes with the other's Write.
 pub fn copy_to<S: Sys>(s: &S, o: u64, other: u64, count: u64, read_out: u64, wrote_out: u64) -> Answer {
@@ -222,9 +301,22 @@ pub fn put_stat<S: Sys>(s: &S, to: u64, name: u64, kind: u64, size: u64, times: 
     poke32(b + 72, bits);
     s.give(to, b, 80)
 }
-pub fn MastStream_Stat<S: Sys>(s: &S, o: u64, to: u64, _flags: u64) -> Answer {
+pub fn MastStream_Stat<S: Sys>(s: &S, o: u64, to: u64, flags: u64) -> Answer {
     if to == 0 { return Ok(STG_E_INVALIDPOINTER); }
-    let size = peek(s.r64(o + O_MEMORY)? + M_LENGTH);
+    let m = s.r64(o + O_MEMORY)?;
+    let size = length_of(s, m)?;
+    if is_file(m) {
+        // The name, unless STATFLAG_NONAME 1 says not to, and the times.
+        let name = if flags & 1 != 0 { 0 } else { task_text(s, crate::own::Wide { at: peek(m + M_NAME), count: peek(m + M_NAME + 8) }) };
+        let t = room(s, 24);
+        if t == 0 { return Ok(E_OUTOFMEMORY); }
+        s.clear(t, 24)?;
+        crate::k_files::GetFileTime(s, peek(m + M_HANDLE), t, t + 8, t + 16)?;
+        let times = (s.r64(t + 16)?, s.r64(t)?, s.r64(t + 8)?);
+        free(s, t);
+        put_stat(s, to, name, 2, size, times, peek(m + M_MODE), (0, 0), 0)?;
+        return Ok(S_OK);
+    }
     put_stat(s, to, 0, 2, size, (0, 0, 0), 2, (0, 0), 0)?;
     Ok(S_OK)
 }

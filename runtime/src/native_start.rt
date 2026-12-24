@@ -1,0 +1,268 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! How ntdll starts a process: blocks of environment, the process parameters, and NtCreateUserProcess with its lists of
+//! attributes. All of it ends in `child::create`, as CreateProcess does. The structures are 64-bit programs' alone.
+
+use crate::child;
+use crate::effects::*;
+use crate::heap;
+use crate::module::unicode;
+use crate::object;
+use crate::own::{Buffer, Wide, copy};
+use crate::process::{self, guest_keep};
+use crate::state::*;
+use crate::status::*;
+use crate::text;
+
+const VARIABLE_NOT_FOUND: u64 = 0xC0000100;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+/// A block of the environment's texts, with the zero at its end.
+fn block<S: Sys>(s: &S, at: u64) -> Result<Wide, Fault> {
+    let mut n = 0u64;
+    loop {
+        let w = s.wide(at + 2 * n)?;
+        n += w.count + 1;
+        if w.count == 0 { break; }
+    }
+    if n == 1 { n = 2; }
+    Ok(Wide { at: s.span(at, 2 * n, READ)?, count: n })
+}
+fn kept<S: Sys>(s: &S, w: Wide, out: u64) -> Answer {
+    let to = guest_keep(s, 2 * w.count + 2);
+    if to == 0 { return Ok(NO_MEMORY); }
+    copy(to, w.at, 2 * w.count);
+    s.wp(out, to)?;
+    Ok(SUCCESS)
+}
+/// RtlCreateEnvironment: a block of its own, which is a copy of the process's or empty.
+pub fn RtlCreateEnvironment<S: Sys>(s: &S, clone: u64, out: u64) -> Answer {
+    s.wp(out, 0)?;
+    let from = if clone & 0xFF != 0 { block(s, process::environment(s))? } else { NOTHING };
+    kept(s, from, out)
+}
+/// RtlCreateEnvironmentEx: of a block that the caller has. The flag 4 makes an empty one.
+pub fn RtlCreateEnvironmentEx<S: Sys>(s: &S, from: u64, out: u64, flags: u64) -> Answer {
+    s.wp(out, 0)?;
+    if flags & 4 != 0 { return kept(s, NOTHING, out); }
+    let w = block(s, if from == 0 { process::environment(s) } else { from })?;
+    kept(s, w, out)
+}
+pub fn RtlDestroyEnvironment<S: Sys>(s: &S, at: u64) -> Answer {
+    if at != 0 && at != process::environment(s) { heap::free(s, s.p(HEAP), at); }
+    Ok(SUCCESS)
+}
+/// Sets, changes or takes away a variable in the block that `place` leads to, which moves; with no `place` in the process's own.
+fn change<S: Sys>(s: &S, place: u64, name: Wide, value: Option<Wide>) -> Answer {
+    if name.count == 0 || name.from(1).find(61) + 1 < name.count { return Ok(INVALID_PARAMETER); }
+    if place == 0 {
+        return Ok(if process::set_variable(s, name, value) { SUCCESS } else { VARIABLE_NOT_FOUND });
+    }
+    let old = s.rp(place)?;
+    let (b, found) = process::changed(s, old, name, value);
+    if !found && value.is_none() { return Ok(VARIABLE_NOT_FOUND); }
+    let r = kept(s, Wide { at: b.at, count: b.size / 2 }, place)?;
+    if r == SUCCESS && old != process::environment(s) { heap::free(s, s.p(HEAP), old); }
+    Ok(r)
+}
+pub fn RtlSetEnvironmentVariable<S: Sys>(s: &S, place: u64, name: u64, value: u64) -> Answer {
+    let n = s.unicode(name)?;
+    let v = if value == 0 { None } else { Some(s.unicode(value)?) };
+    change(s, place, n, v)
+}
+pub fn RtlSetEnvironmentVar<S: Sys>(s: &S, place: u64, name: u64, count: u64, value: u64, value_count: u64) -> Answer {
+    let n = s.units(name, count)?;
+    let v = if value == 0 { None } else { Some(s.units(value, value_count)?) };
+    change(s, place, n, v)
+}
+
+// RTL_USER_PROCESS_PARAMETERS, of which `process` fills the process's own.
+const SIZE: u64 = 0x440;
+const P_FLAGS: u64 = 8;
+const P_STANDARD: u64 = 0x20;
+const P_FOLDER: u64 = 0x38;
+const P_LIBRARIES: u64 = 0x50;
+const P_IMAGE: u64 = 0x60;
+const P_LINE: u64 = 0x70;
+const P_ENVIRONMENT: u64 = 0x80;
+const P_PLACE: u64 = 0x88;
+const P_WINDOW_FLAGS: u64 = 0xA4;
+const P_SHOW: u64 = 0xA8;
+const P_TITLE: u64 = 0xB0;
+const P_DESKTOP: u64 = 0xC0;
+const P_SHELL: u64 = 0xD0;
+const P_RUNTIME: u64 = 0xE0;
+const P_ENVIRONMENT_SIZE: u64 = 0x3F0;
+const TEXTS: [u64; 8] = [P_FOLDER, P_LIBRARIES, P_IMAGE, P_LINE, P_TITLE, P_DESKTOP, P_SHELL, P_RUNTIME];
+/// The addresses are addresses, and not counted from where the parameters begin.
+const NORMALIZED: u64 = 1;
+
+/// RtlCreateProcessParametersEx: the parameters and their texts as one piece of the process's heap. What isn't given comes from
+/// this process's own, or is empty; the command line is the image's name then.
+pub fn RtlCreateProcessParametersEx<S: Sys>(s: &S, out: u64, image: u64, libraries: u64, folder: u64, line: u64, environment: u64, title: u64, desktop: u64, shell: u64, runtime: u64, flags: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let own = s.p(PARAMETERS);
+    let own_text = |at: u64| Wide { at: peek(own + at + 8), count: peek16(own + at) / 2 };
+    let of = |at: u64, or: Wide| -> Result<Wide, Fault> { if at == 0 { Ok(or) } else { s.unicode(at) } };
+    let program = s.unicode(image)?;
+    let texts = [
+        of(folder, own_text(P_FOLDER))?, of(libraries, own_text(P_LIBRARIES))?, program, of(line, program)?,
+        of(title, NOTHING)?, of(desktop, NOTHING)?, of(shell, NOTHING)?, of(runtime, NOTHING)?,
+    ];
+    let variables = block(s, if environment == 0 { process::environment(s) } else { environment })?;
+    let mut size = SIZE;
+    for i in 0..8usize { size += (if TEXTS[i] == P_FOLDER { 0x208 } else { 2 * texts[i].count + 2 }) + 7 & !7; }
+    let all = size + 2 * variables.count;
+    let p = guest_keep(s, all);
+    if p == 0 { return Ok(NO_MEMORY); }
+    poke32(p, size);
+    poke32(p + 4, size);
+    poke32(p + P_FLAGS, NORMALIZED);
+    let mut at = p + SIZE;
+    for i in 0..8usize {
+        let w = if TEXTS[i] == P_FOLDER { texts[i].first(least(texts[i].count, 0x102)) } else { texts[i] };
+        copy(at, w.at, 2 * w.count);
+        unicode(p + TEXTS[i], at, w.count);
+        let mut room = 2 * w.count + 2;
+        if TEXTS[i] == P_FOLDER {
+            // The folder has room for the longest path, and a separator at its end.
+            if w.count != 0 && w.get(w.count - 1) != 92 { poke16(at + 2 * w.count, 92); poke16(p + P_FOLDER, 2 * w.count + 2); }
+            poke16(p + P_FOLDER + 2, 0x208);
+            room = 0x208;
+        }
+        at += room + 7 & !7;
+    }
+    copy(at, variables.at, 2 * variables.count);
+    poke(p + P_ENVIRONMENT, at);
+    poke(p + P_ENVIRONMENT_SIZE, 2 * variables.count);
+    if flags & NORMALIZED == 0 { turn(p, false); }
+    s.w64(out, p)?;
+    Ok(SUCCESS)
+}
+pub fn RtlCreateProcessParameters<S: Sys>(s: &S, out: u64, image: u64, libraries: u64, folder: u64, line: u64, environment: u64, title: u64, desktop: u64, shell: u64, runtime: u64) -> Answer {
+    RtlCreateProcessParametersEx(s, out, image, libraries, folder, line, environment, title, desktop, shell, runtime, 0)
+}
+/// Makes the texts' addresses addresses, or counts them from the parameters' start.
+fn turn(p: u64, addresses: bool) {
+    let flags = peek32(p + P_FLAGS);
+    if (flags & NORMALIZED != 0) == addresses { return; }
+    for t in TEXTS.iter() {
+        let at = p + *t + 8;
+        if peek(at) != 0 { poke(at, if addresses { peek(at).wrapping_add(p) } else { peek(at).wrapping_sub(p) }); }
+    }
+    poke32(p + P_FLAGS, if addresses { flags | NORMALIZED } else { flags & !NORMALIZED });
+}
+pub fn RtlNormalizeProcessParams<S: Sys>(s: &S, p: u64) -> Answer { if p != 0 { turn(s.span(p, SIZE, WRITE)?, true); } Ok(p) }
+pub fn RtlDeNormalizeProcessParams<S: Sys>(s: &S, p: u64) -> Answer { if p != 0 { turn(s.span(p, SIZE, WRITE)?, false); } Ok(p) }
+pub fn RtlDestroyProcessParameters<S: Sys>(s: &S, p: u64) -> Answer { if p != 0 { heap::free(s, s.p(HEAP), p); } Ok(SUCCESS) }
+
+// STARTUPINFOEXW, as `child` reads it.
+const STARTUP: u64 = 0x70;
+/// Starts the program of these parameters. `image` is its file, `list` an attribute list of `child`'s own form or 0.
+fn start<S: Sys>(s: &S, image: Wide, p: u64, flags: u64, inherit: bool, token: u64, list: u64) -> Result<Result<child::Started, u64>, Fault> {
+    let base = if s.r32(p + P_FLAGS)? & NORMALIZED != 0 { 0 } else { p };
+    let read = |at: u64| -> Result<Wide, Fault> { let n = s.r16(p + at)? / 2; if n == 0 { Ok(NOTHING) } else { s.units(s.r64(p + at + 8)?.wrapping_add(base), n) } };
+    let u = guest_keep(s, STARTUP + 2 * (read(P_TITLE)?.count + read(P_DESKTOP)?.count + 2));
+    if u == 0 { return Ok(Err(NO_MEMORY)); }
+    poke32(u, STARTUP);
+    let mut at = u + STARTUP;
+    for (from, to) in [(P_DESKTOP, 0x10u64), (P_TITLE, 0x18)].iter() {
+        let w = read(*from)?;
+        if w.count != 0 { copy(at, w.at, 2 * w.count); poke(u + *to, at); }
+        at += 2 * w.count + 2;
+    }
+    // dwX to dwFillAttribute stand in the same order in both.
+    for k in 0..7u64 { poke32(u + 0x20 + 4 * k, s.r32(p + P_PLACE + 4 * k)?); }
+    let mut start_flags = s.r32(p + P_WINDOW_FLAGS)?;
+    let mut any = false;
+    for k in 0..3u64 { let h = s.r64(p + P_STANDARD + 8 * k)?; if h != 0 { any = true; poke(u + 0x50 + 8 * k, h); } }
+    if any { start_flags |= 0x100; }
+    poke32(u + 0x3C, start_flags);
+    poke16(u + 0x40, s.r32(p + P_SHOW)?);
+    poke(u + 0x68, list);
+    let variables = s.r64(p + P_ENVIRONMENT)?;
+    let what = child::Start {
+        image, line: read(P_LINE)?,
+        environment: if variables == 0 { NOTHING } else { block(s, variables)? },
+        folder: read(P_FOLDER)?,
+        flags: flags | if list != 0 { child::EXTENDED_STARTUPINFO_PRESENT } else { 0 },
+        startup: u, inherit, token,
+    };
+    let r = child::create(s, &what);
+    heap::free(s, s.p(HEAP), u);
+    Ok(r)
+}
+/// The path in an NT name: without its `\??\`.
+fn plain(w: Wide) -> Wide { if w.starts(b"\\??\\") { w.from(4) } else { w } }
+
+// The numbers in a PS_ATTRIBUTE's name, with the bits that say it is of the thread, that it is given, and that it adds.
+const A_TOKEN: u64 = 2;
+const A_CLIENT: u64 = 3;
+const A_IMAGE_NAME: u64 = 5;
+const A_HANDLES: u64 = 11;
+/// NtCreateUserProcess. Partial: the attributes of the parent, a debug port, memory and affinity aren't heeded, and PS_CREATE_INFO
+/// gets the state of success without the handles of the file and its section.
+pub fn NtCreateUserProcess<S: Sys>(s: &S, process: u64, thread: u64, _process_access: u64, _thread_access: u64, _process_attributes: u64, _thread_attributes: u64, process_flags: u64, thread_flags: u64, p: u64, info: u64, list: u64) -> Answer {
+    s.span(process, 8, WRITE)?;
+    s.span(thread, 8, WRITE)?;
+    let size = s.r64(list)?;
+    let (mut image, mut token, mut client, mut handles) = (NOTHING, 0u64, (0u64, 0u64, 0u64), (0u64, 0u64));
+    let mut at = list + 8;
+    while at + 32 <= list + size {
+        let (what, n, value, got) = (s.r64(at)?, s.r64(at + 8)?, s.r64(at + 16)?, s.r64(at + 24)?);
+        match what & 0xFFFF {
+            A_IMAGE_NAME => image = s.units(value, n / 2)?,
+            A_TOKEN => match crate::token::of(s, value) { Some(o) => token = o, None => return Ok(INVALID_HANDLE) },
+            A_CLIENT => client = (value, n, got),
+            A_HANDLES => handles = (value, n),
+            _ => {}
+        }
+        at += 32;
+    }
+    if image.count == 0 { return Ok(INVALID_PARAMETER); }
+    let mut own = 0u64;
+    if handles.0 != 0 {
+        own = guest_keep(s, 32);
+        if own == 0 { return Ok(NO_MEMORY); }
+        poke32(own, 1);
+        poke32(own + 4, 1);
+        poke(own + 8, child::HANDLE_LIST);
+        poke(own + 16, handles.1);
+        poke(own + 24, handles.0);
+    }
+    let r = start(s, plain(image), p, if thread_flags & 1 != 0 { child::CREATE_SUSPENDED } else { 0 }, process_flags & 4 != 0, token, own)?;
+    if own != 0 { heap::free(s, s.p(HEAP), own); }
+    let st = match r { Ok(st) => st, Err(e) => return Ok(e) };
+    s.w64(process, st.process)?;
+    s.w64(thread, st.thread)?;
+    if client.0 != 0 && client.1 >= 16 {
+        s.w64(client.0, st.id)?;
+        s.w64(client.0 + 8, st.thread_id)?;
+        s.want64(client.2, 16)?;
+    }
+    if info != 0 {
+        // PsCreateSuccess is 6, and all that follows is 0.
+        s.w64(info + 8, 6)?;
+        let n = s.r64(info)?;
+        let mut k = 16u64;
+        while k + 8 <= n && k < 0x58 { s.w64(info + k, 0)?; k += 8; }
+    }
+    Ok(SUCCESS)
+}
+/// RtlCreateUserProcess: the process waits at its start. RTL_USER_PROCESS_INFORMATION gets the handles, the numbers and what the
+/// image is.
+pub fn RtlCreateUserProcess<S: Sys>(s: &S, image: u64, _attributes: u64, p: u64, _process_security: u64, _thread_security: u64, _parent: u64, inherit: u64, _debug: u64, token: u64, info: u64) -> Answer {
+    s.span(info, 0x68, WRITE)?;
+    let mut of = 0u64;
+    if token != 0 { match crate::token::of(s, token) { Some(o) => of = o, None => return Ok(INVALID_HANDLE) } }
+    let name = plain(s.unicode(image)?);
+    let st = match start(s, name, p, child::CREATE_SUSPENDED, inherit & 0xFF != 0, of, 0)? { Ok(st) => st, Err(e) => return Ok(e) };
+    s.w32(info, 0x68)?;
+    s.w64(info + 8, st.process)?;
+    s.w64(info + 16, st.thread)?;
+    s.w64(info + 24, st.id)?;
+    s.w64(info + 32, st.thread_id)?;
+    let _ = crate::nt::NtQueryInformationProcess(s, st.process, 37, info + 40, 64, 0)?;
+    Ok(SUCCESS)
+}

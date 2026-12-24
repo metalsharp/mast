@@ -20,6 +20,7 @@ uint64_t mast_ui(uint64_t w, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uin
 uint64_t x86_collect(uint64_t *state) { return 0; }
 uint64_t x86_cache(uint64_t what) { return 0; }
 uint64_t mast_keychain_names(uint64_t *out) { return 0; }
+uint64_t mast_translations_room(uint64_t folder, const char *mine, uint64_t need) { return 0; }
 
 int main(int argc, char **argv) {
     FILE *f = argc == 2 ? fopen(argv[1], "rb") : NULL;

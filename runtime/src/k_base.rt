@@ -14,6 +14,7 @@ use crate::path;
 use crate::pe;
 use crate::process;
 use crate::rtl::{self, last_error, set_last_error};
+use crate::options;
 use crate::state::*;
 use crate::status::*;
 use crate::sync;
@@ -75,14 +76,19 @@ pub fn RaiseException<S: Sys>(s: &S, code: u64, flags: u64, count: u64, from: u6
 }
 pub fn SetUnhandledExceptionFilter<S: Sys>(s: &S, filter: u64) -> Answer { let old = s.p(TOP_FILTER); s.set_p(TOP_FILTER, filter); Ok(old) }
 pub fn UnhandledExceptionFilter<S: Sys>(s: &S, pointers: u64) -> Answer { let filter = s.p(TOP_FILTER); if filter != 0 { s.call(filter, &[pointers]) } else { Ok(1) } }
-pub fn IsDebuggerPresent<S: Sys>(_s: &S) -> Answer { Ok(0) }
-pub fn CheckRemoteDebuggerPresent<S: Sys>(s: &S, process: u64, to: u64) -> Answer {
-    if to == 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    match object::get(s, process, object::PROCESS_OBJECT) { Ok(_) => { s.w32(to, 0)?; Ok(1) } Err(e) => refuse(s, e) }
+/// IsDebuggerPresent reads BeingDebugged of the PEB, as on Windows, where a program may change it.
+pub fn IsDebuggerPresent<S: Sys>(s: &S) -> Answer { Ok(if peek8(if s.narrow() { crate::narrow_process::peb(s) } else { s.p(PEB) } + 2) != 0 { 1 } else { 0 }) }
+/// Without a debugger nobody gets the text, as on Windows. MAST_TRACE shows it.
+pub fn OutputDebugStringW<S: Sys>(s: &S, at: u64) -> Answer {
+    if s.p(TRACE) != 0 { let w = maybe_wide(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); }
+    if crate::debug::on(s) { crate::debug::text(s, at, true)?; }
+    Ok(0)
 }
-/// Without a debugger nobody gets the text, as on Windows. MAST_DEBUG_OUTPUT shows it.
-pub fn OutputDebugStringW<S: Sys>(s: &S, at: u64) -> Answer { if s.p(TRACE) != 0 { let w = maybe_wide(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); } Ok(0) }
-pub fn OutputDebugStringA<S: Sys>(s: &S, at: u64) -> Answer { if s.p(TRACE) != 0 { let w = maybe_narrow(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); } Ok(0) }
+pub fn OutputDebugStringA<S: Sys>(s: &S, at: u64) -> Answer {
+    if s.p(TRACE) != 0 { let w = maybe_narrow(s, at)?; let (p, n, _) = text::narrow(s, text::UTF8, w, 63); s.tell(p, n); }
+    if crate::debug::on(s) { crate::debug::text(s, at, false)?; }
+    Ok(0)
+}
 
 const ARGUMENT_ARRAY: u64 = 0x2000;
 const FROM_MODULE: u64 = 0x800;
@@ -148,8 +154,8 @@ fn message<S: Sys>(s: &S, flags: u64, source: u64, id: u64, arguments: u64, narr
     }
     Ok(Ok(b.done()))
 }
-/// A text of a module's message table, which is resource type 11.
-fn from_table<S: Sys>(s: &S, m: u64, id: u64) -> Option<Wide> {
+/// An entry of a module's message table, which is resource type 11: its size, whether its text is UTF-16, and the text.
+pub fn table_entry<S: Sys>(s: &S, m: u64, id: u64) -> Option<u64> {
     let none = Wide { at: 0, count: 0 };
     let image = module::image(m);
     let Ok(e) = pe::resource(s, image, (11, none), (1, none), 0) else { return None; };
@@ -164,10 +170,7 @@ fn from_table<S: Sys>(s: &S, m: u64, id: u64) -> Option<Wide> {
             while at + 4 <= size {
                 let length = peek16(t + at);
                 if length < 4 || at + length > size { return None; }
-                if n == id {
-                    if peek16(t + at + 2) & 1 == 0 { return Some(text::widen(s, text::ANSI, t + at + 4, length - 4).0.trim()); }
-                    return Some(Wide { at: t + at + 4, count: (length - 4) / 2 }.trim());
-                }
+                if n == id { return Some(t + at); }
                 at += length;
                 n += 1;
             }
@@ -175,6 +178,12 @@ fn from_table<S: Sys>(s: &S, m: u64, id: u64) -> Option<Wide> {
         i += 1;
     }
     None
+}
+fn from_table<S: Sys>(s: &S, m: u64, id: u64) -> Option<Wide> {
+    let e = table_entry(s, m, id)?;
+    let length = peek16(e);
+    if peek16(e + 2) & 1 == 0 { return Some(text::widen(s, text::ANSI, e + 4, length - 4).0.trim()); }
+    Some(Wide { at: e + 4, count: (length - 4) / 2 }.trim())
 }
 fn format_message<S: Sys>(s: &S, flags: u64, source: u64, id: u64, to: u64, room: u64, arguments: u64, narrow: bool) -> Answer {
     let w = match message(s, flags, source, id, arguments, narrow)? { Ok(w) => w, Err(e) => return fail(s, e) };
@@ -203,10 +212,14 @@ pub fn GetCurrentProcessId<S: Sys>(s: &S) -> Answer { Ok(s.id() & !3) }
 pub fn GetCurrentThreadId<S: Sys>(s: &S) -> Answer { Ok(s.t(THREAD_ID)) }
 pub fn GetProcessId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => Ok(if crate::child::other(o) { peek(o + object::NUMBER) } else { s.id() & !3 }), Err(e) => refuse(s, e) } }
 pub fn GetThreadId<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(peek(o + object::NUMBER)), Err(e) => refuse(s, e) } }
+/// The object of a process of the session, or 0.
+pub fn process_by_number<S: Sys>(s: &S, id: u64) -> u64 {
+    let o = if id & 0xFFFFFFFF == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
+    // One that this one didn't start.
+    if o == 0 { crate::peers::open(s, id).unwrap_or(0) } else { o }
+}
 pub fn OpenProcess<S: Sys>(s: &S, _access: u64, inherit: u64, id: u64) -> Answer {
-    let mut o = if id & 0xFFFFFFFF == s.id() & !3 { peek(s.p(HANDLES)) } else { crate::child::by_number(s, id) };
-    // One of the session that this one didn't start.
-    if o == 0 { o = crate::peers::open(s, id).unwrap_or(0); }
+    let o = process_by_number(s, id);
     if o == 0 { return fail(s, ERROR_BAD_PARAMETER); }
     let h = match object::open(s, o) { Ok(h) => h, Err(_) => return fail(s, ERROR_NOT_ENOUGH_MEMORY) };
     if inherit & 0xFF != 0 { let _ = object::set_flags(s, h, 1, 1); }
@@ -227,7 +240,7 @@ pub fn GetExitCodeProcess<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
         Err(e) => refuse(s, e),
     }
 }
-pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => { s.w32(to, peek(o + object::CODE))?; Ok(1) } Err(e) => refuse(s, e) } }
+pub fn GetExitCodeThread<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => { crate::far::refresh(s, o); s.w32(to, peek(o + object::CODE))?; Ok(1) } Err(e) => refuse(s, e) } }
 
 // Threads.
 
@@ -239,10 +252,13 @@ pub fn CreateThread<S: Sys>(s: &S, _security: u64, size: u64, start: u64, parame
         Err(e) => refuse(s, e),
     }
 }
-/// CreateRemoteThread: only into this process, which needs no session.
+/// CreateRemoteThread: in another process its door makes the thread, see `far`.
 pub fn CreateRemoteThread<S: Sys>(s: &S, process: u64, security: u64, size: u64, start: u64, parameter: u64, flags: u64, id: u64) -> Answer {
     match object::get(s, process, object::PROCESS_OBJECT) {
-        Ok(o) => if o != peek(s.p(HANDLES)) { return fail(s, ERROR_ACCESS_DENIED); },
+        Ok(o) => if o != peek(s.p(HANDLES)) {
+            if start == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+            return match crate::far::create(s, o, size, flags & 0xFFFFFFFF, start, parameter) { Ok((h, number)) => { s.want32(id, number)?; Ok(h) } Err(e) => refuse(s, e) };
+        },
         Err(e) => return refuse(s, e),
     }
     CreateThread(s, security, size, start, parameter, flags, id)
@@ -250,7 +266,7 @@ pub fn CreateRemoteThread<S: Sys>(s: &S, process: u64, security: u64, size: u64,
 pub fn ResumeThread<S: Sys>(s: &S, h: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(o) => Ok(threads::resume(s, o)), Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) } } }
 pub fn SuspendThread<S: Sys>(s: &S, h: u64) -> Answer {
     match object::get(s, h, object::THREAD_OBJECT) {
-        Ok(o) => if threads::records_of(o) == 0 { fail(s, ERROR_ACCESS_DENIED)?; Ok(0xFFFFFFFF) } else { Ok(threads::suspend(s, o)) },
+        Ok(o) => if threads::records_of(o) == 0 && !crate::far::is(o) { fail(s, ERROR_ACCESS_DENIED)?; Ok(0xFFFFFFFF) } else { Ok(threads::suspend(s, o)) },
         Err(e) => { refuse(s, e)?; Ok(0xFFFFFFFF) }
     }
 }
@@ -261,6 +277,7 @@ pub fn OpenThread<S: Sys>(s: &S, _access: u64, _inherit: u64, id: u64) -> Answer
         if peek(t + THREAD_ID) == id & 0xFFFFFFFF { return match object::open(s, peek(t + OWN_OBJECT)) { Ok(h) => Ok(h), Err(_) => fail(s, ERROR_NOT_ENOUGH_MEMORY) }; }
         t = peek(t + NEXT_THREAD);
     }
+    if id & 0xFFFFF000 != s.id() & 0xFFFFF000 { if let Ok(h) = crate::far::open(s, id & 0xFFFFFFFF) { return Ok(h); } }
     fail(s, ERROR_BAD_PARAMETER)
 }
 /// QueueUserAPC: the APC runs when the thread next waits alertably.
@@ -332,14 +349,18 @@ pub fn set_variable<S: Sys>(s: &S, name: Wide, value: Option<Wide>) -> Answer {
 }
 pub fn SetEnvironmentVariableW<S: Sys>(s: &S, name: u64, value: u64) -> Answer { let n = s.wide(name)?; let v = if value == 0 { None } else { Some(s.wide(value)?) }; set_variable(s, n, v) }
 pub fn SetEnvironmentVariableA<S: Sys>(s: &S, name: u64, value: u64) -> Answer { let n = narrow_in(s, name)?; let v = if value == 0 { None } else { Some(narrow_in(s, value)?) }; set_variable(s, n, v) }
-pub fn expand<S: Sys>(s: &S, from: Wide) -> Wide {
+pub fn expand<S: Sys>(s: &S, from: Wide) -> Wide { expand_by(s, from, 0) }
+/// The same with the variables of the environment at `block`, which the program may read; 0 is the process's.
+pub fn expand_by<S: Sys>(s: &S, from: Wide, block: u64) -> Wide {
     let mut b = Buffer::new(s);
     let mut i = 0u64;
     while i < from.count {
         if from.get(i) == 37 {
             let n = from.from(i + 1).find(37);
             if i + 1 + n < from.count {
-                match process::variable(s, from.from(i + 1).first(n)) { Some(v) => { b.wide(v); i += n + 2; continue; } None => {} }
+                let name = from.from(i + 1).first(n);
+                let value = if block == 0 { process::variable(s, name) } else { crate::nt_more::variable_of(s, block, name).unwrap_or(None) };
+                match value { Some(v) => { b.wide(v); i += n + 2; continue; } None => {} }
                 // An unknown one stays, and its second sign may start the next.
                 b.wide(from.from(i).first(n + 1));
                 i += n + 1;
@@ -366,16 +387,16 @@ pub fn GetSystemInfo<S: Sys>(s: &S, to: u64) -> Answer { system_info(s, to, fals
 fn system_info<S: Sys>(s: &S, to: u64, native: bool) -> Answer {
     let b = s.span(to, 48, WRITE)?;
     fill(b, 0, 48);
-    poke16(b, if native || !s.narrow() { 9 } else { 0 });
+    poke16(b, if s.arm() { 12 } else if native || !s.narrow() { 9 } else { 0 });
     poke32(b + 4, 4096);
     poke(b + 8, 0x10000);
     poke(b + 16, if s.narrow() { s.p(NARROW) - 1 } else { vm::HIGHEST });
     poke(b + 24, (1 << s.processors()) - 1);
     poke32(b + 32, s.processors());
-    poke32(b + 36, if native || !s.narrow() { 8664 } else { 586 });
+    poke32(b + 36, if s.arm() { 0 } else if native || !s.narrow() { 8664 } else { 586 });
     poke32(b + 40, 0x10000);
     poke16(b + 44, 6);
-    poke16(b + 46, 0x1A05);
+    poke16(b + 46, 0x3C03);
     Ok(0)
 }
 pub fn GetNativeSystemInfo<S: Sys>(s: &S, to: u64) -> Answer { system_info(s, to, true) }
@@ -429,15 +450,18 @@ pub fn SetThreadPriority<S: Sys>(s: &S, h: u64, level: u64) -> Answer {
 }
 /// The whole time of the process counts as its own, since it has no other measure yet.
 pub fn GetProcessTimes<S: Sys>(s: &S, h: u64, made: u64, ended: u64, kernel: u64, user: u64) -> Answer {
-    match object::any(s, h) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    let own = match object::any(s, h) { Ok(o) => !crate::child::other(o), Err(e) => return refuse(s, e) };
     let ran = s.ticks() - s.p(START_TICKS);
+    // Of this process what the Mac counted: a struct rusage_info_v2, with times of 125 / 3 ns. Of another only how long it runs.
+    let u = scratch(s, 176);
+    let (in_user, in_system) = if own && s.usage(u) { (peek(u + 16) * 5 / 12, peek(u + 24) * 5 / 12) } else { (ran, 0) };
     s.w64(made, s.now() - ran)?;
     s.w64(ended, 0)?;
-    s.w64(kernel, 0)?;
-    s.w64(user, ran)?;
+    s.w64(kernel, in_system)?;
+    s.w64(user, in_user)?;
     Ok(1)
 }
-pub fn GetVersion<S: Sys>(_s: &S) -> Answer { Ok(10 | (process::BUILD << 16)) }
+pub fn GetVersion<S: Sys>(s: &S) -> Answer { Ok(options::major(s) | options::minor(s) << 8 | (options::build(s) << 16)) }
 /// Windows tells a program without a manifest for a later version that it is Windows 8; Mast tells all the truth.
 pub fn GetVersionExW<S: Sys>(s: &S, to: u64) -> Answer {
     let size = s.r32(to)?;
@@ -450,10 +474,13 @@ pub fn GetVersionExA<S: Sys>(s: &S, to: u64) -> Answer {
     if size != 148 && size != 156 { return fail(s, ERROR_INSUFFICIENT_BUFFER); }
     let p = s.span(to, size, WRITE)?;
     fill(p + 4, 0, size - 4);
-    poke32(p + 4, 10);
-    poke32(p + 12, process::BUILD);
+    poke32(p + 4, options::major(s));
+    poke32(p + 8, options::minor(s));
+    poke32(p + 12, options::build(s));
     poke32(p + 16, 2);
-    if size == 156 { poke16(p + 152, 0x100); poke8(p + 154, 1); }
+    let pack = options::pack(s);
+    if pack != 0 { let t: &[u8] = b"Service Pack "; let mut i = 0usize; while i < t.len() { poke8(p + 20 + i as u64, t[i] as u64); i += 1; } poke8(p + 33, 48 + pack); }
+    if size == 156 { poke16(p + 148, pack); poke16(p + 152, 0x100); poke8(p + 154, 1); }
     Ok(1)
 }
 pub fn VerSetConditionMask<S: Sys>(_s: &S, mask: u64, which: u64, how: u64) -> Answer {
@@ -463,7 +490,7 @@ pub fn VerSetConditionMask<S: Sys>(_s: &S, mask: u64, which: u64, how: u64) -> A
     while i < 8 { if which & (1 << (i as u32)) != 0 { m |= (how & 7) << ((3 * i) as u32); } i += 1; }
     Ok(m | 0x8000000000000000)
 }
-pub fn VerifyVersionInfoW<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> Answer {
+pub fn version_holds<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> Result<bool, Fault> {
     let p = s.span(from, 284, READ)?;
     // VER_MINORVERSION, MAJORVERSION, BUILDNUMBER, PLATFORMID, SERVICEPACKMINOR, SERVICEPACKMAJOR, SUITENAME, PRODUCT_TYPE.
     let how = |bit: u64| -> u64 { (mask >> ((3 * bit) as u32)) & 7 };
@@ -471,7 +498,7 @@ pub fn VerifyVersionInfoW<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> An
     // The version is one number of several parts, so a later part counts only if those before are equal.
     let mut decided = false;
     let mut good = true;
-    let parts: [(u64, u64, u64); 5] = [(1, 10, peek32(p + 4)), (0, 0, peek32(p + 8)), (2, process::BUILD, peek32(p + 12)), (5, 0, peek16(p + 276)), (4, 0, peek16(p + 278))];
+    let parts: [(u64, u64, u64); 5] = [(1, options::major(s), peek32(p + 4)), (0, options::minor(s), peek32(p + 8)), (2, options::build(s), peek32(p + 12)), (5, options::pack(s), peek16(p + 276)), (4, 0, peek16(p + 278))];
     for (bit, have, want) in parts.iter() {
         if which & (1 << (*bit as u32)) == 0 || decided { continue; }
         good = holds(*have, *want, how(*bit));
@@ -480,7 +507,10 @@ pub fn VerifyVersionInfoW<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> An
     if which & 8 != 0 && !holds(2, peek32(p + 16), how(3)) { good = false; }
     if which & 0x80 != 0 && !holds(1, peek8(p + 282), how(7)) { good = false; }
     if which & 0x40 != 0 { let suite = peek16(p + 280); if (how(6) == 6 && suite & 0x100 != suite) || (how(6) == 7 && suite & 0x100 == 0) { good = false; } }
-    if good { Ok(1) } else { fail(s, 1150) }
+    Ok(good)
+}
+pub fn VerifyVersionInfoW<S: Sys>(s: &S, from: u64, which: u64, mask: u64) -> Answer {
+    if version_holds(s, from, which, mask)? { Ok(1) } else { fail(s, 1150) }
 }
 pub fn GlobalMemoryStatusEx<S: Sys>(s: &S, to: u64) -> Answer {
     if s.r32(to)? != 64 { return fail(s, ERROR_BAD_PARAMETER); }
@@ -493,13 +523,13 @@ pub fn GlobalMemoryStatusEx<S: Sys>(s: &S, to: u64) -> Answer {
     poke(b + 32, all + all / 2);
     let room = if s.narrow() { s.p(NARROW) } else { 0x7FFFFFFE0000 };
     poke(b + 40, room);
-    poke(b + 48, room - s.p(COMMITTED));
+    poke(b + 48, room - least(room, vm::taken(s, room)));
     poke(b + 56, 0);
     Ok(1)
 }
 pub fn IsProcessorFeaturePresent<S: Sys>(_s: &S, feature: u64) -> Answer {
     process::clocks(_s);
-    Ok(if feature < 64 { peek8(vm::SHARED + 0x274 + feature) } else { 0 })
+    Ok(if feature < 64 { peek8(_s.shared_page() + 0x274 + feature) } else { 0 })
 }
 pub fn GetSystemDirectoryW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { put_wide(s, to, room, path::system_folder(s)) }
 pub fn GetSystemDirectoryA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { put_narrow(s, to, room, path::system_folder(s)) }
@@ -548,7 +578,7 @@ pub fn IsWow64Process<S: Sys>(s: &S, h: u64, to: u64) -> Answer { match object::
 /// the translator's lock, so a translation of the old code that another thread was making when the code was written
 /// is done before this, and goes with the rest. A null address is all of the process's code.
 pub fn FlushInstructionCache<S: Sys>(s: &S, h: u64, at: u64, size: u64) -> Answer {
-    match object::get(s, h, object::PROCESS_OBJECT) { Ok(_) => {}, Err(e) => return refuse(s, e) }
+    match object::get(s, h, object::PROCESS_OBJECT) { Ok(o) => if crate::child::other(o) { crate::door::forget(s, o, at, size); return Ok(1); }, Err(e) => return refuse(s, e) }
     if at == 0 { s.forget_code(0, vm::HIGHEST); } else if size != 0 { s.forget_code(at, size); }
     Ok(1)
 }
@@ -672,18 +702,18 @@ fn replaced<S: Sys>(s: &S, name: &[u8]) -> Option<u64> {
 /// LdrFindResource_U: `keys` are the type, the name and the language, each a word. Only whole searches, which have all three.
 pub fn LdrFindResource_U<S: Sys>(s: &S, base: u64, keys: u64, level: u64, out: u64) -> Answer {
     if level & 0xFFFFFFFF != 3 { return Ok(0xC000000D); }
-    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return Ok(0xC0000089) };
+    let image = match module::image_at(s, base) { Some(image) => image, None => return Ok(0xC0000089) };
     let word = s.word(keys);
     let (kind, name, language) = (s.rp(keys)?, s.rp(keys + word)?, s.rp(keys + 2 * word)?);
-    match pe::resource(s, module::image(m), key(s, kind)?, key(s, name)?, language & 0xFFFF) {
+    match pe::resource(s, image, key(s, kind)?, key(s, name)?, language & 0xFFFF) {
         Ok(at) => { s.wp(out, at)?; Ok(0) }
         Err(e) => { for (status, error) in RESOURCE_ERRORS.iter() { if *error == e { return Ok(*status); } } Ok(0xC0000089) }
     }
 }
 /// LdrAccessResource: where the data of an entry is, and its size. Either may be left out.
 pub fn LdrAccessResource<S: Sys>(s: &S, base: u64, entry: u64, out: u64, size: u64) -> Answer {
-    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return Ok(0xC0000089) };
-    let at = peek(m + module::BASE) + s.r32(entry)?;
+    let image = match module::image_at(s, base) { Some(image) => image, None => return Ok(0xC0000089) };
+    let at = image.base + s.r32(entry)?;
     let n = s.r32(entry + 4)?;
     s.wantp(out, at)?;
     s.want32(size, n)?;
@@ -716,9 +746,9 @@ pub fn FindResourceExW<S: Sys>(s: &S, base: u64, kind: u64, name: u64, language:
         for (code, error) in RESOURCE_ERRORS.iter() { if *code == status { return fail(s, *error); } }
         return refuse(s, status);
     }
-    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return fail(s, ERROR_MOD_NOT_FOUND) };
+    let image = match module::image_at(s, base) { Some(image) => image, None => return fail(s, ERROR_MOD_NOT_FOUND) };
     let (kind, name) = (key(s, kind)?, key(s, name)?);
-    match pe::resource(s, module::image(m), kind, name, language) { Ok(at) => Ok(at), Err(e) => fail(s, e) }
+    match pe::resource(s, image, kind, name, language) { Ok(at) => Ok(at), Err(e) => fail(s, e) }
 }
 pub fn FindResourceW<S: Sys>(s: &S, base: u64, name: u64, kind: u64) -> Answer { FindResourceExW(s, base, kind, name, 0) }
 pub fn LoadResource<S: Sys>(s: &S, base: u64, resource: u64) -> Answer {
@@ -732,8 +762,8 @@ pub fn LoadResource<S: Sys>(s: &S, base: u64, resource: u64) -> Answer {
         crate::crt::guest_free(s, out);
         return if status >> 31 == 0 { Ok(at) } else { refuse(s, status) };
     }
-    let m = match if base == 0 { Some(module::nth(s, 0)) } else { module::at_base(s, base & !3) } { Some(m) => m, None => return fail(s, ERROR_MOD_NOT_FOUND) };
-    Ok(peek(m + module::BASE) + s.r32(resource)?)
+    let image = match module::image_at(s, base) { Some(image) => image, None => return fail(s, ERROR_MOD_NOT_FOUND) };
+    Ok(image.base + s.r32(resource)?)
 }
 pub fn LockResource<S: Sys>(_s: &S, at: u64) -> Answer { Ok(at) }
 pub fn FreeResource<S: Sys>(_s: &S, _at: u64) -> Answer { Ok(0) }
@@ -866,38 +896,39 @@ pub fn LocalAlloc<S: Sys>(s: &S, flags: u64, size: u64) -> Answer {
     poke(entry + 8, at);
     Ok(entry + 8)
 }
-fn movable(h: u64) -> bool { h & 15 == 8 }
-pub fn block<S: Sys>(s: &S, h: u64) -> Answer { if movable(h) { s.r64(h) } else { Ok(h) } }
+/// Programs lock and unlock what LoadResource gave them too, which is a place in a module and no block.
+fn movable<S: Sys>(s: &S, h: u64) -> bool { h & 15 == 8 && module::containing(s, h) == None }
+pub fn block<S: Sys>(s: &S, h: u64) -> Answer { if movable(s, h) { s.r64(h) } else { Ok(h) } }
 pub fn LocalFree<S: Sys>(s: &S, h: u64) -> Answer {
     if h == 0 { return Ok(0); }
     let at = block(s, h)?;
     if !heap::free(s, s.p(HEAP), at) { set_last_error(s, ERROR_BAD_HANDLE); return Ok(h); }
-    if movable(h) { heap::free(s, s.p(HEAP), h - 8); }
+    if movable(s, h) { heap::free(s, s.p(HEAP), h - 8); }
     Ok(0)
 }
 pub fn LocalSize<S: Sys>(s: &S, h: u64) -> Answer { let at = block(s, h)?; match heap::size(s, s.p(HEAP), at) { Some(n) => Ok(n), None => fail(s, ERROR_BAD_HANDLE) } }
 pub fn LocalReAlloc<S: Sys>(s: &S, h: u64, size: u64, flags: u64) -> Answer {
     let at = block(s, h)?;
     if flags & 0x80 != 0 { return Ok(h); }
-    let new = heap::resize(s, s.p(HEAP), at, size, flags & 0x40 != 0, !movable(h) && flags & MOVABLE == 0);
+    let new = heap::resize(s, s.p(HEAP), at, size, flags & 0x40 != 0, !movable(s, h) && flags & MOVABLE == 0);
     if new == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
-    if movable(h) { s.w64(h, new)?; return Ok(h); }
+    if movable(s, h) { s.w64(h, new)?; return Ok(h); }
     Ok(new)
 }
 pub fn LocalLock<S: Sys>(s: &S, h: u64) -> Answer {
     if h == 0 { return fail(s, ERROR_BAD_HANDLE); }
-    if movable(h) { let n = s.r64(h + 8)?; s.w64(h + 8, n + 1)?; }
+    if movable(s, h) { let n = s.r64(h + 8)?; s.w64(h + 8, n + 1)?; }
     block(s, h)
 }
 pub fn LocalUnlock<S: Sys>(s: &S, h: u64) -> Answer {
-    if !movable(h) { return Ok(1); }
+    if !movable(s, h) { return Ok(1); }
     let n = s.r64(h + 8)?;
     if n == 0 { return fail(s, 158); }
     s.w64(h + 8, n - 1)?;
     if n == 1 { return fail(s, 0); }
     Ok(1)
 }
-pub fn LocalFlags<S: Sys>(s: &S, h: u64) -> Answer { if movable(h) { s.r64(h + 8) } else { Ok(0) } }
+pub fn LocalFlags<S: Sys>(s: &S, h: u64) -> Answer { if movable(s, h) { s.r64(h + 8) } else { Ok(0) } }
 
 // Locks, waiting and storage by thread.
 
@@ -1118,7 +1149,7 @@ const SECTION_SEALED: u64 = 104;
 const FILE_MAP_COPY: u64 = 1;
 const FILE_MAP_WRITE: u64 = 2;
 const FILE_MAP_EXECUTE: u64 = 0x20;
-const SEC_IMAGE: u64 = 0x1000000;
+pub const SEC_IMAGE: u64 = 0x1000000;
 /// In a section's protection: the section is an image's, which its views lay out as the loader does.
 const IMAGE_SECTION: u64 = 0x100;
 
@@ -1314,12 +1345,14 @@ pub fn CreateFileMappingA<S: Sys>(s: &S, h: u64, security: u64, protect: u64, hi
 pub fn OpenFileMappingW<S: Sys>(s: &S, access: u64, inherit: u64, name: u64) -> Answer { let w = s.wide(name)?; let h = open_section(s, w)?; if h != 0 { object::set_grant(s, h, section_grant(access)); } heritable(s, inherit, h) }
 pub fn OpenFileMappingA<S: Sys>(s: &S, access: u64, inherit: u64, name: u64) -> Answer { let w = narrow_in(s, name)?; let h = open_section(s, w)?; if h != 0 { object::set_grant(s, h, section_grant(access)); } heritable(s, inherit, h) }
 
-pub fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> {
+pub fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64) -> Result<u64, u64> { new_view_in(s, h, access, offset, size, at, 0xFFFF) }
+/// The same with the place and the offset at multiples of `grain` + 1, which is less than 64 KB in a placeholder's place.
+pub fn new_view_in<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: u64, grain: u64) -> Result<u64, u64> {
     let o = object::get(s, h, SECTION)?;
     if !may_view(s, h, access) { return Err(ACCESS_DENIED); }
     let (total, p, file) = (peek(o + SECTION_SIZE), peek(o + SECTION_PROTECT), peek(o + SECTION_FILE));
     if p & IMAGE_SECTION != 0 { return image_view(s, file, offset, size, at); }
-    if offset & 0xFFFF != 0 { return Err(MAPPED_ALIGNMENT); }
+    if offset & grain != 0 { return Err(MAPPED_ALIGNMENT); }
     if offset >= total { return Err(INVALID_VIEW_SIZE); }
     let length = if size == 0 { total - offset } else { size };
     if length > total - offset { return Err(INVALID_VIEW_SIZE); }
@@ -1330,7 +1363,8 @@ pub fn new_view<S: Sys>(s: &S, h: u64, access: u64, offset: u64, size: u64, at: 
     if writes && !section_writes { return Err(ACCESS_DENIED); }
     if executes && p < 0x10 { return Err(ACCESS_DENIED); }
     let protect = if copies { if executes { 0x80 } else { 0x08 } } else if writes { if executes { 0x40 } else { 0x04 } } else if executes { 0x20 } else { 0x02 };
-    let Some(base) = vm::view(s, at, length, protect) else { return Err(if at != 0 { CONFLICTING_ADDRESSES } else { NO_MEMORY }); };
+    let Some(base) = vm::view_at(s, at, length, protect, grain) else { return Err(if at != 0 { CONFLICTING_ADDRESSES } else { NO_MEMORY }); };
+    if grain != 0xFFFF { vm::mark_replaced(s, base); }
     let whole = (length + 0xFFF) & !0xFFF;
     if file != 0 && !s.map_file(base, whole, peek(file + crate::file::FD), offset, writes) { vm::drop_view(s, base); return Err(NO_MEMORY); }
     // Every view of a section of memory has its pages, unless it copies what it writes.
@@ -1348,6 +1382,7 @@ fn image_view<S: Sys>(s: &S, file: u64, offset: u64, size: u64, at: u64) -> Resu
     if size != 0 && size > h.size { return Err(INVALID_VIEW_SIZE); }
     let whole = match s.stat_open(fd) { Ok(stat) => stat.size, Err(_) => return Err(ACCESS_DENIED) };
     let Some(base) = vm::view(s, at, h.size, 0x02) else { return Err(if at != 0 { CONFLICTING_ADDRESSES } else { NO_MEMORY }); };
+    vm::mark_image(s, base);
     match crate::pe::fill_image(s, fd, &h, b, whole, base) {
         Ok(()) => Ok(base),
         Err(e) => { vm::drop_view(s, base); Err(e) }
@@ -1408,7 +1443,7 @@ pub fn GlobalMemoryStatus<S: Sys>(s: &S, to: u64) -> Answer {
     poke(b + 32, if s.narrow() { 0xFFFFFFFF } else { all + all / 2 });
     let room = if s.narrow() { s.p(NARROW) } else { 0x7FFFFFFE0000 };
     poke(b + 40, room);
-    poke(b + 48, room - s.p(COMMITTED));
+    poke(b + 48, room - least(room, vm::taken(s, room)));
     Ok(0)
 }
 /// The Mac's alert sound; Beep waits as long as the tone would have lasted.

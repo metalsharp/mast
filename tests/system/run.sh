@@ -13,12 +13,18 @@ mast=${MAST_FRAMEWORK:-$PWD/build/mast.framework}/Helpers/mast
 ${KIND:-x86_64}-w64-mingw32-g++ -s -O2 -Wall -Wno-missing-field-initializers -Wno-multichar -static "$here/program.cpp" -o "$out/program.exe" \
   -lws2_32 -liphlpapi -lpowrprof -lpsapi -lcredui -ldbghelp -lshlwapi -lshell32 -lole32 -luuid -lavrt -lnormaliz -lgdi32 -ladvapi32
 export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null
+${KIND:-x86_64}-w64-mingw32-gcc -s -O2 -Wall "$here/sdl.c" -o "$out/sdl.exe"
 cd "$out"        # the program sees the folder that it was started in
 parts=("$@")
-[ $# != 0 ] || parts=(power atoms contexts resources volumes memory process texts paths pool crypto trustees services credentials registry images shell network windows drawing glyphs old_metafiles dde barriers small)
+[ $# != 0 ] || parts=(power atoms contexts resources volumes memory process texts paths pool crypto trustees services credentials registry images shell network windows drawing glyphs old_metafiles dde barriers shown small)
 failed=0
 for name in "${parts[@]}"; do
+  [ "$name" != sdl ] || continue
   echo "$name"
   if timeout 60 "$mast" run "$out/program.exe" "$name" . | tee "$out/$name.txt" && grep -q "^$name: done, 0 failed" "$out/$name.txt"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
 done
+if [ $# = 0 ] || [[ " $* " = *" sdl "* ]]; then
+  echo sdl
+  if timeout 60 "$mast" run "$out/sdl.exe" | tee "$out/sdl.txt" && grep -q "^sdl: done, 0 failed" "$out/sdl.txt"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
+fi
 [ "$failed" = 0 ] && echo "system: passed" || { echo "system: $failed failed"; exit 1; }

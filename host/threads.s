@@ -5,21 +5,54 @@
 //
 // A thread holds the runtime's lock while it runs the runtime's code and lets it go while it runs the guest's, see
 // `dispatch.s`, or sleeps, see `runtime/src/mac.rt`. It is an os_unfair_lock, which costs no system call while no
-// other thread wants it.
+// other thread wants it. Most calls hold it for less time than the Mac takes to put a thread to sleep and wake it, so who finds
+// it taken looks again for a moment first, and then lets the kernel wait on the core while the holder runs.
 
 #include "host/state.h"
 
 .text
 .p2align 2
 
+#define LOOKS 128
 .globl _mast_runtime_lock
 _mast_runtime_lock:
     adrp x0, Lruntime@PAGE
     add x0, x0, Lruntime@PAGEOFF
+    ldr w1, [x0]
+    cbnz w1, 1f
     b _os_unfair_lock_lock
+1:  stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    mov x19, x0
+    mov w20, #LOOKS
+2:  isb
+    ldr w1, [x19]
+    cbnz w1, 3f
+    mov x0, x19
+    bl _os_unfair_lock_trylock
+    tbnz w0, #0, 4f
+3:  subs w20, w20, #1
+    b.ne 2b
+    mov x0, x19
+    // OS_UNFAIR_LOCK_FLAG_ADAPTIVE_SPIN.
+    mov w1, #0x40000
+    bl _os_unfair_lock_lock_with_flags
+4:  ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
 
+// Whom the holder woke is really woken here, once it has let go: a thread that wakes wants the lock first of all, and the
+// Mac takes longer to wake it than most calls take. See `mast_wake` in host/share.c.
 .globl _mast_runtime_unlock
 _mast_runtime_unlock:
+    adrp x8, _mast_waking@PAGE
+    ldr w8, [x8, _mast_waking@PAGEOFF]
+    cbz w8, Lplain
+    b _mast_unlock_waking
+.globl _mast_plain_unlock
+_mast_plain_unlock:
+Lplain:
     adrp x0, Lruntime@PAGE
     add x0, x0, Lruntime@PAGEOFF
     b _os_unfair_lock_unlock

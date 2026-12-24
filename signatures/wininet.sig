@@ -5,7 +5,8 @@ module inet wininet
 InternetCrackUrlW bool(wstr,u32,u32,ptr) partial
 InternetCrackUrlA bool(str,u32,u32,ptr) partial
 
-# The cache of URLs keeps nothing, there is no connection by FTP, and Windows has no Gopher any more.
+# The cache of URLs keeps nothing, and Windows has no Gopher any more. FTP is bridges/net's too, whose functions take the
+# place of these.
 module inet wininet
 DeleteUrlCacheEntryW bool(wstr) stub 0 2
 DeleteUrlCacheEntryA bool(str) stub 0 2

@@ -4,6 +4,7 @@
 dll msvcr80.dll 0x183600000
 
 data _iob 144
+__clean_type_info_names_internal = msvcr120.clean_type_names
 # What programs read of the runtime themselves, see `crt::prepare`.
 data __initenv 8
 data __winitenv 8

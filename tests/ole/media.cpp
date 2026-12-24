@@ -172,7 +172,8 @@ static void platform() {
     LONGLONG a = MFGetSystemTime(); Sleep(50); LONGLONG b = MFGetSystemTime(); CHECK(b - a >= 400000 && b - a < 50000000);
     const UINT32 rates[][3] = { { 60000, 1001, 166833 }, { 30000, 1001, 333667 }, { 24000, 1001, 417188 }, { 60, 1, 166667 }, { 30, 1, 333333 }, { 50, 1, 200000 }, { 25, 1, 400000 }, { 24, 1, 416667 }, { 10, 1, 1000000 } };
     for (auto &r : rates) { UINT64 t = 0; OK(MFFrameRateToAverageTimePerFrame(r[0], r[1], &t)); IS(t, r[2]); }
-    IMFActivate **l = (IMFActivate **)1; UINT32 n = 9; MFT_REGISTER_TYPE_INFO in = { MFMediaType_Video, MFVideoFormat_H264 }; IS(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, &in, NULL, &l, &n), S_OK); IS(n, 0); CHECK(!l);
+    IMFActivate **l = (IMFActivate **)1; UINT32 n = 9; MFT_REGISTER_TYPE_INFO in = { MFMediaType_Video, MFVideoFormat_H264 }; IS(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, &in, NULL, &l, &n), S_OK); IS(n, 1); if (n) l[0]->Release(); CoTaskMemFree(l);
+    in.guidSubtype = MFVideoFormat_WMV3; IS(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, &in, NULL, &l, &n), S_OK); IS(n, 0); CHECK(!l);
     IMFAttributes *q = NULL; IMFMediaSource *s = NULL; OK(MFCreateAttributes(&q, 1)); IS(MFEnumDeviceSources(q, &l, &n), MF_E_ATTRIBUTENOTFOUND); OK(q->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)); n = 9; IS(MFEnumDeviceSources(q, &l, &n), S_OK); IS(n, 0); CHECK(FAILED(MFCreateDeviceSource(q, &s))); CHECK(!s);
     Counted c; void *v = &c; IS(MFGetService(&c, KEY1, IID_IUnknown, &v), MF_E_UNSUPPORTED_SERVICE); IMFSourceReader *r = NULL; CHECK(FAILED(MFCreateSourceReaderFromMediaSource((IMFMediaSource *)&c, NULL, &r))); q->Release(); IS(MFShutdown(), S_OK);
 }

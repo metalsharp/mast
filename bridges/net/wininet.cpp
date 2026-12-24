@@ -5,11 +5,13 @@
 //
 // Nothing is cached, so every request goes to the server, and flags about the cache only make headers. A redirect from
 // http to https is followed as Windows does since it stopped warning of it; one from https to http needs
-// INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP. FTP and Gopher aren't here, see cache.cpp.
+// INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP. Gopher isn't here, see cache.cpp.
 #include <algorithm>
 #include <cstring>
 #include <ctime>
+#include "ftp.hpp"
 #include "handles.hpp"
+#include "http2.hpp"
 
 namespace net {
 template <class C> struct Buffers { DWORD size; void *next; const C *headers; DWORD headers_n, headers_total; void *buffer; DWORD buffer_n, buffer_total, offset_low, offset_high; };
@@ -56,6 +58,14 @@ void call_result(uint64_t callback, uint64_t id, uint64_t context, DWORD status,
 static_assert(sizeof(AsyncResult) == 16 && sizeof(Buffers<char>) == 56);
 constexpr uint64_t INVALID_CALLBACK = ~0ull;
 
+// Options' numbers.
+enum : DWORD { O_CALLBACK = 1, O_CONNECT_TIMEOUT = 2, O_CONNECT_RETRIES = 3, O_CONNECT_BACKOFF = 4, O_SEND_TIMEOUT = 5, O_RECEIVE_TIMEOUT = 6, O_DATA_SEND_TIMEOUT = 7, O_DATA_RECEIVE_TIMEOUT = 8,
+    O_HANDLE_TYPE = 9, O_OLD_CONTEXT = 10, O_READ_BUFFER = 12, O_WRITE_BUFFER = 13, O_PARENT = 21, O_REQUEST_FLAGS = 23, O_EXTENDED_ERROR = 24, O_USERNAME = 28, O_PASSWORD = 29, O_SECURITY_FLAGS = 31,
+    O_CERTIFICATE_STRUCT = 32, O_DATAFILE = 33, O_URL = 34, O_CERTIFICATE_TEXT = 35, O_KEY_BITS = 36, O_REFRESH = 37, O_PROXY = 38, O_SETTINGS_CHANGED = 39, O_VERSION = 40, O_USER_AGENT = 41,
+    O_END_SESSION = 42, O_PROXY_USERNAME = 43, O_PROXY_PASSWORD = 44, O_CONTEXT = 45, O_CONNECTED_STATE = 50, O_SECONDARY_KEY = 53, O_HTTP_VERSION = 59, O_RESET_CACHE = 60, O_DECODING = 65,
+    O_SOCKET_INFO = 67, O_CACHE_TIMES = 69, O_PER_CONNECTION = 75, O_DIGEST_UNLOAD = 76, O_IGNORE_OFFLINE = 77, O_SUPPRESS = 81, O_CLIENT_CERT = 84, O_PROXY_CHANGED = 95, O_SUPPRESS_SERVER_AUTH = 104,
+    O_CHAIN = 105, O_ENCODED_LENGTH = 147, O_ENABLE_PROTOCOL = 148, O_PROTOCOL_USED = 149 };
+
 Table table(0xCC0000);
 std::shared_ptr<Jar> jar() { static auto j = std::make_shared<Jar>(true); return j; }
 
@@ -88,7 +98,30 @@ public:
         if (!callback || !context) return;
         if (wide) { auto w = as<WCHAR>(t); tell(status, w.c_str(), static_cast<DWORD>((w.size() + 1) * 2)); } else tell(status, t.c_str(), static_cast<DWORD>(t.size() + 1));
     }
-    void gone() override { uint64_t h = id; tell(HANDLE_CLOSING, &h, pointer_size()); }
+    void gone() override { uint64_t h = id; if (h) tell(HANDLE_CLOSING, &h, pointer_size()); }
+
+    // What an exchange tells, or an FTP connection.
+    void resolving(const std::string &name) override { tell_text(RESOLVING, name); }
+    void resolved(const std::string &name, const std::string &) override { tell_text(RESOLVED, name); }
+    void address(DWORD status, const std::string &ip, uint16_t port) { uint8_t s[28]; tell(status, s, socket_address(ip, port, s)); }
+    void connecting(const std::string &ip, uint16_t port) override { address(CONNECTING, ip, port); }
+    void connected(const std::string &ip, uint16_t port) override { address(CONNECTED, ip, port); }
+    void sending() override { tell(SENDING); }
+    void sent(DWORD n) override { tell(SENT, &n, sizeof n); }
+    void receiving() override { tell(RECEIVING); }
+    void received(DWORD n) override { tell(RECEIVED, &n, sizeof n); }
+    void closing() override { tell(CLOSING); }
+    void closed() override { tell(CLOSED); }
+    void redirect(const std::string &to) override { tell_text(REDIRECTED, to); }
+    void intermediate(DWORD status) override { tell(INTERMEDIATE, &status, sizeof status); }
+    void cookies_sent(DWORD n) override { tell(COOKIE_SENT, &n, sizeof n); }
+    void cookies_received(DWORD n) override { tell(COOKIE_RECEIVED, &n, sizeof n); }
+};
+// One whose operations may take their time.
+class Worker : public Object {
+public:
+    std::recursive_mutex working;                               // one operation at a time
+    std::atomic<bool> pending{false};
 };
 class Session final : public Object {};
 class Connection final : public Object {
@@ -98,11 +131,9 @@ public:
     bool has_user = false;
 };
 
-class Request final : public Object {
+class Request final : public Worker {
 public:
     DWORD flags = 0;
-    std::recursive_mutex working;                               // one operation at a time
-    std::atomic<bool> pending{false};
     std::string method, version;
     Url url;
     Headers headers;                                            // with `lock`
@@ -131,6 +162,7 @@ public:
         s.authenticate = s.authenticate && !(flags & FLAG_NO_AUTH);
         s.authenticate_proxy = !(flags & FLAG_NO_AUTH);
         s.ignore |= flags & IGNORE_ALL;
+        if (auto i = options.plain.find(O_ENABLE_PROTOCOL); i != options.plain.end()) s.http2 = i->second & 2;    // HTTP_PROTOCOL_FLAG_HTTP2
         s.most_head = 1 << 20;
         if (flags & FLAG_NO_COOKIES) s.jar = nullptr;
         auto e = std::make_shared<Exchange>(*this, s);
@@ -142,11 +174,15 @@ public:
     }
     DWORD send(const void *data, DWORD n, uint64_t total) {
         auto e = make();
-        { std::lock_guard g(lock); exchange = e; ranged = nullptr; }
+        { std::lock_guard g(lock); if (exchange) e->go_on(*exchange); exchange = e; ranged = nullptr; }
         if (is_closed()) return CANCELLED;
         position = 0;
         wanted = -1;
-        return e->send(data, n, total);
+        DWORD error = e->send(data, n, total);
+        if (error == NO_PRIVATE_KEY) error = CLIENT_CERT_NEEDED;
+        // Who sends once more after that has none, as InternetErrorDlg has nothing to choose from.
+        if (error == CLIENT_CERT_NEEDED) { std::lock_guard g(lock); if (!options.s.client.identity) options.s.client.none = true; }
+        return error;
     }
     DWORD receive() { auto e = current(); return e ? e->receive() : static_cast<DWORD>(WRONG_STATE); }
     // Gets the body again from another place: by a range if the server knows them, else by reading up to there.
@@ -181,36 +217,18 @@ public:
         position += *got;
         return e;
     }
-
-    // What the exchange tells.
-    void resolving(const std::string &name) override { tell_text(RESOLVING, name); }
-    void resolved(const std::string &name, const std::string &) override { tell_text(RESOLVED, name); }
-    void address(DWORD status, const std::string &ip, uint16_t port);
-    void connecting(const std::string &ip, uint16_t port) override { address(CONNECTING, ip, port); }
-    void connected(const std::string &ip, uint16_t port) override { address(CONNECTED, ip, port); }
-    void sending() override { tell(SENDING); }
-    void sent(DWORD n) override { tell(SENT, &n, sizeof n); }
-    void receiving() override { tell(RECEIVING); }
-    void received(DWORD n) override { tell(RECEIVED, &n, sizeof n); }
-    void closing() override { tell(CLOSING); }
-    void closed() override { tell(CLOSED); }
-    void redirect(const std::string &to) override { tell_text(REDIRECTED, to); }
-    void intermediate(DWORD status) override { tell(INTERMEDIATE, &status, sizeof status); }
-    void cookies_sent(DWORD n) override { tell(COOKIE_SENT, &n, sizeof n); }
-    void cookies_received(DWORD n) override { tell(COOKIE_RECEIVED, &n, sizeof n); }
 };
-void Request::address(DWORD status, const std::string &ip, uint16_t port) { uint8_t s[28]; tell(status, s, socket_address(ip, port, s)); }
 
 template <class T> Use<T> find_handle(uint64_t h) { DWORD e; auto u = table.use<T>(h, e); if (!u) fail(e); return u; }
 
 // Does an operation at once, or on another thread with INTERNET_STATUS_REQUEST_COMPLETE at its end.
-BOOL perform(Use<Request> &r, std::function<DWORD(Request &)> what) {
+template <class T, class F> BOOL perform(Use<T> &r, F what) {
     if (!r->pends()) {
         std::lock_guard g(r->working);
         return answer(what(*r));
     }
     if (r->pending.exchange(true)) return fail(12026);          // ERROR_INTERNET_REQUEST_PENDING
-    auto kept = std::make_shared<Use<Request>>(std::move(r));
+    auto kept = std::make_shared<Use<T>>(std::move(r));
     run([kept, what] {
         auto &q = **kept;
         DWORD e;
@@ -242,11 +260,414 @@ template <class C> uint64_t open_session(const C *agent, DWORD access, const C *
 HANDLE InternetOpenA(const char *a, DWORD t, const char *p, const char *b, DWORD f) { return open_session(a, t, p, b, f); }
 HANDLE InternetOpenW(const WCHAR *a, DWORD t, const WCHAR *p, const WCHAR *b, DWORD f) { return open_session(a, t, p, b, f); }
 
+// FTP. A connection logs in as it is opened. While a file is open on it, nothing else can be asked, as the server speaks of
+// the file next; a listing is read whole at once, so that it holds up nothing.
+struct Said { DWORD error = 0; std::string text; };
+thread_local Said said_here;                                    // what InternetGetLastResponseInfo gives
+Said &said_elsewhere() { static auto *s = new Said; return *s; }    // on another thread, for a program that only heard of it
+class FtpFile;
+class FtpConnection final : public Worker {
+public:
+    std::string server, user, pass;
+    uint16_t port = 0;
+    std::shared_ptr<Ftp> ftp;
+    std::weak_ptr<FtpFile> file;                                // that is open
+    DWORD noted(DWORD e) {
+        std::lock_guard g(common_lock);
+        said_here = said_elsewhere() = { e, ftp->text };
+        return e;
+    }
+    DWORD open() { return noted(ftp->open(server, port, user, pass)); }
+    DWORD command(const std::string &line);
+    void stop() override { std::unique_lock g(working, std::try_to_lock); if (!g) ftp->cancel(); }     // else it takes its leave
+};
+class FtpFile final : public Worker {
+public:
+    std::shared_ptr<FtpConnection> connection;
+    std::shared_ptr<Wire> data;                                 // or null, where `text` is all
+    std::string text;
+    size_t at = 0;
+    bool writes = false, owns_connection = false;
+    uint64_t size = Ftp::UNKNOWN;
+    DWORD outcome = OK;                                         // of what was written
+    DWORD end() {
+        if (!data) return OK;
+        auto d = std::move(data);
+        data = nullptr;
+        bool whole = writes || d->ended;
+        DWORD e = connection->noted(connection->ftp->done(*d));
+        // That a file wasn't read to its end is no error.
+        return whole ? e : static_cast<DWORD>(OK);
+    }
+    DWORD read(void *to, DWORD n, DWORD *got, bool fill) {
+        if (writes) return WRONG_OPERATION;
+        if (!data) { *got = static_cast<DWORD>(std::min<size_t>(n, text.size() - at)); memcpy(to, text.data() + at, *got); at += *got; return outcome; }
+        DWORD e = connection->ftp->read(*data, to, n, got, fill);
+        if (!e && n && !*got) e = outcome = end();
+        return e;
+    }
+    DWORD available(DWORD *n) {
+        if (writes) return WRONG_OPERATION;
+        if (!data) { *n = static_cast<DWORD>(text.size() - at); return outcome; }
+        while (!data->have() && !data->ended) if (DWORD e = data->fill(options.s.receive_timeout)) return e;
+        if (!(*n = static_cast<DWORD>(data->have()))) return outcome = end();
+        return OK;
+    }
+    DWORD write(const void *from, DWORD n) {
+        if (!writes || !data) return WRONG_OPERATION;
+        return n ? data->put(from, n, options.s.send_timeout) : static_cast<DWORD>(OK);
+    }
+    void stop() override { std::unique_lock g(working, std::try_to_lock); if (!g) connection->ftp->drop_data(); }
+    void gone() override {
+        if (DWORD e = end(); writes) outcome = e;
+        Object::gone();
+        if (owns_connection) { table.take(connection->id); connection->close(); }
+    }
+};
+class FtpFind final : public Object {
+public:
+    std::vector<Ftp::File> files;                               // with `lock`
+    size_t next = 0;
+};
+DWORD FtpConnection::command(const std::string &line) { return file.lock() ? static_cast<DWORD>(FTP_BUSY) : noted(ftp->command(line)); }
+Use<FtpFile> ftp_file(uint64_t h) { DWORD e; return table.use<FtpFile>(h, e); }
+
+// `user` empty: anonymous. The password that should be the person's address then says nothing of them.
+std::shared_ptr<FtpConnection> make_ftp(const std::shared_ptr<Object> &s, const std::string &server, uint16_t port, const std::string &user, const std::string &pass, uint64_t context) {
+    auto c = std::make_shared<FtpConnection>();
+    c->take_over(s, context);
+    c->type = 2;
+    c->server = trim(server);
+    c->port = port;
+    c->user = user.empty() ? "anonymous" : user;
+    c->pass = user.empty() ? "anonymous@" : pass;
+    c->ftp = std::make_shared<Ftp>(*c, c->options.s);
+    return c;
+}
+// Gives the handle of what `make` makes, at once or by REQUEST_COMPLETE.
+template <class T, class U> uint64_t open_ftp(Use<U> &by, uint64_t context, std::function<std::shared_ptr<T>(DWORD &)> make) {
+    if (!(by->async && by->callback && context)) {
+        DWORD e = OK;
+        auto made = make(e);
+        if (e) { if (made) made->close(); fail(e); return 0; }
+        return created(made, by.shared());
+    }
+    auto kept = std::make_shared<Use<U>>(std::move(by));
+    run([=] {
+        DWORD e = OK;
+        auto made = make(e);
+        if (e && made) made->close();
+        uint64_t h = e ? 0 : created(made, kept->shared());
+        call_result((*kept)->callback, (*kept)->id, context, REQUEST_COMPLETE, h, e);
+    });
+    fail(IO_PENDING);
+    return 0;
+}
+// Windows' separator is taken too.
+std::string ftp_path(std::string t) { std::replace(t.begin(), t.end(), '\\', '/'); return t; }
+template <class C> BOOL ftp_command(uint64_t h, const char *what, const C *name) {
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    if (!name || !*name) return fail(BAD_PARAMETER);
+    return perform(c, [line = what + ftp_path(bytes(name))](FtpConnection &q) { return q.command(line); });
+}
+#define FTP_COMMAND(name, line) \
+    BOOL name##A(HANDLE h, const char *t) { return ftp_command(h, line, t); } \
+    BOOL name##W(HANDLE h, const WCHAR *t) { return ftp_command(h, line, t); }
+FTP_COMMAND(FtpCreateDirectory, "MKD ")
+FTP_COMMAND(FtpDeleteFile, "DELE ")
+FTP_COMMAND(FtpRemoveDirectory, "RMD ")
+FTP_COMMAND(FtpSetCurrentDirectory, "CWD ")
+template <class C> BOOL ftp_rename(uint64_t h, const C *from, const C *to) {
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    if (!from || !*from || !to || !*to) return fail(BAD_PARAMETER);
+    return perform(c, [a = "RNFR " + ftp_path(bytes(from)), b = "RNTO " + ftp_path(bytes(to))](FtpConnection &q) { DWORD e = q.command(a); return e ? e : q.command(b); });
+}
+BOOL FtpRenameFileA(HANDLE h, const char *a, const char *b) { return ftp_rename(h, a, b); }
+BOOL FtpRenameFileW(HANDLE h, const WCHAR *a, const WCHAR *b) { return ftp_rename(h, a, b); }
+template <class C> BOOL ftp_folder(uint64_t h, C *to, DWORD *n) {
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    if (!n || (!to && *n)) return fail(BAD_PARAMETER);
+    return perform(c, [=](FtpConnection &q) -> DWORD {
+        if (DWORD e = q.command("PWD")) return e;
+        // 257 "/a ""quoted"" name" and more
+        auto &t = q.ftp->text;
+        std::string path;
+        size_t i = t.find('"');
+        if (q.ftp->code != 257 || i == std::string::npos) return INVALID_RESPONSE;
+        for (i++; i < t.size() && (t[i] != '"' || t[i + 1] == '"'); i++) { path += t[i]; if (t[i] == '"') i++; }
+        auto w = as<C>(path);
+        if (*n <= w.size()) { *n = static_cast<DWORD>((w.size() + 1) * sizeof(C)); return SMALL; }
+        std::copy_n(w.c_str(), w.size() + 1, to);
+        *n = static_cast<DWORD>(w.size());
+        return OK;
+    });
+}
+BOOL FtpGetCurrentDirectoryA(HANDLE h, char *t, DWORD *n) { return ftp_folder(h, t, n); }
+BOOL FtpGetCurrentDirectoryW(HANDLE h, WCHAR *t, DWORD *n) { return ftp_folder(h, t, n); }
+
+// FTP_TRANSFER_TYPE_ASCII, which is INTERNET_FLAG_TRANSFER_ASCII.
+bool as_text(DWORD flags) { return (flags & 3) == 1; }
+std::shared_ptr<FtpFile> start_ftp(const std::shared_ptr<FtpConnection> &c, const std::string &line, DWORD flags, uint64_t context, DWORD &e) {
+    std::lock_guard g(c->working);
+    auto f = std::make_shared<FtpFile>();
+    f->take_over(c, context);
+    f->type = 7;
+    f->connection = c;
+    f->writes = line.starts_with("STOR ") || line.starts_with("APPE ");
+    if (c->file.lock()) { e = FTP_BUSY; return f; }
+    if (line.starts_with("RETR ")) f->size = c->ftp->size_of(line.substr(5));
+    e = c->noted(c->ftp->transfer(line, as_text(flags), f->data));
+    if (!e) c->file = f;
+    return f;
+}
+template <class C> uint64_t ftp_open(uint64_t h, const C *name, DWORD access, DWORD flags, uint64_t context) {
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    constexpr DWORD READ = 0x80000000, WRITE = 0x40000000;
+    if (!name || !*name || (access != READ && access != WRITE)) { fail(BAD_PARAMETER); return 0; }
+    auto line = (access == READ ? "RETR " : "STOR ") + ftp_path(bytes(name));
+    return open_ftp<FtpFile>(c, context, [c = c.shared(), line, flags, context](DWORD &e) { return start_ftp(c, line, flags, context, e); });
+}
+HANDLE FtpOpenFileA(HANDLE h, const char *t, DWORD a, DWORD f, uintptr_t c) { return ftp_open(h, t, a, f, c); }
+HANDLE FtpOpenFileW(HANDLE h, const WCHAR *t, DWORD a, DWORD f, uintptr_t c) { return ftp_open(h, t, a, f, c); }
+DWORD FtpGetFileSize(HANDLE h, DWORD *high) {
+    auto f = find_handle<FtpFile>(h);
+    if (!f) return 0xFFFFFFFF;
+    if (f->size == Ftp::UNKNOWN) { fail(SERVER_SAYS_NO); return 0xFFFFFFFF; }
+    if (high) *high = static_cast<DWORD>(f->size >> 32);
+    host->set_last_error(OK);
+    return static_cast<DWORD>(f->size);
+}
+template <class C> BOOL ftp_any(uint64_t h, BOOL expects, DWORD flags, const C *text, uint64_t context, mbi::out<HANDLE> out) {
+    if (out) *out = 0;
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    if (!text || !*text || (expects && !out)) return fail(BAD_PARAMETER);
+    auto line = bytes(text);
+    if (!expects) return perform(c, [line](FtpConnection &q) { return q.command(line); });
+    // At once in any case, as it has a place for the handle.
+    DWORD e = OK;
+    auto f = start_ftp(c.shared(), line, flags, context, e);
+    if (e) { f->close(); return fail(e); }
+    *out = created(f, c.shared());
+    return 1;
+}
+BOOL FtpCommandA(HANDLE h, BOOL x, DWORD f, const char *t, uintptr_t c, mbi::out<HANDLE> o) { return ftp_any(h, x, f, t, c, o); }
+BOOL FtpCommandW(HANDLE h, BOOL x, DWORD f, const WCHAR *t, uintptr_t c, mbi::out<HANDLE> o) { return ftp_any(h, x, f, t, c, o); }
+
+// The program's own files, by kernel32.dll, in pieces that go through memory of the program's.
+class Local {
+    static constexpr DWORD ROOM = 65536;
+    uint64_t file = 0;
+    uint8_t *room = nullptr;
+    static uint64_t call(const char *name, const char *types, std::initializer_list<uint64_t> v) {
+        auto f = program_function("kernel32.dll", name);
+        return f ? host->call_program(f, types, v.begin()) : 0;
+    }
+public:
+    ~Local() { close(); free_program_memory(room); }
+    DWORD open(const std::string &path, DWORD access, DWORD share, DWORD how, DWORD attributes) {
+        auto w = as<WCHAR>(path);
+        if (!(room = static_cast<uint8_t *>(program_memory(ROOM + 8)))) return NO_MEMORY;
+        file = call("CreateFileW", "kWIIpIIk", { reinterpret_cast<uint64_t>(w.c_str()), access, share, 0, how, attributes, 0 });
+        if (static_cast<uint32_t>(file) != 0xFFFFFFFF) return OK;
+        file = 0;
+        return host->get_last_error();
+    }
+    void close() { if (file) call("CloseHandle", "ik", { file }); file = 0; }
+    DWORD move(bool out, DWORD n) { return call(out ? "WriteFile" : "ReadFile", "ikpIpp", { file, reinterpret_cast<uint64_t>(room), n, reinterpret_cast<uint64_t>(room + ROOM), 0 }) ? static_cast<DWORD>(OK) : host->get_last_error(); }
+    DWORD get(FtpFile &from) {
+        for (;;) {
+            DWORD got = 0;
+            if (DWORD e = from.read(room, ROOM, &got, true)) return e;
+            if (!got) return OK;
+            if (DWORD e = move(true, got)) return e;
+        }
+    }
+    DWORD put(FtpFile &to) {
+        for (;;) {
+            if (DWORD e = move(false, ROOM)) return e;
+            DWORD n;
+            memcpy(&n, room + ROOM, 4);
+            if (!n) return OK;
+            if (DWORD e = to.write(room, n)) return e;
+        }
+    }
+    static void remove(const std::string &path) { auto w = as<WCHAR>(path); call("DeleteFileW", "iW", { reinterpret_cast<uint64_t>(w.c_str()) }); }
+};
+template <class C, class D> BOOL ftp_get(uint64_t h, const C *remote, const D *local, BOOL only_new, DWORD attributes, DWORD flags, uint64_t context) {
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    if (!remote || !*remote || !local || !*local) return fail(BAD_PARAMETER);
+    if (context) c->context = context;
+    return perform(c, [line = "RETR " + ftp_path(bytes(remote)), path = bytes(local), only_new, attributes, flags, c = c.shared()](FtpConnection &) {
+        // The server first, as a file that is there is lost for one that isn't.
+        Local l;
+        DWORD e = OK;
+        auto f = start_ftp(c, line, flags, 0, e);
+        bool made = !e && !(e = l.open(path, 0x40000000, 0, only_new ? 1 : 2, attributes ? attributes : 0x80));     // CREATE_NEW, CREATE_ALWAYS
+        if (made) e = l.get(*f);
+        f->close();
+        l.close();
+        if (e && made) Local::remove(path);
+        return e;
+    });
+}
+BOOL FtpGetFileA(HANDLE h, const char *r, const char *l, BOOL n, DWORD a, DWORD f, uintptr_t c) { return ftp_get(h, r, l, n, a, f, c); }
+BOOL FtpGetFileW(HANDLE h, const WCHAR *r, const WCHAR *l, BOOL n, DWORD a, DWORD f, uintptr_t c) { return ftp_get(h, r, l, n, a, f, c); }
+BOOL FtpGetFileEx(HANDLE h, const char *r, const WCHAR *l, BOOL n, DWORD a, DWORD f, uintptr_t c) { return ftp_get(h, r, l, n, a, f, c); }
+template <class C, class D> BOOL ftp_put(uint64_t h, const C *local, const D *remote, DWORD flags, uint64_t context) {
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    if (!remote || !*remote || !local || !*local) return fail(BAD_PARAMETER);
+    if (context) c->context = context;
+    return perform(c, [line = "STOR " + ftp_path(bytes(remote)), path = bytes(local), flags, c = c.shared()](FtpConnection &) {
+        Local l;
+        DWORD e = l.open(path, 0x80000000, 1, 3, 0x80);         // OPEN_EXISTING, shared for reading
+        if (e) return e;
+        auto f = start_ftp(c, line, flags, 0, e);
+        if (!e) e = l.put(*f);
+        f->close();
+        return e ? e : f->outcome;
+    });
+}
+BOOL FtpPutFileA(HANDLE h, const char *l, const char *r, DWORD f, uintptr_t c) { return ftp_put(h, l, r, f, c); }
+BOOL FtpPutFileW(HANDLE h, const WCHAR *l, const WCHAR *r, DWORD f, uintptr_t c) { return ftp_put(h, l, r, f, c); }
+BOOL FtpPutFileEx(HANDLE h, const WCHAR *l, const char *r, DWORD f, uintptr_t c) { return ftp_put(h, l, r, f, c); }
+
+// WIN32_FIND_DATA has no pointers, so it is the same in all programs. Its times are the server's own, as documented.
+template <class C> struct FindData { DWORD attributes; FILETIME made, used, written; DWORD high, low, kept[2]; C name[260], short_name[14]; };
+static_assert(sizeof(FindData<char>) == 320 && sizeof(FindData<WCHAR>) == 592);
+template <class C> void put_found(const Ftp::File &f, void *to) {
+    FindData<C> d{};
+    d.attributes = f.folder ? 0x10 : 0x80;                      // FILE_ATTRIBUTE_DIRECTORY, _NORMAL
+    d.made = d.used = d.written = file_time(f.time);
+    d.high = static_cast<DWORD>(f.size >> 32), d.low = static_cast<DWORD>(f.size);
+    auto t = as<C>(f.name);
+    std::copy_n(t.c_str(), std::min<size_t>(t.size(), 259), d.name);
+    memcpy(to, &d, sizeof d);
+}
+template <class C> BOOL find_next(uint64_t h, void *to) {
+    auto f = find_handle<FtpFind>(h);
+    if (!f) return 0;
+    if (!to) return fail(BAD_PARAMETER);
+    std::lock_guard g(f->lock);
+    if (f->next >= f->files.size()) return fail(NO_MORE_FILES);
+    put_found<C>(f->files[f->next++], to);
+    return 1;
+}
+BOOL InternetFindNextFileA(HANDLE h, void *to) { return find_next<char>(h, to); }
+BOOL InternetFindNextFileW(HANDLE h, void *to) { return find_next<WCHAR>(h, to); }
+DWORD ftp_list(FtpConnection &c, const std::string &what, std::vector<Ftp::File> &out) {
+    std::lock_guard g(c.working);
+    if (c.file.lock()) return FTP_BUSY;
+    // The server gets the folder. What a pattern matches is found here, as servers differ in that.
+    auto folder = what, pattern = std::string();
+    if (auto cut = what.find_last_of('/'); what.find_first_of("*?", cut == std::string::npos ? 0 : cut) != std::string::npos) {
+        pattern = cut == std::string::npos ? what : what.substr(cut + 1);
+        folder = cut == std::string::npos ? "" : what.substr(0, cut ? cut : 1);
+    }
+    DWORD e = c.noted(c.ftp->list(folder, out));
+    if (!pattern.empty()) std::erase_if(out, [&](auto &f) { return !file_matches(pattern, f.name); });
+    return e;
+}
+template <class C> uint64_t find_first(uint64_t h, const C *what, void *to, uint64_t context) {
+    auto c = find_handle<FtpConnection>(h);
+    if (!c) return 0;
+    return open_ftp<FtpFind>(c, context, [c = c.shared(), what = ftp_path(bytes(what)), to, context](DWORD &e) {
+        auto f = std::make_shared<FtpFind>();
+        f->take_over(c, context);
+        f->type = 5;
+        e = ftp_list(*c, what, f->files);
+        if (!e && f->files.empty()) e = NO_MORE_FILES;
+        if (!e) { if (to) put_found<C>(f->files[0], to); f->next = 1; }
+        return f;
+    });
+}
+HANDLE FtpFindFirstFileA(HANDLE h, const char *t, void *d, DWORD, uintptr_t c) { return find_first(h, t, d, c); }
+HANDLE FtpFindFirstFileW(HANDLE h, const WCHAR *t, void *d, DWORD, uintptr_t c) { return find_first(h, t, d, c); }
+
+// ftp://user:password@host:port/folder/file;type=a, by RFC 1738: from the folder that the login leads to, and with %2F at the
+// beginning from the root. A folder comes as a page of links, or with INTERNET_FLAG_RAW_DATA as WIN32_FIND_DATAs.
+std::string unescape(const std::string &t) {
+    std::string o;
+    for (size_t i = 0; i < t.size(); i++) {
+        if (t[i] == '%' && i + 2 < t.size() && isxdigit(static_cast<uint8_t>(t[i + 1])) && isxdigit(static_cast<uint8_t>(t[i + 2]))) { o += static_cast<char>(strtol(t.substr(i + 1, 2).c_str(), nullptr, 16)); i += 2; }
+        else o += t[i];
+    }
+    return o;
+}
+std::string html(const std::string &t) { std::string o; for (char c : t) o += c == '<' ? "&lt;" : c == '>' ? "&gt;" : c == '&' ? "&amp;" : c == '"' ? "&quot;" : std::string(1, c); return o; }
+uint64_t open_ftp_url(Use<Session> &s, const std::string &url, DWORD flags, uint64_t context, bool wide) {
+    auto start = url.find("//") + 2, slash = std::min(url.find('/', start), url.size());
+    auto who = url.substr(start, slash - start), path = slash < url.size() ? url.substr(slash + 1) : "";
+    std::string user, pass;
+    if (auto a = who.find_last_of('@'); a != std::string::npos) {
+        auto b = std::min(who.find(':'), a);
+        user = unescape(who.substr(0, b));
+        if (b < a) pass = unescape(who.substr(b + 1, a - b - 1));
+        who = who.substr(a + 1);
+    }
+    unsigned long port = 21;
+    if (auto b = who.find_last_of(':'); b != std::string::npos && who.find(']', b) == std::string::npos) { port = strtoul(who.c_str() + b + 1, nullptr, 10); who.resize(b); }
+    if (who.size() > 2 && who[0] == '[') who = who.substr(1, who.size() - 2);
+    if (who.empty() || !port || port > 65535) { fail(INVALID_URL); return 0; }
+    if (auto h = path.find('#'); h != std::string::npos) path.resize(h);
+    if (auto t = lower(path).find(";type="); t != std::string::npos) { if (path.size() > t + 6 && (path[t + 6] | 32) == 'a') flags = (flags & ~3u) | 1; path.resize(t); }
+    path = unescape(path);
+    auto c = make_ftp(s.shared(), who, static_cast<uint16_t>(port), user, pass, context);
+    c->wide = wide;
+    return open_ftp<FtpFile>(s, context, [=](DWORD &e) {
+        auto f = std::make_shared<FtpFile>();
+        if ((e = c->open())) { c->close(); return f; }
+        table.add(c);
+        if (!path.empty() && path.back() != '/') {
+            f = start_ftp(c, "RETR " + path, flags, context, e);
+            f->owns_connection = true;
+            if (e != SERVER_SAYS_NO) return f;
+            // It may be a folder without its slash.
+            auto said = said_here;
+            if (c->command("CWD " + path)) { std::lock_guard g(common_lock); said_here = said_elsewhere() = said; return f; }
+        } else if (!path.empty() && (e = c->command("CWD " + path))) { table.take(c->id); c->close(); return f; }
+        f = std::make_shared<FtpFile>();
+        f->take_over(c, context);
+        f->type = 8;                                            // INTERNET_HANDLE_TYPE_FTP_FILE_HTML
+        f->connection = c;
+        f->owns_connection = true;
+        std::vector<Ftp::File> all;
+        if ((e = ftp_list(*c, "", all))) return f;
+        if (flags & 0x40000000) {
+            f->type = 5;
+            size_t each = wide ? sizeof(FindData<WCHAR>) : sizeof(FindData<char>);
+            f->text.resize(all.size() * each);
+            for (size_t i = 0; i < all.size(); i++) if (wide) put_found<WCHAR>(all[i], &f->text[i * each]); else put_found<char>(all[i], &f->text[i * each]);
+        } else {
+            f->text = "<html><head><title>" + html("/" + path) + "</title></head><body><pre>\n";
+            for (auto &one : all) {
+                auto end = one.folder ? "/" : "";
+                f->text += "<a href=\"" + html(escape(one.name, true)) + end + "\">" + html(one.name) + end + "</a> " + (one.folder ? "" : std::to_string(one.size)) + "\n";
+            }
+            f->text += "</pre></body></html>\n";
+        }
+        f->size = f->text.size();
+        return f;
+    });
+}
+
 template <class C> uint64_t connect(uint64_t session, const C *server, WORD port, const C *user, const C *pass, DWORD service, DWORD flags, uint64_t context) {
     auto s = find_handle<Session>(session);
     if (!s) return 0;
     if (!server || !*server) { fail(BAD_PARAMETER); return 0; }
-    if (service == 1 || service == 2) { fail(CANNOT_CONNECT); return 0; }       // FTP and Gopher
+    if (service == 1) {
+        if (!user && pass) { fail(BAD_PARAMETER); return 0; }
+        auto c = make_ftp(s.shared(), bytes(server), port, user ? bytes(user) : "", user ? bytes(pass) : "", context);
+        c->wide = sizeof(C) == 2;
+        return open_ftp<FtpConnection>(s, context, [c](DWORD &e) { e = c->open(); return c; });
+    }
+    if (service == 2) { fail(CANNOT_CONNECT); return 0; }       // Gopher
     if (service != 3) { fail(BAD_PARAMETER); return 0; }
     auto c = std::make_shared<Connection>();
     c->take_over(s.shared(), context);
@@ -352,6 +773,10 @@ BOOL HttpEndRequestA(HANDLE request, void *, DWORD, uintptr_t context) {
 }
 BOOL InternetWriteFile(HANDLE request, const void *data, DWORD n, DWORD *put) {
     if (put) *put = 0;
+    if (auto f = ftp_file(request)) {
+        if (!put || (!data && n)) return fail(BAD_PARAMETER);
+        return perform(f, [=](FtpFile &q) { DWORD x = q.write(data, n); if (!x) *put = n; return x; });
+    }
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (!put || (!data && n)) return fail(BAD_PARAMETER);
@@ -369,6 +794,10 @@ BOOL read_file(Use<Request> &r, void *to, DWORD n, DWORD *got, bool fill, bool m
 }
 BOOL InternetReadFile(HANDLE request, void *to, DWORD n, DWORD *got) {
     if (got) *got = 0;
+    if (auto f = ftp_file(request)) {
+        if (!got || (!to && n)) return fail(BAD_PARAMETER);
+        return perform(f, [=](FtpFile &q) { return q.read(to, n, got, true); });
+    }
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (!got || (!to && n)) return fail(BAD_PARAMETER);
@@ -376,20 +805,23 @@ BOOL InternetReadFile(HANDLE request, void *to, DWORD n, DWORD *got) {
 }
 // The size that was read goes into the program's own structure, later too.
 BOOL read_buffers(uint64_t request, void *given, DWORD flags, uint64_t context) {
-    auto r = find_handle<Request>(request);
-    if (!r) return 0;
+    auto f = ftp_file(request);
+    Use<Request> r;
+    if (!f && !(r = find_handle<Request>(request))) return 0;
     if (!given || *static_cast<DWORD *>(given) != size_in_program<Buffers<char>>(40)) return fail(BAD_PARAMETER);
-    if (context) r->context = context;
+    if (context) (f ? static_cast<Object &>(*f) : *r).context = context;
     Given<Buffers<char>> b(given);
     auto *count = reinterpret_cast<DWORD *>(static_cast<uint8_t *>(given) + (host->narrow ? 24 : offsetof(Buffers<char>, buffer_n)));
     DWORD n = *count;
     *count = 0;
+    if (f) return perform(f, [=, to = b->buffer](FtpFile &q) { return q.read(to, n, count, !(flags & 8)); });
     return read_file(r, b->buffer, n, count, !(flags & 8));      // IRF_NO_WAIT: what is there
 }
 BOOL InternetReadFileExA(HANDLE h, void *b, DWORD f, uintptr_t c) { return read_buffers(h, b, f, c); }
 BOOL InternetReadFileExW(HANDLE h, void *b, DWORD f, uintptr_t c) { return read_buffers(h, b, f, c); }
 BOOL InternetQueryDataAvailable(HANDLE request, DWORD *n, DWORD, uintptr_t) {
     if (n) *n = 0;
+    if (auto f = ftp_file(request)) return n ? perform(f, [=](FtpFile &q) { return q.available(n); }) : fail(BAD_PARAMETER);
     auto r = find_handle<Request>(request);
     if (!r) return 0;
     if (!n) return fail(BAD_PARAMETER);
@@ -434,7 +866,8 @@ template <class C> uint64_t open_url(uint64_t session, const C *text, const C *h
     Url url;
     auto t = bytes(canonical(Text<C>(text), 0).c_str());
     auto kind = lower(t.substr(0, t.find(':')));
-    if (kind == "ftp" || kind == "gopher") { fail(CANNOT_CONNECT); return 0; }
+    if (kind == "ftp") return open_ftp_url(s, t, flags, context, sizeof(C) == 2);
+    if (kind == "gopher") { fail(CANNOT_CONNECT); return 0; }
     if (kind != "http" && kind != "https") { fail(BAD_SCHEME); return 0; }
     if (!parse(t, url)) { fail(INVALID_URL); return 0; }
     auto c = std::make_shared<Connection>();
@@ -480,7 +913,9 @@ BOOL InternetCloseHandle(HANDLE h) {
     auto o = table.take(h);
     if (!o) return fail(BAD_HANDLE);
     close_tree(o);
-    return 1;
+    // What was sent to an FTP server is there only if the server says so.
+    auto f = std::dynamic_pointer_cast<FtpFile>(o);
+    return f ? answer(f->outcome) : 1;
 }
 
 template <class C> BOOL query_info(uint64_t request, DWORD level, void *to, DWORD *size, DWORD *index) {
@@ -516,12 +951,6 @@ uintptr_t InternetSetStatusCallbackA(HANDLE h, uintptr_t f) { return set_callbac
 uintptr_t InternetSetStatusCallbackW(HANDLE h, uintptr_t f) { return set_callback<WCHAR>(h, f); }
 
 // Options.
-enum : DWORD { O_CALLBACK = 1, O_CONNECT_TIMEOUT = 2, O_CONNECT_RETRIES = 3, O_CONNECT_BACKOFF = 4, O_SEND_TIMEOUT = 5, O_RECEIVE_TIMEOUT = 6, O_DATA_SEND_TIMEOUT = 7, O_DATA_RECEIVE_TIMEOUT = 8,
-    O_HANDLE_TYPE = 9, O_OLD_CONTEXT = 10, O_READ_BUFFER = 12, O_WRITE_BUFFER = 13, O_PARENT = 21, O_REQUEST_FLAGS = 23, O_EXTENDED_ERROR = 24, O_USERNAME = 28, O_PASSWORD = 29, O_SECURITY_FLAGS = 31,
-    O_CERTIFICATE_STRUCT = 32, O_DATAFILE = 33, O_URL = 34, O_CERTIFICATE_TEXT = 35, O_KEY_BITS = 36, O_REFRESH = 37, O_PROXY = 38, O_SETTINGS_CHANGED = 39, O_VERSION = 40, O_USER_AGENT = 41,
-    O_END_SESSION = 42, O_PROXY_USERNAME = 43, O_PROXY_PASSWORD = 44, O_CONTEXT = 45, O_CONNECTED_STATE = 50, O_SECONDARY_KEY = 53, O_HTTP_VERSION = 59, O_RESET_CACHE = 60, O_DECODING = 65,
-    O_SOCKET_INFO = 67, O_CACHE_TIMES = 69, O_PER_CONNECTION = 75, O_DIGEST_UNLOAD = 76, O_IGNORE_OFFLINE = 77, O_SUPPRESS = 81, O_CLIENT_CERT = 84, O_PROXY_CHANGED = 95, O_SUPPRESS_SERVER_AUTH = 104,
-    O_CHAIN = 105, O_ENCODED_LENGTH = 147, O_ENABLE_PROTOCOL = 148, O_PROTOCOL_USED = 149 };
 // Numbers that are kept and given back, and what they are at first.
 const std::map<DWORD, DWORD> PLAIN = { { O_CONNECT_RETRIES, 5 }, { O_CONNECT_BACKOFF, 5000 }, { O_DATA_SEND_TIMEOUT, 30000 }, { O_DATA_RECEIVE_TIMEOUT, 30000 }, { 11, 30000 }, { O_READ_BUFFER, 4096 }, { O_WRITE_BUFFER, 4096 },
     { 15, 0 }, { 16, 0 }, { 22, 1 }, { 26, 0 }, { 30, 0 }, { 46, 0 }, { 48, 0 }, { 49, 0 }, { 51, 0 }, { 52, 0 }, { 54, 0 }, { 55, 0 }, { 56, 0 }, { 57, 0 }, { 58, 0 }, { 62, 0 }, { 63, 0xFFFFFFFF }, { 64, 0 },
@@ -703,7 +1132,13 @@ template <class C> DWORD query_option(uint64_t handle, DWORD option, void *to, D
             return put_value(v, to, size);
         }
         case O_ENCODED_LENGTH: { if (!r) return WRONG_TYPE; uint64_t v = 0; if (e) { std::lock_guard g(e->lock); v = e->encoded_length; } return put_value(v, to, size); }
-        case O_PROTOCOL_USED: return r ? number(0) : static_cast<DWORD>(WRONG_TYPE);
+        case O_PROTOCOL_USED: {
+            if (!r) return WRONG_TYPE;
+            auto e = r->current();
+            if (!e) return number(0);
+            std::lock_guard g(e->lock);
+            return number(e->http2 ? 2 : 0);
+        }
         default: {
             auto i = PLAIN.find(option);
             if (i == PLAIN.end()) return INVALID_OPTION;
@@ -751,7 +1186,7 @@ template <class C> DWORD set_option(uint64_t handle, DWORD option, void *from, D
         case O_USER_AGENT: now.s.agent = text(); return OK;
         case O_SECURITY_FLAGS: if (!r) return WRONG_TYPE; if ((error = number(v))) return error; now.s.ignore = v & (IGNORE_ALL | 0xC000); return OK;
         case O_DECODING: if ((error = number(v))) return error; now.s.decode = v ? Settings::wininet : Settings::no; return OK;
-        case O_SUPPRESS_SERVER_AUTH: if (!r) return WRONG_TYPE; if (r->exchange) return WRONG_STATE; now.s.authenticate = false; return OK;
+        case O_SUPPRESS_SERVER_AUTH: if (!r) return WRONG_TYPE; if (r->exchange) return WRONG_STATE; now.s.authenticate = false; now.s.client = {}; now.s.client.none = true; return OK;
         case O_PROXY: {
             if (!from) return BAD_PARAMETER;
             if (size != size_in_program<ProxyInfo<C>>(12)) return BAD_OPTION_LENGTH;
@@ -768,9 +1203,15 @@ template <class C> DWORD set_option(uint64_t handle, DWORD option, void *from, D
             return set_connection<C>(now.s.proxy, from);
         case O_HTTP_VERSION: if (!from) return BAD_PARAMETER; return size == 8 ? OK : BAD_OPTION_LENGTH;
         case O_CONNECTED_STATE: return from && size >= 4 ? OK : BAD_PARAMETER;
-        case O_END_SESSION: jar()->end_session(); close_idle(); return OK;
+        case O_END_SESSION: jar()->end_session(); close_idle(); http2::close_idle(); return OK;
         case O_REFRESH: case O_SETTINGS_CHANGED: case O_PROXY_CHANGED: case O_RESET_CACHE: case O_DIGEST_UNLOAD: case O_SECONDARY_KEY: case O_SUPPRESS: return OK;
-        case O_CLIENT_CERT: return !from ? static_cast<DWORD>(OK) : NOT_SUPPORTED;      // the Mac has no key for it
+        case O_CLIENT_CERT:
+            if (!h) return WRONG_TYPE;
+            now.s.client = {};
+            if (!from) now.s.client.none = true;
+            else if (size != (host->narrow ? 20 : 40)) return BAD_OPTION_LENGTH;     // a CERT_CONTEXT
+            else now.s.client = client_certificate(from);
+            return OK;
         case O_HANDLE_TYPE: case O_PARENT: case O_REQUEST_FLAGS: case O_EXTENDED_ERROR: case O_CERTIFICATE_STRUCT: case O_CERTIFICATE_TEXT: case O_KEY_BITS: case O_DATAFILE: case O_URL:
         case O_VERSION: case O_SOCKET_INFO: case O_CACHE_TIMES: case O_CHAIN: case O_ENCODED_LENGTH: case O_PROTOCOL_USED: return NOT_SETTABLE;
         case O_IGNORE_OFFLINE: now.plain[option] = 1; return OK;
@@ -933,9 +1374,16 @@ BOOL InternetCheckConnectionW(const WCHAR *u, DWORD f, DWORD) { return check_con
 // No answer of HTTP goes there, only FTP's.
 template <class C> BOOL last_response(DWORD *error, C *to, DWORD *n) {
     if (!error || !n) return fail(BAD_PARAMETER);
-    *error = 0;
-    if (to && *n) *to = 0;
-    *n = 0;
+    auto &from = said_here.text.empty() ? said_elsewhere() : said_here;
+    std::string text;
+    { std::lock_guard g(common_lock); *error = from.error; text = from.text; }
+    auto t = as<C>(text);
+    if (!to || *n <= t.size()) {
+        *n = static_cast<DWORD>(t.size() + (t.empty() ? 0 : 1));
+        return t.empty() ? 1 : fail(SMALL);
+    }
+    std::copy_n(t.c_str(), t.size() + 1, to);
+    *n = static_cast<DWORD>(t.size());
     return 1;
 }
 BOOL InternetGetLastResponseInfoA(DWORD *e, char *t, DWORD *n) { return last_response(e, t, n); }
@@ -988,6 +1436,8 @@ std::vector<mbi_export> wininet_exports() {
         BOTH(InternetSetCookie), BOTH(InternetGetCookie), BOTH(InternetSetCookieEx), BOTH(InternetGetCookieEx), ONE(InternetFreeCookies), ONE(InternetGetCookieEx2), ONE(InternetSetCookieEx2),
         ONE(InternetGetConnectedState), MBI_EXPORT(InternetGetConnectedStateEx, InternetGetConnectedStateExA), BOTH(InternetGetConnectedStateEx), ONE(InternetAttemptConnect), BOTH(InternetCheckConnection),
         BOTH(InternetGetLastResponseInfo), ONE(InternetErrorDlg),
+        BOTH(FtpCreateDirectory), BOTH(FtpDeleteFile), BOTH(FtpRemoveDirectory), BOTH(FtpSetCurrentDirectory), BOTH(FtpGetCurrentDirectory), BOTH(FtpRenameFile), BOTH(FtpOpenFile), BOTH(FtpGetFile), BOTH(FtpPutFile),
+        BOTH(FtpFindFirstFile), BOTH(InternetFindNextFile), BOTH(FtpCommand), ONE(FtpGetFileSize), ONE(FtpGetFileEx), ONE(FtpPutFileEx),
     };
 }
 

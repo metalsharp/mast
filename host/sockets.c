@@ -4,12 +4,18 @@
 // The TCP and UDP sockets that a process of the user's has open, for GetExtendedTcpTable and its kin: what the Mac's libproc
 // tells of its descriptors. The runtime asks for the processes of its own container only.
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <ifaddrs.h>
 #include <libproc.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/proc_info.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 /// One socket. Ports are in the order of the network, in the low 16 bits, and the state is one of MIB_TCP_STATE.
 typedef struct { uint32_t owner, family, state, local_port, remote_port, scope; uint8_t local[16], remote[16]; } Row;
@@ -56,4 +62,18 @@ uint64_t mast_sockets(uint64_t process, uint64_t udp, Row *rows, uint64_t most) 
     }
     free(list);
     return n;
+}
+
+int64_t mast_offline(void);
+// getifaddrs. Without a network all but the Mac's own loopback is there and down, without addresses.
+int64_t mast_interfaces(struct ifaddrs **list) {
+    int r = getifaddrs(list);
+    if (r || !mast_offline()) return r;
+    for (struct ifaddrs *i = *list, *before = NULL; i; i = i->ifa_next) {
+        int own = (i->ifa_flags & IFF_LOOPBACK) != 0;
+        if (!own) i->ifa_flags &= ~(unsigned)(IFF_UP | IFF_RUNNING);
+        // They are one piece of memory, which freeifaddrs frees by the first.
+        if (!own && before && i->ifa_addr && i->ifa_addr->sa_family != AF_LINK) before->ifa_next = i->ifa_next; else before = i;
+    }
+    return 0;
 }

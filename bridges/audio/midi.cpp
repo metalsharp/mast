@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 // MIDI output on the Mac's General MIDI synthesizer, the MIDI stream functions, and .mid files for MCI; and sounds
-// from files, which the Mac decodes. There are no MIDI inputs yet: midiInGetNumDevs gives 0.
+// from files, which the Mac decodes. MIDI input is in midiin.cpp.
 
 #include "../common/realtime.hpp"
 #include "winmm.hpp"
@@ -223,38 +223,48 @@ MMRESULT midiStreamOut(HANDLE_MM h, void *header, UINT) {
     if (!(p.flags() & WHDR_PREPARED)) return MIDIERR_UNPREPARED;
     if (p.flags() & WHDR_INQUEUE) return MIDIERR_STILLPLAYING;
     Hold g(m->lock);
+    p.offset() = 0;
     p.flags() = (p.flags() & ~WHDR_DONE) | WHDR_INQUEUE;
     m->blocks.push_back({ p, 0 });
     return NOERROR;
 }
-MMRESULT midiStreamPause(HANDLE_MM h) { auto m = outs.get(h); if (!m) return MMSYSERR_INVALHANDLE; Hold g(m->lock); m->paused = true; return NOERROR; }
-MMRESULT midiStreamRestart(HANDLE_MM h) { auto m = outs.get(h); if (!m) return MMSYSERR_INVALHANDLE; Hold g(m->lock); m->paused = false; return NOERROR; }
-MMRESULT midiStreamStop(HANDLE_MM h) { auto m = outs.get(h); if (!m) return MMSYSERR_INVALHANDLE; { Hold g(m->lock); m->paused = true; m->ticks = m->ms = 0; } return midiOutReset(h); }
+MMRESULT midiStreamPause(HANDLE_MM h) { auto m = outs.get(h); if (!m || !m->stream) return MMSYSERR_INVALHANDLE; Hold g(m->lock); m->paused = true; return NOERROR; }
+MMRESULT midiStreamRestart(HANDLE_MM h) { auto m = outs.get(h); if (!m || !m->stream) return MMSYSERR_INVALHANDLE; Hold g(m->lock); m->paused = false; return NOERROR; }
+MMRESULT midiStreamStop(HANDLE_MM h) { auto m = outs.get(h); if (!m || !m->stream) return MMSYSERR_INVALHANDLE; { Hold g(m->lock); m->paused = true; m->ticks = m->ms = 0; } return midiOutReset(h); }
 MMRESULT midiStreamPosition(HANDLE_MM h, MMTIME *t, UINT n) {
     auto m = outs.get(h);
-    if (!m) return MMSYSERR_INVALHANDLE;
+    if (!m || !m->stream) return MMSYSERR_INVALHANDLE;
     if (!t || n < sizeof *t) return MMSYSERR_INVALPARAM;
     Hold g(m->lock);
-    if (t->wType == 0x20) t->u.value = static_cast<DWORD>(m->ticks); else { t->wType = 1; t->u.value = static_cast<DWORD>(m->ms); }
+    switch (t->wType) {
+        case 0x20: t->u.value = static_cast<DWORD>(m->ticks); break;            // TIME_TICKS
+        case 0x10:                                                              // TIME_MIDI: in sixteenths, which only a tempo's division has
+            if (!(m->division & 0x8000)) { t->u.value = static_cast<DWORD>(m->ticks * 4 / std::max(m->division, 1u)); break; }
+            [[fallthrough]];
+        default: t->wType = 1; t->u.value = static_cast<DWORD>(m->ms); break;   // TIME_MS
+        case 8: {                                                               // TIME_SMPTE, 30 frames a second
+            auto f = static_cast<uint64_t>(m->ms * 30 / 1000);
+            BYTE b[8] = { static_cast<BYTE>(f / 108000), static_cast<BYTE>(f / 1800 % 60), static_cast<BYTE>(f / 30 % 60), static_cast<BYTE>(f % 30), 30, 0, 0, 0 };
+            memcpy(t->u.bytes, b, 8);
+        }
+    }
     return NOERROR;
 }
 MMRESULT midiStreamProperty(HANDLE_MM h, DWORD *p, DWORD what) {
     auto m = outs.get(h);
     if (!m) return MMSYSERR_INVALHANDLE;
-    if (!p || p[0] < 8) return MMSYSERR_INVALPARAM;
+    // To set or to get, either the division or the tempo.
+    if (!p || p[0] < 8 || ((what & 0x80000000) != 0) == ((what & 0x40000000) != 0) || (what & 3) == 0 || (what & 3) == 3) return MMSYSERR_INVALPARAM;
+    if (!m->stream) return MMSYSERR_INVALHANDLE;
     Hold g(m->lock);
     DWORD &v = what & 1 ? m->division : m->tempo;
     if (what & 0x80000000) v = p[1]; else p[1] = v;
     return NOERROR;
 }
-UINT none() { return 0; }
-// With as many arguments as the functions have, which 32-bit programs need. All of them are of a pointer's size or less.
-template <class... T> MMRESULT no_device(T...) { return MMSYSERR_BADDEVICEID; }
-template <class... T> MMRESULT no_handle(T...) { return MMSYSERR_INVALHANDLE; }
 MMRESULT unsupported(HANDLE_MM, UINT, uintptr_t, uintptr_t) { return MMSYSERR_NOTSUPPORTED; }
 
 // A .mid file: its events with their times, from the published Standard MIDI File format.
-struct Event { double ms; DWORD message; std::vector<BYTE> data; };
+struct Event { double ms; DWORD message; std::vector<BYTE> data; double beat, tempo; };      // a tempo in us for each beat, 0 in a file of SMPTE's time
 bool read_midi(const std::string &path, std::vector<Event> &out) {
     std::ifstream f(path, std::ios::binary);
     std::vector<BYTE> b((std::istreambuf_iterator<char>(f)), {});
@@ -306,7 +316,7 @@ bool read_midi(const std::string &path, std::vector<Event> &out) {
         ms += static_cast<double>(r.tick - last) * tick;
         last = r.tick;
         if (r.tempo) tempo = r.tempo;
-        out.push_back({ ms, r.message, std::move(r.data) });
+        out.push_back({ ms, r.message, std::move(r.data), division & 0x8000 ? 0 : static_cast<double>(r.tick) / std::max(division, 1u), division & 0x8000 ? 0 : tempo });
     }
     return !out.empty();
 }
@@ -315,7 +325,7 @@ class MidiFile final : public Playing {
     std::mutex lock;
     std::vector<Event> events;
     size_t next = 0;
-    double ms = 0, end = 0, from = 0;
+    double ms = 0, end = 0, from = 0, speed = 1;
     bool on = false, held = false, again = false;
     std::function<void()> ended;
     void turn(uint32_t us) {
@@ -323,7 +333,7 @@ class MidiFile final : public Playing {
         {
             Hold h(lock);
             if (!on || held) return;
-            ms += us / 1000.0;
+            ms += us / 1000.0 * speed;
             while (next < events.size() && events[next].ms <= std::min(ms, end)) { auto &e = events[next++]; if (!e.data.empty()) synth.play(e.data.data(), e.data.size()); else if (e.message) synth.play(e.message); }
             if (ms >= end) {
                 synth.quiet();
@@ -347,14 +357,24 @@ public:
         m->synth.begin();
         return m;
     }
-    void play(uint64_t f, uint64_t to, bool loop, std::function<void()> e) override { Hold h(lock); from = static_cast<double>(f); end = static_cast<double>(to); again = loop; ended = std::move(e); synth.quiet(); go(from); on = true; held = false; }
+    void play(uint64_t f, uint64_t to, bool loop, std::function<void()> e) override { Hold h(lock); from = static_cast<double>(f) / PER_MS; end = static_cast<double>(to) / PER_MS; again = loop; ended = std::move(e); synth.quiet(); go(from); on = true; held = false; }
     void stop() override { Hold h(lock); on = false; ended = nullptr; synth.quiet(); }
     void pause(bool p) override { Hold h(lock); held = p; if (p) synth.quiet(); }
     bool running() override { Hold h(lock); return on && !held; }
     bool paused() override { Hold h(lock); return on && held; }
-    uint64_t position() override { Hold h(lock); return static_cast<uint64_t>(ms); }
-    uint64_t length() override { return static_cast<uint64_t>(events.back().ms); }
+    uint64_t position() override { Hold h(lock); return static_cast<uint64_t>(ms * PER_MS); }
+    uint64_t length() override { return static_cast<uint64_t>(events.back().ms * PER_MS); }
     void volume(float g) override { synth.master(g); }
+    const Event &before(double t) const { auto i = std::upper_bound(events.begin(), events.end(), t, [](double v, auto &e) { return v < e.ms; }); return i == events.begin() ? *i : *(i - 1); }
+    bool in_beats() override { return events.front().tempo > 0; }
+    double beat(uint64_t time) override { double t = static_cast<double>(time) / PER_MS; auto &e = before(t); return e.tempo > 0 && t > e.ms ? e.beat + (t - e.ms) * 1000 / e.tempo : e.beat; }
+    uint64_t time_of(double b) override {
+        auto i = std::upper_bound(events.begin(), events.end(), b, [](double v, auto &e) { return v < e.beat; });
+        if (i != events.begin()) --i;
+        return static_cast<uint64_t>(std::max(i->ms + (b - i->beat) * i->tempo / 1000, 0.0) * PER_MS);
+    }
+    double tempo() override { Hold h(lock); auto &e = before(ms); return e.tempo > 0 ? 60000000 / e.tempo * speed : 0; }
+    void tempo(double t) override { Hold h(lock); auto &e = before(ms); if (e.tempo > 0 && t > 0) speed = t * e.tempo / 60000000; }
 };
 
 class ClipPlayer final : public Playing {
@@ -364,7 +384,9 @@ class ClipPlayer final : public Playing {
     uint64_t at = 0, from = 0, to = 0, put = 0, base = 0;
     bool on = false, held = false, again = false;
     std::function<void()> ended;
-    uint64_t rate() const { return clip->format.rate; }
+    // To the nearest, so that a frame's time gives the frame again.
+    uint64_t frame(uint64_t time) const { return (time * clip->format.rate + 5000000) / 10000000; }
+    uint64_t time(uint64_t frame) const { return (frame * 10000000 + clip->format.rate / 2) / clip->format.rate; }
     void turn() {
         std::function<void()> tell;
         {
@@ -399,8 +421,8 @@ public:
             stream->reset();
             base = stream->position(nullptr);
             put = 0;
-            to = std::min(t >= length() ? clip->frames() : t * rate() / 1000, clip->frames());
-            at = from = std::min(f * rate() / 1000, to);
+            to = std::min(t >= length() ? clip->frames() : frame(t), clip->frames());
+            at = from = std::min(frame(f), to);
             again = loop;
             ended = std::move(e);
             on = true;
@@ -418,31 +440,37 @@ public:
         uint64_t heard = std::min(stream->position(nullptr) - base, put), n = std::max<uint64_t>(to - from, 1);
         return again ? from + heard % n : from + heard;
     }
-    uint64_t position() override { Hold h(lock); return place() * 1000 / rate(); }
-    uint64_t length() override { return clip->frames() * 1000 / rate(); }
+    uint64_t position() override { Hold h(lock); return time(place()); }
+    uint64_t length() override { return time(clip->frames()); }
     void volume(float g) override { stream->master(g); }
 };
 
 } // namespace
 
+bool midi_out_there(HANDLE_MM h) { return outs.get(h) != nullptr; }
+void midi_out_play(HANDLE_MM h, DWORD message) { if (auto m = outs.get(h)) m->synth.play(message); }
 std::shared_ptr<Playing> play_midi(const std::string &path) { return MidiFile::open(path); }
 std::shared_ptr<Playing> play_clip(std::shared_ptr<Clip> clip) { auto p = std::make_shared<ClipPlayer>(std::move(clip)); return p->open() ? p : nullptr; }
 
-// Decodes what the Mac's file reader opened, as 16-bit samples at the file's own rate.
+// Decodes what the Mac's file reader opened, at the file's own rate, as 16-bit samples if it isn't plain ones.
 static bool decode(ExtAudioFileRef f, Clip &out) {
     AudioStreamBasicDescription in = {};
     UInt32 n = sizeof in;
     if (ExtAudioFileGetProperty(f, kExtAudioFileProperty_FileDataFormat, &n, &in) || !in.mChannelsPerFrame) return false;
     uint32_t c = std::min<uint32_t>(in.mChannelsPerFrame, 8);
-    AudioStreamBasicDescription as = { in.mSampleRate, kAudioFormatLinearPCM, kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, 2 * c, 1, 2 * c, c, 16, 0 };
+    // Plain samples stay as they are, so that MCI tells the file's own format.
+    bool plain = in.mFormatID == kAudioFormatLinearPCM && !(in.mFormatFlags & kAudioFormatFlagIsBigEndian), real = plain && in.mFormatFlags & kAudioFormatFlagIsFloat && in.mBitsPerChannel == 32;
+    UInt32 bits = plain && (in.mBitsPerChannel == 8 || in.mBitsPerChannel == 24 || in.mBitsPerChannel == 32) ? in.mBitsPerChannel : 16, frame = bits / 8 * c;
+    Sample sample = real ? Sample::f32 : bits == 8 ? Sample::u8 : bits == 24 ? Sample::s24 : bits == 32 ? Sample::s32 : Sample::s16;
+    AudioStreamBasicDescription as = { in.mSampleRate, kAudioFormatLinearPCM, kAudioFormatFlagIsPacked | (real ? kAudioFormatFlagIsFloat : bits == 8 ? 0 : kAudioFormatFlagIsSignedInteger), frame, 1, frame, c, bits, 0 };
     if (ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof as, &as)) return false;
-    out.format = { Sample::s16, c, static_cast<uint32_t>(in.mSampleRate), audio::default_mask(c) };
-    std::vector<uint8_t> part(static_cast<size_t>(16384) * 2 * c);
+    out.format = { sample, c, static_cast<uint32_t>(in.mSampleRate), audio::default_mask(c) };
+    std::vector<uint8_t> part(static_cast<size_t>(16384) * frame);
     for (;;) {
         AudioBufferList b = { 1, { { c, static_cast<UInt32>(part.size()), part.data() } } };
         UInt32 k = 16384;
         if (ExtAudioFileRead(f, &k, &b) || !k) break;
-        out.bytes.insert(out.bytes.end(), part.begin(), part.begin() + static_cast<ptrdiff_t>(k * 2 * c));
+        out.bytes.insert(out.bytes.end(), part.begin(), part.begin() + static_cast<ptrdiff_t>(k * frame));
         if (out.bytes.size() > (size_t{1} << 30)) break;
     }
     return !out.bytes.empty();
@@ -483,8 +511,5 @@ std::vector<mbi_export> midi_exports() {
         MBI_EXPORT(midiOutGetVolume, midiOutGetVolume), MBI_EXPORT(midiOutSetVolume, midiOutSetVolume), MBI_EXPORT(midiOutGetID, midiOutGetID), MBI_EXPORT(midiOutCachePatches, midiOutCachePatches),
         MBI_EXPORT(midiOutCacheDrumPatches, midiOutCachePatches), MBI_EXPORT(midiOutMessage, unsupported), MBI_EXPORT(midiStreamOpen, midiStreamOpen), MBI_EXPORT(midiStreamClose, midiOutClose), MBI_EXPORT(midiStreamOut, midiStreamOut),
         MBI_EXPORT(midiStreamPause, midiStreamPause), MBI_EXPORT(midiStreamRestart, midiStreamRestart), MBI_EXPORT(midiStreamStop, midiStreamStop), MBI_EXPORT(midiStreamPosition, midiStreamPosition), MBI_EXPORT(midiStreamProperty, midiStreamProperty),
-        MBI_EXPORT(midiInGetNumDevs, none), MBI_EXPORT(midiInGetDevCapsA, (no_device<uintptr_t, uintptr_t, UINT>)), MBI_EXPORT(midiInGetDevCapsW, (no_device<uintptr_t, uintptr_t, UINT>)), MBI_EXPORT(midiInOpen, (no_device<uintptr_t, UINT, uintptr_t, uintptr_t, DWORD>)), MBI_EXPORT(midiInClose, (no_handle<HANDLE_MM>)), MBI_EXPORT(midiInStart, (no_handle<HANDLE_MM>)),
-        MBI_EXPORT(midiInStop, (no_handle<HANDLE_MM>)), MBI_EXPORT(midiInReset, (no_handle<HANDLE_MM>)), MBI_EXPORT(midiInPrepareHeader, (no_handle<HANDLE_MM, uintptr_t, UINT>)), MBI_EXPORT(midiInUnprepareHeader, (no_handle<HANDLE_MM, uintptr_t, UINT>)), MBI_EXPORT(midiInAddBuffer, (no_handle<HANDLE_MM, uintptr_t, UINT>)), MBI_EXPORT(midiInGetID, (no_handle<HANDLE_MM, uintptr_t>)),
-        MBI_EXPORT(midiInMessage, unsupported), MBI_EXPORT(midiConnect, (no_handle<HANDLE_MM, HANDLE_MM, uintptr_t>)), MBI_EXPORT(midiDisconnect, (no_handle<HANDLE_MM, HANDLE_MM, uintptr_t>)),
     };
 }

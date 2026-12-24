@@ -1,0 +1,251 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! shell32's functions between data objects, item lists and shell items: a data object for some files, the items that a
+//! data object's files are, and a drag with the shell's own source.
+
+use crate::com::{add_ref, guest_free, is_iid, new_object, release_count};
+use crate::effects::*;
+use crate::narrow_tables::CALL_DATA_GET;
+use crate::own::{Buffer, Wide, ascii, give_back, keep, keep_wide};
+use crate::shell_rest::{item_at, joined, through};
+use crate::shellapi::{ILGetSize, guest_text, path_of_list};
+use crate::state::*;
+
+const S_OK: u64 = 0;
+const S_FALSE: u64 = 1;
+const E_NOINTERFACE: u64 = 0x80004002;
+const E_POINTER: u64 = 0x80004003;
+const E_FAIL: u64 = 0x80004005;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const E_INVALIDARG: u64 = 0x80070057;
+const CF_HDROP: u64 = 15;
+
+/// The path of a list below a folder's.
+fn path_in<S: Sys>(s: &S, folder: Option<Wide>, list: u64) -> Result<Option<Wide>, Fault> {
+    let Some(w) = crate::shellapi::names_of_list(s, list)? else { return Ok(None); };
+    if crate::shellapi::rooted(w) { return Ok(Some(w)); }
+    if w.count == 0 && folder.is_none() { return Ok(Some(crate::shellapi::desktop(s))); }
+    Ok(match folder { Some(f) if f.count != 0 => Some(joined(s, f, w)), _ => Some(w) })
+}
+/// The paths of lists below a folder: how many, and the kept ones.
+fn paths_of<S: Sys>(s: &S, folder: u64, count: u64, lists: u64) -> Result<Option<(u64, u64)>, Fault> {
+    let n = count & 0xFFFFFFFF;
+    let base = if folder == 0 { None } else { path_of_list(s, folder)? };
+    if n == 0 {
+        // The folder itself.
+        let Some(w) = base else { return Ok(None); };
+        let l = keep(16);
+        let k = keep_wide(w);
+        poke(l, k.at); poke(l + 8, k.count);
+        return Ok(Some((1, l)));
+    }
+    if lists == 0 { return Ok(None); }
+    let word = s.word(lists);
+    let l = keep(16 * n);
+    let mut i = 0u64;
+    while i < n {
+        let Some(w) = path_in(s, base, s.rp(lists + word * i)?)? else { drop_paths(i, l); return Ok(None); };
+        let k = keep_wide(w);
+        poke(l + 16 * i, k.at); poke(l + 16 * i + 8, k.count);
+        i += 1;
+    }
+    Ok(Some((n, l)))
+}
+fn path(l: u64, i: u64) -> Wide { Wide { at: peek(l + 16 * i), count: peek(l + 16 * i + 8) } }
+fn drop_paths(n: u64, l: u64) { let mut i = 0u64; while i < n { give_back(peek(l + 16 * i)); i += 1; } give_back(l); }
+
+/// The files of any data object, from its CF_HDROP.
+fn files_of<S: Sys>(s: &S, data: u64) -> Result<Option<(u64, u64)>, Fault> {
+    if data == 0 { return Ok(None); }
+    let (f, mark) = crate::comobj::structure(s, 32 + 24);
+    let medium = f + 32;
+    s.clear(f, 56)?;
+    s.w16(f, CF_HDROP)?;
+    s.w32(f + 16, 1)?;
+    s.w32(f + 20, 0xFFFFFFFF)?;
+    s.w32(f + 24, 1)?;
+    let mut found = None;
+    if crate::comobj::invoke_as(s, data, 3, &[f, medium], CALL_DATA_GET)? == S_OK && s.r32(medium)? == 1 {
+        let h = s.r64(medium + 8)?;
+        let drop = crate::k_base::LocalLock(s, h)?;
+        if drop != 0 {
+            let wide = s.r32(drop + 16)? != 0;
+            let mut p = drop + s.r32(drop)?;
+            let most = 0x4000u64;
+            let l = keep(16 * most);
+            let mut n = 0u64;
+            while n < most {
+                let w = if wide { s.wide(p)? } else { crate::k_base::narrow_in(s, p)? };
+                if w.count == 0 { break; }
+                let k = keep_wide(w);
+                poke(l + 16 * n, k.at); poke(l + 16 * n + 8, k.count);
+                n += 1;
+                p += if wide { 2 * (w.count + 1) } else { s.length(p, 1)? + 1 };
+            }
+            if n == 0 { give_back(l); } else { found = Some((n, l)); }
+            let _ = crate::k_base::LocalUnlock(s, h);
+        }
+        crate::dragdrop::ReleaseStgMedium(s, medium)?;
+    }
+    crate::comobj::structure_back(s, mark);
+    Ok(found)
+}
+/// An array of an item for each path.
+fn array_of<S: Sys>(s: &S, n: u64, l: u64) -> u64 {
+    let items = keep(8 * n);
+    let mut i = 0u64;
+    while i < n { poke(items + 8 * i, crate::com::new_item(s, path(l, i))); i += 1; }
+    let a = crate::com::new_items(s, items, n);
+    give_back(items);
+    a
+}
+pub fn SHCreateShellItemArray<S: Sys>(s: &S, parent: u64, _folder: u64, count: u64, lists: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let Some((n, l)) = paths_of(s, parent, count, lists)? else { return Ok(E_INVALIDARG); };
+    let a = array_of(s, n, l);
+    drop_paths(n, l);
+    s.wp(to, a)?;
+    Ok(if a == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn SHCreateShellItemArrayFromDataObject<S: Sys>(s: &S, data: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let Some((n, l)) = files_of(s, data)? else { return Ok(E_FAIL); };
+    let a = array_of(s, n, l);
+    drop_paths(n, l);
+    if a == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = through(s, to, |p: u64| crate::com::MastShellItems_QueryInterface(s, a, iid, p));
+    crate::com::MastShellItems_Release(s, a)?;
+    r
+}
+/// SHGetItemFromDataObject: DOGIF_ONLY_IF_ONE is 8.
+pub fn SHGetItemFromDataObject<S: Sys>(s: &S, data: u64, flags: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let Some((n, l)) = files_of(s, data)? else { return Ok(E_FAIL); };
+    let r = if n > 1 && flags & 8 != 0 { Ok(E_FAIL) } else { item_at(s, path(l, 0), 0, iid, to) };
+    drop_paths(n, l);
+    r
+}
+/// SHGetAttributesFromDataObject: the attributes that all of the files have, and how many they are.
+pub fn SHGetAttributesFromDataObject<S: Sys>(s: &S, data: u64, mask: u64, attributes: u64, count: u64) -> Answer {
+    s.want32(attributes, 0)?;
+    s.want32(count, 0)?;
+    let Some((n, l)) = files_of(s, data)? else { return Ok(S_FALSE); };
+    let mut all = mask & 0xFFFFFFFF;
+    let mut i = 0u64;
+    while i < n && attributes != 0 { all &= crate::com::sfgao(s, path(l, i))?; i += 1; }
+    drop_paths(n, l);
+    s.want32(attributes, all)?;
+    s.want32(count, n)?;
+    Ok(S_OK)
+}
+
+/// `Shell IDList Array`: how many, then where the folder's list and each other one is.
+fn list_array<S: Sys>(s: &S, folder: u64, count: u64, lists: u64) -> Answer {
+    let word = s.word(lists);
+    let mut b = Buffer::new(s);
+    let mut at = 4 * (count + 2);
+    b.u32(count);
+    b.u32(at);
+    at += if folder == 0 { 2 } else { ILGetSize(s, folder)? };
+    let mut i = 0u64;
+    while i < count { b.u32(at); at += ILGetSize(s, s.rp(lists + word * i)?)?; i += 1; }
+    if folder == 0 { b.unit(0); } else { let n = ILGetSize(s, folder)?; b.bytes(s.span(folder, n, READ)?, n); }
+    i = 0;
+    while i < count { let l = s.rp(lists + word * i)?; let n = ILGetSize(s, l)?; b.bytes(s.span(l, n, READ)?, n); i += 1; }
+    let h = crate::k_base::LocalAlloc(s, 0x40, b.size)?;
+    if h != 0 { s.give(h, b.at, b.size)?; }
+    Ok(h)
+}
+fn data_object<S: Sys>(s: &S, folder: u64, count: u64, lists: u64, inner: u64) -> Result<Result<u64, u64>, Fault> {
+    let count = count & 0xFFFFFFFF;
+    let mut files = Buffer::new(s);
+    if count != 0 || folder != 0 {
+        let Some((n, l)) = paths_of(s, folder, count, lists)? else { return Ok(Err(E_INVALIDARG)); };
+        let mut i = 0u64;
+        while i < n { files.wide(path(l, i)); files.unit(0); i += 1; }
+        files.unit(0);
+        drop_paths(n, l);
+    }
+    let o = crate::dragdrop::with_files(s, files.at, files.size, inner);
+    if o == 0 { return Ok(Err(E_OUTOFMEMORY)); }
+    if count != 0 {
+        let name = guest_text(s, ascii(s, b"Shell IDList Array"));
+        let format = crate::clipboard::RegisterClipboardFormatW(s, name)?;
+        crate::shellapi::guest_free(s, name);
+        let h = list_array(s, folder, count, lists)?;
+        if h != 0 { crate::dragdrop::add_medium(s, o, format, 1, 0xFFFFFFFF, 1, h, 0)?; }
+    }
+    Ok(Ok(o))
+}
+pub fn SHCreateDataObject<S: Sys>(s: &S, folder: u64, count: u64, lists: u64, inner: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let o = match data_object(s, folder, count, lists, inner)? { Ok(o) => o, Err(e) => return Ok(e) };
+    let r = through(s, to, |p: u64| crate::dragdrop::MastDataObject_QueryInterface(s, o, iid, p));
+    crate::dragdrop::MastDataObject_Release(s, o)?;
+    r
+}
+pub fn CIDLData_CreateFromIDArray<S: Sys>(s: &S, folder: u64, count: u64, lists: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    match data_object(s, folder, count, lists, 0)? { Ok(o) => { s.wp(to, o)?; Ok(S_OK) } Err(e) => Ok(e) }
+}
+pub fn SHGetPropertyStoreFromIDList<S: Sys>(s: &S, list: u64, flags: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    let Some(w) = path_of_list(s, list)? else { return Ok(E_INVALIDARG); };
+    let g = guest_text(s, w);
+    let r = crate::shell_com::SHGetPropertyStoreFromParsingName(s, g, 0, flags, iid, to);
+    crate::shellapi::guest_free(s, g);
+    r
+}
+
+// The shell's own drop source: vtable 0, references 8, the mouse's buttons that the drag began with 16.
+
+pub const DROP_SOURCE: u64 = 13;
+pub const SOURCE_METHODS: [&[u8]; 5] = [
+    b"MastDropSource_QueryInterface", b"MastDropSource_AddRef", b"MastDropSource_Release", b"MastDropSource_QueryContinueDrag",
+    b"MastDropSource_GiveFeedback",
+];
+const IDROPSOURCE: (u64, u64) = (0x0000000000000121, 0x46000000000000C0);
+const DRAGDROP_S_DROP: u64 = 0x00040100;
+const DRAGDROP_S_CANCEL: u64 = 0x00040101;
+const DRAGDROP_S_USEDEFAULTCURSORS: u64 = 0x00040102;
+
+pub fn MastDropSource_QueryInterface<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    if is_iid(s, iid, crate::com::IUNKNOWN)? || is_iid(s, iid, IDROPSOURCE)? { add_ref(s, o)?; s.w64(to, o)?; return Ok(S_OK); }
+    s.w64(to, 0)?;
+    Ok(E_NOINTERFACE)
+}
+pub fn MastDropSource_AddRef<S: Sys>(s: &S, o: u64) -> Answer { add_ref(s, o) }
+pub fn MastDropSource_Release<S: Sys>(s: &S, o: u64) -> Answer { let n = release_count(s, o)?; if n == 0 { guest_free(s, o); } Ok(n) }
+/// QueryContinueDrag: Escape or another button ends the drag, and letting the button go drops. MK_LBUTTON 1, MK_RBUTTON 2.
+pub fn MastDropSource_QueryContinueDrag<S: Sys>(s: &S, o: u64, escape: u64, keys: u64) -> Answer {
+    let held = keys & 3;
+    let first = s.r64(o + 16)?;
+    if first == 0 && held != 0 { s.w64(o + 16, held)?; }
+    if escape & 0xFFFFFFFF != 0 || (first != 0 && held & !first != 0) { return Ok(DRAGDROP_S_CANCEL); }
+    Ok(if first != 0 && held & first == 0 { DRAGDROP_S_DROP } else { S_OK })
+}
+pub fn MastDropSource_GiveFeedback<S: Sys>(_s: &S, _o: u64, _effect: u64) -> Answer { Ok(DRAGDROP_S_USEDEFAULTCURSORS) }
+/// SHDoDragDrop: DoDragDrop, with the shell's source if the program brings none.
+pub fn SHDoDragDrop<S: Sys>(s: &S, _window: u64, data: u64, source: u64, allowed: u64, effect: u64) -> Answer {
+    if source != 0 { return crate::dragdrop::DoDragDrop(s, data, source, allowed, effect); }
+    let o = new_object(s, DROP_SOURCE, 24);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = crate::dragdrop::DoDragDrop(s, data, o, allowed, effect);
+    MastDropSource_Release(s, o)?;
+    r
+}
+
+/// SHELLFLAGSTATE and the start of SHELLSTATE have a bit for each: extensions are shown (1), a double click opens (5), and
+/// items have tips (11). The SSF_ masks of those are 2, 0x80 and 0x2000.
+fn settings(mask: u64) -> u64 { (if mask & 2 != 0 { 2 } else { 0 }) | (if mask & 0x80 != 0 { 0x20 } else { 0 }) | (if mask & 0x2000 != 0 { 0x800 } else { 0 }) }
+pub fn SHGetSettings<S: Sys>(s: &S, to: u64, mask: u64) -> Answer { if to != 0 { s.w32(to, settings(mask))?; } Ok(0) }
+/// SHGetSetSettings: partial, what a program sets here isn't kept.
+pub fn SHGetSetSettings<S: Sys>(s: &S, state: u64, mask: u64, set: u64) -> Answer { if state != 0 && set & 0xFFFFFFFF == 0 { let old = s.r32(state)?; s.w32(state, old & !0x7FFF | settings(mask))?; } Ok(0) }

@@ -42,7 +42,7 @@ static int8_t small(int32_t a) { return (int8_t)a; }
 static void nothing(void) {}
 
 // Objects: IThing : IUnknown, with methods of several types, and IOther, which it also answers for.
-typedef struct Thing { const void *const *vtable; const void *const *other; int32_t count, value; } Thing;
+typedef struct Thing { const void *const *vtable; const void *const *other; const void *const *hidden; int32_t count, value; } Thing;
 extern const mbi_interface thing_interface, other_interface, guest_interface;
 static int32_t thing_query(Thing *t, const uint8_t *iid, void **out);
 static uint32_t thing_add(Thing *t) { return (uint32_t)__atomic_add_fetch(&t->count, 1, __ATOMIC_SEQ_CST); }
@@ -60,13 +60,21 @@ static int32_t other_query(void *o, const uint8_t *iid, void **out) { return thi
 static uint32_t other_add(void *o) { return thing_add(other_of(o)); }
 static uint32_t other_release(void *o) { return thing_release(other_of(o)); }
 static double other_twice(void *o, double by) { return other_of(o)->value * 2 * by; }
+// An interface of the bridge's own, that it describes nowhere.
+static Thing *hidden_of(void *at) { return (Thing *)((char *)at - offsetof(Thing, hidden)); }
+static int32_t hidden_query(void *o, const uint8_t *iid, void **out) { return thing_query(hidden_of(o), iid, out); }
+static uint32_t hidden_add(void *o) { return thing_add(hidden_of(o)); }
+static uint32_t hidden_release(void *o) { return thing_release(hidden_of(o)); }
+static const void *const hidden_table[] = { hidden_query, hidden_add, hidden_release };
+static const uint8_t hidden_iid[16] = { 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71 };
 static const void *const thing_table[] = { thing_query, thing_add, thing_release, thing_set, thing_get, thing_clone, thing_describe, thing_use };
 static const void *const other_table[] = { other_query, other_add, other_release, other_twice };
-static Thing *thing_new(int32_t value) { Thing *t = malloc(sizeof *t); *t = (Thing){ thing_table, other_table, 1, value }; return t; }
+static Thing *thing_new(int32_t value) { Thing *t = malloc(sizeof *t); *t = (Thing){ thing_table, other_table, hidden_table, 1, value }; return t; }
 static int32_t thing_clone(Thing *t, Thing **out) { *out = thing_new(t->value + 1); return 0; }
 static int32_t thing_query(Thing *t, const uint8_t *iid, void **out) {
     if (!memcmp(iid, thing_interface.iid, 16)) *out = t;
     else if (!memcmp(iid, other_interface.iid, 16)) *out = &t->other;
+    else if (!memcmp(iid, hidden_iid, 16)) *out = &t->hidden;
     else { *out = NULL; return (int32_t)0x80004002; }
     thing_add(t);
     return 0;
@@ -80,6 +88,18 @@ static const mbi_function guest_methods[] = { UNKNOWN, { "Sum", "ipid", 0 } };
 const mbi_interface thing_interface = { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71 }, "IThing", thing_methods, 8 };
 const mbi_interface other_interface = { { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71 }, "IOther", other_methods, 4 };
 const mbi_interface guest_interface = { { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71 }, "IGuest", guest_methods, 4 };
+// IThing2 : IThing, which a function gives as an IThing.
+static int32_t thing_newer(Thing *t, int32_t by) { return t->value * by; }
+static const mbi_function newer_methods[] = { UNKNOWN, { "Set", "ipif", 0 }, { "Get", "ip", 0 }, { "Clone", "ipo", to_thing }, { "Describe", "vpp", 0 }, { "Use", "ipO", to_guest }, { "Newer", "ipi", 0 } };
+static const mbi_interface newer_interface = { { 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71 }, "IThing2", newer_methods, 9 };
+static int32_t newer_query(Thing *t, const uint8_t *iid, void **out) {
+    if (memcmp(iid, newer_interface.iid, 16)) return thing_query(t, iid, out);
+    *out = t;
+    thing_add(t);
+    return 0;
+}
+static const void *const newer_table[] = { newer_query, thing_add, thing_release, thing_set, thing_get, thing_clone, thing_describe, thing_use, thing_newer };
+static int32_t make_newer(int32_t value, Thing **out) { *out = thing_new(value); (*out)->vtable = newer_table; return 0; }
 static int32_t make_thing(int32_t value, const uint8_t *iid, void **out) { Thing *t = thing_new(value); int32_t r = thing_query(t, iid, out); thing_release(t); return r; }
 static Thing *give_thing(int32_t value) { return thing_new(value); }
 
@@ -117,6 +137,16 @@ static int32_t wait_for(mbi_handle h, uint32_t milliseconds) {
     int32_t r = host->object_wait(e, milliseconds);
     host->object_close(e);
     return r;
+}
+// Signals whatever the handle has now, as an engine does with an event that the program closed since.
+static int32_t signal_any(mbi_handle h) {
+    mbi_object *o;
+    if (host->object_open(h, &o)) return -1;
+    host->event_set(o);
+    host->event_reset(o);
+    int32_t released = host->semaphore_release(o, 1) == MBI_OK;
+    host->object_close(o);
+    return released;
 }
 
 // Memory.
@@ -362,9 +392,10 @@ static const mbi_export exports[] = {
     { "Many", many, "LbBhHiIlLbBhHilB", 0, 0 }, { "Mixed", mixed, "didflfdidfdddf", 0, 0 }, { "Half", half, "ff", 0, 0 },
     { "Structures", structures, "ls8;s3;s12;s16;s24;s8;s16;", 0, 0 }, { "Reals", reals, "fF4F2fF4", 0, 0 },
     { "Small", small, "bi", 0, 0 }, { "Nothing", nothing, "v", 0, 5 },
-    { "MakeThing", make_thing, "iiqQ", 0, 0 }, { "GiveThing", give_thing, "Oi", to_thing, 0 },
+    { "MakeThing", make_thing, "iiqQ", 0, 0 }, { "GiveThing", give_thing, "Oi", to_thing, 0 }, { "MakeNewer", make_newer, "iio", to_thing, 0 },
     { "CallTyped", call_typed, "dci", typed, 0 }, { "CallPlain", call_plain, "lppl", 0, 0 }, { "CallOnThread", call_on_thread, "lpp", 0, 0 },
     { "CallLater", call_later, "LppL", 0, 0 }, { "MakeEvent", make_event, "L", 0, 0 }, { "WaitFor", wait_for, "iLI", 0, 0 },
+    { "SignalAny", signal_any, "iL", 0, 0 },
     { "MetalMemory", metal_memory, "pI", 0, 0 }, { "OwnMemory", own_memory, "pi", 0, 0 }, { "Text", text, "p", 0, 0 },
     { "GetFunction", get_function, "Lp", 0, 0 }, { "Facts", facts, "ipI", 0, 0 }, { "CallBackThrough", call_back_through, "Lpp", 0, 0 },
     { NULL, added, "lll", 0, 42 },
@@ -385,9 +416,9 @@ static const mbi_module modules[] = { { "mbiecho.dll", exports, sizeof exports /
 static mbi_status attach(const mbi_host *h) { host = h; return h->abi_version == MBI_ABI_VERSION && h->size >= sizeof(mbi_host) ? MBI_OK : MBI_FAILED; }
 static void detach(void) { fprintf(stderr, "echo: detached\n"); }
 __attribute__((visibility("default"))) const mbi_bridge *mbi_bridge_entry(void) {
-    static mbi_interface all[5];
-    all[0] = thing_interface; all[1] = other_interface; all[2] = guest_interface; all[3] = maker_interface; all[4] = base_interface;
-    static mbi_bridge b = { MBI_ABI_VERSION, sizeof(mbi_bridge), "echo", "1.0", "AGPL-3.0-only", modules, 2, all, 5, attach, detach,
+    static mbi_interface all[6];
+    all[0] = thing_interface; all[1] = other_interface; all[2] = guest_interface; all[3] = maker_interface; all[4] = base_interface; all[5] = newer_interface;
+    static mbi_bridge b = { MBI_ABI_VERSION, sizeof(mbi_bridge), "echo", "1.0", "AGPL-3.0-only", modules, 2, all, 6, attach, detach,
         structures_of, sizeof structures_of / sizeof *structures_of };
     return &b;
 }

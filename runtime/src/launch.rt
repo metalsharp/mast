@@ -482,8 +482,8 @@ fn put_text(s: &Mac, to: u64, room: u64, w: Wide) {
 fn inspected(s: &Mac, path: u64, to: u64) -> Result<(), u64> {
     let program = real(s, path)?;
     let facts = look(s, program)?;
-    let b = scratch(s, 600);
-    fill(b, 0, 600);
+    let b = scratch(s, 864);
+    fill(b, 0, 864);
     let h = facts.headers;
     poke32(b + 4, h.machine);
     poke32(b + 8, h.subsystem);
@@ -493,13 +493,50 @@ fn inspected(s: &Mac, path: u64, to: u64) -> Result<(), u64> {
     put_text(s, b + 24, 256, facts.company);
     put_text(s, b + 280, 256, facts.product);
     match identity(s, program, &facts, false) { Ok(Some(id)) => copy(b + 536, id, length(id)), _ => {} }
-    copy(to + 4, b + 4, least(peek32(to), 600) - 4);
+    let file = mac::open_path(program, O_READ).map_err(host_error)?;
+    poke32(b + 600, image::is_game(s, file) as u64);
+    s.close(file);
+    put_text(s, b + 604, 256, facts.description);
+    copy(to + 4, b + 4, least(peek32(to), 860) - 4);
     Ok(())
 }
 pub fn inspect(path: u64, to: u64) -> u64 {
     if path == 0 || to == 0 || peek32(to) < 24 { return INVALID_ARGUMENT; }
     let s = enter();
     let r = inspected(&s, path, to);
+    finish(s, r)
+}
+
+/// The program's largest icon as the bytes of an .ico file: a header, the one entry, and the image as the program has it.
+fn icon_of(s: &Mac, path: u64, to: u64, size: u64) -> Result<(), u64> {
+    let program = real(s, path)?;
+    let file = mac::open_path(program, O_READ).map_err(host_error)?;
+    let (at, n) = image::icon_bytes(s, file);
+    s.close(file);
+    if n < 40 { return Err(NOT_FOUND); }
+    let b = host::malloc(22 + n);
+    fill(b, 0, 22);
+    poke32(b, 0x10000);
+    poke32(b + 4, 1);
+    // A PNG has its size at 16, the first byte first, and a bitmap at 4. 0 stands for 256.
+    let png = peek32(at) == 0x474E5089;
+    let (w, h) = if png { (peek8(at + 18) << 8 | peek8(at + 19), peek8(at + 22) << 8 | peek8(at + 23)) } else { (peek32(at + 4), peek32(at + 8) / 2) };
+    poke8(b + 6, if w > 255 { 0 } else { w });
+    poke8(b + 7, if h > 255 { 0 } else { h });
+    poke32(b + 10, 1 | (if png { 32 } else { peek32(at + 12) >> 16 }) << 16);
+    poke32(b + 14, n);
+    poke32(b + 18, 22);
+    copy(b + 22, at, n);
+    poke(to, b);
+    poke(size, 22 + n);
+    Ok(())
+}
+pub fn icon(path: u64, to: u64, size: u64) -> u64 {
+    if path == 0 || to == 0 || size == 0 { return INVALID_ARGUMENT; }
+    poke(to, 0);
+    poke(size, 0);
+    let s = enter();
+    let r = icon_of(&s, path, to, size);
     finish(s, r)
 }
 
@@ -624,12 +661,25 @@ fn pipe(s: &Mac) -> Result<(u64, u64), u64> {
     Ok((peek32(b), peek32(b + 4)))
 }
 
+/// What a program needs of its mast-host: that the Mac takes it for a game, and that it may run ARM64 code.
+pub const GAME: u64 = 1;
+pub const ARM_CODE: u64 = 2;
+pub fn host_for(kind: u64) -> &'static [u8] {
+    match kind {
+        0 => b"/Helpers/mast-host.app/Contents/MacOS/mast-host",
+        1 => b"/Helpers/mast-host-game.app/Contents/MacOS/mast-host",
+        2 => b"/Helpers/mast-host-arm.app/Contents/MacOS/mast-host",
+        _ => b"/Helpers/mast-host-arm-game.app/Contents/MacOS/mast-host",
+    }
+}
+
 /// Starts mast-host with these arguments after its name, which are addresses of texts, up to a 0. The text at
 /// `report` in them gets the number of the descriptor for the exit code.
 /// A game gets the mast-host that macOS has a Game Mode for.
+/// An ARM64 program gets one that may run code which nobody signed as it is.
 /// `events`, plus 1, becomes the program's descriptor 5, for `MAST_EVENTS`; `embed`, plus 1, its 6, for `MAST_EMBED`.
-fn spawn(s: &Mac, root: u64, game: bool, arguments: u64, environment: u64, stdio: u64, events: u64, embed: u64) -> Result<u64, u64> {
-    let program = if game { joined(s, root, b"/Helpers/mast-host-game.app/Contents/MacOS/mast-host") } else { joined(s, root, b"/Helpers/mast-host.app/Contents/MacOS/mast-host") };
+fn spawn(s: &Mac, root: u64, kind: u64, arguments: u64, environment: u64, stdio: u64, events: u64, embed: u64) -> Result<u64, u64> {
+    let program = joined(s, root, host_for(kind));
     let (report, report_in) = pipe(s)?;
     let p = keep(P_SIZE);
     host::pthread_mutex_init(p + GATE, 0);
@@ -696,13 +746,16 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
     let program = real(s, path)?;
     // mast-host starts msiexec.exe for a package.
     let package = is_package(s, program);
+    let mut arm = false;
     if !package {
         let h = look(s, program)?.headers;
+        arm = h.machine == 0xAA64;
         if h.library { return Err(IS_A_LIBRARY); }
-        if (h.machine != 0x8664 && h.machine != 0x14C) || h.managed || (h.subsystem != 2 && h.subsystem != 3) { return Err(UNSUPPORTED); }
+        if (h.machine != 0x8664 && h.machine != 0x14C && !arm) || (h.subsystem != 2 && h.subsystem != 3) { return Err(UNSUPPORTED); }
     }
     let root = installation(s)?;
     let game = !package && match mac::open_path(program, O_READ) { Ok(f) => { let g = image::is_game(s, f); s.close(f); g } Err(_) => false };
+    let kind = if game { GAME } else { 0 } | if arm { ARM_CODE } else { 0 };
     let chosen = option(o, 24, true);
     let (stdio, flags) = (option(o, 32, false), option(o, 36, false));
     if stdio > 2 { return Err(INVALID_ARGUMENT); }
@@ -741,19 +794,21 @@ fn start(s: &Mac, path: u64, arguments: u64, o: u64) -> Result<u64, u64> {
         more += 8;
     }
     if flags & 1 != 0 { e.u64(words(s, b"MAST_TRACE=1")); }
+    if flags & 2 != 0 { e.u64(words(s, b"MAST_NETWORK=off")); }
+    if flags & 4 != 0 { e.u64(words(s, b"MAST_SANDBOX=on")); }
     // MAST_WINDOWS_EMBED: a socket between the program's UI and a view of Mast's in the caller's, see host/ui.m.
     let (view_end, program_end) = if windows == 1 { socket_pair(s)? } else { (0, 0) };
     if windows == 1 { e.u64(words(s, b"MAST_EMBED=6")); }
     let embed = if windows == 1 { program_end + 1 } else { 0 };
     if on_event == 0 {
         e.u64(0);
-        let r = spawn(s, root, game, a.at, e.at, stdio, 0, embed);
+        let r = spawn(s, root, kind, a.at, crate::choices::environment(s, e.at, program, true, game), stdio, 0, embed);
         return embedded(r, windows, view_end, program_end, option(o, 48, true));
     }
     e.u64(words(s, b"MAST_EVENTS=5"));
     e.u64(0);
     let (from, into) = match pipe(s) { Ok(x) => x, Err(e) => { if windows == 1 { host::close(view_end); host::close(program_end); } return Err(e); } };
-    let r = spawn(s, root, game, a.at, e.at, stdio, into + 1, embed);
+    let r = spawn(s, root, kind, a.at, crate::choices::environment(s, e.at, program, true, game), stdio, into + 1, embed);
     host::close(into);
     let r = embedded(r, windows, view_end, program_end, option(o, 48, true));
     let p = match r { Ok(p) => p, Err(e) => { host::close(from); return Err(e); } };
@@ -808,7 +863,7 @@ fn probe(s: &Mac) -> Result<u64, u64> {
     a.u64(words(s, b"mast-host"));
     a.u64(words(s, b"-probe"));
     a.u64(0);
-    let p = spawn(s, root, false, a.at, peek(host::_NSGetEnviron()), 0, 0, 0)?;
+    let p = spawn(s, root, 0, a.at, peek(host::_NSGetEnviron()), 0, 0, 0)?;
     let code = await_end(p);
     let_go(p);
     Ok(if code & 0xFFFFFF00 == 0x50524F00 { code & 0xFF } else { 0 })

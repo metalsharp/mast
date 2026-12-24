@@ -7,13 +7,14 @@
 //! grant, a drive of its own (see `grants`), so the path the program gets opens. ChooseColor and ChooseFont are
 //! Mac alerts with a colour well and with the Mac's font families. Find and Replace are dialogs of Mast's own,
 //! modeless, that tell their owner with the registered message "commdlg_FindReplace", as Microsoft's pages on
-//! FindText and FINDREPLACE describe. Printing has no printer yet: PrintDlg says that there is no default one.
+//! FindText and FINDREPLACE describe. PrintDlg and PageSetupDlg are in `printing`.
 //! A hook or a template that a program gives is not used: the Mac's dialogs are what the user sees.
 
 use crate::effects::*;
 use crate::state::*;
 use crate::own::*;
 use crate::text;
+use crate::panel;
 use crate::window;
 
 // CommDlgExtendedError's codes.
@@ -23,7 +24,7 @@ const PDERR_NODEFAULTPRN: u64 = 0x1008;
 const FNERR_BUFFERTOOSMALL: u64 = 0x3003;
 const FRERR_BUFFERLENGTHZERO: u64 = 0x4001;
 
-fn set_error<S: Sys>(s: &S, e: u64) { s.set_p(DIALOG_ERROR, e); }
+pub fn set_error<S: Sys>(s: &S, e: u64) { s.set_p(DIALOG_ERROR, e); }
 pub fn CommDlgExtendedError<S: Sys>(s: &S) -> Answer { Ok(s.p(DIALOG_ERROR)) }
 
 fn read_text<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> {
@@ -62,38 +63,6 @@ fn write_text<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Resul
 /// How many units of the ANSI code page a wide text is.
 fn units<S: Sys>(s: &S, w: Wide, narrow: bool) -> u64 { if narrow { text::narrow(s, text::ANSI, w, 63).1 } else { w.count } }
 
-/// The extensions of a filter's patterns, `*.txt;*.log` → `txt;log`, into `b`; false for one that allows all.
-fn extensions<S: Place>(s: &S, patterns: Wide, after: bool) -> (u64, u64, bool) {
-    let mut b = Buffer::new(s);
-    let mut i = 0u64;
-    while i < patterns.count {
-        let mut end = i;
-        while end < patterns.count && patterns.get(end) != 59 { end += 1; }
-        let one = patterns.from(i).first(end - i);
-        let mut a = 0u64;
-        while a < one.count && one.get(a) == 32 { a += 1; }
-        let one = one.from(a);
-        if one.is(b"*") || one.is(b"*.*") || one.count == 0 { return (0, 0, false); }
-        if one.count > 2 && one.get(0) == 42 && one.get(1) == 46 {
-            if b.size != 0 || after { b.byte(59); }
-            let mut k = 2u64;
-            while k < one.count { let c = one.get(k); if c < 128 && c != 42 && c != 63 { b.byte(c); } k += 1; }
-        }
-        i = end + 1;
-    }
-    (b.at, b.size, true)
-}
-/// Adds a filter's extensions to the list; false for one that allows all.
-fn add_extensions<S: Place>(s: &S, types: u64, size: u64, patterns: Wide) -> (u64, u64, bool) {
-    let (at, n, ok) = extensions(s, patterns, size != 0);
-    if !ok { return (types, size, false); }
-    let to = scratch(s, size + n + 1);
-    copy(to, types, size);
-    copy(to + size, at, n);
-    poke8(to + size + n, 0);
-    (to, size + n, true)
-}
-
 // OPENFILENAMEW: lStructSize 0, hwndOwner 8, hInstance 16, lpstrFilter 24, lpstrCustomFilter 32, nMaxCustFilter 40,
 // nFilterIndex 44, lpstrFile 48, nMaxFile 56, lpstrFileTitle 64, nMaxFileTitle 72, lpstrInitialDir 80, lpstrTitle 88,
 // Flags 96, nFileOffset 100, nFileExtension 102, lpstrDefExt 104, lCustData 112, lpfnHook 120, lpTemplateName 128,
@@ -117,60 +86,47 @@ fn file_dialog<S: Sys>(s: &S, ofn: u64, save: bool, narrow: bool) -> Answer {
     let initial = read_text(s, s.r64(ofn + 80)?, narrow)?;
     let given = read_text(s, file, narrow)?;
     let default_ext = read_text(s, s.r64(ofn + 104)?, narrow)?;
-    // The types: the chosen filter's, as Windows shows only its files; none if it allows every file.
-    let mut types_c = scratch(s, 8);
-    poke8(types_c, 0);
-    let mut types_n = 0u64;
-    let mut any = false;
-    let mut pairs = 0u64;
+    // The filters: pairs of a name and patterns.
+    let mut types = panel::types();
     let mut i = 0u64;
-    let mut chosen_patterns = Wide { at: 0, count: 0 };
     while i < filter.count {
         let mut end = i;
         while end < filter.count && filter.get(end) != 0 { end += 1; }
         let mut end2 = end + 1;
         while end2 < filter.count && filter.get(end2) != 0 { end2 += 1; }
         if end2 > filter.count { break; }
-        pairs += 1;
-        let patterns = filter.from(end + 1).first(end2 - end - 1);
-        if pairs == (if index == 0 { 1 } else { index }) { chosen_patterns = patterns; }
+        panel::add(s, &mut types, filter.from(i).first(end - i), filter.from(end + 1).first(end2 - end - 1));
         i = end2 + 1;
-    }
-    if chosen_patterns.count != 0 {
-        let (t, n, ok) = add_extensions(s, types_c, types_n, chosen_patterns);
-        types_c = t; types_n = n;
-        if !ok { any = true; }
     }
     // Where it starts: the folder of the name given, else the initial folder; the name, to save.
     let slash = given.after_last(92);
     let (folder_w, name_w) = if slash > 0 { (given.first(slash - 1), given.from(slash)) } else { (initial, given) };
-    let folder = if folder_w.count != 0 { crate::grants::mac_of(s, folder_w) } else { None };
-    let folder_keep = match folder { Some(p) => keep_c(p), None => 0 };
-    let name = if name_w.count != 0 && save { let (at, n, _) = text::narrow(s, text::UTF8, name_w, 63); let k = keep(n + 1); copy(k, at, n); poke8(k + n, 0); k } else { 0 };
-    let types_at = if any || types_n == 0 { 0 } else { keep_c(types_c) };
+    let nothing = Wide { at: 0, count: 0 };
+    let title_k = if title.count != 0 { keep_wide(title) } else { nothing };
     let many = !save && flags & OFN_ALLOWMULTISELECT != 0;
-    let out_room = 65536u64;
-    let out = keep(out_room);
-    let record = keep(80);
-    let title_k = if title.count != 0 { keep_wide(title) } else { Wide { at: 0, count: 0 } };
-    poke(record, if save { 1 } else { 0 });
-    poke(record + 8, title_k.at); poke(record + 16, title_k.count);
-    poke(record + 24, folder_keep); poke(record + 32, name); poke(record + 40, types_at);
-    poke(record + 48, if many { 1 } else { 0 });
-    poke(record + 56, out); poke(record + 64, out_room); poke(record + 72, 0);
-    window::ready(s);
-    window::present(s);
-    let answer = s.ui(window::UI_PANEL, record, 0, 0, 0, 0, 0);
-    let result = if answer == 0 { Ok(0) } else { give_files(s, ofn, out, narrow, many, flags, default_ext, save) };
-    give_back(record);
-    give_back(out);
-    if folder_keep != 0 { give_back(folder_keep); }
-    if name != 0 { give_back(name); }
-    if types_at != 0 { give_back(types_at); }
+    let ask = panel::Ask {
+        kind: if save { panel::SAVE } else { panel::OPEN },
+        title: title_k,
+        folder: panel::keep_folder(s, folder_w),
+        name: if save { panel::keep_c(s, name_w) } else { 0 },
+        many,
+        accept: nothing,
+        name_label: nothing,
+        controls: 0,
+        control_count: 0,
+    };
+    let came = panel::show(s, &ask, &types, index);
+    let result = if came.answer != 1 { Ok(0) } else { give_files(s, ofn, came.paths, narrow, many, flags, default_ext, save) };
+    let kinds = types.count;
+    panel::drop_types(&types);
+    give_back(came.paths);
+    if ask.folder != 0 { give_back(ask.folder); }
+    if ask.name != 0 { give_back(ask.name); }
     if title_k.at != 0 { give_back(title_k.at); }
+    // The filter that was chosen last.
+    if came.answer == 1 && kinds != 0 { s.w32(ofn + 44, came.chosen)?; }
     result
 }
-fn keep_c(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } let k = keep(n + 1); copy(k, at, n + 1); k }
 
 /// The chosen files to the program: one path, or with several the folder and then each name.
 fn give_files<S: Sys>(s: &S, ofn: u64, out: u64, narrow: bool, many: bool, flags: u64, default_ext: Wide, save: bool) -> Answer {
@@ -347,20 +303,6 @@ fn choose_font<S: Sys>(s: &S, cf: u64, narrow: bool) -> Answer {
 }
 pub fn ChooseFontW<S: Sys>(s: &S, cf: u64) -> Answer { choose_font(s, cf, false) }
 pub fn ChooseFontA<S: Sys>(s: &S, cf: u64) -> Answer { choose_font(s, cf, true) }
-
-// Printing: there is no printer yet.
-pub fn PrintDlgW<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
-pub fn PrintDlgA<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
-pub fn PageSetupDlgW<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
-pub fn PageSetupDlgA<S: Sys>(s: &S, _pd: u64) -> Answer { set_error(s, PDERR_NODEFAULTPRN); Ok(0) }
-/// PrintDlgEx: S_OK with PD_RESULT_CANCEL in dwResultAction, at 120 of PRINTDLGEX, as when the user cancels.
-pub fn PrintDlgExW<S: Sys>(s: &S, pd: u64) -> Answer {
-    if pd == 0 { return Ok(0x80070057); }
-    set_error(s, PDERR_NODEFAULTPRN);
-    s.w32(pd + 120, 0)?;
-    Ok(0)
-}
-pub fn PrintDlgExA<S: Sys>(s: &S, pd: u64) -> Answer { PrintDlgExW(s, pd) }
 
 // Find and Replace. FINDREPLACE: lStructSize 0, hwndOwner 8, hInstance 16, Flags 24, lpstrFindWhat 32,
 // lpstrReplaceWith 40, wFindWhatLen 48, wReplaceWithLen 50, lCustData 56, lpfnHook 64, lpTemplateName 72; 80 bytes.

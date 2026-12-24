@@ -15,5 +15,7 @@ for file in *.rt; do
     echo "runtime/src/$file names host, and only the effects may"; bad=1
   fi
 done
+# Rattle has no type for a parameter that is a closure over references, though rustc has, and says so only after half an hour.
+if grep -nE 'impl Fn(Mut|Once)?\(.*&|: Fn(Mut|Once)?\([^)]*&' *.rt; then echo "Rattle doesn't take these closures"; bad=1; fi
 [ $bad = 0 ] && echo "runtime: only$allowed name host"
 exit $bad

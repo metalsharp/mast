@@ -1,0 +1,150 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The container of shaders from model 4 on: "DXBC", a checksum of 16 bytes, 1, the size of all, how many parts there are and
+//! where each is; a part is its tag of four letters, its size, and its bytes. Learnt from what the compiler writes. All of
+//! this is on the runtime's own memory: who has a program's copies it first, or has it from `span`.
+
+use crate::hlsl::Bytes;
+use crate::own::{copy, fill, give_back, keep};
+use crate::state::*;
+
+pub const NOTHING: Bytes = Bytes { at: 0, size: 0 };
+/// "DXBC".
+pub const MAGIC: u64 = 0x43425844;
+pub const HEAD: u64 = 32;
+
+/// A tag as the number that its letters are.
+pub const fn tag(t: &[u8; 4]) -> u64 { t[0] as u64 | (t[1] as u64) << 8 | (t[2] as u64) << 16 | (t[3] as u64) << 24 }
+pub const RDEF: u64 = tag(b"RDEF");
+pub const ISGN: u64 = tag(b"ISGN");
+pub const OSGN: u64 = tag(b"OSGN");
+pub const PCSG: u64 = tag(b"PCSG");
+pub const ISG1: u64 = tag(b"ISG1");
+pub const OSG1: u64 = tag(b"OSG1");
+pub const OSG5: u64 = tag(b"OSG5");
+pub const PSG1: u64 = tag(b"PSG1");
+pub const SHDR: u64 = tag(b"SHDR");
+pub const SHEX: u64 = tag(b"SHEX");
+pub const STAT: u64 = tag(b"STAT");
+pub const SDBG: u64 = tag(b"SDBG");
+pub const SPDB: u64 = tag(b"SPDB");
+pub const RTS0: u64 = tag(b"RTS0");
+pub const PRIV: u64 = tag(b"PRIV");
+pub const XNAS: u64 = tag(b"XNAS");
+pub const XNAP: u64 = tag(b"XNAP");
+pub const AON9: u64 = tag(b"Aon9");
+pub const IFCE: u64 = tag(b"IFCE");
+pub const SFI0: u64 = tag(b"SFI0");
+pub const ILDN: u64 = tag(b"ILDN");
+pub const LIBF: u64 = tag(b"LIBF");
+pub const LIBH: u64 = tag(b"LIBH");
+pub const LFS0: u64 = tag(b"LFS0");
+
+/// The checksum of a container: MD5's rounds over what comes after it, with an end of its own. The last block has the length
+/// in bits first, not near its end, and there twice the length in bytes and 1.
+pub fn sum(at: u64, size: u64, to: u64) {
+    let (from, long) = (at + 20, size - 20);
+    poke(to, 0xEFCDAB8967452301);
+    poke(to + 8, 0x1032547698BADCFE);
+    let whole = long / 64 * 64;
+    let mut i = 0u64;
+    while i < whole { crate::odds::block(to, from + i, true); i += 64; }
+    let rest = long - whole;
+    let end = keep(128);
+    let mut last = end;
+    if rest >= 56 {
+        copy(end, from + whole, rest);
+        poke8(end + rest, 0x80);
+        crate::odds::block(to, end, true);
+        last = end + 64;
+    } else {
+        copy(end + 4, from + whole, rest);
+        poke8(end + 4 + rest, 0x80);
+    }
+    poke32(last, long * 8);
+    poke32(last + 60, long * 2 | 1);
+    crate::odds::block(to, last, true);
+    give_back(end);
+}
+/// Writes the checksum into a container that is complete but for it.
+pub fn seal(at: u64, size: u64) { if size >= HEAD { sum(at, size, at + 4); } }
+/// Whether a container's checksum is right.
+pub fn sealed(at: u64, size: u64) -> bool {
+    if size < HEAD { return false; }
+    let k = keep(16);
+    sum(at, size, k);
+    let same = crate::own::same(k, at + 4, 16);
+    give_back(k);
+    same
+}
+/// Whether these bytes are a container whose parts are all inside it.
+pub fn is_container(at: u64, size: u64) -> bool {
+    if at == 0 || size < HEAD || peek32(at) != MAGIC || peek32(at + 20) != 1 { return false; }
+    let (long, n) = (peek32(at + 24), peek32(at + 28));
+    if long > size || long < HEAD || n > (long - HEAD) / 4 { return false; }
+    for i in 0..n {
+        let p = peek32(at + HEAD + 4 * i);
+        if p > long - 8 || long < 8 || peek32(at + p + 4) > long - 8 - p { return false; }
+    }
+    true
+}
+/// How many parts a container has.
+pub fn count(at: u64) -> u64 { peek32(at + 28) }
+/// A part's tag and its bytes, by its number.
+pub fn nth(at: u64, i: u64) -> (u64, Bytes) {
+    let p = at + peek32(at + HEAD + 4 * i);
+    (peek32(p), Bytes { at: p + 8, size: peek32(p + 4) })
+}
+/// The first part with a tag, or `NOTHING`, of a container or of what isn't one.
+pub fn part(at: u64, size: u64, tag: u64) -> Bytes {
+    if !is_container(at, size) { return NOTHING; }
+    for i in 0..count(at) {
+        let (t, b) = nth(at, i);
+        if t == tag { return b; }
+    }
+    NOTHING
+}
+
+/// A container that is put together: the parts one after another, up to `MOST`. `done` gives it with its checksum.
+pub struct Writer { list: u64, count: u64, pub exact: bool }
+const MOST: u64 = 64;
+impl Writer {
+    pub fn new() -> Writer { Writer { list: keep(24 * MOST), count: 0, exact: false } }
+    /// The bytes are read in `done`, so they stay until then. Their size is made a multiple of 4 with zeros, unless `exact`.
+    pub fn add(&mut self, tag: u64, b: Bytes) {
+        if self.count == MOST { return; }
+        let e = self.list + 24 * self.count;
+        poke(e, tag);
+        poke(e + 8, b.at);
+        poke(e + 16, b.size);
+        self.count += 1;
+    }
+    fn long(&self, i: u64) -> u64 { let n = peek(self.list + 24 * i + 16); if self.exact { n } else { (n + 3) / 4 * 4 } }
+    /// Memory of `own::keep`, which the caller gives back.
+    pub fn done(&mut self) -> Bytes {
+        let mut size = HEAD + 4 * self.count;
+        for i in 0..self.count { size += 8 + self.long(i); }
+        let at = keep(size);
+        fill(at, 0, size);
+        poke32(at, MAGIC);
+        poke32(at + 20, 1);
+        poke32(at + 24, size);
+        poke32(at + 28, self.count);
+        let mut p = HEAD + 4 * self.count;
+        for i in 0..self.count {
+            let e = self.list + 24 * i;
+            let long = self.long(i);
+            poke32(at + HEAD + 4 * i, p);
+            poke32(at + p, peek(e));
+            poke32(at + p + 4, long);
+            copy(at + p + 8, peek(e + 8), peek(e + 16));
+            p += 8 + long;
+        }
+        give_back(self.list);
+        self.list = 0;
+        self.count = 0;
+        seal(at, size);
+        Bytes { at, size }
+    }
+}

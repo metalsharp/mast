@@ -49,8 +49,9 @@ pub fn describe<S: Sys>(s: &S, o: u64, b: &mut Buffer<S>) -> Option<u64> {
         if state & file::IS_FOLDER != 0 { return None; }
         if device != NULL_DEVICE {
             if device != 0 && device != CONSOLE_IN && device != CONSOLE_OUT && device != PIPE_DEVICE && device != SOCKET_DEVICE { return None; }
-            if peek(o + FD) >= NO_FD { return None; }
             fd = peek(o + FD);
+            if device == PIPE_DEVICE && fd >= NO_FD { fd = crate::named_pipe::listening(o); if fd < NO_FD { crate::named_pipe::shared(o); } }
+            if fd >= NO_FD { return None; }
         }
         if device == 0 { share_place(s, o); }
         w = [device, peek(o + ACCESS), peek(o + STATE) & (SEEKS | file::STANDARD_STREAM), 0, 0];
@@ -111,7 +112,7 @@ pub fn build<S: Sys>(s: &S, d: u64, fd: u64) -> u64 {
         let device = peek(d + D_A);
         if device != NULL_DEVICE && fd == NO_FD { return 0; }
         if device == SOCKET_DEVICE { return crate::winsock::adopted(s, fd, 2); }
-        let o = if device == PIPE_DEVICE { crate::named_pipe::taken(fd, peek(d + D_B), peek(d + D_D), peek(d + D_E)) } else {
+        let o = if device == PIPE_DEVICE { crate::named_pipe::taken(s, fd, peek(d + D_B), peek(d + D_D), peek(d + D_E), name) } else {
             let o = object::new(FILE);
             poke(o + ACCESS, peek(d + D_B));
             poke(o + file::SHARE, 7);
@@ -122,7 +123,7 @@ pub fn build<S: Sys>(s: &S, d: u64, fd: u64) -> u64 {
             poke(o + STATE, state | if state & SEEKS != 0 { file::HOST_POSITION } else { 0 });
             o
         };
-        if name.count != 0 {
+        if o != 0 && name.count != 0 {
             let kept = crate::own::keep_wide(name);
             poke(o + file::FULL, kept.at);
             poke(o + file::FULL + 8, kept.count);
@@ -173,7 +174,7 @@ const LOCK: u64 = 1528;
 // status, four words and what more there is. Either may come with a descriptor.
 const TAKE: u64 = 1;
 const GIVE: u64 = 2;
-const CLOSE: u64 = 3;
+pub const CLOSE: u64 = 3;
 const LOOK: u64 = 4;
 const PUT: u64 = 5;
 const ALLOCATE: u64 = 6;
@@ -184,8 +185,21 @@ const MAP: u64 = 10;
 const UNMAP: u64 = 11;
 const TELL: u64 = 12;
 const AS: u64 = 13;
+/// What `far` and `debug` ask: a handle for a thread, something of a thread, a new thread; an event for a debugger, that the
+/// thread goes on, that a debugger comes or goes, a breakpoint, and that code changed.
+pub const OPEN_THREAD: u64 = 14;
+pub const THREAD: u64 = 15;
+pub const SPAWN: u64 = 16;
+pub const HAPPENED: u64 = 17;
+pub const CONTINUE: u64 = 18;
+pub const ATTACH: u64 = 19;
+pub const DETACH: u64 = 20;
+pub const BREAK: u64 = 21;
+const FORGET: u64 = 22;
+/// Its modules, or with 1 its threads' numbers.
+const LIST: u64 = 23;
 const REQUEST: u64 = 72;
-const ANSWER: u64 = 48;
+pub const ANSWER: u64 = 48;
 /// The most that one request or answer has: longer memory goes in parts.
 const PART: u64 = 0x100000;
 /// How long the other end of a connection may be silent, in units of 100 ns.
@@ -366,6 +380,7 @@ fn answer<S: Sys>(s: &S, q: u64, extra: u64, fd: u64, b: &mut Buffer<S>) -> Resu
             poke(b.at + 16, s.p(PEB));
             poke(b.at + 24, if s.narrow() { crate::narrow_process::peb(s) } else { 0 });
             poke(b.at + 32, crate::child::parent(s));
+            poke(b.at + 40, if crate::debug::on(s) { 1 } else { 0 });
         }
         AS => {
             let o = if extra == 0 { 0 } else if sound(given, extra) && peek(given + D_TYPE) == TOKEN { build(s, given, NO_FD) } else { return Err(INVALID_PARAMETER); };
@@ -375,6 +390,39 @@ fn answer<S: Sys>(s: &S, q: u64, extra: u64, fd: u64, b: &mut Buffer<S>) -> Resu
             if t == 0 { return Err(PROCESS_IS_TERMINATING); }
             crate::token::impersonate(s, t, o);
         }
+        OPEN_THREAD => {
+            let mut t = s.p(THREADS);
+            while t != 0 && peek(t + THREAD_ID) != one { t = peek(t + NEXT_THREAD); }
+            if t == 0 { return Err(INVALID_PARAMETER); }
+            poke(b.at + 16, object::open(s, peek(t + OWN_OBJECT)).map_err(|_| NO_MEMORY)?);
+        }
+        THREAD => crate::far::answer(s, one, two, three, given, extra, b)?,
+        SPAWN => {
+            let (h, number) = crate::threads::create(s, one, two, three, four, crate::threads::PLAIN)?;
+            poke(b.at + 16, h);
+            poke(b.at + 24, number);
+        }
+        HAPPENED => crate::debug::arrived(s, one, two, three, four, given, extra)?,
+        CONTINUE => crate::debug::continued(s, one),
+        ATTACH => crate::debug::attached(s, one, two)?,
+        DETACH => crate::debug::detached(s, one)?,
+        BREAK => crate::debug::asked_to_break(s)?,
+        LIST => if one == 1 {
+            let mut t = s.p(THREADS);
+            while t != 0 { b.u64(peek(t + THREAD_ID)); t = peek(t + NEXT_THREAD); }
+        } else {
+            let mut i = 0u64;
+            while i < s.p(MODULE_COUNT) {
+                let m = crate::module::nth(s, i);
+                let path = crate::module::full_path(m);
+                b.u64(peek(m + crate::module::BASE)); b.u64(peek(m + crate::module::SIZE)); b.u64(peek(m + crate::module::ENTRY)); b.u64(path.count);
+                b.wide(path);
+                let mut n = path.count;
+                while n % 4 != 0 { b.unit(0); n += 1; }
+                i += 1;
+            }
+        },
+        FORGET => if one == 0 { s.forget_code(0, vm::HIGHEST); } else if two != 0 { s.forget_code(one, two); },
         _ => return Err(NOT_SUPPORTED),
     }
     Ok(NO_FD)
@@ -382,6 +430,13 @@ fn answer<S: Sys>(s: &S, q: u64, extra: u64, fd: u64, b: &mut Buffer<S>) -> Resu
 /// Writes to this process's memory for another. Pages that the program can only read get it too, as a debugger's writes do.
 fn put<S: Sys>(s: &S, to: u64, from: u64, size: u64) -> Result<(), u64> {
     if size == 0 { return Ok(()); }
+    let code = vm::page(s.t(PAGES), to) & vm::EXECUTE != 0 || vm::page(s.t(PAGES), to + size - 1) & vm::EXECUTE != 0;
+    let r = put_all(s, to, from, size);
+    // As on Windows, no FlushInstructionCache is needed after it.
+    if code { s.forget_code(to, size); }
+    r
+}
+fn put_all<S: Sys>(s: &S, to: u64, from: u64, size: u64) -> Result<(), u64> {
     if let Ok(at) = s.span(to, size, WRITE) { copy(at, from, size); return Ok(()); }
     let mut here = to;
     while here < to + size {
@@ -404,7 +459,8 @@ struct Answered { at: u64, size: u64, fd: u64 }
 fn ask<S: Sys>(s: &S, p: u64, what: u64, words: [u64; 5], from: u64, size: u64, fd: u64) -> Result<Answered, u64> {
     let host = peek(p + crate::child::HOST_ID);
     // It may still be starting. One that this process didn't start may have no door.
-    let mut tries = if peek(p + crate::child::MAIN_THREAD) != 0 { 20000u64 } else { 1000 };
+    // A list of all the threads there are asks everybody, and doesn't wait for those.
+    let mut tries = if peek(p + crate::child::MAIN_THREAD) != 0 { 20000u64 } else if what == LIST && words[0] == 1 { 10 } else { 1000 };
     let c = loop {
         if peek(p + SIGNAL) != 0 || !s.alive(host) { return Err(PROCESS_IS_TERMINATING); }
         let mark = s.t(crate::own::SCRATCH);
@@ -428,6 +484,23 @@ fn ask<S: Sys>(s: &S, p: u64, what: u64, words: [u64; 5], from: u64, size: u64, 
     if peek(at + 8) != 0 { if fd != NO_FD { s.close(fd); } return Err(peek(at + 8)); }
     Ok(Answered { at, size: size - ANSWER, fd })
 }
+
+/// The same for `far` and `debug`, which send no descriptor: where the answer is, in scratch memory.
+pub fn ask_with<S: Sys>(s: &S, p: u64, what: u64, words: [u64; 5], from: u64, size: u64) -> Result<u64, u64> { ask(s, p, what, words, from, size, NO_FD).map(|a| a.at) }
+/// Whether another process has a debugger.
+pub fn debugged<S: Sys>(s: &S, p: u64) -> bool { match ask_with(s, p, TELL, [0, 0, 0, 0, 0], 0, 0) { Ok(at) => peek(at + 40) != 0, Err(_) => false } }
+/// A module of another process, as `modules` has it: its base, its size, its entry and its path's length, and the path.
+pub const M_BASE: u64 = 0;
+pub const M_SIZE: u64 = 8;
+pub const M_ENTRY: u64 = 16;
+pub fn module_path(m: u64) -> Wide { Wide { at: m + 32, count: peek(m + 24) } }
+pub fn next_module(m: u64) -> u64 { m + 32 + (2 * peek(m + 24) + 7 & !7) }
+/// The modules of another process, its program first, in scratch memory: from where to where.
+pub fn modules<S: Sys>(s: &S, p: u64) -> Result<(u64, u64), u64> { let a = ask(s, p, LIST, [0, 0, 0, 0, 0], 0, 0, NO_FD)?; Ok((a.at + ANSWER, a.at + ANSWER + a.size)) }
+/// Its threads' numbers, as words.
+pub fn threads<S: Sys>(s: &S, p: u64) -> Result<(u64, u64), u64> { let a = ask(s, p, LIST, [1, 0, 0, 0, 0], 0, 0, NO_FD)?; Ok((a.at + ANSWER, a.size / 8)) }
+/// FlushInstructionCache on another process.
+pub fn forget<S: Sys>(s: &S, p: u64, at: u64, size: u64) { let _ = ask_with(s, p, FORGET, [at, size, 0, 0, 0], 0, 0); }
 
 /// The object of another process that a handle names, 0 for this one's.
 pub fn process<S: Sys>(s: &S, handle: u64) -> Result<u64, u64> {
@@ -496,7 +569,10 @@ pub fn impersonate<S: Sys>(s: &S, p: u64, token: u64) -> Result<(), u64> {
 }
 /// Another process's PEB, and that which it has as a 32-bit program, or zeros. Only of one that this process started and that runs.
 pub fn peb<S: Sys>(s: &S, p: u64) -> (u64, u64) {
-    if peek(p + crate::child::MAIN_THREAD) == 0 { return (0, 0); }
+    if peek(p + crate::child::MAIN_THREAD) == 0 { (0, 0) } else { any_peb(s, p) }
+}
+/// The same of any process that can be asked.
+pub fn any_peb<S: Sys>(s: &S, p: u64) -> (u64, u64) {
     match ask(s, p, TELL, [0, 0, 0, 0, 0], 0, 0, NO_FD) { Ok(a) => (peek(a.at + 16), peek(a.at + 24)), Err(_) => (0, 0) }
 }
 

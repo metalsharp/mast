@@ -4,6 +4,7 @@
 // What differs between 32-bit and 64-bit programs of a bridge's, whose native side is echo.m. This is built for both, and
 // has to give the same in both.
 
+#include <stddef.h>
 #include <windows.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -313,6 +314,15 @@ int main(void) {
     uint32_t *low = LowBuffer(0x40000);
     CHECK(low != 0);
     if (low) { low[3] = 17; CHECK(GpuFill(0x22, 3) == 17 && low[0xFFFF] == 0x22222222); }
+    // Metal takes memory that lies where much smaller pieces were given back, one by one.
+    void *pieces[64];
+    for (int i = 0; i < 64; i++) pieces[i] = VirtualAlloc(NULL, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    for (int i = 0; i < 64; i++) VirtualFree(pieces[i], 0, MEM_RELEASE);
+    for (int i = 0; i < 6; i++) {
+        low = LowBuffer(0x80000);
+        CHECK(low != 0, "memory given back in pieces, %d", i);
+        if (low) { low[3] = 18; CHECK(!low[0x1FFFF] && GpuFill(0x23, 3) == 18 && !low[0xFFFF] && low[0x1FFFF] == 0x23232323); }
+    }
     for (uint32_t at = 0; at < 0x40000000; at += 0x3FF0000) { uint32_t *p = PartOf(0x4000, at + 0x100); fine &= p && *p == at + 0x100; }
     CHECK(fine);
     for (uint32_t i = 1; i < 3000; i++) { uint32_t *p = Passing(i, 0x4000 * (i % 50 + 1)); fine &= p && *p == i; if (!fine) break; }

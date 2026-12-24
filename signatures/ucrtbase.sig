@@ -621,6 +621,8 @@ _ldsign i32(f64) implemented
 _finite i32(f64) implemented
 _isnan i32(f64) implemented
 _fpclass i32(f64) implemented
+# What the functions of the compiler's own math library end with. Partial: no exception is raised and errno stays.
+_except1 f64(u32,i32,f64,f64,u64) partial -
 _fdsign i32(f32) implemented
 _chgsign f64(f64) implemented
 _chgsignf f32(f32) implemented
@@ -886,6 +888,7 @@ __CxxFrameHandler i32(ptr,ptr,ptr,ptr) implemented
 __CxxFrameHandler2 i32(ptr,ptr,ptr,ptr) implemented
 __CxxFrameHandler3 i32(ptr,ptr,ptr,ptr) implemented
 __DestructExceptionObject void(ptr) implemented
+__C_specific_handler_noexcept u32(ptr,ptr,ptr,ptr) implemented -
 __std_exception_copy void(ptr,ptr) implemented
 __std_exception_destroy void(ptr) implemented
 __std_type_info_compare i32(ptr,ptr) implemented
