@@ -4,7 +4,7 @@
 // setupapi.dll and cfgmgr32.dll, as far as programs look for devices with them, from Microsoft's documentation: the HID
 // devices of hid.hpp, the display adapter and the monitors. Other classes of devices are empty.
 //
-// Partial: nothing that installs drivers or reads INF files (SetupCopyOEMInf only copies one), no device can be disabled, and
+// Partial: nothing installs a driver (SetupCopyOEMInf only copies its INF file), no device can be made or disabled, and
 // CM_Register_Notification never calls back.
 #include <algorithm>
 #include <fstream>
@@ -99,7 +99,7 @@ std::vector<Node> update() {
 bool node(DWORD number, Node &out) { update(); std::lock_guard g(lock); if (!number || number > nodes.size()) return false; out = nodes[number - 1]; return true; }
 
 // Sets of devices, which is what SetupDi's handles are.
-struct Set { std::vector<Node> devices; GUID kind; bool interfaces; };
+struct Set { std::vector<Node> devices; GUID kind; bool interfaces; DWORD selected = 0; std::map<DWORD, std::vector<uint8_t>> parameters = {}; };
 std::map<uint64_t, Set> sets;
 uint64_t next_set = 0x5E70000;
 BOOL no(DWORD e) { host->set_last_error(e); return 0; }
@@ -378,8 +378,8 @@ bool contents(const std::string &path, std::string &out) {
     out.assign(std::istreambuf_iterator<char>(f), {});
     return true;
 }
-// What the [Version] section names as CatalogFile, or nothing. The file has UTF-16 or 8-bit text.
-std::string catalog_of(const std::string &inf) {
+// What the [Version] section has for a key such as CatalogFile, or nothing. The file has UTF-16 or 8-bit text.
+std::string version_of(const std::string &inf, const std::string &key) {
     std::string t;
     if (inf.size() > 1 && inf[0] == '\xFF' && inf[1] == '\xFE') t = narrow(std::u16string(reinterpret_cast<const char16_t *>(inf.data() + 2), inf.size() / 2 - 1).c_str());
     else t = inf;
@@ -390,9 +390,9 @@ std::string catalog_of(const std::string &inf) {
         at = end + 1;
         for (char c : wide.substr(0, wide.find(';'))) if (!isspace(static_cast<uint8_t>(c))) line += c;
         if (!line.empty() && line[0] == '[') { version = !strcasecmp(line.c_str(), "[Version]"); continue; }
-        // CatalogFile, or one for a platform, such as CatalogFile.NTx86.
+        // The key, or one for a platform, such as CatalogFile.NTx86.
         size_t is = line.find('=');
-        if (version && is != std::string::npos && !strncasecmp(line.c_str(), "CatalogFile", 11) && (is == 11 || line[11] == '.')) {
+        if (version && is != std::string::npos && !strncasecmp(line.c_str(), key.c_str(), key.size()) && (is == key.size() || line[key.size()] == '.')) {
             auto name = line.substr(is + 1);
             name.erase(std::remove(name.begin(), name.end(), '"'), name.end());
             if (!name.empty()) return name;
@@ -414,7 +414,7 @@ template <class T> BOOL copy_inf(const std::string &source, DWORD style, T *out,
     if (!contents(source, inf)) return no(2);
     size_t slash = source.find_last_of("\\/");
     auto folder = slash == std::string::npos ? "" : source.substr(0, slash + 1), own = source.substr(folder.size());
-    auto named = catalog_of(inf);
+    auto named = version_of(inf, "CatalogFile");
     bool signed_ = !named.empty() && contents(folder + named, catalog);
     const std::string place = "C:\\Windows\\Inf\\";
     auto same = [&](const std::string &name) {
@@ -459,7 +459,7 @@ template <class T> BOOL copy_inf(const std::string &source, DWORD style, T *out,
 BOOL SetupCopyOEMInfA(const char *from, const char *, DWORD, DWORD style, char *o, DWORD n, DWORD *need, mbi::out<char *> part) { return from ? copy_inf<char>(from, style, o, n, need, part) : no(BAD_PARAMETER); }
 BOOL SetupCopyOEMInfW(const WCHAR *from, const WCHAR *, DWORD, DWORD style, WCHAR *o, DWORD n, DWORD *need, mbi::out<WCHAR *> part) { return from ? copy_inf<WCHAR>(narrow(from), style, o, n, need, part) : no(BAD_PARAMETER); }
 struct Kind { const char *name; GUID guid; };
-constexpr Kind KINDS[] = { { "HIDClass", HID_CLASS }, { "Display", DISPLAY_CLASS } };
+constexpr Kind KINDS[] = { { "HIDClass", HID_CLASS }, { "Display", DISPLAY_CLASS }, { "Monitor", MONITOR_CLASS } };
 template <class T> BOOL class_name(const GUID *g, T *out, DWORD room, DWORD *need) {
     for (auto &k : KINDS) if (g && k.guid == *g) { auto t = text_as<T>(k.name); if (need) *need = static_cast<DWORD>(t.size() + 1); if (!out || room < t.size() + 1) return no(SMALL); memcpy(out, t.c_str(), (t.size() + 1) * sizeof(T)); return 1; }
     return no(INVALID_CLASS);
@@ -474,6 +474,169 @@ BOOL class_guids(const std::string &name, GUID *out, DWORD room, DWORD *need) {
 }
 BOOL SetupDiClassGuidsFromNameA(const char *n, GUID *o, DWORD r, DWORD *need) { return class_guids(n ? n : "", o, r, need); }
 BOOL SetupDiClassGuidsFromNameW(const WCHAR *n, GUID *o, DWORD r, DWORD *need) { return class_guids(n ? narrow(n) : "", o, r, need); }
+
+// What installers of drivers ask. A program can't bring a driver to a Mac, so nothing is ever chosen or installed; but
+// installers of ordinary programs, such as NVIDIA's for PhysX, need the functions to be there, and look around with them.
+constexpr DWORD NOT_ALLOWED = 5, NO_DRIVER_SELECTED = 0xE0000203, NO_DEVICE_SELECTED = 0xE0000211, NO_PARAMETERS = 0xE0000215, IN_WOW64 = 0xE0000235, NOT_OEM_INF = 0xE000023C;
+// The name of a section with .ntamd64 or .ntx86, with .nt, or as it is, whichever the INF file has; the last also if it has none.
+struct Platform { DWORD size, platform, major, minor; WORD processor, flags; DWORD first_major, first_minor; };
+template <class T> BOOL section_for(HANDLE inf, const T *name, const Platform *of, T *out, DWORD room, DWORD *need, mbi::out<T *> extension) {
+    if (!name) return no(BAD_PARAMETER);
+    std::string bare, more;
+    if constexpr (sizeof(T) == 2) bare = narrow(name); else bare = name;
+    if (bare.size() > 254) return no(BAD_PARAMETER);
+    // Windows here is the 64-bit one, for 32-bit programs too.
+    std::string machine = !of || of->processor == 9 ? ".ntamd64" : of->processor == 0 ? ".ntx86" : of->processor == 6 ? ".ntia64" : of->processor == 12 ? ".ntarm64" : "";
+    mbi_addr count = program_function("setupinf.dll", "SetupGetLineCountW");
+    for (auto &e : { machine, std::string(".nt") }) {
+        if (e.empty() || !count) continue;
+        auto w = widen(bare + e);
+        uint64_t a[] = { inf, reinterpret_cast<uint64_t>(w.c_str()) };
+        if (static_cast<int32_t>(host->call_program(count, "ikW", a)) >= 0) { more = e; break; }
+    }
+    auto all = text_as<T>(bare + more);
+    if (need) *need = static_cast<DWORD>(all.size() + 1);
+    if (!out) return 1;
+    if (room < all.size() + 1) return no(SMALL);
+    memcpy(out, all.c_str(), (all.size() + 1) * sizeof(T));
+    if (extension) *extension = more.empty() ? nullptr : out + bare.size();
+    return 1;
+}
+BOOL SetupDiGetActualSectionToInstallA(HANDLE h, const char *s, char *o, DWORD n, DWORD *need, mbi::out<char *> e) { return section_for(h, s, nullptr, o, n, need, e); }
+BOOL SetupDiGetActualSectionToInstallW(HANDLE h, const WCHAR *s, WCHAR *o, DWORD n, DWORD *need, mbi::out<WCHAR *> e) { return section_for(h, s, nullptr, o, n, need, e); }
+BOOL SetupDiGetActualSectionToInstallExA(HANDLE h, const char *s, const void *of, char *o, DWORD n, DWORD *need, mbi::out<char *> e, void *) { return section_for(h, s, static_cast<const Platform *>(of), o, n, need, e); }
+BOOL SetupDiGetActualSectionToInstallExW(HANDLE h, const WCHAR *s, const void *of, WCHAR *o, DWORD n, DWORD *need, mbi::out<WCHAR *> e, void *) { return section_for(h, s, static_cast<const Platform *>(of), o, n, need, e); }
+
+BOOL SetupDiBuildClassInfoList(DWORD, GUID *out, DWORD room, DWORD *need) {
+    if (!need || (room && !out)) return no(BAD_PARAMETER);
+    *need = static_cast<DWORD>(std::size(KINDS));
+    for (DWORD i = 0; i < std::min(room, *need); i++) out[i] = KINDS[i].guid;
+    return room < *need ? no(SMALL) : 1;
+}
+// No class has any of the properties that a driver's installation gives it.
+BOOL SetupDiGetClassRegistryPropertyA(const GUID *g, DWORD, DWORD *, uint8_t *, DWORD, DWORD *need, const char *, void *) { if (need) *need = 0; return no(g ? BAD_DATA : BAD_PARAMETER); }
+BOOL SetupDiGetClassRegistryPropertyW(const GUID *g, DWORD, DWORD *, uint8_t *, DWORD, DWORD *need, const WCHAR *, void *) { if (need) *need = 0; return no(g ? BAD_DATA : BAD_PARAMETER); }
+BOOL SetupDiSetClassRegistryPropertyA(const GUID *g, DWORD, const void *, DWORD, const char *, void *) { return no(g ? NOT_ALLOWED : BAD_PARAMETER); }
+BOOL SetupDiSetClassRegistryPropertyW(const GUID *g, DWORD, const void *, DWORD, const WCHAR *, void *) { return no(g ? NOT_ALLOWED : BAD_PARAMETER); }
+HANDLE class_key(const GUID *g, DWORD access, DWORD flags) {
+    constexpr DWORD INTERFACE_CLASS = 2;
+    auto path = widen(std::string("SYSTEM\\CurrentControlSet\\Control\\") + (flags & INTERFACE_CLASS ? "DeviceClasses" : "Class") + (g ? "\\" + guid_text(*g) : ""));
+    mbi_addr f = program_function("advapi32.dll", "RegOpenKeyExW");
+    HANDLE key = 0;
+    uint64_t a[] = { 0xFFFFFFFF80000002, reinterpret_cast<uint64_t>(path.c_str()), 0, access, reinterpret_cast<uint64_t>(&key) };
+    DWORD e = f ? static_cast<DWORD>(host->call_program(f, "IkWII{out:handle}", a)) : 2;
+    if (!e) return key;
+    host->set_last_error(e == 2 && g ? INVALID_CLASS : e);
+    return NO_HANDLE;
+}
+HANDLE SetupDiOpenClassRegKey(const GUID *g, DWORD access) { return class_key(g, access, 1); }
+HANDLE SetupDiOpenClassRegKeyExA(const GUID *g, DWORD access, DWORD flags, const char *, void *) { return class_key(g, access, flags); }
+HANDLE SetupDiOpenClassRegKeyExW(const GUID *g, DWORD access, DWORD flags, const WCHAR *, void *) { return class_key(g, access, flags); }
+
+BOOL SetupDiSetSelectedDevice(HANDLE h, const DEVINFO *of) {
+    std::lock_guard g(lock);
+    auto i = sets.find(h);
+    if (i == sets.end()) return no(BAD_HANDLE);
+    if (!of || of->size != sizeof *of) return no(1784);
+    auto &d = i->second.devices;
+    if (std::none_of(d.begin(), d.end(), [&](const Node &n) { return n.number == of->instance; })) return no(BAD_PARAMETER);
+    i->second.selected = of->instance;
+    return 1;
+}
+BOOL SetupDiGetSelectedDevice(HANDLE h, mbi::io<DEVINFO> out) {
+    Set s;
+    if (!set_of(h, s)) return no(BAD_HANDLE);
+    if (!out || out->size != sizeof(DEVINFO)) return no(1784);
+    for (auto &n : s.devices) if (n.number == s.selected) { describe(n, out); return 1; }
+    return no(NO_DEVICE_SELECTED);
+}
+bool is_set(HANDLE h) { std::lock_guard g(lock); return sets.count(h) != 0; }
+// The lists of drivers are empty, so whatever a program names isn't in them.
+BOOL no_driver(HANDLE h, DWORD e) { return no(is_set(h) ? e : BAD_HANDLE); }
+BOOL SetupDiGetDriverInfoDetailA(HANDLE h, const DEVINFO *, const void *, void *, DWORD, DWORD *) { return no_driver(h, BAD_PARAMETER); }
+BOOL SetupDiGetDriverInfoDetailW(HANDLE h, const DEVINFO *, const void *, void *, DWORD, DWORD *) { return no_driver(h, BAD_PARAMETER); }
+BOOL SetupDiGetDriverInstallParamsA(HANDLE h, const DEVINFO *, const void *, void *) { return no_driver(h, BAD_PARAMETER); }
+BOOL SetupDiGetDriverInstallParamsW(HANDLE h, const DEVINFO *, const void *, void *) { return no_driver(h, BAD_PARAMETER); }
+BOOL SetupDiSetDriverInstallParamsA(HANDLE h, const DEVINFO *, const void *, const void *) { return no_driver(h, BAD_PARAMETER); }
+BOOL SetupDiSetDriverInstallParamsW(HANDLE h, const DEVINFO *, const void *, const void *) { return no_driver(h, BAD_PARAMETER); }
+BOOL SetupDiGetSelectedDriverA(HANDLE h, const DEVINFO *, void *) { return no_driver(h, NO_DRIVER_SELECTED); }
+BOOL SetupDiGetSelectedDriverW(HANDLE h, const DEVINFO *, void *) { return no_driver(h, NO_DRIVER_SELECTED); }
+BOOL SetupDiSetSelectedDriverA(HANDLE h, mbi::io<DEVINFO>, void *driver) { return !driver && is_set(h) ? 1 : no_driver(h, BAD_PARAMETER); }
+BOOL SetupDiSetSelectedDriverW(HANDLE h, mbi::io<DEVINFO>, void *driver) { return !driver && is_set(h) ? 1 : no_driver(h, BAD_PARAMETER); }
+// The parameters of a request to a class' installer are kept as they came: a header of two numbers, its size and the request.
+BOOL SetupDiSetClassInstallParamsA(HANDLE h, const DEVINFO *of, const void *p, DWORD size) {
+    std::lock_guard g(lock);
+    auto i = sets.find(h);
+    if (i == sets.end()) return no(BAD_HANDLE);
+    DWORD device = of ? of->instance : 0;
+    if (!p) { if (size) return no(BAD_PARAMETER); i->second.parameters.erase(device); return 1; }
+    if (size < 8 || size > 0x10000 || *static_cast<const DWORD *>(p) != 8) return no(1784);
+    auto *b = static_cast<const uint8_t *>(p);
+    i->second.parameters[device].assign(b, b + size);
+    return 1;
+}
+BOOL SetupDiSetClassInstallParamsW(HANDLE h, const DEVINFO *of, const void *p, DWORD size) { return SetupDiSetClassInstallParamsA(h, of, p, size); }
+BOOL SetupDiGetClassInstallParamsA(HANDLE h, const DEVINFO *of, void *out, DWORD size, DWORD *need) {
+    std::lock_guard g(lock);
+    auto i = sets.find(h);
+    if (i == sets.end()) return no(BAD_HANDLE);
+    auto at = i->second.parameters.find(of ? of->instance : 0);
+    if (at == i->second.parameters.end()) return no(NO_PARAMETERS);
+    if (need) *need = static_cast<DWORD>(at->second.size());
+    if (!out) return no(size ? BAD_PARAMETER : SMALL);
+    if (size >= 8 && *static_cast<DWORD *>(out) != 8) return no(1784);
+    if (size < at->second.size()) return no(SMALL);
+    memcpy(out, at->second.data(), at->second.size());
+    return 1;
+}
+BOOL SetupDiGetClassInstallParamsW(HANDLE h, const DEVINFO *of, void *out, DWORD size, DWORD *need) { return SetupDiGetClassInstallParamsA(h, of, out, size, need); }
+// Installing and making devices: refused, as to somebody who isn't an administrator; and as Windows does to 32-bit programs.
+BOOL refused(HANDLE h) { return no(!is_set(h) ? BAD_HANDLE : host->narrow ? IN_WOW64 : NOT_ALLOWED); }
+BOOL SetupDiCallClassInstaller(DWORD, HANDLE h, const DEVINFO *) { return refused(h); }
+BOOL SetupDiInstallDevice(HANDLE h, mbi::io<DEVINFO>) { return refused(h); }
+BOOL SetupDiCreateDeviceInfoA(HANDLE h, const char *, const GUID *, const char *, HWND, DWORD, mbi::io<DEVINFO>) { return no(is_set(h) ? NOT_ALLOWED : BAD_HANDLE); }
+BOOL SetupDiCreateDeviceInfoW(HANDLE h, const WCHAR *, const GUID *, const WCHAR *, HWND, DWORD, mbi::io<DEVINFO>) { return no(is_set(h) ? NOT_ALLOWED : BAD_HANDLE); }
+
+// The class of an INF file, by its name or the class' GUID.
+template <class T> BOOL class_of_inf(std::string path, GUID *g, T *name, DWORD room, DWORD *need) {
+    std::string inf;
+    if (!g || !name) return no(BAD_PARAMETER);
+    if (path.find_first_of("\\/") == std::string::npos) path = "C:\\Windows\\Inf\\" + path;
+    if (!contents(path, inf)) return no(2);
+    auto id = version_of(inf, "ClassGUID"), kind = version_of(inf, "Class");
+    *g = GUID_NULL;
+    for (auto &k : KINDS) {
+        if (kind.empty() && !strcasecmp(guid_text(k.guid).c_str(), id.c_str())) kind = k.name;
+        if (id.empty() && !strcasecmp(k.name, kind.c_str())) id = guid_text(k.guid);
+    }
+    unsigned v[11];
+    if (sscanf(id.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10) == 11) {
+        g->a = v[0]; g->b = static_cast<WORD>(v[1]); g->c = static_cast<WORD>(v[2]);
+        for (int i = 0; i < 8; i++) g->d[i] = static_cast<uint8_t>(v[3 + i]);
+    }
+    auto t = text_as<T>(kind);
+    if (need) *need = static_cast<DWORD>(t.size() + 1);
+    if (room < t.size() + 1) return no(SMALL);
+    memcpy(name, t.c_str(), (t.size() + 1) * sizeof(T));
+    return 1;
+}
+BOOL SetupDiGetINFClassA(const char *p, GUID *g, char *o, DWORD n, DWORD *need) { return p ? class_of_inf(std::string(p), g, o, n, need) : no(BAD_PARAMETER); }
+BOOL SetupDiGetINFClassW(const WCHAR *p, GUID *g, WCHAR *o, DWORD n, DWORD *need) { return p ? class_of_inf(narrow(p), g, o, n, need) : no(BAD_PARAMETER); }
+// Takes away what SetupCopyOEMInf brought, oem<number>.inf and its catalog, and no other file.
+BOOL remove_inf(const std::string &name) {
+    auto low = name;
+    for (auto &c : low) c = static_cast<char>(tolower(static_cast<uint8_t>(c)));
+    if (low.size() < 8 || low.compare(0, 3, "oem") || low.compare(low.size() - 4, 4, ".inf") || low.substr(3, low.size() - 7).find_first_not_of("0123456789") != std::string::npos) return no(NOT_OEM_INF);
+    std::string there, place = "C:\\Windows\\Inf\\" + low.substr(0, low.size() - 4);
+    if (!contents(place + ".inf", there)) return no(2);
+    auto inf = widen(place + ".inf"), cat = widen(place + ".cat");
+    if (contents(place + ".cat", there)) file_call("DeleteFileW", "iW", reinterpret_cast<uint64_t>(cat.c_str()));
+    return file_call("DeleteFileW", "iW", reinterpret_cast<uint64_t>(inf.c_str()));
+}
+BOOL SetupUninstallOEMInfA(const char *name, DWORD, void *) { return name ? remove_inf(name) : no(BAD_PARAMETER); }
+BOOL SetupUninstallOEMInfW(const WCHAR *name, DWORD, void *) { return name ? remove_inf(narrow(name)) : no(BAD_PARAMETER); }
+// Nothing is ever being installed: WAIT_OBJECT_0.
+DWORD CMP_WaitNoPendingInstallEvents(DWORD) { return 0; }
 
 // cfgmgr32. Its answers are CONFIGRETs.
 constexpr DWORD CR_SUCCESS = 0, CR_INVALID_POINTER = 3, CR_INVALID_FLAG = 4, CR_NOT_DISABLEABLE = 40, CR_NO_SUCH_REGISTRY_KEY = 46, CR_INVALID_DEVNODE = 5, CR_NO_SUCH_DEVNODE = 13, CR_BUFFER_SMALL = 26, CR_NO_SUCH_VALUE = 37, CR_NO_SUCH_DEVICE_INTERFACE = 55;
@@ -578,13 +741,17 @@ DWORD CM_MapCrToWin32Err(DWORD r, DWORD other) {
 #define F(name) { #name, nullptr, "=setupinf." #name, nullptr, 0 }
 #define CONFIG E(CM_Get_Device_ID_Size), E(CM_Get_Device_IDA), E(CM_Get_Device_IDW), E(CM_Get_Parent), E(CM_Get_Child), E(CM_Get_Sibling), E(CM_Locate_DevNodeA), E(CM_Locate_DevNodeW), E(CM_Get_DevNode_Status), \
     E(CM_Get_DevNode_Registry_PropertyA), E(CM_Get_DevNode_Registry_PropertyW), E(CM_Get_Device_Interface_List_SizeA), E(CM_Get_Device_Interface_List_SizeW), E(CM_Get_Device_Interface_ListA), E(CM_Get_Device_Interface_ListW), \
-    E(CM_Get_Device_ID_List_SizeA), E(CM_Get_Device_ID_List_SizeW), E(CM_Get_Device_ID_ListA), E(CM_Get_Device_ID_ListW), E(CM_Open_DevNode_Key), E(CM_Enable_DevNode), E(CM_Disable_DevNode), E(CM_MapCrToWin32Err)
+    E(CM_Get_Device_ID_List_SizeA), E(CM_Get_Device_ID_List_SizeW), E(CM_Get_Device_ID_ListA), E(CM_Get_Device_ID_ListW), E(CM_Open_DevNode_Key), E(CM_Enable_DevNode), E(CM_Disable_DevNode), E(CM_MapCrToWin32Err), E(CMP_WaitNoPendingInstallEvents)
 const mbi_export setupapi[] = { E(SetupDiGetClassDevsA), E(SetupDiGetClassDevsW), E(SetupDiGetClassDevsExA), E(SetupDiGetClassDevsExW), E(SetupDiCreateDeviceInfoList), E(SetupDiDestroyDeviceInfoList), E(SetupDiEnumDeviceInfo), E(SetupDiEnumDeviceInterfaces),
     E(SetupDiGetDeviceInterfaceDetailA), E(SetupDiGetDeviceInterfaceDetailW), E(SetupDiGetDeviceRegistryPropertyA), E(SetupDiGetDeviceRegistryPropertyW), E(SetupDiSetDeviceRegistryPropertyA), E(SetupDiSetDeviceRegistryPropertyW), E(SetupDiGetDevicePropertyW), E(SetupDiGetDeviceInterfacePropertyW), E(SetupDiGetDeviceInstanceIdA),
     E(SetupDiGetDeviceInstanceIdW), E(SetupDiOpenDevRegKey), E(SetupDiOpenDeviceInterfaceRegKey), E(SetupDiOpenDeviceInterfaceA), E(SetupDiOpenDeviceInterfaceW), E(SetupDiClassNameFromGuidA), E(SetupDiClassNameFromGuidW), E(SetupDiClassGuidsFromNameA),
     E(SetupDiClassGuidsFromNameW), E(SetupDiOpenDeviceInfoA), E(SetupDiOpenDeviceInfoW), E(SetupCopyOEMInfA),
     E(SetupDiBuildDriverInfoList), E(SetupDiDestroyDriverInfoList), E(SetupDiEnumDriverInfoA), E(SetupDiEnumDriverInfoW), E(SetupDiGetDeviceInstallParamsA), E(SetupDiGetDeviceInstallParamsW), E(SetupDiSetDeviceInstallParamsA),
     E(SetupDiSetDeviceInstallParamsW), E(SetupCopyOEMInfW), E(SetupDiDeleteDeviceInfo), E(SetupGetInfDriverStoreLocationW), E(SetupGetInfDriverStoreLocationA),
+    E(SetupDiGetActualSectionToInstallA), E(SetupDiGetActualSectionToInstallW), E(SetupDiGetActualSectionToInstallExA), E(SetupDiGetActualSectionToInstallExW), E(SetupDiGetClassRegistryPropertyA), E(SetupDiGetClassRegistryPropertyW), E(SetupDiSetClassRegistryPropertyA), E(SetupDiSetClassRegistryPropertyW), E(SetupDiBuildClassInfoList),
+    E(SetupDiOpenClassRegKey), E(SetupDiOpenClassRegKeyExA), E(SetupDiOpenClassRegKeyExW), E(SetupDiSetSelectedDevice), E(SetupDiGetSelectedDevice), E(SetupDiGetDriverInfoDetailA), E(SetupDiGetDriverInfoDetailW), E(SetupDiGetDriverInstallParamsA), E(SetupDiGetDriverInstallParamsW),
+    E(SetupDiSetDriverInstallParamsA), E(SetupDiSetDriverInstallParamsW), E(SetupDiGetSelectedDriverA), E(SetupDiGetSelectedDriverW), E(SetupDiSetSelectedDriverA), E(SetupDiSetSelectedDriverW), E(SetupDiSetClassInstallParamsA), E(SetupDiSetClassInstallParamsW), E(SetupDiGetClassInstallParamsA), E(SetupDiGetClassInstallParamsW),
+    E(SetupDiCallClassInstaller), E(SetupDiInstallDevice), E(SetupDiCreateDeviceInfoA), E(SetupDiCreateDeviceInfoW), E(SetupDiGetINFClassA), E(SetupDiGetINFClassW), E(SetupUninstallOEMInfA), E(SetupUninstallOEMInfW),
     F(SetupOpenInfFileW), F(SetupOpenInfFileA), F(SetupOpenAppendInfFileW), F(SetupOpenAppendInfFileA), F(SetupCloseInfFile), F(SetupFindFirstLineW), F(SetupFindFirstLineA),
     F(SetupFindNextLine), F(SetupFindNextMatchLineW), F(SetupFindNextMatchLineA), F(SetupGetLineByIndexW), F(SetupGetLineByIndexA), F(SetupGetLineCountW), F(SetupGetLineCountA),
     F(SetupGetLineTextW), F(SetupGetLineTextA), F(SetupGetFieldCount), F(SetupGetStringFieldW), F(SetupGetStringFieldA), F(SetupGetIntField), F(SetupGetMultiSzFieldW),

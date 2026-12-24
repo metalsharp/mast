@@ -1,0 +1,263 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// Rows of pixels for gdi32's drawing: raster operations, AlphaBlend, TransparentBlt, and what bitmaps of other depths have.
+/// A pixel is 32 bits: blue, green, red, and a byte that GDI leaves 0 but for AlphaBlend's. Eight are taken at a time, and the
+/// last few of a row one by one by the same sums. Each side is a slice, so no width that a program names leads out of its row.
+namespace readers
+
+const COLORS: u32 = 0xFFFFFF
+
+@inline
+fn all_if(on: bool) -> u32 { if on { 0xFFFFFFFF } else { 0 } }
+
+/// The raster operation `code` (the third byte of a ROP3) of a paint, a row and what is there. The bit 4p + 2s + d of the code
+/// is the answer's where the paint, the source and the destination have those bits.
+@export("mast_row_rop") pub fn mast_row_rop(mut to: [u32], from: [u32], code: u32, paint: u32) {
+    let n = if from.len < to.len { from.len } else { to.len }
+    let color = std.simd.u32x8.splat(COLORS)
+    let i: u64 = 0
+    if code == 0xCC {
+        while i + 8 <= n {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(from, i) & color, mut to, i)
+            i += 8
+        }
+        while i < n { to[i] = from[i] & COLORS; i += 1 }
+        return
+    }
+    // For each of the four that source and destination can be: what the answer is, as the paint has it.
+    let a: [u32; 4] = [0, 0, 0, 0]
+    for k: u32 in 0..4 {
+        let k8 = k.to_u64()
+        a[k8] = (all_if(code >> k & 1 != 0) & ~paint | all_if(code >> k + 4 & 1 != 0) & paint) & COLORS
+    }
+    let none = std.simd.u32x8.splat(a[0])
+    let there = std.simd.u32x8.splat(a[1])
+    let source = std.simd.u32x8.splat(a[2])
+    let both = std.simd.u32x8.splat(a[3])
+    let ones = std.simd.u32x8.splat(0xFFFFFFFFu32)
+    while i + 8 <= n {
+        let s = std.simd.u32x8.load_slice(from, i)
+        let d = std.simd.u32x8.load_slice(to, i)
+        let t = s ^ ones
+        let e = d ^ ones
+        std.simd.u32x8.store_slice((none & t & e) | (there & t & d) | (source & s & e) | (both & s & d), mut to, i)
+        i += 8
+    }
+    while i < n {
+        let s = from[i]
+        let d = to[i]
+        to[i] = (a[0] & ~s & ~d) | (a[1] & ~s & d) | (a[2] & s & ~d) | (a[3] & s & d)
+        i += 1
+    }
+}
+
+/// x / 255 for what two bytes multiply to.
+@inline @overflow(wrap)
+fn part(x: simd<u32, 8>) -> simd<u32, 8> { x + std.simd.u32x8.splat(1u32) + (x >> std.simd.u32x8.splat(8u32)) >> std.simd.u32x8.splat(8u32) }
+
+/// Eight pixels of AlphaBlend. With an alpha of its own (`own`) the source is taken as multiplied by it already.
+@inline @overflow(wrap)
+fn blended(s: simd<u32, 8>, d: simd<u32, 8>, alpha: simd<u32, 8>, own: bool) -> simd<u32, 8> {
+    let byte = std.simd.u32x8.splat(255u32)
+    let eight = std.simd.u32x8.splat(8u32)
+    let sixteen = std.simd.u32x8.splat(16u32)
+    let high = std.simd.u32x8.splat(24u32)
+    let sa = if own { part((s >> high) * alpha) } else { alpha }
+    let left = byte - sa
+    let over = part((d >> high) * left) + sa
+    let (s0, s1, s2) = (s & byte, s >> eight & byte, s >> sixteen & byte)
+    let (d0, d1, d2) = (d & byte, d >> eight & byte, d >> sixteen & byte)
+    if own {
+        let c0 = std.simd.u32x8.min(part(s0 * alpha) + part(d0 * left), byte)
+        let c1 = std.simd.u32x8.min(part(s1 * alpha) + part(d1 * left), byte)
+        let c2 = std.simd.u32x8.min(part(s2 * alpha) + part(d2 * left), byte)
+        return c0 | c1 << eight | c2 << sixteen | over << high
+    }
+    part(s0 * alpha + d0 * left) | part(s1 * alpha + d1 * left) << eight | part(s2 * alpha + d2 * left) << sixteen | over << high
+}
+@export("mast_row_blend") pub fn mast_row_blend(mut to: [u32], from: [u32], alpha: u32, own: u32) {
+    let n = if from.len < to.len { from.len } else { to.len }
+    let much = std.simd.u32x8.splat(alpha & 255)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.u32x8.store_slice(blended(std.simd.u32x8.load_slice(from, i), std.simd.u32x8.load_slice(to, i), much, own != 0), mut to, i)
+        i += 8
+    }
+    while i < n {
+        to[i] = std.simd.u32x8.lane(blended(std.simd.u32x8.splat(from[i]), std.simd.u32x8.splat(to[i]), much, own != 0), 0)
+        i += 1
+    }
+}
+
+/// TransparentBlt: what has the color `key` leaves what is there.
+@export("mast_row_key") pub fn mast_row_key(mut to: [u32], from: [u32], key: u32) {
+    let n = if from.len < to.len { from.len } else { to.len }
+    let color = std.simd.u32x8.splat(COLORS)
+    let clear = std.simd.u32x8.splat(key & COLORS)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let s = std.simd.u32x8.load_slice(from, i) & color
+        std.simd.u32x8.store_slice(std.simd.u32x8.select(s == clear, std.simd.u32x8.load_slice(to, i), s), mut to, i)
+        i += 8
+    }
+    while i < n {
+        if from[i] & COLORS != key & COLORS { to[i] = from[i] & COLORS }
+        i += 1
+    }
+}
+
+/// A stretched or mirrored row: the pixels of `from` whose places are in `places`. A place outside of it gives 0.
+@export("mast_row_pick") pub fn mast_row_pick(mut to: [u32], from: [u32], places: [u32]) {
+    let n = if places.len < to.len { places.len } else { to.len }
+    for i: u64 in 0..n {
+        let at = places[i].to_u64()
+        to[i] = if at < from.len { from[at] } else { 0 }
+    }
+}
+
+const FROM_24: [u8; 16] = [0u8, 1u8, 2u8, 255u8, 3u8, 4u8, 5u8, 255u8, 6u8, 7u8, 8u8, 255u8, 9u8, 10u8, 11u8, 255u8]
+const TO_24: [u8; 16] = [0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 8u8, 9u8, 10u8, 12u8, 13u8, 14u8, 255u8, 255u8, 255u8, 255u8]
+
+/// A row of a bitmap with `depth` bits a pixel, 8, 16 (5-5-5), 17 (5-6-5) or 24, as pixels. `table` has the colors of one with 8.
+/// It gives how many there were: fewer than `to` has if `from` is too short.
+@export("mast_row_read") pub fn mast_row_read(mut to: [u8], from: [u8], depth: u32, table: [u32]) -> u64 {
+    let room = to.len / 4
+    let i: u64 = 0
+    if depth == 24 {
+        let n = if from.len / 3 < room { from.len / 3 } else { room }
+        let spread = std.simd.u8x16.from_array(FROM_24)
+        while 3 * i + 16 <= from.len && i + 4 <= n {
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(from, 3 * i), spread), mut to, 4 * i)
+            i += 4
+        }
+        while i < n {
+            to[4 * i] = from[3 * i]
+            to[4 * i + 1] = from[3 * i + 1]
+            to[4 * i + 2] = from[3 * i + 2]
+            to[4 * i + 3] = 0
+            i += 1
+        }
+        return n
+    }
+    if depth == 8 {
+        let n = if from.len < room { from.len } else { room }
+        while i < n {
+            let c = from[i].to_u64()
+            put_dword(mut to, 4 * i, if c < table.len { table[c] & COLORS } else { 0 })
+            i += 1
+        }
+        return n
+    }
+    if depth != 16 && depth != 17 { return 0 }
+    let n = if from.len / 2 < room { from.len / 2 } else { room }
+    while i < n {
+        let v = word(from, 2 * i).to_u32()
+        let b = v & 31
+        if depth == 17 {
+            let (r, g) = (v >> 11 & 31, v >> 5 & 63)
+            // Each part is its share of 255, rounded, as a mask of any other width is taken too.
+            put_dword(mut to, 4 * i, (r * 255 + 15) / 31 << 16 | (g * 255 + 31) / 63 << 8 | (b * 255 + 15) / 31)
+        } else {
+            let (r, g) = (v >> 10 & 31, v >> 5 & 31)
+            put_dword(mut to, 4 * i, (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2))
+        }
+        i += 1
+    }
+    n
+}
+@inline
+fn put_dword(mut to: [u8], at: u64, v: u32) { std.bytes.store_u32_le_slice(mut to, at, v) }
+
+/// The other way, for 16, 17 and 24 bits a pixel.
+@export("mast_row_write") pub fn mast_row_write(mut to: [u8], from: [u8], depth: u32) -> u64 {
+    let have = from.len / 4
+    let i: u64 = 0
+    if depth == 24 {
+        let n = if to.len / 3 < have { to.len / 3 } else { have }
+        let close = std.simd.u8x16.from_array(TO_24)
+        // 16 bytes are written for 12, and the next four pixels go over the rest: so the last ones go one by one.
+        while 3 * i + 16 <= to.len && i + 4 <= n {
+            std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(from, 4 * i), close), mut to, 3 * i)
+            i += 4
+        }
+        while i < n {
+            to[3 * i] = from[4 * i]
+            to[3 * i + 1] = from[4 * i + 1]
+            to[3 * i + 2] = from[4 * i + 2]
+            i += 1
+        }
+        return n
+    }
+    if depth != 16 && depth != 17 { return 0 }
+    let n = if to.len / 2 < have { to.len / 2 } else { have }
+    while i < n {
+        let (b, g, r) = (from[4 * i].to_u32(), from[4 * i + 1].to_u32(), from[4 * i + 2].to_u32())
+        let v = if depth == 17 { r >> 3 << 11 | g >> 2 << 5 | b >> 3 } else { r >> 3 << 10 | g >> 3 << 5 | b >> 3 }
+        to[2 * i] = (v & 0xFF).to_u8()
+        to[2 * i + 1] = (v >> 8 & 0xFF).to_u8()
+        i += 1
+    }
+    n
+}
+
+/// The place of the color in the table that is nearest to `p`, the first of several, by the sum of the parts' squares.
+@overflow(wrap)
+fn nearest(table: [u32], p: u32) -> u32 {
+    let byte = std.simd.u32x8.splat(255u32)
+    let eight = std.simd.u32x8.splat(8u32)
+    let sixteen = std.simd.u32x8.splat(16u32)
+    let r = std.simd.u32x8.splat(p >> 16 & 255)
+    let g = std.simd.u32x8.splat(p >> 8 & 255)
+    let b = std.simd.u32x8.splat(p & 255)
+    let best: u32 = 0xFFFFFFFF
+    let place: u64 = 0
+    let k: u64 = 0
+    while k + 8 <= table.len {
+        let t = std.simd.u32x8.load_slice(table, k)
+        let dr = (t >> sixteen & byte) - r
+        let dg = (t >> eight & byte) - g
+        let db = (t & byte) - b
+        let far = dr * dr + dg * dg + db * db
+        let least = std.simd.u32x8.reduce_min(far)
+        if least < best {
+            best = least
+            place = k + (far == std.simd.u32x8.splat(least)).bitmask().trailing_zeros().to_u64()
+            if best == 0 { return place.to_u32() }
+        }
+        k += 8
+    }
+    while k < table.len {
+        let t = table[k]
+        let dr = (t >> 16 & 255) - (p >> 16 & 255)
+        let dg = (t >> 8 & 255) - (p >> 8 & 255)
+        let db = (t & 255) - (p & 255)
+        let far = dr * dr + dg * dg + db * db
+        if far < best { best = far; place = k }
+        k += 1
+    }
+    place.to_u32()
+}
+/// A row of pixels as places in a table of at most 256 colors, a byte each. `known` is what was found for colors before, two
+/// numbers for each of a power of two: the color with the bit 24 set, and its place. It begins as zeros.
+@export("mast_row_match") pub fn mast_row_match(mut to: [u8], from: [u32], table: [u32], mut known: [u32]) -> u64 {
+    let n = if from.len < to.len { from.len } else { to.len }
+    if table.len > 256 || known.len < 2 { return 0 }
+    let slots = known.len / 2
+    let last: u32 = 0
+    let found: u32 = 0
+    for i: u64 in 0..n {
+        let p = from[i] & COLORS | 0x1000000
+        if p != last {
+            let at = 2 * (std.u32.wrapping_mul(p, 0x9E3779B1u32) >> 16).to_u64() % (2 * slots)
+            if known[at] == p { found = known[at + 1] } else {
+                found = nearest(table, p)
+                known[at] = p
+                known[at + 1] = found
+            }
+            last = p
+        }
+        to[i] = (found & 255).to_u8()
+    }
+    n
+}

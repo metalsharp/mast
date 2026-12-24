@@ -97,6 +97,8 @@ the Mac's folders: files that it needs go beside it. Questions are answered with
 | `click X Y`, `dclick`, `rclick` | A click at a point of the window's content, from its top left |
 | `drag X Y X Y`, `wheel X Y N` | The left button held from one point to the other; N notches of the wheel |
 | `type TEXT`, `key ctrl+s` | Text, with `\n` for Return; a key with its modifiers |
+| `key cmd+s`, `key opt+left` | A key as the Mac's keyboard sends it, which may become [another](launching.md#mac-shortcuts) |
+| `menu TITLE` | An item of the program's menu in the Mac's menu bar |
 | `screen PATH`, `scene PATH` | A picture of the window as the Mac shows it; of all the program's windows |
 | `until PATH TEXT` | Waits up to 20 s for a line in a file |
 

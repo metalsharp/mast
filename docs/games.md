@@ -57,6 +57,7 @@ Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that ki
 | Node.js, LuaJIT, PyPy | ● | Eight threads and more under stress, for three rounds: [M3](m3.md) |
 | Clang, zstd | ● | The same results as the Mac's own: [M2](m2.md) |
 | Setups of Visual C++ 2008 to 2022, DirectX, XNA and PhysX | ● | Run through, silently: [M5](m5.md#redistributables) |
+| dgVoodoo 2.87.6 | ◐ | Its control panel works. No game has been tried with its DLLs |
 
 ## When a game doesn't start
 

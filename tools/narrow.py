@@ -424,6 +424,8 @@ class Narrow:
             words = [flags | len(arguments) << 8 | self.slots(arguments) << 16] + [k | how << 8 | other << 16 for k, how, other in [result] + list(arguments)]
             return texts.setdefault(tuple(words), len(texts))
         for f in functions:
+            if [k for k, _, _ in f.narrow[1] if k == KINDS['wparam'][0]] and [k for k, _, _ in f.narrow[1] if k & 0x3F in (IN, OUT, IO, BY)]:
+                sys.exit('signatures/narrow: %s has a message, and for one no structures are copied' % f.name)
             own = '_mast_own_' + f.name if f.narrow_flags & OWN and f.name in owned else '0'
             if f.guest or (f.status == 'stub' and not f.narrow_flags & OWN and False):
                 out.append('    .quad 0, 0\n')

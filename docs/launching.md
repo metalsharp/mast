@@ -53,6 +53,45 @@ Nothing of Mast runs in between. launchd watches the folders concerned and start
 moment when one changes. Its job is `~/Library/LaunchAgents/framework.mast.apps.plist`; it is there only while an app
 needs it, and is listed in System Settings under Login Items.
 
+## Where files go
+
+A program's `C:` drive is a folder on the Mac, its **container**. To see it, choose **Show Files in Finder** in the menu with
+the program's name, at the top left of the screen. All containers are here; in the Finder, Go › Go to Folder… (⇧⌘G) takes the path:
+
+```
+~/Library/Application Support/Mast/Containers
+```
+
+| What | Where in the container |
+| --- | --- |
+| Steam | `Program Files (x86)/Steam`; its games are in `steamapps/common` there, unless you gave Steam another library |
+| Most programs | `Program Files` or `Program Files (x86)` |
+| Saved games and settings | `Users/User`, mostly in `Documents`, `Saved Games` and `AppData` |
+
+A container's name is a long number made from the program's company and product. `mast containers` lists them with the
+programs' names, and `mast containers path ID` says where one is. The program's own folder is its `D:` drive.
+
+**A new version of Mast** changes nothing there. Replace Mast.app, or `mast.framework`, and start the program again: Steam stays
+installed and signed in, with its games. Deleting a container deletes all that is in it, games and saved games too.
+
+## Mac shortcuts
+
+In a window, the shortcuts of the Mac work in Windows programs. In full screen, and in a game that reads the keyboard itself, each
+key is what it is.
+
+| On the Mac | The program gets |
+| --- | --- |
+| ⌘ with a letter, a digit, `+`, `−`, `,` or `/`, and ⌘↩ | Control with it: ⌘C, ⌘V, ⌘S, ⌘F, ⌘W, … |
+| ⇧⌘Z | Control+Y, to redo |
+| ⌘← and ⌘→ | Home and End |
+| ⌘↑ and ⌘↓ | Control+Home and Control+End |
+| ⌥← and ⌥→, ⌥⌫ | Control with them: by words |
+| ⌘[ and ⌘] | Alt+← and Alt+→: back and forward |
+| ⌘. | Escape |
+| ⌘H, ⌘M and ⌘Q | Nothing: they hide, minimise and quit it |
+
+With Shift they select, as on the Mac. `keys windows` among a game's options turns this off.
+
 ## ReShade and other mod loaders
 
 Most of them are a DLL with the name of one of Windows' own, put beside the game. **Put it there, and start the
@@ -66,6 +105,7 @@ game**: no setting is needed. These names are taken from the game's folder:
 - The mod's DLL finds Mast's in `C:\Windows\System32`, where it looks for Windows' own.
 - Hooks that rewrite the first bytes of a Windows function work: each function begins with bytes that hook libraries
   know.
+- An engine of your own that is set to come before the game's DLLs also comes before a mod's.
 - To choose otherwise for one game, give the DLL an override in the game's settings in Mast's app.
 
 Tests: `tests/launching/run.sh` for the apps, and `tests/processes/mods.sh` for the DLLs, with a stand-in for a mod

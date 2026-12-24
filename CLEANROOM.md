@@ -70,6 +70,7 @@ Rule 7 keeps these too, so that the review can look at the code in question.
 | Date | What | The code | What it rests on instead |
 | --- | --- | --- | --- |
 | 24 December 2026 | A web search about the order of window messages answered with a summary that paraphrased an old document of Wine's. No page of it was opened | The first WM_SIZE of an overlapped window, `F_FIRST_SIZE` in `runtime/src/window.rt` | The idea was written down before the search. A game's dialog needs it, as a trace of its calls shows, and Microsoft's page on WM_WINDOWPOSCHANGED |
+| 24 December 2026 | A web search about Microsoft's install engine, inseng.dll, answered with a summary that named an interface file of Wine's and some of its functions, from a mirror. No page of it was opened | The install engine of DirectX's web setup | Whoever saw the summary doesn't write it. Another author does, who hasn't seen it, from what the setup asks for as it runs |
 
 ## The attestation
 

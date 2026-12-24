@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include "print.h"
+#include "build/readers/readers.h"
 
 enum { G_FILL = 1, G_BLIT, G_LINE, G_SHAPE, G_FONT_NEW, G_FONT_METRICS, G_TEXT_EXTENT, G_TEXT, G_CONVERT, G_FONT_FREE, G_FONT_NAME, G_DECODE, G_OUTLINE = 13, G_FONT_FILE, G_FONT_FILES, G_FONT_ROOT,
     G_PATH, G_PATH_MAKE, G_PATH_ROWS, G_ARC, G_TEXT_PATH, G_BLIT_MAPPED, G_FONT_ADD, G_FONT_REMOVE, G_FAMILIES, G_FACES, G_FONT_OUTLINE, G_FONT_DATA, G_KERNING };
@@ -189,6 +190,18 @@ static void blit(Target *d, Blit *bl) {
     blit_now(d, &b2);
     free(copy);
 }
+// What readers/pixels.blood does with a whole row: 1 AlphaBlend, 2 TransparentBlt, 3 a raster operation with one color of the
+// paint, or without it. 0 is pixel by pixel: a monochrome side, or a paint that has a pattern.
+static int row_way(const Mix *m, uint32_t *paint) {
+    *paint = 0;
+    if (m->sourced && m->flags & 8) return 1;
+    if (m->sourced && m->flags & 4) return 2;
+    if (m->flags & 2 || (m->sourced && m->flags & 1)) return 0;
+    if ((m->rop >> 4 & 15) == (m->rop & 15) || !m->brush || m->brush->kind == 3) return 3;
+    if (m->brush->kind != 0) return 0;
+    *paint = pixel_of(m->brush->color);
+    return 3;
+}
 static void blit_now(Target *d, Blit *bl) {
     Target *s = (Target *)bl->source;
     int64_t x = bl->x, y = bl->y, w = bl->w, h = bl->h;
@@ -202,7 +215,20 @@ static void blit_now(Target *d, Blit *bl) {
     if (sw < 0) { mirror_x ^= 1; left += sw + (s && left < (int64_t)s->width); sw = -sw; }
     if (sh < 0) { mirror_y ^= 1; top += sh + (s && top < (int64_t)s->height); sh = -sh; }
     Mix how = mix_of(bl);
+    uint32_t paint;
+    int way = row_way(&how, &paint);
+    // The places of a stretched or mirrored row in the source, and the row that they make. Without a source it is zeros.
+    int plain = s && sw == w && !mirror_x;
+    uint32_t *places = way && !plain && d->width <= 0x100000 ? calloc(d->width, 8) : NULL, *picked = places ? places + d->width : NULL;
+    if (!plain && !places) way = 0;
     clipped(d, x, y, x + w, y + h, ^(int64_t l, int64_t t, int64_t r, int64_t b) {
+        int rows = way;
+        if (s && way) {
+            int64_t first = left + (mirror_x ? w - 1 - (l - x) : l - x) * sw / w, last = left + (mirror_x ? w - 1 - (r - 1 - x) : r - 1 - x) * sw / w;
+            if (first < 0 || last < 0 || first >= (int64_t)s->width || last >= (int64_t)s->width) rows = 0;
+            if (rows && !plain) for (int64_t px = l; px < r; px++) places[px - l] = (uint32_t)(left + (mirror_x ? w - 1 - (px - x) : px - x) * sw / w);
+        }
+        int64_t have = -1;
         for (int64_t py = t; py < b; py++) {
             int64_t sy = 0;
             if (s) {
@@ -212,6 +238,15 @@ static void blit_now(Target *d, Blit *bl) {
                 if (sy < 0 || sy >= (int64_t)s->height) continue;
             }
             uint32_t *row = pixel_at(d, 0, py);
+            if (rows) {
+                size_t n = (size_t)(r - l);
+                const uint32_t *from = plain ? pixel_at(s, left + l - x, sy) : picked;
+                if (s && !plain && have != sy) { mast_row_pick(picked, n, pixel_at(s, 0, sy), s->width, places, n); have = sy; }
+                if (rows == 1) mast_row_blend(row + l, n, from, n, how.alpha, (uint32_t)how.per_pixel);
+                else if (rows == 2) mast_row_key(row + l, n, from, n, how.key);
+                else mast_row_rop(row + l, n, from, n, (uint32_t)how.rop, paint);
+                continue;
+            }
             for (int64_t px = l; px < r; px++) {
                 uint32_t sp = 0;
                 if (s) {
@@ -225,6 +260,7 @@ static void blit_now(Target *d, Blit *bl) {
             }
         }
     });
+    free(places);
 }
 
 // A record of G_BLIT_MAPPED: a blit whose destination isn't an upright rectangle, or that has a mask. `m` takes the source's
@@ -1043,8 +1079,31 @@ static void convert(Layout *from, Layout *to) {
         for (int64_t y = 0; y < h; y++) memcpy((uint8_t *)to->bits + y * to->stride, (uint8_t *)from->bits + y * from->stride, (size_t)w * 4);
         return;
     }
-    for (int64_t y = 0; y < h; y++)
-        for (int64_t x = 0; x < w; x++) write_pixel(to, x, y, read_pixel(from, x, y));
+    if (w <= 0 || h <= 0) return;
+    // A row is pixels of 32 bits in between, unless it is that already on one side.
+    static uint32_t nothing;
+    uint32_t in = from->depth, out = to->depth;
+    if (in == 16 && from->red) in = from->red == 0xF800 && from->green == 0x7E0 && from->blue == 0x1F ? 17 : 0;
+    if (in == 32 && from->red && from->red != 0xFF0000) in = 0;
+    if (in < 8) in = 0;
+    if (out == 16 && to->green == 0x7E0) out = 17;
+    if (out < 8 || (out == 8 && to->colors > 256)) out = 0;
+    size_t n = (size_t)w, table = from->colors < 256 ? from->colors : 256;
+    uint32_t *between = in == 32 || out == 32 ? NULL : malloc(n * 4), *known = out == 8 ? calloc(2 * 1024, 4) : NULL;
+    if ((in != 32 && out != 32 && !between) || (out == 8 && !known)) { free(between); free(known); return; }
+    for (int64_t y = 0; y < h; y++) {
+        const uint8_t *a = (uint8_t *)from->bits + y * from->stride;
+        uint8_t *b = (uint8_t *)to->bits + y * to->stride;
+        uint32_t *row = in == 32 ? (uint32_t *)a : out == 32 ? (uint32_t *)b : between;
+        if (!in) for (int64_t x = 0; x < w; x++) row[x] = read_pixel(from, x, y);
+        else if (in != 32) mast_row_read((uint8_t *)row, n * 4, a, n * (in == 8 ? 1 : in == 24 ? 3 : 2), in, from->colors ? (uint32_t *)from->table : &nothing, table);
+        if (!out) for (int64_t x = 0; x < w; x++) write_pixel(to, x, y, row[x]);
+        else if (out == 8) mast_row_match(b, n, row, n, to->colors ? (uint32_t *)to->table : &nothing, to->colors, known, 2 * 1024);
+        else if (out != 32) mast_row_write(b, n * (out == 24 ? 3 : 2), (uint8_t *)row, n * 4, out);
+        else if (in == 32) memcpy(b, a, n * 4);
+    }
+    free(between);
+    free(known);
 }
 
 // A glyph's outline as numbers: for each part its kind, then its points in 65536ths of a pixel. A move 0, a line 1, a

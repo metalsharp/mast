@@ -22,6 +22,8 @@ rm -rf build/host "$framework"
 mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources,Helpers}
 for part in dispatch arm shims entry threads launch keychain native narrow; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
 compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
+# The readers in Blood: a library with nothing to be seen from outside.
+bash readers/build.sh
 compile -c cpu/host.s -o build/host/cpu-host.o
 compile -c build/tables.s -o build/host/tables.o
 compile -c build/text.s -o build/host/text.o
@@ -33,7 +35,7 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declaratio
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I . -c host/bundles.m -o build/host/bundles.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/launchers.m -o build/host/launchers.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/locale.m -o build/host/locale.o
-compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
+compile -Wall -Werror -O2 -I . -c host/draw.c -o build/host/draw.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/print.m -o build/host/print.o
 compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
@@ -41,8 +43,6 @@ compile -Wall -Werror -O2 -c host/signer.c -o build/host/signer.o
 compile -Wall -Werror -O2 -c host/translations.c -o build/host/translations.o
 compile -Wall -Werror -O2 -I "$third/native/include" -c host/tls.c -o build/host/tls.o
 compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
-# The readers in Blood: a library with nothing to be seen from outside.
-bash readers/build.sh
 compile -Wall -Werror -O2 -I . -c host/readers.c -o build/host/readers.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/sockets.c -o build/host/sockets.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/confine.c -o build/host/confine.o

@@ -266,16 +266,80 @@ static void key_arguments(NSEvent *e, BOOL down, uint64_t *out_a, uint64_t *out_
     }
     // Another layout than the US one: its virtual keys, and what it types, with its dead keys and AltGr.
     if (mast_layout_key(code, &scan, &vk) && down && [e type] == NSEventTypeKeyDown) ch = mast_layout_typed(scan, m);
-    // Command with C, V, X, Z, A or S is Control's, as Windows programs know them, but not to one that plays: in the full
-    // screen, or that reads the keyboard itself. There Command is a key like another.
-    if ((m & 8) && !plays(e)) {
-        if (vk == 'C' || vk == 'V' || vk == 'X' || vk == 'Z' || vk == 'A' || vk == 'S' || vk == 'Y') {
-            m = (m & ~8ull) | 2;
-            ch = (vk - 'A' + 1) | (mast_layout_us() ? 0 : 1ull << 33);
-        }
-    }
     // a: virtual key and scan code, b: 1 for down, 0 for up, 2 for a repeat; c: the character; d: modifiers.
     *out_a = vk | (scan << 16); *out_b = down ? ([e isARepeat] ? 2 : 1) : 0; *out_c = ch; *out_d = m;
+}
+// The Mac's shortcuts as Windows programs know them: Command is Control, and moving by words and to the ends has keys of its own.
+// Not for one that plays, in the full screen or reading the keyboard itself: there each key is what it is. Nor with
+// `keys windows` among the game's options. `m` has the modifiers that are held, and gets those that the program sees.
+static int mac_shortcut(uint64_t *vk, uint64_t *scan, uint64_t *m, uint64_t *ch) {
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("MAST_GAME_KEYS"); off = e && !strcmp(e, "windows"); }
+    uint64_t k = *vk, shift = *m & 1, to = 2;
+    if (off || (*m & 2)) return 0;
+    *ch = 0;
+    if ((*m & 12) == 4) {   // Option: by words
+        if (k != 0x25 && k != 0x27 && k != 0x08 && k != 0x2E) return 0;
+        if (k == 0x08) *ch = 0x7F;
+    } else if ((*m & 12) == 8) {
+        if (k >= 'A' && k <= 'Z') {
+            // Hide, Minimize and Quit are the Mac's own.
+            if (k == 'H' || k == 'M' || k == 'Q') return 0;
+            if (k == 'Z' && shift) { k = 'Y'; *scan = 0x15; shift = 0; }
+            *ch = (k - 'A' + 1) | (mast_layout_us() ? 0 : 1ull << 33);
+        }
+        else if (k >= '0' && k <= '9') {}
+        else switch (k) {
+        case 0x0D: *ch = 10; break;
+        case 0xBB: case 0xBD: case 0xBC: case 0xBF: break;                      // larger, smaller, the settings, a comment
+        case 0xBE: k = 0x1B; *scan = 1; *ch = 27; to = 0; break;                // Command and a full stop cancels
+        case 0xDB: k = 0x25; *scan = 0x14B; to = 4; break;                      // back, and forward
+        case 0xDD: k = 0x27; *scan = 0x14D; to = 4; break;
+        case 0x25: k = 0x24; *scan = 0x147; to = 0; break;                      // the line's ends, and the text's
+        case 0x27: k = 0x23; *scan = 0x14F; to = 0; break;
+        case 0x26: k = 0x24; *scan = 0x147; break;
+        case 0x28: k = 0x23; *scan = 0x14F; break;
+        default: return 0;
+        }
+    } else return 0;
+    *vk = k; *m = (*m & ~15ull) | shift | to;
+    return 1;
+}
+// Sends a shortcut's keys, all of them: the modifiers go to what the program is to see and back, and the key down and up, since the
+// Mac tells of no key that is let go while Command is down. `send` gets EV_KEY's a to d.
+static uint64_t under_command[128];      // the keys that went down with Command: the Mac doesn't tell when they are let go, so they are when it is
+static uint8_t shortcut_down[128];      // by the Mac's key codes: their own ends are not to be told
+static BOOL shortcut(NSEvent *e, BOOL down, void (^send)(uint64_t, uint64_t, uint64_t, uint64_t)) {
+    unsigned code = [e keyCode];
+    if (code >= 128) return NO;
+    if (!down) { BOOL was = shortcut_down[code]; shortcut_down[code] = 0; return was; }
+    shortcut_down[code] = 0;
+    uint64_t a, b, c, d;
+    key_arguments(e, down, &a, &b, &c, &d);
+    uint64_t vk = a & 0xFFFF, scan = a >> 16, held = d, m = d, ch = 0;
+    if (plays(e) || !mac_shortcut(&vk, &scan, &m, &ch)) return NO;
+    shortcut_down[code] = 1;
+    // Control first and last, so that Alt never comes and goes alone: that would open the menu bar.
+    static const struct { uint64_t bit, left, right; } mods[] = { { 2, 0x11 | 0x1D << 16, 0 }, { 1, 0x10 | 0x2A << 16, 0x10 | 0x36 << 16 }, { 4, 0x12 | 0x38 << 16, 0x12 | 0x138 << 16 } };
+    NSUInteger f = [e modifierFlags];
+    uint64_t now = held & 7, want = m & 7, rest = held & ~15ull;
+    for (int i = 0; i < 3; i++) {
+        if (!((now ^ want) & mods[i].bit)) continue;
+        now ^= mods[i].bit;
+        // The side that is held.
+        BOOL right = mods[i].bit == 1 ? (f & 4) && !(f & 2) : mods[i].bit == 4 ? (f & 0x40) && !(f & 0x20) : NO;
+        send(right ? mods[i].right : mods[i].left, (now & mods[i].bit) != 0, 0, now | rest);
+    }
+    send(vk | scan << 16, b, ch, want | rest);
+    send(vk | scan << 16, 0, 0, want | rest);
+    for (int i = 2; i >= 0; i--) {
+        if (!((now ^ held) & mods[i].bit)) continue;
+        now ^= mods[i].bit;
+        BOOL right = mods[i].bit == 1 ? (f & 4) && !(f & 2) : mods[i].bit == 4 ? (f & 0x40) && !(f & 0x20) : NO;
+        // With Control still told, Alt coming back isn't the menu's key.
+        send(right ? mods[i].right : mods[i].left, (now & mods[i].bit) != 0, 0, now | rest);
+    }
+    return YES;
 }
 // A run with MAST_INPUT_SCRIPT is the script's alone: the real keyboard and mouse don't reach the program, its windows
 // don't take the Mac's focus from whoever is at it, and which of them is active is kept here, as AppKit would: the
@@ -309,7 +373,8 @@ static void take_key(int i) {
     [NSApp activateIgnoringOtherApps:YES];
 }
 // Whether an event of the real keyboard or mouse is to be ignored; presses are counted, for the script's log.
-static BOOL not_the_script(BOOL press) { if (scripted && press) script_ignored++; return scripted != 0; }
+static BOOL script_own;
+static BOOL not_the_script(BOOL press) { if (script_own) return NO; if (scripted && press) script_ignored++; return scripted != 0; }
 // ClipCursor's rectangle, on the screen from its top left, for the window that asked. While that window has the
 // keyboard, the Mac's pointer is let go of the mouse and moved here by what the mouse moves, so it never leaves.
 static int clip_slot = -1, held;
@@ -486,8 +551,13 @@ static void hold_pointer(void) {
 }
 - (void)key:(NSEvent *)e down:(BOOL)down {
     if (not_the_script(down)) return;
+    if (shortcut(e, down, ^(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+        mast_input_key(a & 0xFFFF, a >> 16 & 0x1FF, b != 0, b == 2);
+        to_runtime(EV_KEY, slots[slot].id, a, b, c, d);
+    })) return;
     uint64_t a, b, c, d;
     key_arguments(e, down, &a, &b, &c, &d);
+    if ([e keyCode] < 128) under_command[[e keyCode]] = down && ([e modifierFlags] & NSEventModifierFlagCommand) ? a : 0;
     mast_input_key(a & 0xFFFF, a >> 16 & 0x1FF, down, down && [e isARepeat]);
     to_runtime(EV_KEY, slots[slot].id, a, b, c, d);
 }
@@ -497,6 +567,11 @@ static void hold_pointer(void) {
     NSEventModifierFlags f = [e modifierFlags], changed = f ^ last;
     last = f;
     if (not_the_script(NO)) return;
+    if ((changed & NSEventModifierFlagCommand) && !(f & NSEventModifierFlagCommand)) for (int i = 0; i < 128; i++) if (under_command[i]) {
+        mast_input_key(under_command[i] & 0xFFFF, under_command[i] >> 16 & 0x1FF, 0, 0);
+        to_runtime(EV_KEY, slots[slot].id, under_command[i], 0, 0, modifiers(f));
+        under_command[i] = 0;
+    }
     // The key itself says whether it is the left one or the right one: 56 and 60 Shift, 59 and 62 Control, 58 and 61
     // Option, 55 and 54 Command, 57 Caps Lock. Its flag stays set while the other of the two is down; the bits below
     // it are each key's own (IOKit's NX_DEVICE ones).
@@ -518,12 +593,11 @@ static void hold_pointer(void) {
     }
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
-    // Command's own keys go to the Mac's menus; those that are Control's to the program.
-    NSString *c = [[e charactersIgnoringModifiers] lowercaseString];
-    if (!plays(e) && ([e modifierFlags] & NSEventModifierFlagCommand) && [c length] == 1 && strchr("cvxzasy", [c characterAtIndex:0])) {
-        [self keyDown:e];
-        return YES;
-    }
+    // Command's own keys go to the Mac's menus; those that are a program's shortcuts to it.
+    uint64_t a, b, m, c;
+    key_arguments(e, YES, &a, &b, &c, &m);
+    uint64_t vk = a & 0xFFFF, scan = a >> 16;
+    if ((m & 8) && !plays(e) && mac_shortcut(&vk, &scan, &m, &c)) { [self keyDown:e]; return YES; }
     return NO;
 }
 @end
@@ -679,7 +753,21 @@ static void show_icon(void) {
     [NSApp setApplicationIconImage:shown_icon];
     [[NSApp dockTile] display];
 }
+// Whether MAST_OPEN_LOG, for tests, got a line instead of the Mac being asked to open or show something.
+static BOOL open_logged(const char *what, uint64_t how) {
+    const char *log = getenv("MAST_OPEN_LOG");
+    if (!log || !*log) return NO;
+    FILE *f = fopen(log, "a");
+    if (f) { fprintf(f, "%s %s\n", how == 2 ? "reveal" : how ? "file" : "url", what); fclose(f); }
+    return YES;
+}
+extern char mast_own_container[];
 @implementation MastDelegate
+// The folder with what this program and those that share its container installed and wrote: their C: drive.
+- (void)showFiles:(id)sender {
+    if (!mast_own_container[0] || open_logged(mast_own_container, 2)) return;
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:mast_own_container] isDirectory:YES]];
+}
 - (void)applicationDidBecomeActive:(NSNotification *)n { mast_log_display("the program is in front"); show_icon(); hold_pointer(); tell_front(); }
 - (void)applicationDidResignActive:(NSNotification *)n { mast_log_display("another program is in front"); hold_pointer(); mast_dock_front(0); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }
@@ -765,6 +853,8 @@ static void menus(void) {
     NSString *name = [[NSProcessInfo processInfo] processName];
     NSMenuItem *app = [[NSMenuItem alloc] init];
     NSMenu *m = [[NSMenu alloc] initWithTitle:name];
+    [[m addItemWithTitle:@"Show Files in Finder" action:@selector(showFiles:) keyEquivalent:@""] setTarget:delegate];
+    [m addItem:[NSMenuItem separatorItem]];
     [m addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
     [m addItem:[NSMenuItem separatorItem]];
     [m addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
@@ -959,8 +1049,46 @@ static int char_key(unsigned c, uint64_t *vk, uint64_t *scan, int *shift) {
     }
     return 0;
 }
+// A key as the Mac's keyboard sends it, with cmd+ and opt+, through AppKit's own events, so that shortcuts become what they do.
+static int script_mac_key(uint64_t scan, NSEventModifierFlags f) {
+    unsigned short code = 0;
+    while (code < 128 && key_scan[code] != scan) code++;
+    if (code == 128 || script_slot < 0) return 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    on_main(^{
+        static const struct { NSEventModifierFlags flag, own; unsigned short code; } mods[] = { { NSEventModifierFlagShift, 2, 56 }, { NSEventModifierFlagControl, 1, 59 }, { NSEventModifierFlagOption, 0x20, 58 }, { NSEventModifierFlagCommand, 8, 55 } };
+        NSView *v = slots[script_slot].view;
+        __block NSEventModifierFlags now = 0;
+        NSEvent *(^event)(NSEventType, unsigned short) = ^(NSEventType type, unsigned short key) {
+            // An arrow has a character of AppKit's own.
+            NSString *typed = type == NSEventTypeFlagsChanged ? @"" : scan >= 0x100 ? @"\uF700" : @"x";
+            return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:now timestamp:0 windowNumber:[[v window] windowNumber] context:nil characters:typed charactersIgnoringModifiers:typed isARepeat:NO keyCode:key];
+        };
+        script_own = YES;
+        for (int i = 0; i < 4; i++) if (f & mods[i].flag) { now |= mods[i].flag | mods[i].own; [v flagsChanged:event(NSEventTypeFlagsChanged, mods[i].code)]; }
+        NSEvent *e = event(NSEventTypeKeyDown, code);
+        // The Mac tells of no key that is let go while Command is down.
+        if (f & NSEventModifierFlagCommand) { if (![v performKeyEquivalent:e]) [v keyDown:e]; }
+        else { [v keyDown:e]; [v keyUp:event(NSEventTypeKeyUp, code)]; }
+        for (int i = 3; i >= 0; i--) if (f & mods[i].flag) { now &= ~(mods[i].flag | mods[i].own); [v flagsChanged:event(NSEventTypeFlagsChanged, mods[i].code)]; }
+        script_own = NO;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
+    usleep(30000);
+    return 1;
+}
 static int script_named_key(const char *name) {
     uint64_t m = 0;
+    NSEventModifierFlags mac = 0;
+    if (strstr(name, "cmd+") || strstr(name, "opt+")) for (;;) {
+        if (!strncmp(name, "cmd+", 4)) { mac |= NSEventModifierFlagCommand; name += 4; }
+        else if (!strncmp(name, "opt+", 4)) { mac |= NSEventModifierFlagOption; name += 4; }
+        else if (!strncmp(name, "ctrl+", 5)) { mac |= NSEventModifierFlagControl; name += 5; }
+        else if (!strncmp(name, "shift+", 6)) { mac |= NSEventModifierFlagShift; name += 6; }
+        else break;
+    }
     for (;;) {
         if (!strncmp(name, "ctrl+", 5)) { m |= 2; name += 5; }
         else if (!strncmp(name, "shift+", 6)) { m |= 1; name += 6; }
@@ -977,11 +1105,13 @@ static int script_named_key(const char *name) {
         { "f11", 0x7A, 87, 0 }, { "f12", 0x7B, 88, 0 },
     };
     for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
+        if (!strcmp(name, named[i].name) && mac) return script_mac_key(named[i].scan, mac);
         if (!strcmp(name, named[i].name)) { script_press(named[i].vk, named[i].scan, (m & 6) ? 0 : named[i].ch, m); return 1; }
     }
     uint64_t vk, scan;
     int shift;
     if (strlen(name) == 1 && char_key((unsigned char)name[0], &vk, &scan, &shift)) {
+        if (mac) return script_mac_key(scan, mac);
         uint64_t ch = (m & 2) && vk >= 'A' && vk <= 'Z' ? vk - 'A' + 1 : (m & 6) ? 0 : (unsigned char)name[0];
         script_press(vk, scan, ch, m | (shift ? 1 : 0));
         return 1;
@@ -1203,6 +1333,20 @@ static void *run_script(void *arg) {
                 script_press(vk, scan, c == '\n' ? 13 : c, shift ? 1 : 0);
             }
         } else if (!strcmp(line, "key")) ok = script_named_key(rest);
+        else if (!strcmp(line, "menu")) {     // an item of the program's own menu in the Mac's menu bar
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            NSString *title = [NSString stringWithUTF8String:rest];
+            __block int found = 0;
+            on_main(^{
+                NSMenu *m = [[[NSApp mainMenu] itemAtIndex:0] submenu];
+                NSInteger n = [m indexOfItemWithTitle:title];
+                if (n >= 0) { [m performActionForItemAtIndex:n]; found = 1; }
+                dispatch_semaphore_signal(done);
+            });
+            dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            dispatch_release(done);
+            ok = found;
+        }
         else if (!strcmp(line, "snap")) ok = script_snap(rest);
         else if (!strcmp(line, "screen") || !strcmp(line, "scene")) ok = script_window(rest, line[1] == 'c' && line[2] == 'e');
         else if (!strcmp(line, "hit")) {
@@ -2383,14 +2527,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         // ShellExecute on what has no Windows program: a: UTF-8, b: 1 for a file's path, 0 for a URL, 2 for a file
         // to show selected in the Finder. To the Mac's own app for it. MAST_OPEN_LOG, for tests, gets a line instead.
         const char *what = (const char *)a;
-        const char *log = getenv("MAST_OPEN_LOG");
-        if (log && *log) {
-            FILE *f = fopen(log, "a");
-            if (!f) return 0;
-            fprintf(f, "%s %s\n", b == 2 ? "reveal" : b ? "file" : "url", what);
-            fclose(f);
-            return 1;
-        }
+        if (open_logged(what, b)) return 1;
         NSString *text = [NSString stringWithUTF8String:what];
         NSURL *u = b ? [NSURL fileURLWithPath:text] : [NSURL URLWithString:text];
         if (!u) return 0;
@@ -2490,8 +2627,14 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     uint64_t d = ((uint64_t)(uint32_t)(int32_t)lround(dy)) | ((uint64_t)(uint32_t)(int32_t)lround(dx) << 32);
     [self send:EV_WHEEL a:xy b:d c:modifiers([e modifierFlags]) d:0];
 }
-- (void)keyDown:(NSEvent *)e { uint64_t a, b, c, d; key_arguments(e, YES, &a, &b, &c, &d); [self send:EV_KEY a:a b:b c:c d:d]; }
-- (void)keyUp:(NSEvent *)e { uint64_t a, b, c, d; key_arguments(e, NO, &a, &b, &c, &d); [self send:EV_KEY a:a b:b c:c d:d]; }
+- (void)key:(NSEvent *)e down:(BOOL)down {
+    uint64_t a, b, c, d;
+    if (shortcut(e, down, ^(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { [self send:EV_KEY a:a b:b c:c d:d]; })) return;
+    key_arguments(e, down, &a, &b, &c, &d);
+    [self send:EV_KEY a:a b:b c:c d:d];
+}
+- (void)keyDown:(NSEvent *)e { [self key:e down:YES]; }
+- (void)keyUp:(NSEvent *)e { [self key:e down:NO]; }
 - (void)flagsChanged:(NSEvent *)e {
     NSEventModifierFlags f = [e modifierFlags], changed = f ^ last;
     last = f;

@@ -65,5 +65,5 @@ END
 code=0
 MAST_INPUT_SCRIPT="$out/keys.txt" timeout 60 "$mast" run "$out/windows.msi" '/l*v' 'C:\log.txt' > "$out/windows.out" 2>&1 || code=$?
 box=$(echo "$out"/windows/*/)
-if [ $code = 0 ] && [ -e "$box/Program Files/Small Product/extra.txt" ] && tr -d '\0' < "$box/.mast.registry" | grep -aq "Typed text"; then echo "dialogs: ok"; else bad dialogs "exit code $code"; fi
+if [ $code = 0 ] && [ -e "$box/Program Files/Small Product/extra.txt" ] && LC_ALL=C tr -d '\0' < "$box/.mast.registry" | grep -aq "Typed text"; then echo "dialogs: ok"; else bad dialogs "exit code $code"; fi
 [ "$failed" = 0 ] && echo "msi: passed" || { echo "msi: $failed failed"; exit 1; }

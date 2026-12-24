@@ -95,10 +95,14 @@ static void granted(Text *t, const char *container) {
     fclose(f);
 }
 
+// Where the program's files are, for the menu that shows them in the Finder.
+char mast_own_container[PATH_MAX];
+
 // At the process's start: 0, or which of the two can't be kept from the program: 1 the network, 2 the files.
 int64_t mast_confine(const char *container, const char *resources, const char *program, const char *work) {
     const char *network = getenv("MAST_NETWORK"), *box = getenv("MAST_SANDBOX");
     int without = network && !strcmp(network, "off"), boxed = box && !strcmp(box, "on");
+    snprintf(mast_own_container, sizeof mast_own_container, "%s", container);
     alone = boxed;
     if (boxed) {
         char path[PATH_MAX + 32];

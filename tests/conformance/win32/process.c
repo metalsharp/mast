@@ -64,7 +64,7 @@ static void times(void) {
         FOR(FindFirstChangeNotificationW); CASE("the current folder"); HANDLE c = FindFirstChangeNotificationW(L".", 0, 1); TRUE_("a handle", c != INVALID && c != 0);
         CASE("no filter"); LAST(FindFirstChangeNotificationW(L".", 0, 0), INVALID, ERROR_INVALID_PARAMETER);
         FOR(FindCloseChangeNotification); CASE("its handle"); LAST(FindCloseChangeNotification(c), 1, ANY);
-        FOR(LsaNtStatusToWinError); CASE("STATUS_ACCESS_DENIED"); IS("result", LsaNtStatusToWinError(0xC0000022), 5); }
+        FOR(LsaNtStatusToWinError); CASE("STATUS_ACCESS_DENIED"); IS("result", LsaNtStatusToWinError(0xC0000022), 5); IS("small", LsaNtStatusToWinError(0xC0000023), 122); IS("name", LsaNtStatusToWinError(0xC0000034), 2); IS("more", LsaNtStatusToWinError(0x80000005), 234); }
       FOR(GetCurrentUmsThread); CASE("no UMS thread"); LAST(GetCurrentUmsThread(), 0, ANY);
       unsigned char ideal[4] = {9, 9, 9, 9}; FOR(GetThreadIdealProcessorEx); CASE("this thread"); LAST(GetThreadIdealProcessorEx(GetCurrentThread(), (void *)ideal), 1, ANY); IS("Group", ideal[0] | ideal[1] << 8, 0); }
 }

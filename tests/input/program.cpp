@@ -466,6 +466,40 @@ static void devices() {
     CHECK(!SetupCopyOEMInfW(winf, NULL, SPOST_NONE, SP_COPY_NOOVERWRITE, again, MAX_PATH, NULL, NULL)); IS(GetLastError(), ERROR_FILE_EXISTS);
     CHECK(!SetupCopyOEMInfW(winf, NULL, SPOST_NONE, 0, again, 3, NULL, NULL)); IS(GetLastError(), ERROR_INSUFFICIENT_BUFFER);
     CHECK(!SetupCopyOEMInfA("C:\\nothing.inf", NULL, SPOST_NONE, 0, NULL, 0, NULL, NULL)); IS(GetLastError(), ERROR_FILE_NOT_FOUND);
+    // And away again, but nothing that didn't come so.
+    CHECK(!SetupUninstallOEMInfW(L"other.inf", 0, NULL)); IS(GetLastError(), ERROR_NOT_AN_INSTALLED_OEM_INF);
+    CHECK(!SetupUninstallOEMInfW(L"..\\oem1.inf", 0, NULL)); IS(GetLastError(), ERROR_NOT_AN_INSTALLED_OEM_INF);
+    CHECK(SetupUninstallOEMInfW(wcsrchr(to, L'\\') + 1, 0, NULL)); CHECK(get(copied).empty());
+    CHECK(!SetupUninstallOEMInfW(wcsrchr(to, L'\\') + 1, 0, NULL)); IS(GetLastError(), ERROR_FILE_NOT_FOUND);
+
+    // What installers of drivers ask.
+    put(inf, "[Version]\r\nSignature=\"$Windows NT$\"\r\nClass=Display\r\n[One.NTamd64]\r\na=1\r\n[One.NT]\r\na=1\r\n[One]\r\na=1\r\n[Two.nt]\r\na=1\r\n[Two.NTx86]\r\na=1\r\n[Three]\r\na=1\r\n");
+    HINF file = SetupOpenInfFileW(winf, NULL, INF_STYLE_WIN4, NULL); CHECK(file != INVALID_HANDLE_VALUE);
+    WCHAR sec[64], *ext = NULL;
+    CHECK(SetupDiGetActualSectionToInstallExW(file, L"One", NULL, sec, 64, &n, &ext, NULL)); CHECK(!_wcsicmp(sec, L"One.ntamd64")); IS(n, 12); CHECK(ext == sec + 3);
+    CHECK(SetupDiGetActualSectionToInstallExW(file, L"Two", NULL, sec, 64, &n, &ext, NULL)); CHECK(!_wcsicmp(sec, L"Two.nt")); CHECK(ext == sec + 3);
+    SP_ALTPLATFORM_INFO old = {}; old.cbSize = sizeof old; old.Platform = VER_PLATFORM_WIN32_NT; old.MajorVersion = 10; old.ProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
+    CHECK(SetupDiGetActualSectionToInstallExW(file, L"Two", &old, sec, 64, NULL, NULL, NULL)); CHECK(!_wcsicmp(sec, L"Two.ntx86"));
+    CHECK(SetupDiGetActualSectionToInstallW(file, L"Three", sec, 64, &n, &ext)); CHECK(!wcscmp(sec, L"Three")); IS(n, 6); CHECK(!ext);
+    CHECK(SetupDiGetActualSectionToInstallW(file, L"None", NULL, 0, &n, NULL)); IS(n, 5);
+    CHECK(!SetupDiGetActualSectionToInstallW(file, L"One", sec, 4, &n, NULL)); IS(GetLastError(), ERROR_INSUFFICIENT_BUFFER); IS(n, 12);
+    SetupCloseInfFile(file);
+    GUID g; CHECK(SetupDiGetINFClassW(winf, &g, sec, 64, &n)); CHECK(!wcscmp(sec, L"Display") && !memcmp(&g, &display, 16));
+    CHECK(!SetupDiBuildClassInfoList(0, NULL, 0, &n)); IS(GetLastError(), ERROR_INSUFFICIENT_BUFFER); CHECK(n > 1);
+    std::vector<GUID> kinds(n); CHECK(SetupDiBuildClassInfoList(0, kinds.data(), n, &n));
+    key = SetupDiOpenClassRegKey(&display, KEY_READ); CHECK(key != INVALID_HANDLE_VALUE); IS(RegCloseKey(key), 0);
+    GUID nothing = { 1, 2, 3 }; CHECK(SetupDiOpenClassRegKey(&nothing, KEY_READ) == INVALID_HANDLE_VALUE); IS(GetLastError(), ERROR_INVALID_CLASS);
+    set = SetupDiGetClassDevsA(&display, NULL, NULL, DIGCF_PRESENT);
+    SP_DEVINFO_DATA one = { sizeof one }, chosen = { sizeof chosen };
+    CHECK(!SetupDiGetSelectedDevice(set, &chosen)); IS(GetLastError(), ERROR_NO_DEVICE_SELECTED);
+    CHECK(SetupDiEnumDeviceInfo(set, 0, &one)); CHECK(SetupDiSetSelectedDevice(set, &one)); CHECK(SetupDiGetSelectedDevice(set, &chosen)); IS(chosen.DevInst, one.DevInst);
+    SP_DRVINFO_DATA_W driver = { sizeof driver };
+    CHECK(!SetupDiGetSelectedDriverW(set, &one, &driver)); IS(GetLastError(), ERROR_NO_DRIVER_SELECTED); CHECK(SetupDiSetSelectedDriverW(set, &one, NULL));
+    SP_PROPCHANGE_PARAMS change = { { sizeof(SP_CLASSINSTALL_HEADER), DIF_PROPERTYCHANGE }, DICS_ENABLE, DICS_FLAG_GLOBAL, 0 }, back = { { sizeof(SP_CLASSINSTALL_HEADER) } };
+    CHECK(!SetupDiGetClassInstallParamsW(set, &one, &back.ClassInstallHeader, sizeof back, &n)); IS(GetLastError(), ERROR_NO_CLASSINSTALL_PARAMS);
+    CHECK(SetupDiSetClassInstallParamsW(set, &one, &change.ClassInstallHeader, sizeof change)); CHECK(SetupDiGetClassInstallParamsW(set, &one, &back.ClassInstallHeader, sizeof back, &n)); CHECK(!memcmp(&change, &back, sizeof back));
+    CHECK(!SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, &one)); IS(GetLastError(), sizeof(void *) == 4 ? ERROR_IN_WOW64 : ERROR_ACCESS_DENIED);
+    CHECK(SetupDiDestroyDeviceInfoList(set)); IS(CMP_WaitNoPendingInstallEvents(0), WAIT_OBJECT_0);
 }
 
 static BOOL CALLBACK old_device(const DIDEVICEINSTANCEA *i, void *p) { ((std::vector<DIDEVICEINSTANCEA> *)p)->push_back(*i); return DIENUM_CONTINUE; }

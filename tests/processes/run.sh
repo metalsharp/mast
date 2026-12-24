@@ -20,6 +20,9 @@ if [ $# = 0 ]; then
   for c in x86_64 i686; do
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/pseudo.c -o "$out/pseudo-$c.exe"
     (cd "$out" && "$mast" run "pseudo-$c.exe") || failed=$((failed + 1))
+    # What an installer puts into the registry's environment, two starts.
+    $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/variables.c -o "$out/variables-$c.exe" -lgdi32
+    for how in set ""; do (cd "$out" && MAST_CONTAINERS="$out/variables-$c" "$mast" run "variables-$c.exe" $how) || failed=$((failed + 1)); done
   done
 fi
 [ "$failed" = 0 ] && echo "processes: passed" || { echo "processes: $failed runs failed"; exit 1; }

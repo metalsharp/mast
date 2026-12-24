@@ -643,7 +643,7 @@ models of where threads meet.
 | Direct3D 10 in the alpha | The project's own demo | Owner |
 | Reported Windows | 11 25H2, build 26200 | [Microsoft's release information](https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information) |
 | Way into Mast | A `syscall` with a number of Mast's own | No real number has the top bit: [platform facts](platform-facts.md#service-numbers) |
-| Command key | Is Control with C, V, X, Z, A, S and Y, but not in full screen or with raw input | Design |
+| Command and Option keys | Are [the Mac's shortcuts](launching.md#mac-shortcuts), but not in full screen or with raw input | Design |
 | What processes share | Files that they map, not a service | Design, since M3 |
 
 </details>

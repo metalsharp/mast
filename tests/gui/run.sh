@@ -74,6 +74,21 @@ for c in x86_64 i686; do
   $c-w64-mingw32-g++ -O1 -Wall -Wno-missing-field-initializers -static "$here/shellfolders.cpp" "$out/icon-$c.o" -o "$out/program/shellfolders-$c.exe" -lole32 -luuid -lshlwapi -lshell32 -lgdi32
   MAST_PANEL_ANSWER="$a/chosen" MAST_CONTAINERS="$a/panels-$c" timeout 60 "$mast" run "$out/program/shellfolders-$c.exe" || code=$((code + 1))
 done
+# The Mac's shortcuts, as AppKit sends them, and with `keys windows` among a game's options none of them.
+shortcuts() { # COMPILER KEYS WANT
+  local o="$PWD/$out"
+  printf '%s\n' "window Shortcuts" "wait 300" "key cmd+right" "key f2" "key opt+left" "key shift+opt+left" "key f2" "key cmd+x" "key f2" "key cmd+left" "key cmd+v" "key f2" "key opt+backspace" "key f2" \
+    "key cmd+s" "key shift+cmd+s" "key shift+cmd+z" "key cmd+," "key cmd+." "key cmd+[" "key opt+up" "key cmd+up" "key cmd+enter" "key f3" "menu Show Files in Finder" "key f4" > "$o/shortcuts.script"
+  rm -f "$o/shown.log"
+  env ${2:+MAST_GAME_KEYS=$2} MAST_OPEN_LOG="$o/shown.log" MAST_INPUT_SCRIPT="$o/shortcuts.script" MAST_PASTEBOARD=mast.test.$$ MAST_CONTAINERS="$o/containers" timeout 60 "$mast" run --env MAST_PASTEBOARD=mast.test.$$ "$out/program/shortcuts-$1.exe" 2> /dev/null | tr -d '\r' > "$o/shortcuts.txt"
+  grep -q "^reveal $o/containers/[0-9a-f]*\$" "$o/shown.log" || { echo "FAIL: the program's files weren't shown: $(cat "$o/shown.log" 2>&1)"; return 1; }
+  [ "$(tr '\n' '|' < "$o/shortcuts.txt")" = "$3" ] || { echo "FAIL: shortcuts $1 $2: $(tr '\n' '|' < "$o/shortcuts.txt")"; return 1; }
+}
+for c in x86_64 i686; do
+  $c-w64-mingw32-gcc -O1 -Wall "$here/shortcuts.c" -o "$out/program/shortcuts-$c.exe" -lgdi32
+  shortcuts $c "" "23|71|[one two three] 13 13|ctrl+25|ctrl+shift+25|71|[one two three] 4 8|ctrl+58|char 24|71|[one three] 4 4|24|ctrl+56|char 22|71|[two one three] 4 4|ctrl+08|71|[two one three] 4 4|command 1|command 3|command 2|command 4|1B|char 27|alt+25 sys|alt+26 sys|ctrl+24|ctrl+0D|char 10|72|0 others down|73|" || code=$((code + 1))
+  shortcuts $c windows "27|71|[one two three] 1 1|alt+25 sys|shift+alt+25 sys|71|[one two three] 1 1|58|71|[oxne two three] 2 2|25|56|71|[oxxne two three] 2 2|alt+08 sys|menu|71|[oxxne two three] 2 2|53|shift+53|shift+5A|BC|BE|DB|alt+26 sys|26|0D|72|0 others down|73|" || code=$((code + 1))
+done
 tray 64 x86_64-w64-mingw32-gcc || code=$((code + 1))
 tray 32 i686-w64-mingw32-gcc || code=$((code + 1))
 # What programs register to open and what the shell makes of files, in a container of its own for each width.
