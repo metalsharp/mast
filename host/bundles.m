@@ -1,11 +1,17 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// host/bundles.m: the Mac's launchers for a container's programs, see runtime/src/bundles.rt. As a launch ends,
-// the runtime gives the shortcuts' programs, and this makes an app for each in ~/Applications/Mast, or in
-// MAST_BUNDLES, and takes away the ones it made before whose shortcuts are gone. A container's apps are listed
-// in its file .mast.bundles. Containers of MAST_CONTAINERS get apps only with MAST_BUNDLES, so tests never touch
-// the user's Applications folder.
+// host/bundles.m: the Mac's launchers for Windows programs: an app for each in ~/Applications/Mast, or in MAST_BUNDLES. There are three
+// kinds of them:
+//
+// - `shortcut`: what installers leave. As a launch ends, the runtime gives the shortcuts' programs, see runtime/src/bundles.rt.
+// - `own`: a program that was opened where it lies, such as a game in the Downloads folder, see `mast_app_add`.
+// - `game`: what a launcher in a container has installed. Its app has the launcher start it, see host/launchers.m.
+//
+// An app goes when its program does. One that a person took away isn't made again, until its program is a new one: a file that was
+// downloaded again, or a folder that was installed again. A container's file .mast.bundles has a line for each app, `app`, its path, its
+// identifier, which program it was made for, and the kind; and for each that was taken away, `gone`, its identifier and which program.
+// Containers of MAST_CONTAINERS get apps only with MAST_BUNDLES, so tests never touch the user's Applications folder.
 //
 // An app is a copy of Helpers/mast-stub with an Info.plist that names the program, its arguments, its container
 // and the framework, and the program's icon as icon.icns. The copy is signed again, ad hoc, as the app it is in:
@@ -16,23 +22,19 @@
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-#include <dlfcn.h>
 #import <AppKit/AppKit.h>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <spawn.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <unistd.h>
+#include "host/bundles.h"
+#include "include/mast.h"
 
-// One of the runtime's entries, see bundles.rt.
-typedef struct {
-    const char *name, *program;
-    const char *const *arguments;
-    const uint8_t *pixels;
-    uint64_t width, height, flags;
-    const char *key;
-    const char *const *types;
-} entry;
 
-static NSString *folder_for_apps(void) {
+NSString *mast_apps_folder(void) {
     const char *chosen = getenv("MAST_BUNDLES");
     if (chosen && *chosen) return [NSString stringWithUTF8String:chosen];
     if (getenv("MAST_CONTAINERS")) return nil;
@@ -170,8 +172,13 @@ static BOOL ours(NSString *app, NSString *container_id) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Contents/Info.plist"]];
     return [d[@"MastContainer"] isEqual:container_id];
 }
+static NSString *identifier_in(NSString *app) {
+    return [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Contents/Info.plist"]][@"CFBundleIdentifier"];
+}
+static NSString *identifier_of(const entry *e, NSString *container_id) {
+    return [NSString stringWithFormat:@"framework.mast.program.%@.%016llx", container_id, fnv(e->key)];
+}
 
-// Makes the app, or leaves one that is already right. Its path, or nil.
 extern char **environ;
 
 // Signs the app ad hoc with its bundle identifier.
@@ -197,31 +204,39 @@ static NSString *stub_version(NSString *source) {
     return [NSString stringWithFormat:@"%lld.%ld.%lld", (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, (long long)st.st_size];
 }
 
-static NSString *make(const entry *e, NSString *folder, NSString *container_id, NSString *framework, NSArray *listed) {
+// Makes the app, or leaves one that is already right. Its path, or nil. `more` goes into its Info.plist, and `icon_of`, which may be nil,
+// gives the entry its pixels if the app has to be made.
+static NSString *make(entry *e, NSString *folder, NSString *container_id, NSString *framework, NSSet *listed, NSDictionary *more, void (^icon_of)(entry *)) {
     NSFileManager *files = [NSFileManager defaultManager];
     NSString *name = clean_name(e->name);
     NSString *app = [folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"app"]];
-    // A name that another container's app has gets the container's id after it.
-    if ([files fileExistsAtPath:app] && !ours(app, container_id) && ![listed containsObject:app])
+    NSString *identifier = identifier_of(e, container_id);
+    // A name that another app has gets the container's id after it, or this one's own number.
+    if ([files fileExistsAtPath:app] && !(ours(app, container_id) && ([identifier_in(app) isEqual:identifier] || [listed containsObject:app])))
         app = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ (%@).app", name, [container_id substringToIndex:MIN(6, container_id.length)]]];
+    if ([files fileExistsAtPath:app] && ![identifier_in(app) isEqual:identifier] && ![listed containsObject:app])
+        app = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ (%@).app", name, [identifier substringFromIndex:identifier.length - 6]]];
     NSString *contents = [app stringByAppendingPathComponent:@"Contents"];
     NSString *icon = [contents stringByAppendingPathComponent:@"Resources/icon.icns"];
     NSString *plist = [contents stringByAppendingPathComponent:@"Info.plist"];
     NSString *stub = [contents stringByAppendingPathComponent:@"MacOS/mast-stub"];
-    BOOL has_icon = e->pixels && e->width;
     NSString *source = [framework stringByAppendingPathComponent:@"Helpers/mast-stub"];
-    NSMutableDictionary *info = [[info_for(e, name, container_id, framework, has_icon) mutableCopy] autorelease];
+    NSMutableDictionary *info = [[info_for(e, name, container_id, framework, YES) mutableCopy] autorelease];
+    if (more) [info addEntriesFromDictionary:more];
     info[@"MastStub"] = stub_version(source);
-    NSDictionary *was = [NSDictionary dictionaryWithContentsOfFile:plist];
-    if ([was isEqual:info] && [files fileExistsAtPath:stub] && (!has_icon || [files fileExistsAtPath:icon])) return app;
+    NSMutableDictionary *was = [NSMutableDictionary dictionaryWithContentsOfFile:plist];
+    if (was && [files fileExistsAtPath:stub] && (!was[@"CFBundleIconFile"] || [files fileExistsAtPath:icon])) {
+        // One without an icon is as right as it was, if there is none now either.
+        if (!was[@"CFBundleIconFile"] && (icon_of || !e->pixels)) was[@"CFBundleIconFile"] = @"icon";
+        if ([was isEqual:info]) return app;
+    }
+    if (!e->pixels && icon_of) icon_of(e);
+    BOOL has_icon = e->pixels && e->width;
     [files removeItemAtPath:app error:nil];
     if (![files createDirectoryAtPath:[contents stringByAppendingPathComponent:@"MacOS"] withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
     [files createDirectoryAtPath:[contents stringByAppendingPathComponent:@"Resources"] withIntermediateDirectories:YES attributes:nil error:nil];
     if (![files copyItemAtPath:source toPath:stub error:nil]) { [files removeItemAtPath:app error:nil]; return nil; }
-    if (has_icon && !write_icon(e, icon)) {
-        info = [[info_for(e, name, container_id, framework, NO) mutableCopy] autorelease];
-        info[@"MastStub"] = stub_version(source);
-    }
+    if (!has_icon || !write_icon(e, icon)) [info removeObjectForKey:@"CFBundleIconFile"];
     [info writeToFile:plist atomically:YES];
     [@"APPL????" writeToFile:[contents stringByAppendingPathComponent:@"PkgInfo"] atomically:YES encoding:NSASCIIStringEncoding error:nil];
     if (!sign(app, info[@"CFBundleIdentifier"])) { [files removeItemAtPath:app error:nil]; return nil; }
@@ -229,42 +244,239 @@ static NSString *make(const entry *e, NSString *folder, NSString *container_id, 
     return app;
 }
 
-int64_t mast_bundles_update(const char *container, const entry *entries, uint64_t count) {
+// Which file or folder is at a path: another one that comes in its place is told from it, and so is one that is downloaded again.
+NSString *mast_which(NSString *path) {
+    struct stat st;
+    if (stat([path fileSystemRepresentation], &st)) return @"";
+    return [NSString stringWithFormat:@"%llu.%lld", (unsigned long long)st.st_ino, (long long)st.st_birthtimespec.tv_sec];
+}
+// Whether a file is gone, rather than on a disk that isn't there now.
+BOOL mast_is_gone(NSString *path) {
+    struct stat st;
+    if (stat([path fileSystemRepresentation], &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) return NO;
+    NSArray *parts = [path pathComponents];
+    if (parts.count < 3 || ![parts[1] isEqual:@"Volumes"]) return YES;
+    NSString *volume = [@"/Volumes" stringByAppendingPathComponent:parts[2]];
+    struct statfs fs;
+    return statfs([volume fileSystemRepresentation], &fs) == 0 && !strcmp(fs.f_mntonname, [volume fileSystemRepresentation]);
+}
+
+// A container's list, one process at a time.
+static int lock_list(NSString *place) {
+    int f = open([[place stringByAppendingPathComponent:@".mast.bundles.lock"] fileSystemRepresentation], O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (f >= 0) flock(f, LOCK_EX);
+    return f;
+}
+static NSMutableArray<NSArray *> *read_list(NSString *place) {
+    NSMutableArray *lines = [NSMutableArray array];
+    NSString *text = [NSString stringWithContentsOfFile:[place stringByAppendingPathComponent:@".mast.bundles"] encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) if (line.length) [lines addObject:[line componentsSeparatedByString:@"\t"]];
+    return lines;
+}
+static void write_list(NSString *place, NSArray<NSArray *> *lines) {
+    NSMutableString *text = [NSMutableString string];
+    for (NSArray *line in lines) [text appendFormat:@"%@\n", [line componentsJoinedByString:@"\t"]];
+    [text writeToFile:[place stringByAppendingPathComponent:@".mast.bundles"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+static BOOL is_app(NSArray *line) { return line.count >= 2 && [line[0] isEqual:@"app"]; }
+static NSString *kind_of(NSArray *line) { return line.count >= 5 ? line[4] : @"shortcut"; }
+
+NSArray<NSDictionary *> *mast_apps_listed(NSString *place) {
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSArray *line in read_list(place)) if (is_app(line))
+        [all addObject:@{@"path": line[1], @"kind": kind_of(line), @"info": [NSDictionary dictionaryWithContentsOfFile:[line[1] stringByAppendingPathComponent:@"Contents/Info.plist"]] ?: @{}}];
+    return all;
+}
+
+static void log_app(NSString *what, NSString *app) {
+    const char *log = getenv("MAST_BUNDLES_LOG");
+    FILE *f = log && *log ? fopen(log, "a") : NULL;
+    if (f) { fprintf(f, "%s %s\n", [what UTF8String], [app fileSystemRepresentation]); fclose(f); }
+}
+
+uint64_t mast_apps_set(NSString *place, NSString *kind, entry *entries, uint64_t count, BOOL all, NSDictionary *(^more_of)(uint64_t), void (^icon_of)(uint64_t, entry *)) {
+    NSString *folder = mast_apps_folder(), *framework = framework_folder(), *container_id = [place lastPathComponent];
+    if (!folder || !framework) return 0;
+    NSFileManager *files = [NSFileManager defaultManager];
+    int lock = lock_list(place);
+    NSMutableArray<NSArray *> *lines = read_list(place), *after = [NSMutableArray array];
+    NSMutableSet *listed = [NSMutableSet set], *now = [NSMutableSet set];
+    for (NSArray *line in lines) if (is_app(line)) [listed addObject:line[1]];
+    if (count) [files createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    uint64_t made = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        entry *e = &entries[i];
+        NSMutableDictionary *more = [NSMutableDictionary dictionaryWithDictionary:more_of ? more_of(i) : @{}];
+        more[@"MastKind"] = kind;
+        NSString *identifier = identifier_of(e, container_id);
+        NSString *program = [NSString stringWithUTF8String:e->program];
+        NSString *which = more[@"MastWhich"] ?: mast_which([program stringByDeletingLastPathComponent]);
+        // Taken away before, and still the same program?
+        BOOL gone = NO;
+        for (NSArray *line in [[lines copy] autorelease]) {
+            if (line.count < 3 || ![line[0] isEqual:@"gone"] || ![line[1] isEqual:identifier]) continue;
+            if ([line[2] isEqual:which]) gone = YES; else [lines removeObject:line];
+        }
+        // Taken away since it was made? A list from before kept the paths alone.
+        NSString *usual = [folder stringByAppendingPathComponent:[clean_name(e->name) stringByAppendingPathExtension:@"app"]];
+        for (NSArray *line in lines) {
+            if (!is_app(line) || !(line.count >= 5 ? [line[2] isEqual:identifier] : [line[1] isEqual:usual]) || [files fileExistsAtPath:line[1]]) continue;
+            if (line.count >= 5 && ![line[3] isEqual:which]) continue;
+            gone = YES;
+            [after addObject:@[@"gone", identifier, which]];
+            log_app(@"gone", line[1]);
+        }
+        if (gone) continue;
+        NSString *app = make(e, folder, container_id, framework, listed, more, icon_of ? ^(entry *x) { icon_of(i, x); } : nil);
+        if (!app || [now containsObject:app]) continue;
+        [now addObject:app];
+        [after addObject:@[@"app", app, identifier, which, kind]];
+        log_app(@"app", app);
+        made++;
+    }
+    for (NSArray *line in lines) {
+        if (!is_app(line)) { [after addObject:line]; continue; }
+        if ([now containsObject:line[1]]) continue;
+        BOOL there = [files fileExistsAtPath:line[1]];
+        if (![kind_of(line) isEqual:kind] || !all) {
+            // One that this call is about is in `after` already.
+            BOOL same = NO;
+            for (NSArray *a in after) if (a.count >= 3 && line.count >= 3 && [a[0] isEqual:@"gone"] && [a[1] isEqual:line[2]]) same = YES;
+            if (!same) [after addObject:line];
+            continue;
+        }
+        // An app whose program is gone goes too, as after an uninstaller; one in the Trash stays there.
+        if (there && ours(line[1], container_id)) { [files removeItemAtPath:line[1] error:nil]; log_app(@"removed", line[1]); }
+    }
+    if (after.count || lines.count) write_list(place, after);
+    if (lock >= 0) close(lock);
+    return made;
+}
+
+// The shortcuts' programs, as a launch ends.
+int64_t mast_bundles_update(const char *container, entry *entries, uint64_t count) {
     @autoreleasepool {
-        NSString *folder = folder_for_apps();
-        NSString *framework = framework_folder();
-        if (!folder || !framework || !container) return 0;
+        if (!mast_apps_folder() || !container) return 0;
         NSString *place = [NSString stringWithUTF8String:container];
-        NSString *container_id = [place lastPathComponent];
-        NSString *manifest = [place stringByAppendingPathComponent:@".mast.bundles"];
-        NSString *before = [NSString stringWithContentsOfFile:manifest encoding:NSUTF8StringEncoding error:nil];
-        NSMutableArray *listed = [NSMutableArray array];
-        NSMutableArray *asked = [NSMutableArray array];
-        for (NSString *line in [before componentsSeparatedByString:@"\n"]) {
-            if ([line hasPrefix:@"app\t"]) [listed addObject:[line substringFromIndex:4]];
-            else if (line.length) [asked addObject:line];
+        uint64_t n = mast_apps_set(place, @"shortcut", entries, count, YES, nil, nil);
+        mast_launchers_update(place);
+        mast_watch_update();
+        return (int64_t)n;
+    }
+}
+
+// Pixels of the largest image of a file in memory, such as an icon's, as an entry has them. The caller frees them.
+BOOL mast_pixels(NSData *data, entry *e, BOOL square) {
+    CGImageSourceRef from = CGImageSourceCreateWithData((CFDataRef)data, NULL);
+    CGImageRef best = NULL;
+    for (size_t i = 0; from && i < CGImageSourceGetCount(from); i++) {
+        CGImageRef one = CGImageSourceCreateImageAtIndex(from, i, NULL);
+        if (one && (!best || CGImageGetWidth(one) > CGImageGetWidth(best))) { if (best) CGImageRelease(best); best = one; } else if (one) CGImageRelease(one);
+    }
+    if (from) CFRelease(from);
+    if (!best) return NO;
+    size_t w = CGImageGetWidth(best), h = CGImageGetHeight(best);
+    if (square && w != h) {
+        size_t side = MIN(w, h);
+        CGImageRef part = CGImageCreateWithImageInRect(best, CGRectMake((w - side) / 2, (h - side) / 2, side, side));
+        CGImageRelease(best);
+        best = part, w = h = side;
+    }
+    BOOL ok = NO;
+    if (w && h && w <= 4096 && h <= 4096) {
+        void *pixels = calloc(w * h, 4);
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef c = CGBitmapContextCreate(pixels, w, h, 8, 4 * w, space, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+        CGColorSpaceRelease(space);
+        if (c) { CGContextDrawImage(c, CGRectMake(0, 0, w, h), best); CGContextRelease(c); e->pixels = pixels; e->width = w; e->height = h; ok = YES; } else free(pixels);
+    }
+    CGImageRelease(best);
+    return ok;
+}
+void mast_program_pixels(NSString *program, entry *e) {
+    void *icon = NULL;
+    size_t size = 0;
+    if (mast_program_icon([program fileSystemRepresentation], &icon, &size) != MAST_OK) return;
+    mast_pixels([NSData dataWithBytes:icon length:size], e, NO);
+    free(icon);
+}
+
+// Whether a program is one that installs others: what those install gets apps, and they don't. The words are those that Windows'
+// installer detection looks for, by Microsoft's "User Account Control: Detect application installations".
+static BOOL installs(NSString *program, const mast_image_info *info) {
+    NSString *words = [[NSString stringWithFormat:@"%@ %s %s", [program lastPathComponent], info->product, info->description] lowercaseString];
+    for (NSString *w in @[@"install", @"setup", @"update", @"redist", @"uninst"]) if ([words containsString:w]) return YES;
+    return NO;
+}
+
+mast_status mast_app_add(const char *exe_path, mast_container *container) {
+    if (!exe_path || !container) return MAST_INVALID_ARGUMENT;
+    @autoreleasepool {
+        char real[4096];
+        if (!realpath(exe_path, real)) return MAST_NOT_FOUND;
+        NSString *program = [NSString stringWithUTF8String:real], *place = [NSString stringWithUTF8String:mast_container_path(container)];
+        if (!mast_apps_folder()) return MAST_UNSUPPORTED;
+        mast_image_info info = {sizeof info};
+        mast_status status = mast_inspect(real, &info);
+        if (status != MAST_OK) return status;
+        char seen[4096];
+        NSString *inside = realpath([[place stringByDeletingLastPathComponent] fileSystemRepresentation], seen) ? [NSString stringWithFormat:@"%s/", seen] : @"/";
+        // What is installed in a container or by a launcher has its app from there, and what an installer unpacks is gone soon.
+        if (info.is_library || installs(program, &info) || [program hasPrefix:inside] || [program containsString:@"/steamapps/common/"]
+            || (!getenv("MAST_BUNDLES") && [program hasPrefix:@"/private/var/folders/"])) return MAST_UNSUPPORTED;
+        NSString *name = info.product[0] ? [NSString stringWithUTF8String:info.product] : [[program lastPathComponent] stringByDeletingPathExtension];
+        const char *none[] = {NULL};
+        entry e = {.name = [name UTF8String], .program = real, .arguments = none, .key = real, .types = none, .flags = info.is_game ? 1 : 0};
+        NSMutableDictionary *more = [NSMutableDictionary dictionaryWithObject:mast_which(program) forKey:@"MastWhich"];
+        // Where it is found again when it is moved.
+        NSData *mark = [[NSURL fileURLWithPath:program] bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark includingResourceValuesForKeys:nil relativeToURL:nil error:nil];
+        if (mark) more[@"MastBookmark"] = mark;
+        uint64_t n = mast_apps_set(place, @"own", &e, 1, NO, ^(uint64_t i) { return (NSDictionary *)more; }, ^(uint64_t i, entry *x) { mast_program_pixels(program, x); });
+        free((void *)e.pixels);
+        mast_watch_update();
+        return n ? MAST_OK : MAST_UNSUPPORTED;
+    }
+}
+
+// The apps of one container whose programs are gone, or somewhere else now.
+static void sweep(NSString *place) {
+    NSString *container_id = [place lastPathComponent];
+    for (NSDictionary *one in mast_apps_listed(place)) {
+        NSString *program = one[@"info"][@"MastProgram"], *kind = one[@"kind"];
+        if (!program || [kind isEqual:@"game"] || !mast_is_gone(program)) continue;
+        NSString *moved = nil;
+        if ([kind isEqual:@"own"] && one[@"info"][@"MastBookmark"]) {
+            NSURL *u = [NSURL URLByResolvingBookmarkData:one[@"info"][@"MastBookmark"] options:NSURLBookmarkResolutionWithoutUI | NSURLBookmarkResolutionWithoutMounting relativeToURL:nil bookmarkDataIsStale:NULL error:nil];
+            NSString *at = [u path];
+            if (at && access([at fileSystemRepresentation], F_OK) == 0 && ![at containsString:@"/.Trash/"] && ![at containsString:@"/.Trashes/"]) moved = at;
         }
-        if (!count && !listed.count) return 0;
-        [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
-        NSMutableArray *now = [NSMutableArray array];
-        for (uint64_t i = 0; i < count; i++) {
-            NSString *app = make(&entries[i], folder, container_id, framework, listed);
-            if (app && ![now containsObject:app]) [now addObject:app];
+        int lock = lock_list(place);
+        NSMutableArray *after = [NSMutableArray array];
+        for (NSArray *line in read_list(place)) if (!(is_app(line) && [line[1] isEqual:one[@"path"]])) [after addObject:line];
+        write_list(place, after);
+        if (lock >= 0) close(lock);
+        BOOL there = [[NSFileManager defaultManager] fileExistsAtPath:one[@"path"]];
+        if (there && ours(one[@"path"], container_id)) { [[NSFileManager defaultManager] removeItemAtPath:one[@"path"] error:nil]; log_app(@"removed", one[@"path"]); }
+        // It had an app where it was, so it gets one where it is.
+        mast_container *c = NULL;
+        if (moved && there && mast_container_open([container_id UTF8String], &c) == MAST_OK) { mast_app_add([moved fileSystemRepresentation], c); mast_container_free(c); }
+    }
+}
+
+mast_status mast_apps_update(void) {
+    @autoreleasepool {
+        if (!mast_apps_folder()) return MAST_UNSUPPORTED;
+        mast_container **list = NULL;
+        size_t count = 0;
+        mast_status status = mast_container_list(&list, &count);
+        if (status != MAST_OK) return status;
+        for (size_t i = 0; i < count; i++) @autoreleasepool {
+            NSString *place = [NSString stringWithUTF8String:mast_container_path(list[i])];
+            sweep(place);
+            mast_launchers_update(place);
         }
-        // An app whose shortcut is gone goes too, as after an uninstaller; one in the Trash stays there.
-        for (NSString *app in listed) {
-            if ([now containsObject:app] || ![[NSFileManager defaultManager] fileExistsAtPath:app] || !ours(app, container_id)) continue;
-            [[NSFileManager defaultManager] removeItemAtPath:app error:nil];
-        }
-        NSMutableString *after = [NSMutableString string];
-        for (NSString *app in now) [after appendFormat:@"app\t%@\n", app];
-        for (NSString *line in asked) [after appendFormat:@"%@\n", line];
-        [after writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        const char *log = getenv("MAST_BUNDLES_LOG");
-        if (log && *log) {
-            FILE *f = fopen(log, "a");
-            if (f) { for (NSString *app in now) fprintf(f, "app %s\n", [app fileSystemRepresentation]); fclose(f); }
-        }
-        return (int64_t)now.count;
+        mast_container_list_free(list, count);
+        mast_watch_update();
+        return MAST_OK;
     }
 }

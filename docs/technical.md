@@ -16,7 +16,7 @@ How to run, build and test Mast, and what is where in this repository. [How it w
 ## The command
 
 ```sh
-build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, containers, doctor, version, help
+build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, check, trace, apps, containers, doctor, version, help
 ```
 
 | Command | What it does |
@@ -24,6 +24,8 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, con
 | `mast run` | Runs a program and gives its exit code. `--in`, `--container`, `--env` and `--trace` go before the program |
 | `mast inspect` | Says what a program is, without running it |
 | `mast check` | Lists each Windows function that a program imports and how much of it Mast has. It ends with 0, 1 or 2 |
+| `mast trace` | Runs a program, and each of its processes writes its calls to Windows into a file |
+| `mast apps` | Lists the Mac's apps of Windows programs, adds one, or brings them up to date: see [Starting programs](launching.md) |
 | `mast containers` | Lists the containers, gives the path of one, or deletes it |
 | `mast doctor` | Looks whether this Mac has what Mast needs |
 
@@ -69,6 +71,7 @@ tests/processes/run.sh            # child processes, pipes, cmd.exe
 tests/sockets/run.sh              # Windows Sockets
 tests/stress/run.sh 3             # M3's exit test: Node.js, LuaJIT and PyPy, three rounds
 tests/gui/run.sh                  # windows, controls, dialogs, the shell, embedding, Mac apps for programs
+tests/launching/run.sh             # programs from the internet, their apps, and apps for games of launchers
 tests/cxx/run.sh                  # C++ of every Visual C++ runtime from 2005 on
 tests/sandbox/run.sh              # an app in the App Sandbox that runs a program
 tests/narrow/run.sh               # 32-bit programs: structures and functions against the compiler; both.sh, cxx.sh, crt.sh and patched.c run them

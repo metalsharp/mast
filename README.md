@@ -35,6 +35,7 @@ ___
 | Using and building Mast | |
 | --- | --- |
 | [Technical guide](docs/technical.md) | Commands, what is where in this repository, building and testing |
+| [Starting programs](docs/launching.md) | Double-clicking an `.exe`, apps for games of launchers, ReShade and other mods |
 | [Signature table](signatures/README.md) | How each Windows function is described, and how much of it is there |
 | [Platform facts](docs/platform-facts.md) | What was measured or looked up about macOS and Windows |
 | [Differences from Windows](docs/deviations.md) | Where Mast's windows differ from Microsoft's pages, and why |

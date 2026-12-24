@@ -30,12 +30,14 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I . -c host/input.m -o bu
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/tray.m -o build/host/tray.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/dock.m -o build/host/dock.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/panel.m -o build/host/panel.o
-compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/bundles.m -o build/host/bundles.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I . -c host/bundles.m -o build/host/bundles.o
+compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c host/launchers.m -o build/host/launchers.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -c host/locale.m -o build/host/locale.o
 compile -Wall -Werror -O2 -c host/draw.c -o build/host/draw.o
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -c host/print.m -o build/host/print.o
 compile -Wall -Werror -O2 -c host/priority.c -o build/host/priority.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/secure.c -o build/host/secure.o
+compile -Wall -Werror -O2 -c host/signer.c -o build/host/signer.o
 compile -Wall -Werror -O2 -c host/translations.c -o build/host/translations.o
 compile -Wall -Werror -O2 -I "$third/native/include" -c host/tls.c -o build/host/tls.o
 compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o

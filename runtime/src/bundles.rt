@@ -99,6 +99,8 @@ fn walk<S: Sys>(s: &S, folder: Wide, depth: u64, list: u64) -> Result<(), Fault>
             if depth < 3 { walk(s, path, depth + 1, list)?; }
         } else if ends_with(name, b".lnk") {
             add_link(s, path, folder, name.first(name.count - 4), list)?;
+        } else if ends_with(name, b".url") {
+            add_internet_shortcut(s, path, name.first(name.count - 4), list)?;
         }
         i += 1;
     }
@@ -111,6 +113,61 @@ fn add_link<S: Sys>(s: &S, path: Wide, folder: Wide, title: Wide, list: u64) -> 
     let (at, size) = match crate::shelllink::read_whole(s, path)? { Some(r) => r, None => return Ok(()) };
     let link = match crate::shelllink::decode(s, at, size, folder) { Some(l) => l, None => return Ok(()) };
     add_program(s, list, title, link.path, link.arguments, link.icon, link.icon_index, path)
+}
+
+/// The value of a line `name=` of a shortcut to a link, or empty.
+fn line_value<S: Sys>(s: &S, at: u64, size: u64, name: &[u8]) -> Wide {
+    let n = name.len() as u64;
+    let mut i = 0u64;
+    while i < size {
+        let mut end = i;
+        while end < size && peek8(at + end) != 10 && peek8(at + end) != 13 { end += 1; }
+        if end - i > n && starts_any(at + i, name) { return text::widen(s, text::UTF8, at + i + n, end - i - n).0; }
+        i = end + 1;
+    }
+    Wide { at: 0, count: 0 }
+}
+fn starts_any(at: u64, name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < name.len() { if lower(peek8(at + i as u64)) != lower(name[i] as u64) { return false; } i += 1; }
+    true
+}
+/// A launcher's shortcut to a game is a link with a scheme of its own: the app starts the scheme's program with it. Steam's games
+/// have apps from Steam's own lists, see host/launchers.m.
+fn add_internet_shortcut<S: Sys>(s: &S, path: Wide, title: Wide, list: u64) -> Result<(), Fault> {
+    let (at, size) = match crate::shelllink::read_whole(s, path)? { Some(r) => r, None => return Ok(()) };
+    if size > 0x10000 { return Ok(()); }
+    let link = keep_wide(line_value(s, at, size, b"URL="));
+    let colon = link.find(58);
+    if colon < 2 || colon >= link.count || colon > 40 { return Ok(()); }
+    let scheme = link.first(colon);
+    if scheme.is(b"http") || scheme.is(b"https") || scheme.is(b"file") || scheme.is(b"steam") { return Ok(()); }
+    let mut r = 0usize;
+    while r < CLASSES.len() {
+        let command = match crate::registry::open(s, 0, ascii(s, CLASSES[r])) {
+            Ok(classes) => match crate::registry::open(s, classes, scheme) {
+                Ok(key) => match crate::registry::open(s, key, ascii(s, COMMAND)) { Ok(c) => text_value(c, Wide { at: 0, count: 0 }), Err(_) => Wide { at: 0, count: 0 } },
+                Err(_) => Wide { at: 0, count: 0 },
+            },
+            Err(_) => Wide { at: 0, count: 0 },
+        };
+        r += 1;
+        if command.count == 0 { continue; }
+        let quoted = command.get(0) == 34;
+        let program = if quoted { let rest = command.from(1); rest.first(rest.find(34)) } else { crate::assoc::program_of(s, command) };
+        // The rest of the command, with the link in the place of %1.
+        let rest = command.from(program.count + if quoted { 2 } else { 0 });
+        let mut b = Buffer::new(s);
+        let mut i = 0u64;
+        while i < rest.count {
+            if rest.get(i) == 37 && i + 1 < rest.count && (rest.get(i + 1) == 49 || lower(rest.get(i + 1)) == 108) { b.wide(link); i += 2; continue; }
+            b.unit(rest.get(i));
+            i += 1;
+        }
+        let arguments = keep_wide(b.done());
+        return add_program(s, list, title, keep_wide(program), arguments, Wide { at: 0, count: 0 }, 0, path);
+    }
+    Ok(())
 }
 
 /// An app for a program, unless the list has it already with the same arguments.
@@ -300,6 +357,9 @@ fn uninstall_entries<S: Sys>(s: &S, path: Wide, list: u64) -> Result<(), Fault> 
         if comma != 0 && comma <= icon.count { icon = icon.first(comma - 1); }
         if icon.count >= 1 && icon.get(icon.count - 1) == 34 { icon = icon.first(icon.count - 1); }
         if name.count == 0 || !ends_with(icon, b".exe") { continue; }
+        // What a setup keeps for changing or removing what it installed is no program to start, nor are Microsoft's runtimes.
+        let last = icon.from(icon.after_last(92));
+        if has(icon, b"\\package cache\\") || has(last, b"setup") || has(last, b"install") || has(last, b"redist") || has(name, b"redistributable") { continue; }
         if has_program(s, list, icon) { continue; }
         let key = crate::registry::path_of(s, entry);
         add_program(s, list, name, icon, Wide { at: 0, count: 0 }, Wide { at: 0, count: 0 }, 0, key)?;

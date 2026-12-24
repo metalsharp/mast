@@ -52,6 +52,19 @@ static void complete(SecTrustRef *trust, CFMutableArrayRef list, SecPolicyRef po
 static void join(verdict *v, int trusted);
 // Judges the first of the certificates with the help of the others. `how`: 1 for a TLS server, 2 for a signer of code,
 // 0 for any use; 16 if it may ask the network; 32 if only the given roots count; from bit 32 on the time in seconds since 1970, or 0 for now.
+// For host/signer.c: puts the certificates that a chain leaves out into it, from where they say they are.
+void mast_complete(SecTrustRef *trust, CFMutableArrayRef list, SecPolicyRef policy) { complete(trust, list, policy); }
+// Microsoft's own roots, for host/signer.c.
+CFArrayRef mast_roots_of_windows(void) {
+    CFMutableArrayRef list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    for (size_t i = 0; i < sizeof microsoft_roots / sizeof *microsoft_roots; i++) {
+        CFDataRef d = CFDataCreate(NULL, microsoft_roots[i].at, microsoft_roots[i].size);
+        SecCertificateRef c = SecCertificateCreateWithData(NULL, d);
+        if (c) { CFArrayAppendValue(list, c); CFRelease(c); }
+        CFRelease(d);
+    }
+    return list;
+}
 static verdict *judge(const uint8_t *at, uint64_t count, const char *host, uint64_t how, const uint8_t *roots, uint64_t root_count) {
     CFMutableArrayRef list = certificates(at, count);
     if (!list) return NULL;

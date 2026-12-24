@@ -5,7 +5,8 @@
 // mast.framework and starts programs with mast_launch, and quits when the last of them has ended.
 //
 // - Mast.app (built without MAST_APP_STUB) opens .exe files that it is given, each in its own container, and asks for
-//   one if it is opened on its own. Its framework is in its Contents/Frameworks, or beside it in a build.
+//   one if it is opened on its own. Its framework is in its Contents/Frameworks, or beside it in a build. Before a program that was
+//   downloaded runs for the first time it asks, and says who signed it. A program that has started gets an app in ~/Applications/Mast.
 // - mast-stub is the program of each app in ~/Applications/Mast, see host/bundles.m: its Info.plist names the
 //   program (MastProgram), its arguments, its container and the framework. Documents dropped on the app become
 //   grants of the container, and the program gets them as the paths it sees. The stub stays in the background,
@@ -14,12 +15,14 @@
 // Both ask once, for an app of ~/Applications/Mast that is now in the Trash, whether to delete its container too.
 //
 // MAST_APP_LOG, for tests, names a file that gets a line for each program started, each that ended and each
-// failure, and turns the alerts off; MAST_TRASH_ANSWER answers the question about the Trash.
+// failure, and turns the alerts off; MAST_TRASH_ANSWER answers the question about the Trash, and MAST_OPEN_ANSWER the one about a
+// downloaded program.
 
 #import <AppKit/AppKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <dlfcn.h>
 #include <sys/sysctl.h>
+#include <sys/xattr.h>
 #include <mast.h>
 
 static struct {
@@ -32,6 +35,10 @@ static struct {
     void (*container_free)(mast_container *);
     mast_status (*container_grant)(mast_container *, const char *, mast_access, char *, size_t);
     const char *(*container_path)(mast_container *);
+    mast_status (*container_for)(const char *, mast_container **);
+    int (*signer)(const char *, char *, size_t);
+    mast_status (*app_add)(const char *, mast_container *);
+    mast_status (*apps_update)(void);
 } mast;
 
 static void note(const char *what, const char *path, int code) {
@@ -65,8 +72,12 @@ static BOOL load_framework(void) {
     mast.container_free = dlsym(h, "mast_container_free");
     mast.container_grant = dlsym(h, "mast_container_grant");
     mast.container_path = dlsym(h, "mast_container_path");
+    mast.container_for = dlsym(h, "mast_container_for");
+    mast.signer = dlsym(h, "mast_signer");
+    mast.app_add = dlsym(h, "mast_app_add");
+    mast.apps_update = dlsym(h, "mast_apps_update");
     return mast.launch && mast.wait_async && mast.release && mast.strerror && mast.container_open && mast.container_delete
-        && mast.container_free && mast.container_grant && mast.container_path;
+        && mast.container_free && mast.container_grant && mast.container_path && mast.container_for && mast.signer && mast.app_add && mast.apps_update;
 }
 
 #ifdef MAST_APP_STUB
@@ -122,12 +133,37 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
     mast_status status = mast.launch([path fileSystemRepresentation], argv, &o, &process);
     free(argv);
     if (status != MAST_OK) {
+#ifdef MAST_APP_STUB
+        // Its program may have been deleted, and then this app goes too.
+        if (status == MAST_NOT_FOUND) {
+            [self complain:@"The program isn't there any more." about:path because:@"If it was deleted, this app goes too. If it is on a disk that isn't connected, connect it and try again."];
+            mast.apps_update();
+            [self quitIfIdle];
+            return;
+        }
+#endif
         [self complain:@"The program can't be opened." about:path because:[NSString stringWithUTF8String:mast.strerror(status)]];
         [self quitIfIdle];
         return;
     }
     running++;
     note("started", [path fileSystemRepresentation], 0);
+#ifndef MAST_APP_STUB
+    // Its app is made beside it, which the program needn't wait for.
+    running++;
+    NSString *program = [path copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        mast_container *own = NULL;
+        mast_status made = mast.container_for([program fileSystemRepresentation], &own);
+        if (made == MAST_OK) { made = mast.app_add([program fileSystemRepresentation], own); mast.container_free(own); }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (made == MAST_OK) note("app", [program fileSystemRepresentation], 0);
+            [program release];
+            self->running--;
+            [self quitIfIdle];
+        });
+    });
+#endif
     for (NSString *a in arguments) note("argument", [a UTF8String], 0);
     NSString *kept = [path copy];
     mast.wait_async(process, dispatch_get_main_queue(), ^(int code) {
@@ -179,15 +215,56 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
     return NO;
 }
 #else
+// Whether a downloaded program may run: asked once, before it runs for the first time. macOS asks that for its own programs only. The
+// answer is kept with the file, so one that is downloaded again is asked about again.
+- (BOOL)mayOpen:(NSString *)path {
+    static const char *const kept = "framework.mast.opened";
+    const char *file = [path fileSystemRepresentation];
+    char mark[1024];
+    ssize_t n = getxattr(file, "com.apple.quarantine", mark, sizeof mark - 1, 0, 0);
+    if (n <= 0 || getxattr(file, kept, NULL, 0, 0, 0) >= 0) return YES;
+    mark[n] = 0;
+    // Flags, the time, the program that downloaded it, and an identifier.
+    NSArray *parts = [[NSString stringWithUTF8String:mark] componentsSeparatedByString:@";"];
+    NSString *by = parts.count > 2 && [parts[2] length] ? parts[2] : nil;
+    char name[256];
+    int is = mast.signer(file, name, sizeof name);
+    note(is == 1 ? "signer" : is ? "badsigner" : "unsigned", is == 1 ? name : file, 0);
+    BOOL yes = NO;
+    const char *given = getenv("MAST_OPEN_ANSWER");
+    if (given) yes = !strcmp(given, "open");
+    else if (quiet()) yes = YES;
+    else {
+        NSAlert *alert = [[NSAlert alloc] init];
+        [alert setMessageText:[NSString stringWithFormat:@"Open “%@”?", [path lastPathComponent]]];
+        NSString *who = is == 1 ? [NSString stringWithFormat:@"It is signed by %s.", name]
+            : is ? @"Its signature isn't valid: it was changed after it was signed, or its signer can't be verified. Open it only if you trust where it comes from."
+            : @"It isn't signed, so nobody can say who made it. Open it only if you trust where it comes from.";
+        [alert setInformativeText:[NSString stringWithFormat:@"%@\n\n%@ Windows programs can use your files in the folders that they are given.", by ? [NSString stringWithFormat:@"%@ downloaded this Windows program from the internet.", by] : @"This Windows program was downloaded from the internet.", who]];
+        if (is < 0) [alert setAlertStyle:NSAlertStyleCritical];
+        [alert addButtonWithTitle:@"Open"];
+        [[alert addButtonWithTitle:@"Cancel"] setKeyEquivalent:@"\e"];
+        [NSApp activateIgnoringOtherApps:YES];
+        yes = [alert runModal] == NSAlertFirstButtonReturn;
+        [alert release];
+    }
+    if (yes) setxattr(file, kept, "1", 1, 0, 0);
+    else note("refused", file, 0);
+    return yes;
+}
+- (void)open:(NSString *)path {
+    opened_something = YES;
+    if ([self mayOpen:path]) [self start:path arguments:@[] container:NULL]; else [self quitIfIdle];
+}
 - (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
-    for (NSURL *u in urls) if ([u isFileURL]) [self start:[u path] arguments:@[] container:NULL];
+    for (NSURL *u in urls) if ([u isFileURL]) [self open:[u path]];
 }
 - (void)choose {
     [NSApp activateIgnoringOtherApps:YES];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     [panel setMessage:@"Choose a Windows program to open."];
     [panel setAllowedContentTypes:@[[UTType typeWithIdentifier:@"com.microsoft.windows-executable"]]];
-    if ([panel runModal] == NSModalResponseOK) { for (NSURL *u in [panel URLs]) [self start:[u path] arguments:@[] container:NULL]; }
+    if ([panel runModal] == NSModalResponseOK) { for (NSURL *u in [panel URLs]) [self open:[u path]]; }
     else [self quitIfIdle];
 }
 - (void)chooseOrStart { if (!opened_something) [self choose]; }
@@ -205,7 +282,8 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
         NSString *app = [trash stringByAppendingPathComponent:name];
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Contents/Info.plist"]];
         NSString *id = info[@"MastContainer"];
-        if (!id || !info[@"MastProgram"]) continue;
+        // A launcher's game has its files with the launcher, which has its own app.
+        if (!id || !info[@"MastProgram"] || [info[@"MastKind"] isEqual:@"game"]) continue;
         mast_container *c = NULL;
         if (mast.container_open([id UTF8String], &c) != MAST_OK) continue;
         NSString *manifest = [[NSString stringWithUTF8String:mast.container_path(c)] stringByAppendingPathComponent:@".mast.bundles"];
@@ -214,7 +292,7 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
         if ([list containsString:mark]) { mast.container_free(c); continue; }
         BOOL others = NO;
         for (NSString *line in [list componentsSeparatedByString:@"\n"])
-            if ([line hasPrefix:@"app\t"] && [files fileExistsAtPath:[line substringFromIndex:4]]) others = YES;
+            if ([line hasPrefix:@"app\t"] && [files fileExistsAtPath:[line componentsSeparatedByString:@"\t"][1]]) others = YES;
         [[NSString stringWithFormat:@"%@%@\n", list, mark] writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil];
         if (others) { note("kept", [id UTF8String], 1); mast.container_free(c); continue; }
         NSInteger answer = NSAlertSecondButtonReturn;
@@ -252,7 +330,7 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
         return;
     }
 #else
-    if (given && *given) { [self start:[NSString stringWithUTF8String:given] arguments:@[] container:NULL]; return; }
+    if (given && *given) { [self open:[NSString stringWithUTF8String:given]]; return; }
 #endif
     dispatch_async(dispatch_get_main_queue(), ^{ [self chooseOrStart]; });
 }
@@ -261,8 +339,13 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
 
 @end
 
-int main(void) {
+int main(int count, char **arguments) {
     @autoreleasepool {
+#ifndef MAST_APP_STUB
+        // From launchd, see mast_watch_update: without a window or an icon in the Dock. It is this app that does it, not the command, so
+        // what the user allowed Mast to read holds for it too.
+        if (count == 2 && !strcmp(arguments[1], "--update-apps")) return load_framework() ? (int)mast.apps_update() : 1;
+#endif
         NSApplication *app = [NSApplication sharedApplication];
         MastAppDelegate *delegate = [[MastAppDelegate alloc] init];
         [app setDelegate:delegate];
