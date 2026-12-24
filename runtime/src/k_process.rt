@@ -5,6 +5,7 @@
 //! policies, sets of processors, packages, error reports, debugging, contexts with extended state, firmware, and
 //! programs started by WinExec.
 
+use crate::locale;
 use crate::effects::*;
 use crate::k_base::{bool_of, fail, maybe_wide, narrow_in, refuse};
 use crate::k_memory::free_guest;
@@ -115,7 +116,7 @@ pub fn QueryProcessCycleTime<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
 pub fn IsWow64Process2<S: Sys>(s: &S, h: u64, own: u64, machine: u64) -> Answer {
     if let Err(e) = process_of(s, h) { return refuse(s, e); }
     s.w16(own, if is_narrow(s, h) { 0x14C } else { 0 })?;
-    if machine != 0 { s.w16(machine, 0x8664)?; }
+    if machine != 0 { s.w16(machine, if s.arm() { 0xAA64 } else { 0x8664 })?; }
     Ok(1)
 }
 /// Whether the process of a handle runs a 32-bit program.
@@ -145,8 +146,6 @@ pub fn Wow64EnableWow64FsRedirection<S: Sys>(s: &S, on: u64) -> Answer {
 pub fn GetSystemWow64DirectoryW<S: Sys>(s: &S, to: u64, room: u64) -> Answer { crate::k_base::put_wide(s, to, room, ascii(s, b"C:\\Windows\\SysWOW64")) }
 pub fn GetSystemWow64DirectoryA<S: Sys>(s: &S, to: u64, room: u64) -> Answer { crate::k_base::put_narrow(s, to, room, ascii(s, b"C:\\Windows\\SysWOW64")) }
 /// The threads of a 64-bit process have no context of WOW64 and no selectors to ask for.
-pub fn Wow64GetThreadContext<S: Sys>(s: &S, h: u64, _to: u64) -> Answer { match object::get(s, h, object::THREAD_OBJECT) { Ok(_) => fail(s, ERROR_BAD_PARAMETER), Err(e) => refuse(s, e) } }
-pub fn Wow64SetThreadContext<S: Sys>(s: &S, h: u64, from: u64) -> Answer { Wow64GetThreadContext(s, h, from) }
 pub fn Wow64SuspendThread<S: Sys>(s: &S, h: u64) -> Answer { crate::k_base::SuspendThread(s, h) }
 pub fn GetThreadSelectorEntry<S: Sys>(s: &S, _h: u64, _selector: u64, _to: u64) -> Answer { fail(s, ERROR_NOT_SUPPORTED_32) }
 pub fn Wow64GetThreadSelectorEntry<S: Sys>(s: &S, _h: u64, _selector: u64, _to: u64) -> Answer { fail(s, ERROR_NOT_SUPPORTED_32) }
@@ -196,7 +195,7 @@ pub fn GetProcessInformation<S: Sys>(s: &S, h: u64, class: u64, to: u64, size: u
         // ProcessProtectionLevelInfo: PROTECTION_LEVEL_NONE.
         7 => { if size & 0xFFFFFFFF != 4 { return fail(s, 24); } s.w32(to, 0xFFFFFFFE)?; Ok(1) }
         // PROCESS_MACHINE_INFORMATION: x64, and UserEnabled with KernelEnabled.
-        9 => { if size & 0xFFFFFFFF != 8 { return fail(s, 24); } s.w32(to, if s.narrow() { 0x14C } else { 0x8664 })?; s.w32(to + 4, 3)?; Ok(1) }
+        9 => { if size & 0xFFFFFFFF != 8 { return fail(s, 24); } s.w32(to, if s.narrow() { 0x14C } else if s.arm() { 0xAA64 } else { 0x8664 })?; s.w32(to + 4, 3)?; Ok(1) }
         c => get_class(s, settings(s) + PROCESS_CLASSES, c, process_class(c), to, size),
     }
 }
@@ -285,7 +284,7 @@ pub fn SetThreadSelectedCpuSets<S: Sys>(s: &S, h: u64, ids: u64, count: u64) -> 
 pub fn GetProcessDefaultCpuSets<S: Sys>(s: &S, h: u64, _ids: u64, _count: u64, need: u64) -> Answer { if let Err(e) = process_of(s, h) { return refuse(s, e); } s.w32(need, 0)?; Ok(1) }
 pub fn GetThreadSelectedCpuSets<S: Sys>(s: &S, h: u64, _ids: u64, _count: u64, need: u64) -> Answer { if let Err(e) = object::get(s, h, object::THREAD_OBJECT) { return refuse(s, e); } s.w32(need, 0)?; Ok(1) }
 
-// Languages. Mast's is en-US, see `k_text`; a program may prefer others for its resources.
+// Languages. The system's is en-US and the user's the Mac's, see `locale`; a program may prefer others for its resources.
 
 /// A list of languages, each with a zero after it and one at the end: by name, or by number with MUI_LANGUAGE_ID 4.
 fn give_languages<S: Sys>(s: &S, list: Wide, languages: u64, count: u64, to: u64, size: u64) -> Answer {
@@ -297,81 +296,117 @@ fn give_languages<S: Sys>(s: &S, list: Wide, languages: u64, count: u64, to: u64
     s.give(to, list.at, 2 * list.count)?;
     Ok(1)
 }
-fn own_languages<S: Sys>(s: &S, flags: u64) -> Wide {
-    let mut b = Buffer::new(s);
-    b.ascii(if flags & 4 != 0 { b"0409" } else { b"en-US" });
+fn add_language<S: Sys>(s: &S, b: &mut Buffer<S>, flags: u64, v: u64) {
+    if flags & 4 != 0 { b.hex(locale::id(v), 4, true); } else { b.wide(locale::name(s, v)); }
     b.unit(0);
-    b.unit(0);
-    Wide { at: b.at, count: b.size / 2 }
 }
 fn languages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
     if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    give_languages(s, own_languages(s, flags), 1, count, to, size)
-}
-pub fn GetUserPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
-pub fn GetSystemPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
-pub fn GetProcessPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
-    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    // A process has none until it sets some.
-    let none = Wide { at: scratch(s, 4), count: 2 };
-    poke32(none.at, 0);
-    give_languages(s, none, 0, count, to, size)
-}
-/// GetThreadPreferredUILanguages: those the thread set, then the user's unless MUI_THREAD_LANGUAGES 0x40 asks for the
-/// first alone. Partial: those it set are told by name.
-pub fn GetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
-    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    let set = Wide { at: s.t(THREAD_LANGUAGES), count: s.t(THREAD_LANGUAGES + 8) };
-    if set.count == 0 && flags & 0x40 == 0 { return languages(s, flags, count, to, size); }
     let mut b = Buffer::new(s);
-    let (mut i, mut n, mut english) = (0u64, 0u64, false);
+    add_language(s, &mut b, flags, locale::ENGLISH);
+    b.unit(0);
+    give_languages(s, Wide { at: b.at, count: b.size / 2 }, 1, count, to, size)
+}
+/// The languages of a list that was set, then the user's if `flags` lets them, and en-US where MUI_MERGE_SYSTEM_FALLBACK 0x10
+/// asks for the system's; each once.
+fn listed<S: Sys>(s: &S, set: Wide, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    let mut seen = [0u64; 16];
+    let (mut i, mut n) = (0u64, 0u64);
     while i < set.count && set.get(i) != 0 {
         let one = set.from(i).first(set.from(i).find(0));
-        b.wide(one);
-        b.unit(0);
-        if one.is(b"en-US") { english = true; }
+        let v = locale::named(one);
+        if v == locale::NONE { b.wide(one); b.unit(0); } else { add_language(s, &mut b, flags, v); }
+        if n < 16 { seen[n as usize] = v + 1; }
         n += 1;
         i += one.count + 1;
     }
-    if !english && flags & 0x40 == 0 { b.ascii(b"en-US"); b.unit(0); n += 1; }
+    let mut k = 0u64;
+    // MUI_THREAD_LANGUAGES 0x40 is what was set alone.
+    while k < 5 && flags & 0x40 == 0 {
+        let v = if k < 4 { locale::language(s, k) } else if flags & 0x10 != 0 { locale::ENGLISH } else { locale::NONE };
+        k += 1;
+        if v == locale::NONE { continue; }
+        let mut j = 0usize;
+        while j < 16 && seen[j] != v + 1 { j += 1; }
+        if j < 16 { continue; }
+        add_language(s, &mut b, flags, v);
+        if n < 16 { seen[n as usize] = v + 1; }
+        n += 1;
+    }
     b.unit(0);
     if n == 0 { b.unit(0); }
     give_languages(s, Wide { at: b.at, count: b.size / 2 }, n, count, to, size)
 }
+const NO_LANGUAGES: Wide = Wide { at: 0, count: 0 };
+pub fn GetUserPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    listed(s, NO_LANGUAGES, flags & 12, count, to, size)
+}
+pub fn GetSystemPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer { languages(s, flags, count, to, size) }
+pub fn GetProcessPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    // A process has none until it sets some.
+    listed(s, process_set(s), flags & 12 | 0x40, count, to, size)
+}
+fn process_set<S: Sys>(s: &S) -> Wide { Wide { at: peek(kept(s, locale::PROCESS_LANGUAGES)), count: peek(kept(s, locale::PROCESS_LANGUAGES + 8)) } }
+/// GetThreadPreferredUILanguages: those the thread set, then the user's unless MUI_THREAD_LANGUAGES 0x40 asks for the
+/// first alone.
+pub fn GetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, count: u64, to: u64, size: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    let set = Wide { at: s.t(THREAD_LANGUAGES), count: s.t(THREAD_LANGUAGES + 8) };
+    // en-US comes last after what a program set, as the system's language.
+    let set = if set.count == 0 && flags & 0x40 == 0 { process_set(s) } else { set };
+    listed(s, set, if set.count != 0 { flags | 0x10 } else { flags }, count, to, size)
+}
 /// SetThreadPreferredUILanguages: a list of names, or null for none.
 pub fn SetThreadPreferredUILanguages<S: Sys>(s: &S, flags: u64, from: u64, count: u64) -> Answer {
     if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
-    let (mut i, mut n) = (0u64, 0u64);
-    if from != 0 {
-        loop {
-            let one = s.wide(from + 2 * i)?;
-            if one.count == 0 { break; }
-            if n == 5 { break; }
-            n += 1;
-            i += one.count + 1;
-        }
-    }
+    let (at, units, n) = locale::keep_languages(s, flags, from)?;
     s.want32(count, n)?;
     // MUI_CONSOLE_FILTER and MUI_COMPLEX_SCRIPT_FILTER change what a console shows, and no list.
     if flags & 0x300 != 0 && from == 0 { return Ok(1); }
     if s.t(THREAD_LANGUAGES) != 0 { give_back(s.t(THREAD_LANGUAGES)); }
-    s.set_t(THREAD_LANGUAGES, 0);
-    s.set_t(THREAD_LANGUAGES + 8, 0);
-    if n != 0 {
-        let at = keep(2 * i + 2);
-        copy(at, s.span(from, 2 * i, READ)?, 2 * i);
-        s.set_t(THREAD_LANGUAGES, at);
-        s.set_t(THREAD_LANGUAGES + 8, i);
-    }
+    s.set_t(THREAD_LANGUAGES, at);
+    s.set_t(THREAD_LANGUAGES + 8, units);
     Ok(1)
 }
-pub fn SetProcessPreferredUILanguages<S: Sys>(s: &S, _flags: u64, _from: u64, count: u64) -> Answer { s.want32(count, 0)?; Ok(1) }
-pub fn GetThreadUILanguage<S: Sys>(_s: &S) -> Answer { Ok(0x409) }
-/// SetThreadUILanguage: the language that the thread's resources are in, which is en-US.
-pub fn SetThreadUILanguage<S: Sys>(_s: &S, language: u64) -> Answer { Ok(if language & 0xFFFF == 0 { 0x409 } else { language & 0xFFFF }) }
+/// SetProcessPreferredUILanguages: the same for all threads that set none.
+pub fn SetProcessPreferredUILanguages<S: Sys>(s: &S, flags: u64, from: u64, count: u64) -> Answer {
+    if flags & 12 == 12 { return fail(s, ERROR_BAD_PARAMETER); }
+    let (at, units, n) = locale::keep_languages(s, flags, from)?;
+    s.want32(count, n)?;
+    let place = kept(s, locale::PROCESS_LANGUAGES);
+    if peek(place) != 0 { give_back(peek(place)); }
+    poke(place, at);
+    poke(place + 8, units);
+    Ok(1)
+}
+pub fn GetThreadUILanguage<S: Sys>(s: &S) -> Answer { Ok(locale::id(locale::of_thread(s))) }
+/// SetThreadUILanguage: the language that the thread's resources are in; 0 is the user's, which a console can show.
+pub fn SetThreadUILanguage<S: Sys>(s: &S, language: u64) -> Answer {
+    let language = language & 0xFFFF;
+    let v = if language == 0 { locale::NONE } else { locale::of_id(s, language) };
+    if language != 0 && v == locale::NONE { return Ok(language); }
+    if s.t(THREAD_LANGUAGES) != 0 { give_back(s.t(THREAD_LANGUAGES)); }
+    s.set_t(THREAD_LANGUAGES, 0);
+    s.set_t(THREAD_LANGUAGES + 8, 0);
+    if v != locale::NONE {
+        // The name, its zero and the list's.
+        let w = locale::name(s, v);
+        let at = keep(2 * w.count + 4);
+        copy(at, w.at, 2 * w.count);
+        poke32(at + 2 * w.count, 0);
+        s.set_t(THREAD_LANGUAGES, at);
+        s.set_t(THREAD_LANGUAGES + 8, w.count + 1);
+    }
+    GetThreadUILanguage(s)
+}
 
-/// VerLanguageName: a language's name in English, for the commonest ones.
+/// VerLanguageName: a language's name in English.
 fn language_name<S: Sys>(s: &S, language: u64) -> Wide {
+    let v = locale::of_id(s, language);
+    if v != locale::NONE && !locale::neutral(v) && match language & 0xFFFF { 0 | 0x400 | 0x404 | 0x40A | 0xC0A | 0x41F | 0x804 => false, _ => true } { if let Some(w) = locale::fact(s, v, 0x72, false) { return w; } }
     ascii(s, match language & 0xFFFF {
         0 => b"Language Neutral", 0x400 => b"Process Default Language", 0x404 => b"Chinese (Traditional, Taiwan)", 0x407 => b"German (Germany)",
         0x409 => b"English (United States)", 0x809 => b"English (United Kingdom)", 0x40A => b"Spanish (Spain, Traditional Sort)",
@@ -449,15 +484,6 @@ pub fn WerUnregisterAppLocalDump<S: Sys>(_s: &S) -> Answer { Ok(0) }
 pub fn WerSetFlags<S: Sys>(s: &S, flags: u64) -> Answer { poke(settings(s) + NO_BOOST + 1000, flags & 0xFFFFFFFF); Ok(0) }
 pub fn WerGetFlags<S: Sys>(s: &S, h: u64, to: u64) -> Answer { if process_of(s, h).is_err() { return Ok(0x80070006); } s.w32(to, peek(settings(s) + NO_BOOST + 1000))?; Ok(0) }
 
-// Debugging another process: no program debugs one here, so a thread that asks for events is no debugger's.
-
-pub fn WaitForDebugEvent<S: Sys>(s: &S, _to: u64, _time: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
-pub fn WaitForDebugEventEx<S: Sys>(s: &S, _to: u64, _time: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
-pub fn ContinueDebugEvent<S: Sys>(s: &S, _process: u64, _thread: u64, _status: u64) -> Answer { fail(s, ERROR_BAD_PARAMETER) }
-pub fn DebugActiveProcess<S: Sys>(s: &S, _id: u64) -> Answer { fail(s, ERROR_DENIED) }
-pub fn DebugActiveProcessStop<S: Sys>(s: &S, _id: u64) -> Answer { fail(s, ERROR_DENIED) }
-pub fn DebugSetProcessKillOnExit<S: Sys>(s: &S, _kill: u64) -> Answer { fail(s, ERROR_BAD_HANDLE) }
-pub fn DebugBreakProcess<S: Sys>(s: &S, h: u64) -> Answer { match process_of(s, h) { Ok(_) => fail(s, ERROR_DENIED), Err(e) => refuse(s, e) } }
 
 /// FatalExit ends the process at once with this code.
 pub fn FatalExit<S: Sys>(s: &S, code: u64) -> Answer { process::exit(s, code) }
@@ -473,9 +499,9 @@ fn fatal_text<S: Sys>(s: &S, w: Wide) -> Answer {
 pub fn RaiseFailFastException<S: Sys>(s: &S, record: u64, context: u64, flags: u64) -> Answer {
     let r = scratch(s, crate::exception::RECORD_SIZE);
     fill(r, 0, crate::exception::RECORD_SIZE);
-    if record == 0 { poke32(r, 0xC0000602); poke(r + 16, s.t(RETURN)); } else {
+    if record == 0 { poke32(r, 0xC0000602); poke(r + 16, crate::module::caller(s)); } else {
         copy(r, s.span(record, crate::exception::RECORD_SIZE, READ)?, crate::exception::RECORD_SIZE);
-        if flags & 1 != 0 { poke(r + 16, s.t(RETURN)); }
+        if flags & 1 != 0 { poke(r + 16, crate::module::caller(s)); }
     }
     let c = if context == 0 { 0 } else { s.span(context, CONTEXT_SIZE, READ)? };
     crate::exception::fatal(s, r, c)
@@ -509,24 +535,15 @@ pub fn WinExec<S: Sys>(s: &S, line: u64, show: u64) -> Answer {
 }
 /// LoadModule needs a parameter block of 16-bit Windows; it is WinExec with the line in it.
 pub fn GetFirmwareType<S: Sys>(s: &S, to: u64) -> Answer { if to == 0 { return fail(s, ERROR_BAD_PARAMETER); } s.w32(to, 2)?; Ok(1) }
-/// The firmware's tables: a Mac has none of ACPI's or SMBIOS's, which Windows tells with ERROR_INVALID_FUNCTION for a
-/// provider that the machine doesn't have.
-pub fn GetSystemFirmwareTable<S: Sys>(s: &S, _provider: u64, _id: u64, _to: u64, _size: u64) -> Answer { fail(s, ERROR_INVALID_FUNCTION) }
-pub fn EnumSystemFirmwareTables<S: Sys>(s: &S, _provider: u64, _to: u64, _size: u64) -> Answer { fail(s, ERROR_INVALID_FUNCTION) }
+/// The firmware's tables, see `machine`.
+pub fn GetSystemFirmwareTable<S: Sys>(s: &S, provider: u64, id: u64, to: u64, size: u64) -> Answer { crate::machine::firmware_table(s, provider, id, to, size) }
+pub fn EnumSystemFirmwareTables<S: Sys>(s: &S, provider: u64, to: u64, size: u64) -> Answer { crate::machine::firmware_tables(s, provider, to, size) }
 /// Variables of the firmware need a right that no program here has.
 pub fn GetFirmwareEnvironmentVariableW<S: Sys>(s: &S, _name: u64, _guid: u64, _to: u64, _size: u64) -> Answer { fail(s, 1314) }
 pub fn GetFirmwareEnvironmentVariableA<S: Sys>(s: &S, _name: u64, _guid: u64, _to: u64, _size: u64) -> Answer { fail(s, 1314) }
 
-/// EnumSystemLocalesA: the one locale's number in hexadecimal, as the function for UTF-16 gives it.
-pub fn EnumSystemLocalesA<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer {
-    if function == 0 { return fail(s, ERROR_BAD_PARAMETER); }
-    let place = crate::k_memory::guest_narrow(s, ascii(s, b"00000409"))?;
-    if place == 0 { return fail(s, ERROR_NOT_ENOUGH_MEMORY); }
-    let r = s.call(function, &[place]);
-    free_guest(s, place);
-    r?;
-    Ok(1)
-}
+/// EnumSystemLocalesA: the locales' numbers in hexadecimal, as the function for UTF-16 gives them.
+pub fn EnumSystemLocalesA<S: Sys>(s: &S, function: u64, _flags: u64) -> Answer { crate::system::system_locales(s, function, true) }
 /// GetGeoInfoA, by way of the function for UTF-16.
 pub fn GetGeoInfoA<S: Sys>(s: &S, id: u64, kind: u64, to: u64, room: u64, language: u64) -> Answer {
     let place = process::guest_keep(s, 256);
@@ -568,6 +585,8 @@ pub fn CreateSemaphoreExA<S: Sys>(s: &S, security: u64, first: u64, limit: u64, 
 
 const CONTEXT_SIZE: u64 = 1232;
 const EXTENDED: u64 = 64 + 256;
+/// The most that follows a CONTEXT that has them.
+pub const EXTRA: u64 = 32 + 64 + EXTENDED;
 /// CONTEXT_XSTATE without the processor's own flag.
 const XSTATE: u64 = 0x40;
 
@@ -583,6 +602,50 @@ fn extended<S: Sys>(s: &S, context: u64) -> Answer {
     if s.r32(context + at)? & (own | XSTATE) != own | XSTATE { return Ok(0); }
     Ok((context + size).wrapping_add(signed32(s.r32(context + size + 16)?)))
 }
+/// Writes the CONTEXT_EX after the `whole` bytes of a CONTEXT, and gives where the extended state is.
+fn lay_out(context: u64, whole: u64) -> u64 {
+    let ex = context + whole;
+    let state = round_up(ex + 24, 64);
+    poke32(ex, minus(whole));
+    poke32(ex + 4, state + EXTENDED - context);
+    poke32(ex + 8, minus(whole));
+    poke32(ex + 12, whole);
+    poke32(ex + 16, state - ex);
+    poke32(ex + 20, EXTENDED);
+    state
+}
+/// The upper halves of the ymm registers of this thread, after a CONTEXT with room for EXTRA bytes more, as an exception's
+/// has them.
+pub fn put_upper<S: Sys>(s: &S, context: u64) {
+    let (whole, at, _) = shape(s);
+    if features(s) & 4 == 0 { return; }
+    let state = lay_out(context, whole);
+    fill(state, 0, EXTENDED);
+    poke(state, 4);
+    copy(state + 64, s.thread() + UPPERS, if s.narrow() { 128 } else { 256 });
+    poke32(context + at, peek32(context + at) | XSTATE);
+}
+/// Where the extended state of a CONTEXT is that a program gave, or 0 if there is none: programs copy CONTEXTs without
+/// what follows them.
+fn followed<S: Sys>(s: &S, context: u64, need: u64) -> u64 {
+    let (whole, at, _) = shape(s);
+    if peek32(context + at) & XSTATE == 0 || features(s) & 4 == 0 { return 0; }
+    let Ok(ex) = s.span(context + whole, 24, READ) else { return 0; };
+    if signed32(peek32(ex)) != minus(whole) || signed32(peek32(ex + 8)) != minus(whole) || peek32(ex + 12) != whole || peek32(ex + 20) < EXTENDED { return 0; }
+    s.span((context + whole).wrapping_add(signed32(peek32(ex + 16))), EXTENDED, need).unwrap_or(0)
+}
+/// The upper halves of the thread with these records from a CONTEXT, if it has them. Those that its mask leaves out are 0.
+pub fn take_upper<S: Sys>(s: &S, thread: u64, context: u64) {
+    let state = followed(s, context, READ);
+    if state == 0 { return; }
+    let size = if s.narrow() { 128 } else { 256 };
+    if peek(state) & 4 != 0 { copy(thread + UPPERS, state + 64, size); } else { fill(thread + UPPERS, 0, size); }
+}
+/// And into one, if it asks for them.
+pub fn give_upper<S: Sys>(s: &S, thread: u64, context: u64) {
+    let state = followed(s, context, WRITE);
+    if state != 0 && peek(state) & 4 != 0 { copy(state + 64, thread + UPPERS, if s.narrow() { 128 } else { 256 }); }
+}
 pub fn InitializeContext2<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size: u64, _features: u64) -> Answer {
     let (whole, at, own) = shape(s);
     let more = flags & (own | XSTATE) == own | XSTATE;
@@ -595,14 +658,7 @@ pub fn InitializeContext2<S: Sys>(s: &S, buffer: u64, flags: u64, out: u64, size
     fill(p, 0, need);
     s.w32(context + at, flags)?;
     if more {
-        let ex = context + whole;
-        let state = round_up(ex + 24, 64);
-        s.w32(ex, minus(whole))?;
-        s.w32(ex + 4, state + EXTENDED - context)?;
-        s.w32(ex + 8, minus(whole))?;
-        s.w32(ex + 12, whole)?;
-        s.w32(ex + 16, state - ex)?;
-        s.w32(ex + 20, EXTENDED)?;
+        lay_out(context, whole);
     }
     s.wp(out, context)?;
     Ok(1)

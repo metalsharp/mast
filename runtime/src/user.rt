@@ -58,7 +58,16 @@ pub fn queue_of(thread: u64) -> u64 {
     poke(thread + MESSAGES, q);
     q
 }
-/// The thread of an id in this process.
+/// Gives back the queue of the calling thread, which ends and isn't among the process's threads any more, and what is in it.
+pub fn drop_queue<S: Sys>(s: &S) {
+    let q = peek(s.thread() + MESSAGES);
+    if q == 0 { return; }
+    poke(s.thread() + MESSAGES, 0);
+    let mut m = peek(q + Q_HEAD);
+    while m != 0 { let next = peek(m + M_NEXT); crate::own::give_back(m); m = next; }
+    crate::object::release(s, peek(q + Q_EVENT));
+    crate::own::give_back(q);
+}
 /// Whether a thread record is one of this process's running threads.
 pub fn thread_alive<S: Sys>(s: &S, thread: u64) -> bool {
     let mut t = s.p(THREADS);
@@ -165,23 +174,19 @@ pub fn replace_last(q: u64, window: u64, message: u64, w: u64, l: u64, mark: u64
     poke(m + M_MSG + 24, l);
     true
 }
-/// WH_KEYBOARD, as a key's message is about to be taken: HC_ACTION 0 when it is taken out, HC_NOREMOVE 3 when it is
-/// only looked at; with the key and the message's lParam. True when the hook kept it from the program.
-fn kept_by_hook<S: Sys>(s: &S, msg: u64, removed: bool) -> Result<bool, Fault> {
-    let kind = s.r32(msg + 8)? as u64;
-    if kind < 0x100 || kind > 0x105 || kind == 0x102 || kind == 0x103 { return Ok(false); }
-    if !crate::hooks::any(s, crate::hooks::WH_KEYBOARD) { return Ok(false); }
-    let r = crate::hooks::run_code(s, crate::hooks::WH_KEYBOARD, if removed { 0 } else { 3 }, s.r64(msg + 16)?, s.r64(msg + 24)?)?;
-    Ok(r & 0xFFFFFFFF != 0)
-}
 /// GetMessage: waits for a message; 0 for WM_QUIT.
 pub fn GetMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64) -> Answer {
     if to == 0 { crate::rtl::set_last_error(s, 87); return Ok(0xFFFFFFFF); }
     if window != 0 && window & 0xFFFFFFFF != 0xFFFFFFFF && crate::window::record(s, window) == 0 { crate::rtl::set_last_error(s, 1400); return Ok(0xFFFFFFFF); }
     s.span(to, MSG_SIZE, WRITE)?;
+    let (low, high) = (low & 0xFFFFFFFF, high & 0xFFFFFFFF);
     loop {
-        let _ = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, true, true)?;
-        if !kept_by_hook(s, to, true)? { break; }
+        if !crate::hooks::any(s, crate::hooks::WH_FOREGROUNDIDLE) || !crate::window::next(s, to, window, low, high, true, false)? {
+            // The thread has nothing to do.
+            let _ = crate::hooks::run(s, crate::hooks::WH_FOREGROUNDIDLE, 0, 0)?;
+            let _ = crate::window::next(s, to, window, low, high, true, true)?;
+        }
+        if !crate::hooks::kept(s, to, true)? { break; }
     }
     if crate::hooks::any(s, crate::hooks::WH_GETMESSAGE) { crate::hooks::run(s, crate::hooks::WH_GETMESSAGE, 1, to)?; }
     Ok(if s.r32(to + 8)? == WM_QUIT { 0 } else { 1 })
@@ -202,7 +207,7 @@ pub fn PeekMessageW<S: Sys>(s: &S, to: u64, window: u64, low: u64, high: u64, fl
     s.span(to, MSG_SIZE, WRITE)?;
     let mut got = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, false)?;
     // A key that WH_KEYBOARD keeps from the program goes, and the next message is looked for.
-    while got && kept_by_hook(s, to, flags & 1 != 0)? {
+    while got && crate::hooks::kept(s, to, flags & 1 != 0)? {
         if flags & 1 == 0 { let _ = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, true, false)?; }
         got = crate::window::next(s, to, window, low & 0xFFFFFFFF, high & 0xFFFFFFFF, flags & 1 != 0, false)?;
     }
@@ -236,44 +241,78 @@ pub fn TranslateMessage<S: Sys>(s: &S, at: u64) -> Answer { crate::window::trans
 /// DispatchMessage: to the window's procedure; WM_TIMER's with a function calls it.
 pub fn DispatchMessageW<S: Sys>(s: &S, at: u64) -> Answer { crate::window::dispatch(s, at, true) }
 pub fn DispatchMessageA<S: Sys>(s: &S, at: u64) -> Answer { crate::window::dispatch(s, at, false) }
-/// GetQueueStatus: QS_POSTMESSAGE 8, QS_PAINT 0x20, QS_SENDMESSAGE 0x40, QS_TIMER 0x10, in both words.
-pub fn GetQueueStatus<S: Sys>(s: &S, flags: u64) -> Answer {
+/// The kinds of what waits for the thread: QS_KEY 1, MOUSEMOVE 2, MOUSEBUTTON 4, POSTMESSAGE 8, TIMER 0x10, PAINT 0x20,
+/// SENDMESSAGE 0x40, HOTKEY 0x80, ALLPOSTMESSAGE 0x100 and RAWINPUT 0x400.
+pub fn kinds<S: Sys>(s: &S) -> u64 {
     let q = queue_of(s.thread());
     let mut f = 0u64;
-    if peek(q + Q_HEAD) != 0 { f |= 8; }
-    if peek(q + Q_SENT) != 0 { f |= 0x40; }
+    let mut m = peek(q + Q_HEAD);
+    while m != 0 {
+        let k = peek32(m + M_MSG + 8);
+        f |= if k >= 0x100 && k <= 0x109 { 1 } else if k == 0x200 || k == 0xA0 { 2 } else if (k > 0x200 && k <= 0x20E) || (k > 0xA0 && k <= 0xAD) { 4 }
+            else if k == 0x312 { 0x188 } else if k == 0xFF { 0x400 } else { 0x108 };
+        m = peek(m + M_NEXT);
+    }
+    if peek(q + Q_QUIT) != 0 { f |= 0x108; }
+    if peek(q + Q_SENT) != 0 || crate::winevents::waiting(s) { f |= 0x40; }
     if crate::paint::needs_paint(s, 0) != 0 { f |= 0x20; }
     if crate::timers::any_due(s) { f |= 0x10; }
-    let f = f & flags & 0xFFFF;
+    f
+}
+/// GetQueueStatus: the kinds that wait in the upper word. The lower has those that came since the last look; here it is the same.
+pub fn GetQueueStatus<S: Sys>(s: &S, flags: u64) -> Answer {
+    let f = kinds(s) & flags & 0xFFFF;
     Ok(f | (f << 16))
 }
 pub fn GetMessageTime<S: Sys>(s: &S) -> Answer { Ok((s.ticks() / 10000) & 0x7FFFFFFF) }
 
-/// MsgWaitForMultipleObjects(Ex): waits for the objects or for a message in the thread's queue, which is the
-/// one more that it can give. MWMO_WAITALL waits for all the objects and a message; MWMO_ALERTABLE takes APCs.
-pub fn MsgWaitForMultipleObjectsEx<S: Sys>(s: &S, count: u64, handles: u64, time: u64, _mask: u64, flags: u64) -> Answer {
+/// MsgWaitForMultipleObjects(Ex): waits for the objects or for what `mask` names in the thread's queue, which is the one more
+/// that it can give. MWMO_WAITALL 1 waits for all the objects and a message; MWMO_ALERTABLE 2 takes APCs. What waits already
+/// counts, as with MWMO_INPUTAVAILABLE 4, also if the program has looked at it before.
+pub fn MsgWaitForMultipleObjectsEx<S: Sys>(s: &S, count: u64, handles: u64, time: u64, mask: u64, flags: u64) -> Answer {
     let count = count & 0xFFFFFFFF;
     if count > 63 { crate::rtl::set_last_error(s, 87); return Ok(0xFFFFFFFF); }
     let q = queue_of(s.thread());
-    let list = crate::own::scratch(s, 8 * (count + 1));
+    let list = crate::own::keep(8 * (count + 1));
     let mut i = 0u64;
     while i < count {
         let h = s.r64(handles + 8 * i)?;
-        match crate::object::any(s, h) { Ok(o) => poke(list + 8 * i, o), Err(_) => { crate::rtl::set_last_error(s, 6); return Ok(0xFFFFFFFF); } }
+        match crate::object::any(s, h) { Ok(o) => poke(list + 8 * i, o), Err(_) => { crate::own::give_back(list); crate::rtl::set_last_error(s, 6); return Ok(0xFFFFFFFF); } }
         i += 1;
     }
-    crate::window::serve_sent(s, q)?;
-    // Painting and timers count as messages, as QS_PAINT and QS_TIMER do.
-    if flags & 1 == 0 && (crate::paint::needs_paint(s, 0) != 0 || crate::timers::any_due(s)) { return Ok(count); }
-    crate::window::present(s);
+    let r = message_wait(s, q, list, count, time, mask, flags);
+    crate::own::give_back(list);
+    let r = r?;
+    Ok(if r & 0x80000000 != 0 { crate::rtl::set_last_error(s, crate::status::win32(r)); 0xFFFFFFFF } else { r })
+}
+fn message_wait<S: Sys>(s: &S, q: u64, list: u64, count: u64, time: u64, mask: u64, flags: u64) -> Answer {
+    let (all, alertable) = (flags & 1 != 0, flags & 2 != 0);
     let e = peek(q + Q_EVENT);
-    if peek(q + Q_HEAD) == 0 && peek(q + Q_QUIT) == 0 && peek(q + Q_SENT) == 0 { poke(e + crate::object::SIGNAL, 0); }
     poke(list + 8 * count, e);
     let limit = crate::sync::milliseconds(time);
-    let timer = crate::timers::wait_limit(s);
-    let r = crate::sync::wait(s, list, count + 1, flags & 1 != 0, if timer < limit { timer } else { limit }, flags & 2 != 0)?;
-    if r == 0x102 && timer < limit { return Ok(count); }
-    Ok(if r & 0x80000000 != 0 { crate::rtl::set_last_error(s, crate::status::win32(r)); 0xFFFFFFFF } else { r })
+    let forever = time & 0xFFFFFFFF == 0xFFFFFFFF;
+    let start = s.ticks();
+    loop {
+        crate::window::serve_sent(s, q)?;
+        if !all && count != 0 {
+            // The objects come before messages.
+            let r = crate::sync::wait(s, list, count, false, 0, alertable)?;
+            if r != 0x102 { return Ok(r); }
+        }
+        let there = kinds(s) & mask != 0;
+        if there && !all { return Ok(count); }
+        crate::window::present(s);
+        poke(e + crate::object::SIGNAL, if there { 1 } else { 0 });
+        let gone = s.ticks() - start;
+        let left = if forever { limit } else if gone < limit { limit - gone } else { 0 };
+        // The caret blinks as its window looks for messages.
+        let timer = if mask & 0x10 != 0 { crate::timers::wait_limit(s) } else { left };
+        let r = crate::sync::wait(s, list, count + 1, all, if timer < left { timer } else { left }, alertable)?;
+        if r == 0x102 && timer < left { return Ok(count); }
+        if r != count || all { return Ok(r); }
+        // Something came: whether it is of a kind that is waited for shows in the next round.
+        if !forever && s.ticks() - start >= limit && kinds(s) & mask == 0 { return Ok(0x102); }
+    }
 }
 pub fn MsgWaitForMultipleObjects<S: Sys>(s: &S, count: u64, handles: u64, all: u64, time: u64, mask: u64) -> Answer {
     MsgWaitForMultipleObjectsEx(s, count, handles, time, mask, if all & 0xFFFFFFFF != 0 { 1 } else { 0 })
@@ -395,7 +434,8 @@ pub fn key_char(vk: u64, shift: bool, caps: bool) -> u64 {
     0
 }
 /// MapVirtualKey: MAPVK_VK_TO_VSC 0, VSC_TO_VK 1, VK_TO_CHAR 2, VSC_TO_VK_EX 3, VK_TO_VSC_EX 4.
-pub fn MapVirtualKeyW<S: Sys>(_s: &S, code: u64, kind: u64) -> Answer {
+pub fn MapVirtualKeyW<S: Sys>(s: &S, code: u64, kind: u64) -> Answer { MapVirtualKeyExW(s, code, kind, 0) }
+pub fn us_key(code: u64, kind: u64) -> Answer {
     let code = code & 0xFFFFFFFF;
     match kind & 0xFFFFFFFF {
         0 | 4 => {
@@ -433,7 +473,10 @@ pub fn MapVirtualKeyW<S: Sys>(_s: &S, code: u64, kind: u64) -> Answer {
     }
 }
 pub fn MapVirtualKeyA<S: Sys>(s: &S, code: u64, kind: u64) -> Answer { MapVirtualKeyW(s, code, kind) }
-pub fn MapVirtualKeyExW<S: Sys>(s: &S, code: u64, kind: u64, _layout: u64) -> Answer { MapVirtualKeyW(s, code, kind) }
+pub fn MapVirtualKeyExW<S: Sys>(s: &S, code: u64, kind: u64, layout: u64) -> Answer {
+    let i = crate::keyboard::number(s, layout);
+    if crate::keyboard::us(s, i) { us_key(code, kind) } else { crate::keyboard::map(s, i, code, kind) }
+}
 
 /// CharUpperA and CharLowerA: a character in the low byte, or a string of the ANSI code page, in place.
 pub fn CharUpperA<S: Sys>(s: &S, at: u64) -> Answer {
@@ -463,15 +506,10 @@ fn ansi_case(c: u64, up: bool) -> u64 {
     }
 }
 
-// The keyboard's layout and characters: the US keyboard, as `KEYS` has it.
+// The keyboard's layout and characters: the US keyboard, as `KEYS` has it; `keyboard` has the others.
 
-/// HKL: the language in both halves, US English.
-pub const LAYOUT: u64 = 0x04090409;
-pub fn GetKeyboardLayout<S: Sys>(_s: &S, _thread: u64) -> Answer { Ok(LAYOUT) }
-pub fn GetKeyboardLayoutList<S: Sys>(s: &S, room: u64, to: u64) -> Answer {
-    if room & 0xFFFFFFFF != 0 && to != 0 { s.w64(to, LAYOUT)?; }
-    Ok(1)
-}
+pub fn GetKeyboardLayout<S: Sys>(s: &S, _thread: u64) -> Answer { Ok(crate::keyboard::current(s)) }
+pub fn GetKeyboardLayoutList<S: Sys>(s: &S, room: u64, to: u64) -> Answer { crate::keyboard::list(s, room, to) }
 fn down(st: u64, k: u64) -> bool { st != 0 && peek8(st + k) & 0x80 != 0 }
 /// The character of a key with the keys' state that the program gives: shift, caps lock and control as it says.
 fn key_unit<S: Sys>(s: &S, vk: u64, scan: u64, state: u64) -> Result<u64, Fault> {
@@ -489,7 +527,10 @@ fn key_unit<S: Sys>(s: &S, vk: u64, scan: u64, state: u64) -> Result<u64, Fault>
     if down(st, 0x11) && down(st, 0x12) { return Ok(0); }
     Ok(c)
 }
-pub fn ToUnicodeEx<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, room: u64, _flags: u64, _layout: u64) -> Answer {
+pub fn ToUnicodeEx<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, room: u64, flags: u64, layout: u64) -> Answer {
+    let i = crate::keyboard::number(s, layout);
+    // -2: a key that every layout has as the US keyboard has it.
+    if !crate::keyboard::us(s, i) { let r = crate::keyboard::characters(s, i, vk, scan, state, to, room, flags, false)?; if r != minus(2) { return Ok(r); } }
     let c = key_unit(s, vk, scan, state)?;
     if c == 0 { return Ok(0); }
     if room & 0xFFFFFFFF == 0 || to == 0 { return Ok(0); }
@@ -497,15 +538,17 @@ pub fn ToUnicodeEx<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, room:
     if room & 0xFFFFFFFF > 1 { s.w16(to + 2, 0)?; }
     Ok(1)
 }
-pub fn ToUnicode<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, room: u64, flags: u64) -> Answer { ToUnicodeEx(s, vk, scan, state, to, room, flags, LAYOUT) }
+pub fn ToUnicode<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, room: u64, flags: u64) -> Answer { ToUnicodeEx(s, vk, scan, state, to, room, flags, 0) }
 /// ToAscii: the character in the low byte of the WORD.
-pub fn ToAsciiEx<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, _flags: u64, _layout: u64) -> Answer {
+pub fn ToAsciiEx<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, flags: u64, layout: u64) -> Answer {
+    let i = crate::keyboard::number(s, layout);
+    if !crate::keyboard::us(s, i) { let r = crate::keyboard::characters(s, i, vk, scan, state, to, 2, flags, true)?; if r != minus(2) { return Ok(r); } }
     let c = key_unit(s, vk, scan, state)?;
     if c == 0 || to == 0 { return Ok(0); }
     s.w16(to, c & 0xFF)?;
     Ok(1)
 }
-pub fn ToAscii<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, flags: u64) -> Answer { ToAsciiEx(s, vk, scan, state, to, flags, LAYOUT) }
+pub fn ToAscii<S: Sys>(s: &S, vk: u64, scan: u64, state: u64, to: u64, flags: u64) -> Answer { ToAsciiEx(s, vk, scan, state, to, flags, 0) }
 
 // Characters' classes, as GetStringType gives them: C1_UPPER 1, C1_LOWER 2, C1_DIGIT 4, C1_ALPHA 0x100.
 fn class_of(c: u64) -> u64 { text::kind(c & 0xFFFF) }
@@ -557,8 +600,6 @@ pub fn ChangeWindowMessageFilterEx<S: Sys>(s: &S, _h: u64, _message: u64, action
     Ok(1)
 }
 pub fn ChangeWindowMessageFilter<S: Sys>(_s: &S, _message: u64, _action: u64) -> Answer { Ok(1) }
-/// Accessibility's events go to no listener.
-pub fn NotifyWinEvent<S: Sys>(_s: &S, _event: u64, _h: u64, _object: u64, _child: u64) -> Answer { Ok(0) }
 /// ExitWindowsEx: a program doesn't log the Mac's user off or restart it, as a program without the privilege
 /// doesn't on Windows. Installers that offer a restart go on without one.
 pub fn ExitWindowsEx<S: Sys>(s: &S, _flags: u64, _reason: u64) -> Answer { crate::k_base::fail(s, 1314) }

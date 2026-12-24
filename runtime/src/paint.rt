@@ -71,6 +71,17 @@ pub fn client_in_surface<S: Sys>(s: &S, w: u64) -> (i64, i64) {
     (x + peek(w + W_CL) as i64, y + peek(w + W_CT) as i64)
 }
 
+/// Leaves of `out`, of the surface's coordinates, what a window's region has, or takes that away.
+fn by_shape<S: Sys>(s: &S, out: u64, w: u64, away: bool) {
+    let shape = peek(w + window::W_REGION);
+    if shape == 0 { if away { region::cut(out, surface_rect(s, w)); } return; }
+    let (x, y, _) = window::surface_origin(s, w);
+    let c = region::copied(shape);
+    region::offset(c, x, y);
+    if away { region::and_rect(c, surface_rect(s, w)); }
+    region::combine(out, out, c, if away { 4 } else { 1 });
+    region::free(c);
+}
 /// What a window may draw on: a new region in its surface's coordinates, empty when it can't be seen.
 pub fn visible<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64 {
     let out = region::new();
@@ -86,6 +97,13 @@ pub fn visible<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64 {
     r = r.and(Rect::new(0, 0, peek(top + W_SW) as i64, peek(top + W_SH) as i64));
     if r.empty() { return out; }
     region::set_rect(out, r);
+    // Its own region and its ancestors'.
+    a = w;
+    loop {
+        by_shape(s, out, a, false);
+        if a == top { break; }
+        a = peek(a + W_PARENT);
+    }
     // Siblings above that it, or an ancestor of it, doesn't draw over.
     a = w;
     while a != top {
@@ -93,7 +111,7 @@ pub fn visible<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64 {
         if peek(a + W_STYLE) & WS_CLIPSIBLINGS != 0 {
             let mut sib = peek(p + W_CHILD);
             while sib != 0 && sib != a {
-                if hides(sib) { region::cut(out, surface_rect(s, sib)); }
+                if hides(sib) { by_shape(s, out, sib, true); }
                 sib = peek(sib + W_NEXT);
             }
         }
@@ -102,7 +120,7 @@ pub fn visible<S: Sys>(s: &S, w: u64, whole: bool, clip_children: bool) -> u64 {
     if clip_children {
         let mut c = peek(w + W_CHILD);
         while c != 0 {
-            if hides(c) { region::cut(out, surface_rect(s, c)); }
+            if hides(c) { by_shape(s, out, c, true); }
             c = peek(c + W_NEXT);
         }
     }
@@ -289,6 +307,8 @@ pub fn BeginPaint<S: Sys>(s: &S, h: u64, ps: u64) -> Answer {
     let bounds = region::bounds(u);
     let (x, y) = client_in_surface(s, w);
     region::offset(u, x, y);
+    let top = window::top_of(s, w);
+    poke(top + W_FLAGS, peek(top + W_FLAGS) | window::F_PAINTS);
     let dc = crate::gdi::paint_dc(s, w, u);
     let mut not_erased = 0u64;
     if erase {
@@ -304,7 +324,11 @@ pub fn EndPaint<S: Sys>(s: &S, h: u64, ps: u64) -> Answer {
     let dc = s.r64(ps)?;
     crate::gdi::release(s, dc);
     let w = record(s, h);
-    if w != 0 { crate::caret::show_after_paint(s, w); }
+    if w != 0 {
+        let top = window::top_of(s, w);
+        poke(top + W_FLAGS, peek(top + W_FLAGS) & !window::F_PAINTS);
+        crate::caret::show_after_paint(s, w);
+    }
     Ok(1)
 }
 
@@ -425,8 +449,45 @@ pub fn UpdateWindow<S: Sys>(s: &S, h: u64) -> Answer {
     update_now(s, w)?;
     Ok(1)
 }
-/// LockWindowUpdate. Partial: drawing isn't held back.
-pub fn LockWindowUpdate<S: Sys>(_s: &S, _h: u64) -> Answer { Ok(1) }
+/// LockWindowUpdate: until it is called with 0, the DCs of one window and its children draw nowhere, but for those of GetDCEx
+/// with DCX_LOCKWINDOWUPDATE. What they would have drawn on is painted then. One window of the process at a time.
+pub fn LockWindowUpdate<S: Sys>(s: &S, h: u64) -> Answer {
+    let locked = s.p(LOCKED_WINDOW);
+    if h == 0 {
+        let area = s.p(LOCKED_AREA);
+        s.set_p(LOCKED_WINDOW, 0);
+        s.set_p(LOCKED_AREA, 0);
+        window::gen_bump(s);
+        let w = record(s, locked);
+        if w != 0 && area != 0 && !region::is_empty(area) {
+            let (x, y) = client_in_surface(s, w);
+            region::offset(area, -x, -y);
+            invalidate(s, w, area, true, KIDS_ALL, true);
+        }
+        region::free(area);
+        return Ok(1);
+    }
+    let w = record(s, h);
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    if locked != 0 && record(s, locked) != 0 { return Ok(0); }
+    s.set_p(LOCKED_WINDOW, handle(w));
+    region::free(s.p(LOCKED_AREA));
+    s.set_p(LOCKED_AREA, 0);
+    window::gen_bump(s);
+    Ok(1)
+}
+/// Keeps drawing from a window that is locked: `on`, what a DC of `w` may draw on, becomes empty, and is remembered.
+pub fn hold_back<S: Sys>(s: &S, w: u64, on: u64) {
+    let locked = record(s, s.p(LOCKED_WINDOW));
+    if locked == 0 { return; }
+    let mut a = w;
+    while a != 0 && a != locked { a = peek(a + W_PARENT); }
+    if a == 0 { return; }
+    if s.p(LOCKED_AREA) == 0 { s.set_p(LOCKED_AREA, region::new()); }
+    let area = s.p(LOCKED_AREA);
+    region::combine(area, area, on, 2);
+    region::clear(on);
+}
 
 // DCs of windows.
 
@@ -442,7 +503,8 @@ pub fn GetWindowDC<S: Sys>(s: &S, h: u64) -> Answer {
     if w == 0 { return Ok(0); }
     Ok(crate::gdi::get_dc(s, w, true, false))
 }
-/// GetDCEx: DCX_WINDOW 1, DCX_CLIPCHILDREN 8, DCX_EXCLUDERGN 0x40, DCX_INTERSECTRGN 0x80, DCX_INTERSECTUPDATE 0x200.
+/// GetDCEx: DCX_WINDOW 1, DCX_CLIPCHILDREN 8, DCX_EXCLUDERGN 0x40, DCX_INTERSECTRGN 0x80, DCX_INTERSECTUPDATE 0x200,
+/// DCX_LOCKWINDOWUPDATE 0x400.
 /// The region is in the screen's coordinates, as WM_NCPAINT's is.
 pub fn GetDCEx<S: Sys>(s: &S, h: u64, rgn: u64, flags: u64) -> Answer {
     if h == 0 { return Ok(crate::gdi::get_dc(s, 0, false, false)); }
@@ -450,6 +512,7 @@ pub fn GetDCEx<S: Sys>(s: &S, h: u64, rgn: u64, flags: u64) -> Answer {
     if w == 0 { return Ok(0); }
     let whole = flags & 1 != 0;
     let dc = crate::gdi::get_dc(s, w, whole, flags & 8 != 0 || (!whole && peek(w + W_STYLE) & WS_CLIPCHILDREN != 0));
+    if flags & 0x400 != 0 { crate::gdi::through_lock(s, dc); }
     let r = if rgn > 1 { crate::gdi::region_of(s, rgn) } else { 0 };
     if r != 0 && flags & 0xC0 != 0 {
         let c = region::copied(r);
@@ -568,15 +631,48 @@ pub fn ScrollDC<S: Sys>(s: &S, dc: u64, dx: u64, dy: u64, scroll_at: u64, clip_a
     Ok(1)
 }
 
-/// SetWindowRgn. Partial: the window keeps its rectangle's shape; the region is taken and freed, as Windows takes
-/// it.
+/// SetWindowRgn: the window is only where the region is, whose coordinates begin at the window's own corner: nothing is drawn
+/// outside of it, and points there are what is behind the window. The region is the window's from then on. A top-level window
+/// with a caption has it drawn by the runtime while it has a region, as the Mac's title bar can't be cut.
 pub fn SetWindowRgn<S: Sys>(s: &S, h: u64, rgn: u64, redraw: u64) -> Answer {
     let w = record(s, h);
-    if w == 0 { return Ok(0); }
-    if rgn != 0 { let _ = crate::gdi::DeleteObject(s, rgn)?; }
-    if redraw & 0xFFFFFFFF != 0 { invalidate_all(s, w, true); }
+    if w == 0 { return crate::k_base::fail(s, 1400); }
+    let mut shape = 0u64;
+    if rgn != 0 {
+        let r = crate::gdi::region_of(s, rgn);
+        if r == 0 { return crate::k_base::fail(s, 6); }
+        shape = region::copied(r);
+        let _ = crate::gdi::DeleteObject(s, rgn)?;
+    }
+    region::free(peek(w + window::W_REGION));
+    poke(w + window::W_REGION, shape);
+    window::gen_bump(s);
+    let redraw = redraw & 0xFFFFFFFF != 0;
+    window::set_pos(s, w, 0, 0, 0, 0, 0, window::SWP_FRAMECHANGED | window::SWP_NOMOVE | window::SWP_NOSIZE | window::SWP_NOZORDER | window::SWP_NOACTIVATE
+                    | if redraw { 0 } else { window::SWP_NOREDRAW }, false)?;
+    if record(s, h) != w { return Ok(1); }
+    window::show_region(s, w);
+    let top = window::top_of(s, w);
+    window::changed(s, top);
+    if redraw {
+        if w != top { invalidate_parent_area(s, peek(w + W_PARENT), window::rect_in_parent(w)); }
+        invalidate_all(s, w, true);
+    }
     Ok(1)
 }
-pub fn GetWindowRgn<S: Sys>(_s: &S, _h: u64, _rgn: u64) -> Answer { Ok(0) }
-pub fn GetWindowRgnBox<S: Sys>(_s: &S, _h: u64, _to: u64) -> Answer { Ok(0) }
+/// GetWindowRgn: a copy of the region. NULLREGION 1, SIMPLEREGION 2 or COMPLEXREGION 3, or ERROR 0 without one.
+pub fn GetWindowRgn<S: Sys>(s: &S, h: u64, rgn: u64) -> Answer {
+    let (w, to) = (record(s, h), crate::gdi::region_of(s, rgn));
+    if w == 0 || to == 0 || peek(w + window::W_REGION) == 0 { return Ok(0); }
+    region::assign(to, peek(w + window::W_REGION));
+    Ok(kind_of(to))
+}
+pub fn GetWindowRgnBox<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
+    let w = record(s, h);
+    if w == 0 || to == 0 || peek(w + window::W_REGION) == 0 { return Ok(0); }
+    let r = peek(w + window::W_REGION);
+    window::write_rect(s, to, if region::is_empty(r) { Rect::new(0, 0, 0, 0) } else { region::bounds(r) })?;
+    Ok(kind_of(r))
+}
+fn kind_of(r: u64) -> u64 { if region::is_empty(r) { 1 } else if region::count(r) == 1 { 2 } else { 3 } }
 pub fn DrawAnimatedRects<S: Sys>(_s: &S, _h: u64, _id: u64, _from: u64, _to: u64) -> Answer { Ok(1) }

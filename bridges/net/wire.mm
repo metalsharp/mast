@@ -7,6 +7,7 @@
 #import <Network/Network.h>
 #import <Security/Security.h>
 #include <arpa/inet.h>
+#include <list>
 #include <netinet/in.h>
 // Objective-C has a BOOL of its own.
 #define BOOL WindowsBOOL
@@ -107,6 +108,26 @@ DWORD check_trust(void *given, const std::string &host, bool revocation, Certifi
     // What only Apple asks of a certificate, such as how long it may last, counts as an authority that isn't known.
     return wrong ? wrong : static_cast<DWORD>(WRONG_CA);
 }
+ClientCertificate client_certificate(const std::vector<std::string> &chain, void *key) {
+    ClientCertificate out;
+    out.no_key = true;
+    NSMutableArray *all = [NSMutableArray array];
+    for (auto &der : chain) {
+        id c = CFBridgingRelease(SecCertificateCreateWithData(nullptr, (__bridge CFDataRef)[NSData dataWithBytes:der.data() length:der.size()]));
+        if (!c) break;
+        [all addObject:c];
+    }
+    if (!all.count || !key) return out;
+    id identity = CFBridgingRelease(SecIdentityCreate(nullptr, (__bridge SecCertificateRef)all[0], static_cast<SecKeyRef>(key)));
+    if (!identity) return out;
+    [all removeObjectAtIndex:0];
+    auto s = sec_identity_create_with_certificates((__bridge SecIdentityRef)identity, (__bridge CFArrayRef)all);
+    if (!s) return out;
+    out.identity = std::shared_ptr<void>(const_cast<void *>(CFBridgingRetain(s)), [](void *p) { CFRelease(p); });
+    out.key = std::to_string(chain[0].size()) + "-" + std::to_string(std::hash<std::string>()(chain[0]));
+    out.no_key = false;
+    return out;
+}
 DWORD not_ignored(DWORD wrong, DWORD ignore) {
     if (ignore & IGNORE_CA) wrong &= ~static_cast<DWORD>(WRONG_CA);
     if (ignore & IGNORE_NAME) wrong &= ~static_cast<DWORD>(WRONG_NAME);
@@ -118,7 +139,7 @@ DWORD not_ignored(DWORD wrong, DWORD ignore) {
 
 std::string Target::key() const {
     auto n = [](auto v) { return "|" + std::to_string(v); };
-    return (secure ? "s" : "p") + lower(host) + n(port) + n(hop.kind) + hop.host + n(hop.port) + n(ignore) + n(protocols) + n(revocation) + "|" + proxy_auth;
+    return (secure ? "s" : "p") + lower(host) + n(port) + n(hop.kind) + hop.host + n(hop.port) + n(tunnel) + n(ignore) + n(protocols) + n(revocation) + "|" + owner + "|" + proxy_owner + "|" + client.key + (client.none ? "-" : "") + (http2 ? "|2" : "");
 }
 
 namespace {
@@ -133,6 +154,7 @@ struct Line {
     bool ready = false, failed = false, stopped = false, receiving = false, ended = false, put_done = false;
     DWORD error = 0;
     int system = 0;
+    size_t posted = 0;
     std::string came;
     Security security;
     Response refusal;
@@ -160,41 +182,61 @@ DWORD number_of(nw_error_t e, Line &l) {
 nw_protocol_options_t connect_through(std::shared_ptr<Line> line, const Target &t) {
     auto name = t.host.find(':') != std::string::npos ? "[" + t.host + "]" : t.host;
     auto to = name + ":" + std::to_string(t.port);
-    std::string ask = "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\n" + (t.agent.empty() ? "" : "User-Agent: " + t.agent + "\r\n") + "Proxy-Connection: Keep-Alive\r\n" + (t.proxy_auth.empty() ? "" : "Proxy-Authorization: " + t.proxy_auth + "\r\n") + "\r\n";
+    std::string first = "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\n" + (t.agent.empty() ? "" : "User-Agent: " + t.agent + "\r\n") + "Proxy-Connection: Keep-Alive\r\n";
+    auto login = t.login;
+    auto service = "HTTP/" + t.hop.host;
+    auto ask = [=] { return first + (!login || login->header.empty() ? "" : "Proxy-Authorization: " + login->header + "\r\n") + "\r\n"; };
     auto definition = nw_framer_create_definition("mast-connect", NW_FRAMER_CREATE_FLAGS_DEFAULT, ^nw_framer_start_result_t(nw_framer_t f) {
         auto done = std::make_shared<bool>(false);
+        auto skip = std::make_shared<size_t>(0);                // of the body of an answer that asks for a login
         nw_framer_set_input_handler(f, ^size_t(nw_framer_t framer) {
             while (!*done) {
                 __block bool more = false;
+                __block char c = 0;
                 bool parsed = nw_framer_parse_input(framer, 1, 1, nullptr, ^size_t(uint8_t *at, size_t n, bool) {
                     if (!at || !n) return 0;
-                    line->refusal_text += static_cast<char>(*at);
+                    c = static_cast<char>(*at);
                     more = true;
                     return 1;
                 });
                 if (!parsed || !more) return 1;
                 auto &head = line->refusal_text;
-                if (head.size() > PIECE) { nw_framer_mark_failed_with_error(framer, EPROTO); return 0; }
-                if (!head.ends_with("\r\n\r\n")) continue;
-                Response r;
-                size_t e = head.find("\r\n"), s = head.find(' ');
-                if (s < e) { r.version = head.substr(0, s); r.status = atoi(head.c_str() + s + 1); size_t w = head.find(' ', s + 1); if (w < e) r.reason = head.substr(w + 1, e - w - 1); }
-                parse(head.substr(e), r.headers);
-                *done = true;
-                if (r.status / 100 == 2) {
-                    nw_framer_pass_through_output(framer);
-                    nw_framer_pass_through_input(framer);
-                    nw_framer_mark_ready(framer);
-                } else {
-                    { std::lock_guard g(line->lock); line->refusal = r; }
-                    nw_framer_mark_failed_with_error(framer, ECONNREFUSED);
+                if (*skip) { if (--*skip) continue; }
+                else {
+                    head += c;
+                    if (head.size() > PIECE) { nw_framer_mark_failed_with_error(framer, EPROTO); return 0; }
+                    if (!head.ends_with("\r\n\r\n")) continue;
+                    Response r;
+                    size_t e = head.find("\r\n"), s = head.find(' ');
+                    if (s < e) { r.version = head.substr(0, s); r.status = atoi(head.c_str() + s + 1); size_t w = head.find(' ', s + 1); if (w < e) r.reason = head.substr(w + 1, e - w - 1); }
+                    parse(head.substr(e), r.headers);
+                    if (r.status / 100 == 1) { head.clear(); continue; }
+                    auto *size = find(r.headers, "Content-Length");
+                    bool stays = r.status == 407 && login && size && r.version != "HTTP/1.0" && !has_token(r.headers, "Connection", "close") && !has_token(r.headers, "Proxy-Connection", "close");
+                    if (!stays || !login->next(r.headers, "CONNECT", to, service, "")) {
+                        *done = true;
+                        if (r.status / 100 == 2) {
+                            nw_framer_pass_through_output(framer);
+                            nw_framer_pass_through_input(framer);
+                            nw_framer_mark_ready(framer);
+                        } else {
+                            { std::lock_guard g(line->lock); line->refusal = r; }
+                            nw_framer_mark_failed_with_error(framer, ECONNREFUSED);
+                        }
+                        return 0;
+                    }
+                    if ((*skip = strtoull(size->c_str(), nullptr, 10))) continue;
                 }
-                return 0;
+                // Once more on the same connection.
+                head.clear();
+                auto text = ask();
+                nw_framer_write_output(framer, reinterpret_cast<const uint8_t *>(text.data()), text.size());
             }
             return 0;
         });
         nw_framer_set_output_handler(f, ^(nw_framer_t, nw_framer_message_t, size_t, bool) {});
-        nw_framer_write_output(f, reinterpret_cast<const uint8_t *>(ask.data()), ask.size());
+        auto text = ask();
+        nw_framer_write_output(f, reinterpret_cast<const uint8_t *>(text.data()), text.size());
         return nw_framer_start_result_will_mark_ready;
     });
     return nw_framer_create_options(definition);
@@ -245,13 +287,14 @@ public:
             nw_parameters_set_prefer_no_proxy(parameters, false);
             host_name = target.host;
             port = std::to_string(target.port);
-        } else if (through && target.secure) nw_protocol_stack_prepend_application_protocol(stack, connect_through(line, target));
+        } else if (target.tunnel) nw_protocol_stack_prepend_application_protocol(stack, connect_through(line, target));
         if (target.secure) {
             auto tls = nw_tls_create_options();
             auto o = nw_tls_copy_sec_protocol_options(tls);
             in6_addr six; in_addr four;
             auto name = target.host;
             if (!inet_pton(AF_INET, name.c_str(), &four) && !inet_pton(AF_INET6, name.c_str(), &six)) sec_protocol_options_set_tls_server_name(o, name.c_str());
+            if (target.http2) sec_protocol_options_add_tls_application_protocol(o, "h2");
             sec_protocol_options_add_tls_application_protocol(o, "http/1.1");
             // A session that goes on doesn't have its certificate checked again, though this request may ignore less.
             sec_protocol_options_set_tls_resumption_enabled(o, false);
@@ -264,6 +307,7 @@ public:
             }
             DWORD ignore = target.ignore;
             bool revocation = target.revocation;
+            auto own = target.client.identity;
             sec_protocol_options_set_verify_block(o, ^(sec_protocol_metadata_t, sec_trust_t given, sec_protocol_verify_complete_t complete) {
                 SecTrustRef trust = sec_trust_copy_ref(given);
                 Certificate certificate;
@@ -272,9 +316,15 @@ public:
                 { std::lock_guard g(l->lock); l->security.certificate = certificate; l->security.wrong = wrong; }
                 complete(!wrong);
             }, queue());
-            sec_protocol_options_set_challenge_block(o, ^(sec_protocol_metadata_t, sec_protocol_challenge_complete_t complete) {
-                { std::lock_guard g(l->lock); l->security.client_cert_asked = true; }
-                complete(nil);
+            sec_protocol_options_set_challenge_block(o, ^(sec_protocol_metadata_t about, sec_protocol_challenge_complete_t complete) {
+                auto issuers = std::make_shared<std::vector<std::string>>();
+                sec_protocol_metadata_access_distinguished_names(about, ^(dispatch_data_t one) {
+                    __block std::string name;
+                    dispatch_data_apply(one, ^bool(dispatch_data_t, size_t, const void *at, size_t n) { name.append(static_cast<const char *>(at), n); return true; });
+                    issuers->push_back(name);
+                });
+                { std::lock_guard g(l->lock); l->security.client_cert_asked = true; l->security.issuers = *issuers; }
+                complete((__bridge sec_identity_t)own.get());
             }, queue());
             nw_protocol_stack_prepend_application_protocol(stack, tls);
         }
@@ -304,6 +354,8 @@ public:
             if (security.wrong) return INVALID_CERT;
             return e == ABORTED || e == RESET ? static_cast<DWORD>(CANNOT_CONNECT) : e;
         }
+        // The program hears of it even where the server would go on without one, unless it said that it has none.
+        if (security.client_cert_asked && !target.client.identity && !target.client.none) return target.client.no_key ? NO_PRIVATE_KEY : CLIENT_CERT_NEEDED;
         g.unlock();
         learn(c);
         return OK;
@@ -323,6 +375,9 @@ public:
         auto m = nw_connection_copy_protocol_metadata(c, nw_protocol_copy_tls_definition());
         if (!m) return;
         auto s = nw_tls_copy_sec_protocol_metadata(m);
+        auto *protocol = sec_protocol_metadata_copy_negotiated_protocol(s);
+        http2 = protocol && !strcmp(protocol, "h2");
+        free(const_cast<char *>(protocol));
         security.tls = sec_protocol_metadata_get_negotiated_tls_protocol_version(s);
         security.cipher = sec_protocol_metadata_get_negotiated_tls_ciphersuite(s);
         switch (security.cipher) {                              // those with AES-128
@@ -355,6 +410,25 @@ public:
         }
         return OK;
     }
+    void post(std::string data) override {
+        auto l = line;
+        size_t n = data.size();
+        auto piece = dispatch_data_create(data.data(), n, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        std::lock_guard g(line->lock);
+        if (line->stopped || line->failed || !line->connection) return;
+        line->posted += n;
+        nw_connection_send(line->connection, piece, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, false, ^(nw_error_t e) {
+            std::lock_guard h(l->lock);
+            l->posted -= n;
+            if (e) { l->failed = true; l->error = number_of(e, *l); }
+            l->changed.notify_all();
+        });
+    }
+    DWORD sent(size_t most, DWORD timeout) override {
+        std::unique_lock g(line->lock);
+        bool in_time = wait(g, timeout, [&] { return line->posted <= most || line->failed; });
+        return line->stopped ? CANCELLED : !in_time ? TIMEOUT : line->failed ? failure() : static_cast<DWORD>(OK);
+    }
     DWORD fill(DWORD timeout) override {
         if (at) { in.erase(0, at); at = 0; }
         std::unique_lock g(line->lock);
@@ -363,6 +437,7 @@ public:
             ask_for_more();
             bool in_time = wait(g, timeout, [&] { return !line->came.empty() || line->ended || line->failed; });
             security.client_cert_asked = line->security.client_cert_asked;
+            security.issuers = line->security.issuers;
             if (line->stopped) return CANCELLED;
             if (!in_time) { extended_error = 10060; return TIMEOUT; }
         }
@@ -377,6 +452,7 @@ public:
         if (line->connection) nw_connection_cancel(line->connection);
     }
     bool alive() override { std::lock_guard g(line->lock); return !line->failed && !line->ended && !line->stopped && line->came.empty(); }
+    bool up() override { std::lock_guard g(line->lock); return line->ready && !line->failed && !line->ended && !line->stopped; }
     // Listens while it rests, to hear when the server closes it.
     void rest() override { std::lock_guard g(line->lock); used = true; ask_for_more(); }
 };
@@ -389,15 +465,35 @@ constexpr size_t MOST_RESTING = 64;
 
 } // namespace
 
-std::shared_ptr<Wire> make_wire(const Target &t) { return std::make_shared<NetworkWire>(t); }
-std::shared_ptr<Wire> pooled(const std::string &key) {
+std::mutex wires_lock;
+std::list<std::weak_ptr<Wire>> &wires() { static auto *w = new std::list<std::weak_ptr<Wire>>; return *w; }
+
+std::shared_ptr<Wire> make_wire(const Target &t) {
+    auto w = std::make_shared<NetworkWire>(t);
+    std::lock_guard g(wires_lock);
+    wires().remove_if([](auto &one) { return one.expired(); });
+    wires().push_back(w);
+    return w;
+}
+std::map<std::string, DWORD> groups(const std::string &host, uint16_t port, bool secure) {
+    std::vector<std::shared_ptr<Wire>> all;                     // let go of without the lock
+    std::map<std::string, DWORD> out;
+    std::lock_guard g(wires_lock);
+    for (auto &one : wires()) if (auto w = one.lock()) {
+        all.push_back(w);
+        if (same(w->target.host, host) && w->target.port == port && w->target.secure == secure && w->up()) out[w->group]++;
+    }
+    return out;
+}
+std::shared_ptr<Wire> pooled(const std::string &key, const std::string &group, bool marked) {
     std::vector<std::shared_ptr<Wire>> gone;                    // closed without the lock
     std::lock_guard g(pool_lock);
     auto now = std::chrono::steady_clock::now();
     auto best = pool.end();                                     // the one that rested least, whose server has it the likeliest
     for (auto i = pool.begin(); i != pool.end();) {
         if (!i->second.wire->alive() || now - i->second.since >= REST) { gone.push_back(i->second.wire); i = pool.erase(i); continue; }
-        if (i->first == key && (best == pool.end() || i->second.since > best->second.since)) best = i;
+        bool fits = i->first == key && (group.empty() || i->second.wire->group == group || (!marked && i->second.wire->group.empty()));
+        if (fits && (best == pool.end() || i->second.since > best->second.since)) best = i;
         ++i;
     }
     if (best == pool.end()) return nullptr;
@@ -420,6 +516,9 @@ void to_pool(std::shared_ptr<Wire> w) {
 void close_idle() { std::multimap<std::string, Resting> all; std::lock_guard g(pool_lock); all.swap(pool); }
 
 bool connected() {
+    // A program that the user keeps from the network, see host/sockets.c.
+    static const char *wanted = getenv("MAST_NETWORK");
+    if (wanted && !strcmp(wanted, "off")) return false;
     static std::mutex lock;
     static std::condition_variable first;
     static int state = -1;

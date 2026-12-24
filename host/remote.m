@@ -176,7 +176,7 @@ uint64_t mast_remote_show(uint64_t thread, uint64_t hwnd, uint64_t number) {
     id<MTLCommandQueue> copies;
     struct { IOSurfaceRef surface; id<MTLTexture> texture; uint64_t frame; } all[SURFACES];
     MTLPixelFormat format;
-    size_t width, height;
+    size_t width, height, row;      // of the frames; the last in bytes, 0 for one that isn't in a surface
 }
 @end
 @implementation MastRemote
@@ -231,11 +231,13 @@ static uint32_t surface_format(MTLPixelFormat format, size_t *bytes) {
         size_t bytes;
         uint32_t kind = surface_format([from pixelFormat], &bytes);
         if (!r || !from || [from isFramebufferOnly] || !kind) return;
-        if (r->format != [from pixelFormat] || r->width != [from width] || r->height != [from height]) {
+        size_t row = [from iosurface] && !IOSurfaceGetPlaneCount([from iosurface]) ? IOSurfaceGetBytesPerRow([from iosurface]) : 0;
+        if (r->format != [from pixelFormat] || r->width != [from width] || r->height != [from height] || r->row != row) {
             [r empty];
             r->format = [from pixelFormat];
             r->width = [from width];
             r->height = [from height];
+            r->row = row;
         }
         int free = -1;
         for (int i = 0; i < SURFACES && free < 0; i++) {
@@ -247,7 +249,9 @@ static uint32_t surface_format(MTLPixelFormat format, size_t *bytes) {
         // The other process is behind: it gets the next.
         if (free < 0) return;
         if (!r->all[free].surface) {
-            size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, r->width * bytes);
+            // Rows as long as the frame's: between two surfaces of one size whose rows differ, macOS 27.4 now and then copies
+            // with the target's row for the source too, and the picture is sheared. tests/graphics/cards.c shows it.
+            size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, r->row >= r->width * bytes ? r->row : r->width * bytes);
             NSDictionary *how = @{ (id)kIOSurfaceWidth: @(r->width), (id)kIOSurfaceHeight: @(r->height), (id)kIOSurfaceBytesPerElement: @(bytes),
                 (id)kIOSurfaceBytesPerRow: @(row), (id)kIOSurfacePixelFormat: @(kind) };
             r->all[free].surface = IOSurfaceCreate((CFDictionaryRef)how);

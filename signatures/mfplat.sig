@@ -17,7 +17,6 @@ MFCreateAlignedMemoryBuffer i32(u32,u32,ptr) implemented
 MFCreateMediaBufferWrapper i32(ptr,u32,u32,ptr) implemented
 MFCreateSample i32(ptr) implemented
 MFCreateMediaEvent i32(u32,ptr,i32,ptr,ptr) implemented
-MFCreateAsyncResult i32(ptr,ptr,ptr,ptr) partial
 MFCreateEventQueue i32(ptr) implemented
 
 module mfobjects mfidl
@@ -29,10 +28,65 @@ MFCreateDXGIDeviceManager i32(ptr,ptr) implemented
 MFLockDXGIDeviceManager i32(ptr,ptr) implemented
 MFUnlockDXGIDeviceManager i32() implemented
 MFCreateDXGISurfaceBuffer i32(ptr,ptr,u32,bool,ptr) implemented
-MFTEnumEx i32(ptr,u32,ptr,ptr,ptr,ptr) partial
-MFTEnum i32(ptr,u32,ptr,ptr,ptr,ptr,ptr) partial
 
 # The methods of Mast's own objects.
+# What the media bridge has: byte streams, the source resolver, queues of work, transforms and arithmetic with pictures.
+MFAddPeriodicCallback = mfcore.MFAddPeriodicCallback
+MFAllocateSerialWorkQueue = mfcore.MFAllocateSerialWorkQueue
+MFAllocateWorkQueue = mfcore.MFAllocateWorkQueue
+MFAllocateWorkQueueEx = mfcore.MFAllocateWorkQueueEx
+MFAverageTimePerFrameToFrameRate = mfcore.MFAverageTimePerFrameToFrameRate
+MFBeginRegisterWorkQueueWithMMCSS = mfcore.MFBeginRegisterWorkQueueWithMMCSS
+MFBeginUnregisterWorkQueueWithMMCSS = mfcore.MFBeginUnregisterWorkQueueWithMMCSS
+MFCalculateImageSize = mfcore.MFCalculateImageSize
+MFCancelWorkItem = mfcore.MFCancelWorkItem
+MFCopyImage = mfcore.MFCopyImage
+MFCreate2DMediaBuffer = mfcore.MFCreate2DMediaBuffer
+MFCreateAsyncResult = mfcore.MFCreateAsyncResult
+MFCreateAudioMediaType = mfcore.MFCreateAudioMediaType
+MFCreateCollection = mfcore.MFCreateCollection
+MFCreateFile = mfcore.MFCreateFile
+MFCreateMFByteStreamOnStream = mfcore.MFCreateMFByteStreamOnStream
+MFCreateMFByteStreamOnStreamEx = mfcore.MFCreateMFByteStreamOnStreamEx
+MFCreateMediaBufferFromMediaType = mfcore.MFCreateMediaBufferFromMediaType
+MFCreateSourceResolver = mfcore.MFCreateSourceResolver
+MFCreateSystemTimeSource = mfcore.MFCreateSystemTimeSource
+MFCreateVideoMediaTypeFromBitMapInfoHeader = mfcore.MFCreateVideoMediaTypeFromBitMapInfoHeader
+MFCreateVideoMediaTypeFromBitMapInfoHeaderEx = mfcore.MFCreateVideoMediaTypeFromBitMapInfoHeaderEx
+MFCreateVideoMediaTypeFromSubtype = mfcore.MFCreateVideoMediaTypeFromSubtype
+MFEndRegisterWorkQueueWithMMCSS = mfcore.MFEndRegisterWorkQueueWithMMCSS
+MFEndUnregisterWorkQueueWithMMCSS = mfcore.MFEndUnregisterWorkQueueWithMMCSS
+MFGetPlaneSize = mfcore.MFGetPlaneSize
+MFGetStrideForBitmapInfoHeader = mfcore.MFGetStrideForBitmapInfoHeader
+MFGetTimerPeriodicity = mfcore.MFGetTimerPeriodicity
+MFHeapAlloc = mfcore.MFHeapAlloc
+MFHeapFree = mfcore.MFHeapFree
+MFInitMediaTypeFromVideoInfoHeader = mfcore.MFInitMediaTypeFromVideoInfoHeader
+MFInitMediaTypeFromVideoInfoHeader2 = mfcore.MFInitMediaTypeFromVideoInfoHeader2
+MFInvokeCallback = mfcore.MFInvokeCallback
+MFLockPlatform = mfcore.MFLockPlatform
+MFLockSharedWorkQueue = mfcore.MFLockSharedWorkQueue
+MFLockWorkQueue = mfcore.MFLockWorkQueue
+MFPutWaitingWorkItem = mfcore.MFPutWaitingWorkItem
+MFPutWorkItem = mfcore.MFPutWorkItem
+MFPutWorkItem2 = mfcore.MFPutWorkItem2
+MFPutWorkItemEx = mfcore.MFPutWorkItemEx
+MFPutWorkItemEx2 = mfcore.MFPutWorkItemEx2
+MFRemovePeriodicCallback = mfcore.MFRemovePeriodicCallback
+MFScheduleWorkItem = mfcore.MFScheduleWorkItem
+MFScheduleWorkItemEx = mfcore.MFScheduleWorkItemEx
+MFTEnum = mfcore.MFTEnum
+MFTEnumEx = mfcore.MFTEnumEx
+MFTGetInfo = mfcore.MFTGetInfo
+MFTRegister = mfcore.MFTRegister
+MFTRegisterLocal = mfcore.MFTRegisterLocal
+MFTRegisterLocalByCLSID = mfcore.MFTRegisterLocalByCLSID
+MFTUnregister = mfcore.MFTUnregister
+MFTUnregisterLocal = mfcore.MFTUnregisterLocal
+MFTUnregisterLocalByCLSID = mfcore.MFTUnregisterLocalByCLSID
+MFUnlockPlatform = mfcore.MFUnlockPlatform
+MFUnlockWorkQueue = mfcore.MFUnlockWorkQueue
+
 module mfattributes mfobjects
 MastMf_GetItem i32(ptr,ptr,ptr) implemented -
 MastMf_GetItemType i32(ptr,ptr,ptr) implemented -

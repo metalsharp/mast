@@ -238,18 +238,31 @@ fn add(list: u64, n: u64, kind: u64, number: u64, owner: u64, parent: u64, threa
     poke(e + E_PATH_COUNT, kept.count);
 }
 
-/// CreateToolhelp32Snapshot: TH32CS_SNAPPROCESS 2, TH32CS_SNAPTHREAD 4, TH32CS_SNAPMODULE 8 and 32 bits' 16. Modules
-/// are only this process's, as no process reads another's memory.
+/// CreateToolhelp32Snapshot: TH32CS_SNAPPROCESS 2, TH32CS_SNAPTHREAD 4, TH32CS_SNAPMODULE 8 and 32 bits' 16. Another
+/// process's door tells its modules and threads.
 pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answer {
     let me = s.id() & !3;
     let wanted = process & 0xFFFFFFFF;
-    if flags & 0x18 != 0 && wanted != 0 && wanted != me { set_last_error(s, 5); return Ok(0xFFFFFFFFFFFFFFFF); }
+    // The modules come first, since whoever asks for a process that isn't there gets nothing.
+    let mut others = (0u64, 0u64);
+    if flags & 0x18 != 0 && wanted != 0 && wanted != me {
+        let p = crate::k_base::process_by_number(s, wanted);
+        if p == 0 { set_last_error(s, 87); return Ok(0xFFFFFFFFFFFFFFFF); }
+        poke(p + object::COUNT, peek(p + object::COUNT) + 1);
+        let r = crate::door::modules(s, p);
+        object::release(s, p);
+        match r { Ok(list) => others = list, Err(_) => { set_last_error(s, 5); return Ok(0xFFFFFFFFFFFFFFFF); } }
+        // A 32-bit program can't have addresses above 4 GB.
+        if s.narrow() && others.0 != others.1 && peek(others.0) >> 32 != 0 { set_last_error(s, 299); return Ok(0xFFFFFFFFFFFFFFFF); }
+    }
     // The session's records, by name.
     let (names, size) = match s.session() { Ok(folder) => s.list(folder).unwrap_or((0, 0)), Err(_) => (0, 0) };
     let mut most = 4 + s.p(THREAD_COUNT) + s.p(MODULE_COUNT);
+    let mut m = others.0;
+    while m < others.1 { most += 1; m = crate::door::next_module(m); }
     let mut i = 0u64;
     while i < size { if peek8(names + i + 1) == 114 { most += 2; } i += 1 + crate::own::size_of_text(names + i + 1) + 1; }
-    let list = keep(ENTRY_SIZE * most);
+    let mut list = keep(ENTRY_SIZE * most);
     let mut n = 0u64;
     if flags & 2 != 0 {
         add(list, n, KIND_PROCESS, 0, 0, 0, 1, 0, 0, crate::own::ascii(s, b"[System Process]"));
@@ -271,8 +284,17 @@ pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answ
                     let number = peek(r + R_NUMBER);
                     let threads = if o == 0 { s.p(THREAD_COUNT) } else { 1 };
                     if flags & 2 != 0 { add(list, n, KIND_PROCESS, number, 0, peek(r + R_PARENT), threads, 0, 0, path); n += 1; }
-                    // Another process's first thread, whose number follows from its own.
-                    if flags & 4 != 0 && o != 0 { add(list, n, KIND_THREAD, number + 4, number, 0, 0, 0, 0, Wide { at: 0, count: 0 }); n += 1; }
+                    if flags & 4 != 0 && o != 0 {
+                        // One that doesn't answer has its first thread, whose number follows from its own.
+                        let (at, count) = crate::door::threads(s, o).unwrap_or((0, 1));
+                        let wider = keep(ENTRY_SIZE * (most + count));
+                        crate::own::copy(wider, list, ENTRY_SIZE * n);
+                        give_back(list);
+                        list = wider;
+                        most += count;
+                        let mut k = 0u64;
+                        while k < count { add(list, n, KIND_THREAD, if at == 0 { number + 4 } else { peek(at + 8 * k) }, number, 0, 0, 0, 0, Wide { at: 0, count: 0 }); n += 1; k += 1; }
+                    }
                 }
                 if o > 1 { object::release(s, o); }
             }
@@ -287,7 +309,13 @@ pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answ
             t = peek(t + NEXT_THREAD);
         }
     }
-    if flags & 0x18 != 0 {
+    let mut m = others.0;
+    while m < others.1 && n < most {
+        add(list, n, KIND_MODULE, n + 1, wanted, 0, 0, peek(m + crate::door::M_BASE), peek(m + crate::door::M_SIZE), crate::door::module_path(m));
+        n += 1;
+        m = crate::door::next_module(m);
+    }
+    if flags & 0x18 != 0 && others.0 == 0 {
         let mut k = 0u64;
         while k < s.p(MODULE_COUNT) && n < most {
             let m = crate::module::nth(s, k);
@@ -325,6 +353,77 @@ pub fn running<S: Sys>(s: &S, to: u64, most: u64) -> u64 {
         object::release(s, o);
     }
     n
+}
+
+// The processes of one program, see quit.rt.
+
+const ROW: u64 = 32;
+/// The folder of a program's path, with its last backslash.
+fn folder(path: Wide) -> Wide { path.first(path.after_last(92)) }
+/// Whether the program at `path` is one of those in `folder`. Steam keeps the games of its library in its own folder, and
+/// Windows' own programs belong to nothing.
+fn within<S: Sys>(s: &S, path: Wide, folder: Wide) -> bool {
+    if folder.count < 4 || path.count <= folder.count || !crate::text::same(path.first(folder.count), folder) { return false; }
+    let windows = crate::own::ascii(s, b"C:\\Windows\\");
+    if folder.count >= windows.count && crate::text::same(folder.first(windows.count), windows) { return false; }
+    let mut i = folder.count - 1;
+    while i < path.count { if path.from(i).starts(b"\\steamapps\\") { return false; } i += 1; }
+    true
+}
+/// The numbers of the processes that are one program with this one, itself first, as words at `to`.
+pub fn program<S: Sys>(s: &S, to: u64, most: u64) -> u64 {
+    let ids = scratch(s, 16 * most);
+    let all = running(s, ids, most);
+    // Of each its number, its parent's and its path.
+    let rows = scratch(s, ROW * all);
+    let mut n = 0u64;
+    let mut i = 0u64;
+    while i < all {
+        let o = if i == 0 { 0 } else { match open(s, peek(ids + 16 * i + 8)) { Some(o) => o, None => 1 } };
+        if o != 1 {
+            let r = if o == 0 { own_record(s) } else { peek(o + PEER_RECORD) };
+            if r != 0 {
+                let count = least(peek(r + R_PATH_COUNT), MOST_PATH);
+                let kept = scratch(s, 2 * count + 2);
+                crate::own::copy(kept, r + R_PATH, 2 * count);
+                let row = rows + ROW * n;
+                poke(row, peek(r + R_NUMBER)); poke(row + 8, peek(r + R_PARENT)); poke(row + 16, kept); poke(row + 24, count);
+                n += 1;
+            }
+            if o > 1 { object::release(s, o); }
+        }
+        i += 1;
+    }
+    if n == 0 { return 0; }
+    let path = |k: u64| Wide { at: peek(rows + ROW * k + 16), count: peek(rows + ROW * k + 24) };
+    let parent = |k: u64| { let mut j = 0u64; while j < n && (j == k || peek(rows + ROW * j) != peek(rows + ROW * k + 8)) { j += 1; } j };
+    let mut first = 0u64;
+    let mut steps = 0u64;
+    while steps < n { let p = parent(first); if p == n || !within(s, path(first), folder(path(p))) { break; } first = p; steps += 1; }
+    let home = folder(path(first));
+    poke(to, peek(rows));
+    let mut found = 1u64;
+    let mut k = 1u64;
+    while k < n && found < most {
+        // Up to the first one, by those that are in its folder too.
+        let mut at = k;
+        let mut steps = 0u64;
+        while at != n && at != first && steps < n && within(s, path(at), home) { at = parent(at); steps += 1; }
+        if at == first { poke(to + 8 * found, peek(rows + ROW * k)); found += 1; }
+        k += 1;
+    }
+    found
+}
+/// Ends them, this one last.
+pub fn end_program<S: Sys>(s: &S, all: u64, count: u64) {
+    let mut i = 1u64;
+    while i < count {
+        if let Some(o) = open(s, peek(all + 8 * i)) { terminate(s, o, 1); object::release(s, o); }
+        i += 1;
+    }
+    let r = own_record(s);
+    if r != 0 { poke(r + R_CODE, 1); poke(r + R_ENDED, 1); }
+    s.kill(s.host_id());
 }
 fn hex_of(at: u64, digits: u64) -> u64 {
     let mut v = 0u64;
@@ -445,7 +544,7 @@ pub fn K32EnumProcesses<S: Sys>(s: &S, to: u64, room: u64, got: u64) -> Answer {
     Ok(1)
 }
 /// QueryFullProcessImageNameW and A: a path of Windows, as flags 0 asks.
-fn image_of<S: Sys>(s: &S, h: u64) -> Option<Wide> {
+pub fn image_of<S: Sys>(s: &S, h: u64) -> Option<Wide> {
     let Ok(o) = object::get(s, h, PROCESS_OBJECT) else { return None; };
     if peer(o) { let r = peek(o + PEER_RECORD); return Some(Wide { at: r + R_PATH, count: peek(r + R_PATH_COUNT) }); }
     if !crate::child::other(o) {

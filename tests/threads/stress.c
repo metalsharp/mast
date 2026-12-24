@@ -12,6 +12,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __aarch64__
+#define WHERE Pc
+#define STACK Sp
+#define LANDING 0x100
+#elif defined __x86_64__
+#define WHERE Rip
+#define STACK Rsp
+#define LANDING 0x108 // As a call leaves it.
+#endif
+
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { printf("  failed: " __VA_ARGS__); printf("\n"); return 0; } } while (0)
 
@@ -453,10 +463,14 @@ static DWORD WINAPI runs_code(void *arg) {
     return 0;
 }
 static void write_code(int value) {
+#ifdef __aarch64__
+    const unsigned int c[2] = { 0x52800000 | (unsigned)value << 5, 0xD65F03C0 };    // mov w0, value; ret
+#else
     // mov eax, value; ret
     unsigned char c[6] = { 0xB8, value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF, (value >> 24) & 0xFF, 0xC3 };
-    memcpy(code_page, c, 6);
-    FlushInstructionCache(GetCurrentProcess(), code_page, 6);
+#endif
+    memcpy(code_page, c, sizeof c);
+    FlushInstructionCache(GetCurrentProcess(), code_page, sizeof c);
 }
 static int code_under_threads(void) {
     code_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -754,12 +768,12 @@ static int contexts(void) {
     SuspendThread(h);
     CONTEXT c = { .ContextFlags = CONTEXT_FULL };
     CHECK(GetThreadContext(h, &c), "GetThreadContext failed: %lu", GetLastError());
-    CHECK(c.Rip != 0 && c.Rsp != 0 && c.ContextFlags == CONTEXT_FULL, "rip %llx rsp %llx", c.Rip, c.Rsp);
+    CHECK(c.WHERE != 0 && c.STACK != 0 && c.ContextFlags == CONTEXT_FULL, "rip %llx rsp %llx", c.WHERE, c.STACK);
     LONG64 at = spins;
     Sleep(20);
     CHECK(spins == at, "the thread ran while suspended");
-    c.Rip = (DWORD64)landing;
-    c.Rsp = (c.Rsp & ~15ULL) - 0x108;
+    c.WHERE = (DWORD64)landing;
+    c.STACK = (c.STACK & ~15ULL) - LANDING;
     CHECK(SetThreadContext(h, &c), "SetThreadContext failed");
     ResumeThread(h);
     CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0, "the thread didn't end");
@@ -769,7 +783,7 @@ static int contexts(void) {
     CloseHandle(h);
     // The calling thread's own registers.
     CONTEXT mine = { .ContextFlags = CONTEXT_CONTROL };
-    CHECK(GetThreadContext(GetCurrentThread(), &mine) && mine.Rsp > (DWORD64)&mine - 0x10000 && mine.Rsp < (DWORD64)&mine + 0x10000, "own context's stack is elsewhere");
+    CHECK(GetThreadContext(GetCurrentThread(), &mine) && mine.STACK > (DWORD64)&mine - 0x10000 && mine.STACK < (DWORD64)&mine + 0x10000, "own context's stack is elsewhere");
     return 1;
 }
 

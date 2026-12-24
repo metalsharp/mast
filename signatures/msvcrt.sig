@@ -57,6 +57,9 @@ vswprintf_s i32(ptr,u64,wstr,ptr) partial
 
 module oldcrt crt
 _encoded_null ptr() implemented
+# Not forwards to ntdll.dll: those take their argument off a 32-bit stack themselves.
+_encode_pointer ptr(ptr) implemented
+_decode_pointer ptr(ptr) implemented
 wcstok ptr(ptr,wstr) implemented
 set_unexpected ptr(ptr) partial
 unexpected void() partial
@@ -245,8 +248,6 @@ __crtGetShowWindowMode i32() implemented -
 __crtTerminateProcess void(u32) implemented -
 __crtUnhandledException i32(ptr) implemented -
 __crtCapturePreviousContext void(ptr) implemented -
-_encode_pointer = ntdll.RtlEncodePointer
-_decode_pointer = ntdll.RtlDecodePointer
 _malloc_crt = ucrtbase.malloc
 _calloc_crt = ucrtbase.calloc
 _realloc_crt = ucrtbase.realloc

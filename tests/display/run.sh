@@ -10,9 +10,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=$PWD/tests/display out=$PWD/build/tests/display
 rm -rf "$out" && mkdir -p "$out"
-mast=$PWD/build/mast.framework/Helpers/mast
+mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 x86_64-w64-mingw32-g++ -O2 -Wall -static "$here/program.cpp" -o "$out/program.exe" -lgdi32 -luser32
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_LOGS=none
 [ -n "${MAST_REAL_SCREEN:-}" ] || export MAST_FULL_SCREEN=window
 printf 'window Covers\nwait 1500\nscreen %s\nwindow Framed again\nwait 1000\nscreen %s\n' "$out/covers.png" "$out/framed.png" > "$out/full.script"
 printf 'window Layered\nwait 1200\nscene %s\n' "$out/layered.png" > "$out/layered.script"

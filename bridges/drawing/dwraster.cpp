@@ -275,7 +275,7 @@ class GdiInterop final : public Object<IDWriteGdiInterop1> {
         const WCHAR *face = name[0] == '@' ? name + 1 : name;
         all = in;
         f = in ? in->find(face) : nullptr;
-        if (!f && in == Families::system()) f = *face ? system_family(face) : usual_family();
+        if (!f && in && in->mac) f = *face ? system_family(face) : usual_family();
         return f ? f->match(l.lfWeight ? UINT(std::clamp(l.lfWeight, 1, 999)) : 400, 5, l.lfItalic ? 2 : 0) : nullptr;
     }
     static void describe(EntryPtr e, LOGFONTW *out) {

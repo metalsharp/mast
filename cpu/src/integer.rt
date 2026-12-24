@@ -329,6 +329,60 @@ fn bit_test(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
     }
 }
 
+/// BMI1 and BMI2, whose first operand is VEX.vvvv. What their pages leave open of the flags is clear, or by the result.
+fn bits_of_vex(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
+    let size = insn.size;
+    let n = bits(size);
+    let a = value(cpu, insn, RM, size)?;
+    let v = cpu.part(insn.v, size, true);
+    let mut target = insn.reg;
+    let (x, carry) = match insn.op {
+        ops::ANDN => (!v & a & mask(size), false),
+        ops::LOWEST_BIT => {
+            target = insn.v;
+            let less = a.wrapping_sub(1);
+            match insn.sub { 0 => (a & less, a == 0), 1 => ((a ^ less) & mask(size), a == 0), _ => (a & 0u64.wrapping_sub(a), a != 0) }
+        }
+        ops::ZERO_HIGH => {
+            let from = v & 0xFF;
+            (if from < n { a & (1u64 << (from as u32)).wrapping_sub(1) } else { a }, from >= n)
+        }
+        ops::BIT_FIELD => {
+            let (from, many) = (v & 0xFF, (v >> 8) & 0xFF);
+            let x = if from < n { a >> (from as u32) } else { 0 };
+            (if many < n { x & (1u64 << (many as u32)).wrapping_sub(1) } else { x }, false)
+        }
+        // The rest leaves the flags alone.
+        ops::SHIFT_PLAIN => {
+            let k = if insn.x != 0 { insn.imm } else { v } & n.wrapping_sub(1);
+            cpu.set_part(target, size, true, if k == 0 { a } else { shifted(insn.sub, a, k, size, false).0 });
+            return Ok(());
+        }
+        ops::MULX => {
+            let whole = (cpu.part(RDX, size, true) as u128).wrapping_mul(a as u128);
+            cpu.set_part(insn.v, size, true, whole as u64 & mask(size));
+            cpu.set_part(target, size, true, (whole >> (n as u32)) as u64 & mask(size));
+            return Ok(());
+        }
+        _ => {
+            // Bit by bit of the mask, from the lowest one on.
+            let (mut left, mut x, mut i) = (a, 0u64, 0u64);
+            while left != 0 {
+                let bit = left & 0u64.wrapping_sub(left);
+                if insn.op == ops::DEPOSIT { if (v >> (i as u32)) & 1 != 0 { x |= bit; } }
+                else if v & bit != 0 { x |= 1u64 << (i as u32); }
+                left ^= bit;
+                i = i.wrapping_add(1);
+            }
+            cpu.set_part(target, size, true, x);
+            return Ok(());
+        }
+    };
+    cpu.set_part(target, size, true, x);
+    cpu.set_flags(STATUS, result_flags(x, size) & !(PF | AF) | if carry { CF } else { 0 });
+    Ok(())
+}
+
 fn crc32(cpu: Cpu, insn: &Insn) -> Result<(), Stop> {
     let mut data = value(cpu, insn, insn.b, insn.size)?;
     let mut sum = cpu.reg(insn.reg) & 0xFFFFFFFF;
@@ -533,18 +587,38 @@ fn flag(cpu: Cpu, sub: u64) {
     }
 }
 
-/// What the processor says of itself: x86-64 with SSE to SSE4.2, POPCNT, CMPXCHG16B, LAHF and SAHF.
-/// In 32-bit code there is no SYSCALL, as on Intel's.
+/// What the processor says of itself: x86-64 with SSE to SSE4.2, AVX, AVX2, FMA and what else came by the time of
+/// AVX2. In 32-bit code there is no SYSCALL, as on Intel's. SDM 2, CPUID.
 fn cpuid(cpu: Cpu) {
     let leaf = cpu.reg(RAX) & 0xFFFFFFFF;
+    let part = cpu.reg(RCX) & 0xFFFFFFFF;
     let (a, b, c, d) = match leaf {
         // "GenuineIntel"
-        0 => (1, 0x756E6547, 0x6C65746E, 0x49656E69),
-        // FPU TSC MSR CX8 CMOV CLFSH MMX FXSR SSE SSE2, and SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT.
-        1 => (0x000106A5, 0x00000800, 0x00982201, 0x07888131),
+        0 => (0xD, 0x756E6547, 0x6C65746E, 0x49656E69),
+        // FPU TSC MSR CX8 CMOV CLFSH MMX FXSR SSE SSE2, and SSE3 PCLMULQDQ SSSE3 FMA CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES
+        // XSAVE OSXSAVE AVX F16C.
+        1 => (0x000306C3, 0x00000800, 0x3ED83203, 0x07888131),
+        // The caches are in leaf 4.
+        2 => (1, 0xFF, 0, 0),
+        // Data and code of 32 KB, 256 KB, and 8 MB, in lines of 64 bytes.
+        4 => match part {
+            0 => (0x121, 0x01C0003F, 63, 0),
+            1 => (0x122, 0x01C0003F, 63, 0),
+            2 => (0x143, 0x01C0003F, 511, 0),
+            3 => (0x163, 0x03C0003F, 8191, 0),
+            _ => (0, 0, 0, 0),
+        },
+        // BMI1, AVX2 and BMI2.
+        7 => if part == 0 { (0, 0x128, 0, 0) } else { (0, 0, 0, 0) },
+        // What XSAVE has: the parts and the size of all of them, then where the upper halves are.
+        0xD => match part {
+            0 => (crate::vector::FEATURES, crate::vector::AREA, crate::vector::AREA, 0),
+            2 => (256, 576, 0, 0),
+            _ => (0, 0, 0, 0),
+        },
         0x80000000 => (0x80000008, 0, 0, 0),
-        // LAHF, and SYSCALL, NX and long mode.
-        0x80000001 => (0, 0, 1, if cpu.narrow() { 0x20100000 } else { 0x20100800 }),
+        // LAHF and LZCNT, and SYSCALL, NX and long mode.
+        0x80000001 => (0, 0, 0x21, if cpu.narrow() { 0x20100000 } else { 0x20100800 }),
         // "Mast processor"
         0x80000002 => (0x7473614D, 0x6F727020, 0x73736563, 0x0000726F),
         0x80000008 => (0x00003027, 0, 0, 0),
@@ -837,6 +911,27 @@ pub fn execute(cpu: Cpu, insn: &Insn, paged: bool) -> Result<Option<u64>, Stop> 
             cpu.set_part(insn.reg, size, true, x.count_ones() as u64);
             cpu.set_flags(STATUS, if x == 0 { ZF } else { 0 });
         }
+        ops::COUNT_ZEROS => {
+            let x = value(cpu, insn, insn.b, size)?;
+            let found = if x == 0 { bits(size) } else if insn.sub == 0 { x.trailing_zeros() as u64 }
+                else { (x.leading_zeros() as u64).wrapping_sub(64u64.wrapping_sub(bits(size))) };
+            cpu.set_part(insn.reg, size, true, found);
+            cpu.set_flags(STATUS, if x == 0 { CF } else { 0 } | if found == 0 { ZF } else { 0 });
+        }
+        ops::MOVBE => {
+            let turned = |x: u64| x.swap_bytes() >> (64u64.wrapping_sub(bits(size)) as u32);
+            if insn.x == 0 { let x = value(cpu, insn, RM, size)?; cpu.set_part(insn.reg, size, true, turned(x)); }
+            else { assign(cpu, insn, RM, size, turned(cpu.part(insn.reg, size, true)))?; }
+        }
+        ops::ANDN | ops::LOWEST_BIT | ops::ZERO_HIGH | ops::BIT_FIELD | ops::SHIFT_PLAIN | ops::MULX | ops::DEPOSIT | ops::GATHER_BITS => {
+            bits_of_vex(cpu, insn)?;
+        }
+        ops::XGETBV => {
+            // XCR0 is the only one.
+            if cpu.reg(RCX) & 0xFFFFFFFF != 0 { return Err(PROTECTION); }
+            cpu.set_reg(RAX, crate::vector::FEATURES);
+            cpu.set_reg(RDX, 0);
+        }
         ops::CRC32 => crc32(cpu, insn)?,
         ops::JRCXZ => {
             if cpu.reg(RCX) & insn.room() == 0 { return Ok(Some(go(insn, next.wrapping_add(insn.imm))?)); }
@@ -865,6 +960,18 @@ pub fn execute(cpu: Cpu, insn: &Insn, paged: bool) -> Result<Option<u64>, Stop> 
         ops::SEG_STORE => {
             let x = selector(cpu, insn.reg & 7);
             if insn.direct { cpu.set_part(insn.rm, size, true, x); } else { write(cpu, insn.address, 1, x)?; }
+        }
+        ops::SYSTEM_STORE => {
+            // What the kernel has in registers that any program may read: 64-bit Windows' local descriptor table, which is none, its
+            // task's selector, how long the tables of descriptors and of interrupts are, and CR0. The tables are in the kernel's
+            // memory, so where they are is an address there, and no more than that.
+            let x = match insn.sub { 0 => 0, 1 => 0x40, 2 => 0x57, 3 => 0xFFF, _ => 0x80050033 };
+            if insn.sub == 2 || insn.sub == 3 {
+                let base = if insn.sub == 2 { 0xFFFFF80000003000 } else { 0xFFFFF80000001000 };
+                check(cpu, insn.address, if insn.low { 6 } else { 10 }, WRITE)?;
+                write(cpu, insn.address, 1, x)?;
+                write(cpu, insn.address.wrapping_add(2), if insn.low { 2 } else { 3 }, base)?;
+            } else if insn.direct { cpu.set_part(insn.rm, size, true, x); } else { write(cpu, insn.address, 1, x)?; }
         }
         ops::SEG_LOAD => {
             let x = value(cpu, insn, RM, 1)?;

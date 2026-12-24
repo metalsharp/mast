@@ -113,6 +113,35 @@ static void group_box(void) {
     DestroyWindow(parent);
 }
 
+/* A dialog of the program's own that lays out its controls at WM_SIZE, and makes them after CreateWindowEx: an overlapped window's
+   first WM_SIZE comes as it is shown. A popup's and a child's come as they are made. */
+static HWND late_child;
+static int first_sizes;
+static LRESULT CALLBACK first_size_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SIZE) { first_sizes++; MoveWindow(late_child, 10, 10, LOWORD(l) - 20, HIWORD(l) - 20, TRUE); }
+    return DefWindowProcW(h, m, w, l);
+}
+static void first_size(void) {
+    WNDCLASSW c = {.lpfnWndProc = first_size_proc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"FirstSize"};
+    RegisterClassW(&c);
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, L"FirstSize", L"First size", WS_THICKFRAME, 60, 60, 640, 250, NULL, NULL, c.hInstance, NULL);
+    int made = first_sizes;
+    late_child = CreateWindowExW(0, L"EDIT", L"text", WS_CHILD, 0, 0, 0, 0, h, NULL, c.hInstance, NULL);
+    MoveWindow(h, 100, 100, 640, 250, TRUE);
+    ShowWindow(late_child, SW_SHOW);
+    ShowWindow(h, SW_SHOW);
+    RECT all, r;
+    GetClientRect(h, &all); GetClientRect(late_child, &r);
+    CHECK(made == 0 && first_sizes == 1 && r.right > 500 && r.right >= all.right - 24, "a first WM_SIZE: %d as it was made, %d after it was shown, the child %ld of %ld", made, first_sizes, r.right, all.right);
+    ShowWindow(h, SW_HIDE); ShowWindow(h, SW_SHOW);
+    CHECK(first_sizes == 1, "shown again, %d WM_SIZE", first_sizes);
+    DestroyWindow(h);
+    late_child = NULL; first_sizes = 0;
+    h = CreateWindowExW(0, L"FirstSize", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, c.hInstance, NULL);
+    CHECK(first_sizes == 1, "a popup's WM_SIZE as it is made: %d", first_sizes);
+    DestroyWindow(h);
+}
+
 /* SetWindowPlacement showing a hidden window: its WM_SIZE finds it visible, so its children measure as they are. */
 static int sized, sized_visible;
 static LRESULT CALLBACK placed(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -160,6 +189,92 @@ static void callback_columns(void) {
     DestroyWindow(parent);
 }
 
+/* The keyboard focus of a window whose procedure keeps WM_ACTIVATE from DefWindowProc: it has it all the same, and a child
+   that had it has it again. BeamNG asks GetFocus whether it is in front. */
+static LRESULT CALLBACK keeper(HWND h, UINT m, WPARAM w, LPARAM l) { return m == WM_ACTIVATE ? 0 : DefWindowProcW(h, m, w, l); }
+static void focus_of_active(void) {
+    WNDCLASSW c = { 0 }; c.lpfnWndProc = keeper; c.hInstance = GetModuleHandleW(NULL); c.lpszClassName = L"keeper";
+    RegisterClassW(&c);
+    HWND a = CreateWindowExW(0, L"keeper", L"a", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, c.hInstance, NULL);
+    HWND b = CreateWindowExW(0, L"keeper", L"b", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, c.hInstance, NULL);
+    HWND child = CreateWindowExW(0, L"keeper", L"", WS_CHILD | WS_VISIBLE, 10, 10, 50, 20, a, NULL, c.hInstance, NULL);
+    SetForegroundWindow(a);
+    CHECK(GetActiveWindow() == a && GetFocus() == a, "the focus of a window made active: %p, not %p", GetFocus(), a);
+    SetFocus(child);
+    SetForegroundWindow(b);
+    CHECK(GetFocus() == b, "the focus of the next: %p, not %p", GetFocus(), b);
+    SetForegroundWindow(a);
+    CHECK(GetFocus() == child, "the focus goes back to the child: %p, not %p", GetFocus(), child);
+    DestroyWindow(b); DestroyWindow(a);
+}
+
+/* A window made minimized that gets a style without WS_MINIMIZE is minimized no more, as Mirror's Edge's becomes before
+   its full screen. */
+static void raised_by_style(void) {
+    HWND a = CreateWindowExW(0, L"STATIC", L"a", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    ShowWindow(a, SW_SHOWMINIMIZED);
+    CHECK(IsIconic(a), "a window shown minimized");
+    SetWindowLongW(a, GWL_STYLE, WS_POPUP | WS_SYSMENU);
+    CHECK(!IsIconic(a), "a style without WS_MINIMIZE");
+    SetWindowPos(a, HWND_TOP, 0, 0, 400, 300, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+    WINDOWPLACEMENT p = { sizeof p };
+    RECT r;
+    GetWindowPlacement(a, &p);
+    GetWindowRect(a, &r);
+    CHECK(p.showCmd == SW_SHOWNORMAL && r.right - r.left == 400 && r.bottom - r.top == 300, "its placement: %u, %ld x %ld", p.showCmd, r.right - r.left, r.bottom - r.top);
+    DestroyWindow(a);
+}
+
+/* An animated cursor in memory, which is how SDL 3 makes a program's cursors, and the same in a file. */
+static DWORD put(BYTE *to, DWORD at, const void *from, DWORD n) { memcpy(to + at, from, n); return at + n; }
+static void animated_cursor(void) {
+    enum { SIDE = 32, PIXELS = SIDE * SIDE * 4, MASK = SIDE * 4 };
+    static BYTE file[3 * (PIXELS + MASK + 200)];
+    DWORD at = put(file, 0, "RIFF\0\0\0\0ACONanih", 16), n = 36;
+    DWORD head[9] = { 36, 2, 2, 0, 0, 0, 0, 6, 1 };
+    at = put(file, at, &n, 4); at = put(file, at, head, 36);
+    DWORD rates[2] = { 6, 12 };
+    n = 8; at = put(file, at, "rate", 4); at = put(file, at, &n, 4); at = put(file, at, rates, 8);
+    DWORD image = 22 + 40 + PIXELS + MASK;
+    n = 4 + 2 * (8 + image); at = put(file, at, "LIST", 4); at = put(file, at, &n, 4); at = put(file, at, "fram", 4);
+    for (int k = 0; k < 2; k++) {
+        at = put(file, at, "icon", 4); at = put(file, at, &image, 4);
+        WORD dir[3] = { 0, 2, 1 }, hot[2] = { 3 + k, 5 };
+        BYTE size[4] = { SIDE, SIDE, 0, 0 };
+        DWORD where[2] = { 40 + PIXELS + MASK, 22 };
+        at = put(file, at, dir, 6); at = put(file, at, size, 4); at = put(file, at, hot, 4); at = put(file, at, where, 8);
+        BITMAPINFOHEADER b = { 40, SIDE, 2 * SIDE, 1, 32, 0, PIXELS + MASK };
+        at = put(file, at, &b, 40);
+        for (int i = 0; i < SIDE * SIDE; i++) { DWORD c = k ? 0xFF00FF00 : 0xFFFF0000; at = put(file, at, &c, 4); }
+        at += MASK;
+    }
+    n = at - 8; memcpy(file + 4, &n, 4);
+    HCURSOR c = (HCURSOR)CreateIconFromResourceEx(file, at, FALSE, 0x30000, SIDE, SIDE, 0);
+    ICONINFO info;
+    CHECK(c && GetIconInfo((HICON)c, &info) && !info.fIcon && info.xHotspot == 3 && info.yHotspot == 5, "an animated cursor in memory: %p, %lu", c, GetLastError());
+    HDC dc = GetDC(NULL), m = CreateCompatibleDC(dc);
+    SelectObject(m, CreateCompatibleBitmap(dc, SIDE, SIDE));
+    CHECK(DrawIconEx(m, 0, 0, (HICON)c, 0, 0, 0, NULL, DI_NORMAL) && GetPixel(m, 9, 9) == RGB(255, 0, 0), "its first step: %06lx", GetPixel(m, 9, 9));
+    CHECK(DrawIconEx(m, 0, 0, (HICON)c, 0, 0, 1, NULL, DI_NORMAL) && GetPixel(m, 9, 9) == RGB(0, 255, 0), "its second step: %06lx", GetPixel(m, 9, 9));
+    CHECK(!DrawIconEx(m, 0, 0, (HICON)c, 0, 0, 2, NULL, DI_NORMAL), "a step that it doesn't have");
+    HCURSOR before = SetCursor(c);
+    CHECK(GetCursor() == c, "set");
+    Sleep(300);
+    SetCursor(before);
+    HCURSOR copy = (HCURSOR)CopyIcon((HICON)c);
+    CHECK(DestroyCursor(c) && copy && DrawIconEx(m, 0, 0, (HICON)copy, 0, 0, 1, NULL, DI_NORMAL) && GetPixel(m, 9, 9) == RGB(0, 255, 0), "a copy");
+    DestroyCursor(copy);
+    WCHAR path[MAX_PATH];
+    GetTempPathW(MAX_PATH, path); lstrcatW(path, L"mast-test.ani");
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(f, file, at, &n, NULL); CloseHandle(f);
+    c = LoadCursorFromFileW(path);
+    CHECK(c && GetIconInfo((HICON)c, &info) && info.xHotspot == 3, "an animated cursor of a file: %lu", GetLastError());
+    DeleteFileW(path);
+    for (DWORD cut = 0; cut < at; cut += 37) { c = (HCURSOR)CreateIconFromResourceEx(file, cut, FALSE, 0x30000, 0, 0, 0); if (c) DestroyCursor(c); }
+    DeleteDC(m); ReleaseDC(NULL, dc);
+}
+
 int main(void) {
     CHECK(GetModuleHandleW(L"comctl32.dll") == NULL, "comctl32 before a class of its");
     HWND bar = CreateWindowExW(0, L"msctls_progress32", L"", WS_POPUP, 0, 0, 100, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -177,10 +292,14 @@ int main(void) {
           "a class no one has: %lu", GetLastError());
     tooltips();
     owner_drawn_tabs();
+    first_size();
     placement();
     rectangles();
     group_box();
     callback_columns();
+    focus_of_active();
+    raised_by_style();
+    animated_cursor();
     printf("classes: %d failed\n", failed);
     return failed;
 }

@@ -32,11 +32,14 @@ ConvertInterfaceAliasToLuid u32(wstr,ptr) implemented
 ConvertInterfaceLuidToGuid u32(ptr,ptr) implemented
 ConvertInterfaceGuidToLuid u32(ptr,ptr) implemented
 GetBestRoute2 u32(ptr,u32,ptr,ptr,u32,ptr,ptr) partial
-NotifyIpInterfaceChange u32(u16,ptr,ptr,bool,ptr) partial
-NotifyUnicastIpAddressChange u32(u16,ptr,ptr,bool,ptr) partial
-NotifyRouteChange2 u32(u16,ptr,ptr,bool,ptr) partial
+NotifyIpInterfaceChange u32(u16,ptr,ptr,bool,ptr) implemented
+NotifyUnicastIpAddressChange u32(u16,ptr,ptr,bool,ptr) implemented
+NotifyRouteChange2 u32(u16,ptr,ptr,bool,ptr) implemented
 CancelMibChangeNotify2 u32(handle) implemented
 MastNotifyStart u32(ptr) implemented
+
+module netwatch netioapi
+MastNotifyNews u32(ptr) implemented
 
 module net_more icmpapi
 IcmpCreateFile handle() implemented
@@ -46,8 +49,8 @@ IcmpSendEcho2 u32(handle,handle,ptr,ptr,u32,ptr,u16,ptr,ptr,u32,u32) partial
 IcmpParseReplies u32(ptr,u32) implemented
 
 module net_more iphlpapi
-NotifyAddrChange u32(ptr,ptr) partial
-NotifyRouteChange u32(ptr,ptr) partial
+NotifyAddrChange u32(ptr,ptr) implemented
+NotifyRouteChange u32(ptr,ptr) implemented
 CancelIPChangeNotify bool(ptr) implemented
 GetInterfaceInfo u32(ptr,ptr) implemented
 GetIfEntry u32(ptr) implemented

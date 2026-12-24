@@ -1,6 +1,6 @@
 # vcruntime140.dll: the part of the C runtime that belongs to the compiler.
 dll vcruntime140.dll 0x181400000
-same ucrtbase.dll memcpy memmove memset memcmp memchr strchr strrchr strstr wcschr wcsrchr wcsstr _purecall _set_se_translator longjmp __intrinsic_setjmp __intrinsic_setjmpex _CxxThrowException __CxxFrameHandler3 __CxxFrameHandler2 __CxxFrameHandler __std_exception_copy __std_exception_destroy __std_type_info_compare __std_type_info_hash __std_type_info_name __std_type_info_destroy_list __std_terminate __current_exception __current_exception_context __processing_throw __uncaught_exception __uncaught_exceptions __C_specific_handler __AdjustPointer
+same ucrtbase.dll memcpy memmove memset memcmp memchr strchr strrchr strstr wcschr wcsrchr wcsstr _purecall _set_se_translator longjmp __intrinsic_setjmp __intrinsic_setjmpex _CxxThrowException __CxxFrameHandler3 __CxxFrameHandler2 __CxxFrameHandler __std_exception_copy __std_exception_destroy __std_type_info_compare __std_type_info_hash __std_type_info_name __std_type_info_destroy_list __std_terminate __current_exception __current_exception_context __processing_throw __uncaught_exception __uncaught_exceptions __C_specific_handler __C_specific_handler_noexcept __DestructExceptionObject __AdjustPointer
 
 # C++ types: type_info, run-time type information, and the classes that a failed dynamic_cast or typeid throws.
 data ??_7type_info@@6B@ 8 8

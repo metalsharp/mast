@@ -1,0 +1,491 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What a shader does, between HLSL and a shader model's code: instructions in order, each with up to four results that
+//! never change. A `ref` is one of them: the instruction's number times four, and which. What can be computed now is, and
+//! nothing is computed twice.
+//!
+//! Numbers are their 32 bits, whatever their type; a double is two. Up to shader model 3 all of them are floats.
+
+use crate::hlsl_base::*;
+use crate::hlsl_pre::{before, divided};
+use crate::own::{copy, math};
+use crate::state::*;
+
+/// An instruction's words.
+pub const I_OP: u64 = 0;
+/// How many results.
+pub const I_N: u64 = 1;
+/// Its operands: each a list of refs, and how many are in it.
+pub const I_A: u64 = 2;
+pub const I_COUNTS: u64 = 8;
+/// More that it needs to know, by its kind.
+pub const I_X: u64 = 9;
+pub const I_Y: u64 = 10;
+pub const I_Z: u64 = 11;
+/// Which operands are negated, bits 0 to 7, and of which the size is taken, 8 to 15; 16: the result is kept from 0 to 1.
+pub const I_MARKS: u64 = 12;
+/// Which results are used.
+pub const I_USED: u64 = 13;
+pub const I_CHAIN: u64 = 14;
+/// Where its results are: a register's number, and its components, two bits each.
+pub const I_WEB: u64 = 15;
+pub const I_PLACE: u64 = 16;
+/// How often it is used.
+pub const I_USES: u64 = 17;
+pub const I_WORDS: u64 = 18;
+pub const SATURATED: u64 = 0x10000;
+pub const EXACT: u64 = 0x20000;
+
+// Each result from one of each operand.
+pub const ADD: u64 = 1;
+pub const MUL: u64 = 2;
+pub const MAD: u64 = 3;
+pub const DIV: u64 = 4;
+pub const MIN: u64 = 5;
+pub const MAX: u64 = 6;
+pub const RCP: u64 = 7;
+pub const SQRT: u64 = 8;
+pub const RSQ: u64 = 9;
+pub const EXP: u64 = 10;
+pub const LOG: u64 = 11;
+pub const FRC: u64 = 12;
+pub const FLOOR: u64 = 13;
+pub const CEIL: u64 = 14;
+pub const TRUNC: u64 = 15;
+pub const NEAR: u64 = 16;
+pub const SIN: u64 = 17;
+pub const COS: u64 = 18;
+pub const NEG: u64 = 19;
+pub const ABS: u64 = 20;
+pub const SAT: u64 = 21;
+pub const LT: u64 = 22;
+pub const GE: u64 = 23;
+pub const EQ: u64 = 24;
+pub const NE: u64 = 25;
+pub const FTOI: u64 = 26;
+pub const FTOU: u64 = 27;
+pub const ITOF: u64 = 28;
+pub const UTOF: u64 = 29;
+pub const HTOF: u64 = 30;
+pub const FTOH: u64 = 31;
+pub const IADD: u64 = 32;
+pub const INEG: u64 = 33;
+pub const IMUL: u64 = 34;
+pub const UHIGH: u64 = 35;
+pub const IHIGH: u64 = 36;
+pub const UDIV: u64 = 37;
+pub const UREM: u64 = 38;
+pub const IMIN: u64 = 39;
+pub const IMAX: u64 = 40;
+pub const UMIN: u64 = 41;
+pub const UMAX: u64 = 42;
+pub const AND: u64 = 43;
+pub const OR: u64 = 44;
+pub const XOR: u64 = 45;
+pub const NOT: u64 = 46;
+pub const SHL: u64 = 47;
+pub const ISHR: u64 = 48;
+pub const USHR: u64 = 49;
+pub const ILT: u64 = 50;
+pub const IGE: u64 = 51;
+pub const IEQ: u64 = 52;
+pub const INE: u64 = 53;
+pub const ULT: u64 = 54;
+pub const UGE: u64 = 55;
+/// The second where the first isn't 0, else the third.
+pub const SELECT: u64 = 56;
+pub const COUNT_BITS: u64 = 57;
+pub const FIRST_LOW: u64 = 58;
+pub const FIRST_HIGH: u64 = 59;
+pub const FIRST_HIGH_I: u64 = 60;
+pub const REVERSE: u64 = 61;
+pub const UBFE: u64 = 62;
+pub const IBFE: u64 = 63;
+pub const BFI: u64 = 64;
+pub const DDX: u64 = 65;
+pub const DDY: u64 = 66;
+pub const DDX_COARSE: u64 = 67;
+pub const DDY_COARSE: u64 = 68;
+pub const DDX_FINE: u64 = 69;
+pub const DDY_FINE: u64 = 70;
+pub const IMAD: u64 = 71;
+pub const MSAD: u64 = 72;
+/// The second or the third, by whether the first is 0 or more: Direct3D 9's choice.
+pub const CMP: u64 = 73;
+/// Only from here to `MOVE` are results one by one.
+pub const MOVE: u64 = 79;
+pub const LAST_SINGLE: u64 = 79;
+/// One result from two operands of 2 to 4.
+pub const DOT: u64 = 80;
+/// Doubles, one at a time: X is Direct3D's operation.
+pub const WIDE: u64 = 81;
+
+pub const NUMBER: u64 = 90;
+pub const INCOMING: u64 = 91;
+/// A constant buffer's register: X is the buffer, Y the register; the operand, if any, is added to it.
+pub const CONSTANT: u64 = 92;
+/// An array in memory: X is it, Y the register, and the operand is added.
+pub const LOAD_ARRAY: u64 = 93;
+pub const STORE_ARRAY: u64 = 94;
+/// An object: X is its record; the operand is its place in an array of them.
+pub const THING: u64 = 95;
+pub const PHI: u64 = 96;
+/// Where a way joins others: X is the merge, Y which of its ways.
+pub const WAY: u64 = 97;
+/// Reads and samples of a resource: X is Direct3D's operation, see `hlsl_calls`, Y its offsets, Z more.
+pub const FETCH: u64 = 98;
+/// What changes memory that others see, and gives something or nothing.
+pub const EFFECT: u64 = 99;
+/// Gives an output its value: X is the register, Y its first component.
+pub const OUTPUT: u64 = 100;
+/// Values from an own array of numbers: Y is the first, the operand is added.
+pub const IMMEDIATE: u64 = 101;
+
+pub const IF: u64 = 110;
+pub const ELSE: u64 = 111;
+pub const ENDIF: u64 = 112;
+pub const LOOP: u64 = 113;
+pub const ENDLOOP: u64 = 114;
+pub const BREAK: u64 = 115;
+pub const CONTINUE: u64 = 116;
+pub const SWITCH: u64 = 117;
+pub const CASE: u64 = 118;
+pub const DEFAULT: u64 = 119;
+pub const ENDSWITCH: u64 = 120;
+pub const DISCARD: u64 = 121;
+pub const GONE: u64 = 122;
+/// The second function of a hull shader begins.
+pub const PHASE: u64 = 123;
+/// Gives some results of another instruction their values: X is that one, Y which of them, two bits each. Its operand is what
+/// they get; without one they are only not needed from before.
+pub const COPY: u64 = 124;
+/// Values that were put together in one register by COPY.
+pub const GATHER: u64 = 125;
+
+pub const UNKNOWN: u64 = 0;
+pub const ONE: u64 = 0x3F800000;
+pub const YES: u64 = 0xFFFFFFFF;
+const TABLE: u64 = 4096;
+
+pub struct Code {
+    /// The instructions' records, by number.
+    pub all: List,
+    /// The numbers of those that are done, in order.
+    pub order: List,
+    table: u64,
+    /// What `table` had: a row and its first.
+    undo: List,
+    pub old: bool,
+    /// The operations now made must not be joined or reordered: `precise`.
+    pub exact: bool,
+}
+/// How far it was at some time.
+#[derive(Clone, Copy)]
+pub struct Mark { order: u64, undo: u64 }
+
+impl Mark {
+    pub fn order_from(&self) -> u64 { self.order }
+    pub fn words(&self) -> (u64, u64) { (self.order, self.undo) }
+    pub fn of(order: u64, undo: u64) -> Mark { Mark { order, undo } }
+}
+
+pub fn number_of(r: u64) -> u64 { r >> 2 }
+
+impl Code {
+    pub fn new(a: &mut Arena) -> Code {
+        let table = a.words(TABLE);
+        let mut c = Code { all: List::new(8), order: List::new(8), table, undo: List::new(16), old: false, exact: false };
+        // Number 0 is what nobody gave a value.
+        c.make(a, NUMBER, 1);
+        c
+    }
+    pub fn make(&mut self, a: &mut Arena, op: u64, n: u64) -> u64 { let r = a.words(I_WORDS); put(r, I_OP, op); put(r, I_N, n); self.all.add(a, r); self.all.count - 1 }
+    pub fn at(&self, r: u64) -> u64 { self.all.get(r >> 2) }
+    pub fn op(&self, r: u64) -> u64 { g(self.at(r), I_OP) }
+    pub fn mark(&self) -> Mark { Mark { order: self.order.count, undo: self.undo.count } }
+    /// Forgets which values are there, for those made since: another way may not have made them.
+    pub fn forget(&mut self, m: Mark) {
+        while self.undo.count > m.undo { let r = self.undo.record(self.undo.count - 1); put(self.table, g(r, 0), g(r, 1)); self.undo.count -= 1; }
+    }
+    /// Takes back what was done since.
+    pub fn back(&mut self, m: Mark) { self.forget(m); self.order.count = m.order; }
+
+    fn row(&self, op: u64, n: u64, args: &[u64], count: u64, x: u64, y: u64, z: u64) -> u64 {
+        let mut h = op.wrapping_mul(0x9E3779B97F4A7C15) ^ x.wrapping_mul(31) ^ y.wrapping_mul(0x10001) ^ z.wrapping_mul(0x100000001B3) ^ n;
+        for p in args.iter() { let mut i = 0u64; while i < count { h = (h ^ g(*p, i)).wrapping_mul(0x100000001B3); i += 1; } }
+        (h ^ (h >> 29)) % TABLE
+    }
+    fn there(&self, row: u64, op: u64, n: u64, args: &[u64], count: u64, x: u64, y: u64, z: u64) -> u64 {
+        let mut i = g(self.table, row);
+        while i != 0 {
+            let r = self.all.get(i);
+            if g(r, I_OP) == op && g(r, I_N) == n && g(r, I_X) == x && g(r, I_Y) == y && g(r, I_Z) == z && (g(r, I_MARKS) & EXACT != 0) == self.exact {
+                let mut same = g(r, I_COUNTS) & 0xF == (if args.len() == 0 { 0 } else { count }) && (args.len() as u64 >= 6 || g(r, I_A + args.len() as u64) == 0);
+                for (k, p) in args.iter().enumerate() {
+                    let q = g(r, I_A + k as u64);
+                    if q == 0 || !same { same = false; break; }
+                    let mut j = 0u64;
+                    while j < count { if g(*p, j) != g(q, j) { same = false; break; } j += 1; }
+                }
+                if same { return i; }
+            }
+            i = g(r, I_CHAIN);
+        }
+        0
+    }
+    fn keep_row(&mut self, a: &mut Arena, row: u64, i: u64) {
+        let old = g(self.table, row);
+        let u = self.undo.push(a);
+        put(u, 0, row);
+        put(u, 1, old);
+        put(self.all.get(i), I_CHAIN, old);
+        put(self.table, row, i);
+    }
+    /// An instruction without a memory: the same one again if it is there already. All operands have `count` refs.
+    pub fn pure(&mut self, a: &mut Arena, op: u64, n: u64, args: &[u64], count: u64, x: u64, y: u64, z: u64) -> u64 {
+        let row = self.row(op, n, args, count, x, y, z);
+        let i = self.there(row, op, n, args, count, x, y, z);
+        if i != 0 { return i << 2; }
+        let r = self.done(a, op, n, args, count, x, y, z);
+        self.keep_row(a, row, r >> 2);
+        r
+    }
+    /// An instruction, done now.
+    pub fn done(&mut self, a: &mut Arena, op: u64, n: u64, args: &[u64], count: u64, x: u64, y: u64, z: u64) -> u64 {
+        let i = self.make(a, op, n);
+        let r = self.all.get(i);
+        for (k, p) in args.iter().enumerate() {
+            let q = a.words(count);
+            copy(q, *p, 8 * count);
+            put(r, I_A + k as u64, q);
+            put(r, I_COUNTS, g(r, I_COUNTS) | count << (4 * k as u64) as u32);
+        }
+        put(r, I_X, x);
+        put(r, I_Y, y);
+        put(r, I_Z, z);
+        if self.exact { put(r, I_MARKS, EXACT); }
+        self.order.add(a, i);
+        i << 2
+    }
+    /// Gives the last instruction another operand, of its own count.
+    pub fn operand(&mut self, a: &mut Arena, r: u64, k: u64, refs: u64, count: u64) {
+        if count == 0 { return; }
+        let r = self.at(r);
+        let q = a.words(count);
+        copy(q, refs, 8 * count);
+        put(r, I_A + k, q);
+        put(r, I_COUNTS, g(r, I_COUNTS) | count << (4 * k) as u32);
+    }
+
+    /// The 32 bits as a value.
+    pub fn number(&mut self, a: &mut Arena, v: u64) -> u64 {
+        let v = v & 0xFFFFFFFF;
+        let row = (v ^ (v >> 13)).wrapping_mul(0x9E3779B1) % TABLE;
+        let mut i = g(self.table, row);
+        while i != 0 { let r = self.all.get(i); if g(r, I_OP) == NUMBER && g(r, I_X) == v { return i << 2; } i = g(r, I_CHAIN); }
+        let i = self.make(a, NUMBER, 1);
+        put(self.all.get(i), I_X, v);
+        self.keep_row(a, row, i);
+        i << 2
+    }
+    pub fn value(&self, r: u64) -> Option<u64> { if r == UNKNOWN { return Some(0); } let i = self.at(r); if g(i, I_OP) == NUMBER { Some(g(i, I_X)) } else { None } }
+    pub fn is(&self, r: u64, v: u64) -> bool { match self.value(r) { Some(w) => w == v && r != UNKNOWN, None => false } }
+
+    /// An operation whose results are one from each operand, into the list `to`.
+    pub fn each(&mut self, a: &mut Arena, op: u64, n: u64, args: &[u64], to: u64) {
+        // Those results that are known by now need no instruction.
+        let mut left = [0u64; 64];
+        let mut count = 0u64;
+        let mut i = 0u64;
+        while i < n {
+            let mut v = [0u64; 3];
+            for (k, p) in args.iter().enumerate() { v[k] = g(*p, i); }
+            let r = self.simpler(a, op, v[0], v[1], v[2]);
+            match r { Some(r) => put(to, i, r), None => { left[count as usize] = i; count += 1; } }
+            i += 1;
+        }
+        let mut begin = 0u64;
+        while begin < count {
+            let m = least(count - begin, 4);
+            let mut lists = [0u64; 3];
+            for (k, p) in args.iter().enumerate() { let q = a.words(m); let mut j = 0u64; while j < m { put(q, j, g(*p, left[(begin + j) as usize])); j += 1; } lists[k] = q; }
+            let r = self.pure(a, op, m, &lists[..args.len()], m, 0, 0, 0);
+            let mut j = 0u64;
+            while j < m { put(to, left[(begin + j) as usize], r + j); j += 1; }
+            begin += m;
+        }
+    }
+    pub fn one(&mut self, a: &mut Arena, op: u64, x: u64) -> u64 { let p = a.words(2); put(p, 0, x); self.each(a, op, 1, &[p], p + 8); g(p, 1) }
+    pub fn two(&mut self, a: &mut Arena, op: u64, x: u64, y: u64) -> u64 { let p = a.words(3); put(p, 0, x); put(p, 1, y); self.each(a, op, 1, &[p, p + 8], p + 16); g(p, 2) }
+    pub fn three(&mut self, a: &mut Arena, op: u64, x: u64, y: u64, z: u64) -> u64 { let p = a.words(4); put(p, 0, x); put(p, 1, y); put(p, 2, z); self.each(a, op, 1, &[p, p + 8, p + 16], p + 24); g(p, 3) }
+    pub fn dot(&mut self, a: &mut Arena, n: u64, p: u64, q: u64) -> u64 {
+        // What is multiplied by nothing isn't there.
+        let (u, v) = (a.words(n), a.words(n));
+        let (mut m, mut i) = (0u64, 0u64);
+        let mut known = true;
+        while i < n {
+            let (x, y) = (g(p, i), g(q, i));
+            i += 1;
+            if !self.exact && (self.is(x, 0) || self.is(y, 0)) { continue; }
+            if self.value(x).is_none() || self.value(y).is_none() { known = false; }
+            put(u, m, x);
+            put(v, m, y);
+            m += 1;
+        }
+        if m == 0 { return self.number(a, 0); }
+        if m == 1 || known { let mut s = self.two(a, MUL, g(u, 0), g(v, 0)); let mut i = 1u64; while i < m { let t = self.two(a, MUL, g(u, i), g(v, i)); s = self.two(a, ADD, s, t); i += 1; } return s; }
+        self.pure(a, DOT, 1, &[u, v], m, 0, 0, 0)
+    }
+
+    fn truth(&mut self, a: &mut Arena, v: bool) -> Option<u64> { let y = if self.old { ONE } else { YES }; Some(self.number(a, if v { y } else { 0 })) }
+    /// The value of an operation if its operands say it, or one of them if it changes nothing.
+    fn simpler(&mut self, a: &mut Arena, op: u64, x: u64, y: u64, z: u64) -> Option<u64> {
+        let (p, q, r) = (self.value(x), self.value(y), self.value(z));
+        if op == SELECT {
+            if y == z { return Some(y); }
+            if let Some(c) = p { return Some(if c & 0x7FFFFFFF != 0 || !self.old && c != 0 { y } else { z }); }
+            if y == UNKNOWN { return Some(z); }
+            if z == UNKNOWN { return Some(y); }
+            // Whether it is so, as itself.
+            if self.is_truth(x) && self.is(z, 0) && self.is(y, if self.old { ONE } else { YES }) { return Some(x); }
+            return None;
+        }
+        let double = op <= MAX && op != MAD || op >= LT && op <= NE || op >= IADD && op != INEG && op <= UGE && op != NOT;
+        let triple = op == MAD || op == UBFE || op == IBFE || op == BFI || op == IMAD || op == MSAD;
+        let Some(u) = p else { return self.kept(a, op, x, y, z, p, q, r); };
+        if !double && !triple { return self.single_of(a, op, u); }
+        let Some(v) = q else { return self.kept(a, op, x, y, z, p, q, r); };
+        if double { return self.double_of(a, op, u, v); }
+        let Some(w) = r else { return self.kept(a, op, x, y, z, p, q, r); };
+        if op == MAD { let t = self.two(a, MUL, x, y); return Some(self.two(a, ADD, t, z)); }
+        if op == IMAD { return Some(self.number(a, u.wrapping_mul(v).wrapping_add(w))); }
+        None
+    }
+    /// Whether it is one of the two values of a truth.
+    pub fn is_truth(&self, r: u64) -> bool {
+        let i = self.at(r);
+        let op = g(i, I_OP);
+        if op >= LT && op <= NE || op >= ILT && op <= UGE { return true; }
+        if op == NUMBER { return g(i, I_X) == 0 || g(i, I_X) == if self.old { ONE } else { YES }; }
+        if op == AND || op == OR || op == XOR { return self.is_truth(g(g(i, I_A), r & 3)) && self.is_truth(g(g(i, I_A + 1), r & 3)); }
+        if op == NOT { return self.is_truth(g(g(i, I_A), r & 3)); }
+        false
+    }
+    /// With an operand that isn't known.
+    fn kept(&mut self, a: &mut Arena, op: u64, x: u64, y: u64, z: u64, p: Option<u64>, q: Option<u64>, r: Option<u64>) -> Option<u64> {
+        let known = |v: Option<u64>, w: u64| -> bool { match v { Some(v) => v == w, None => false } };
+        let zero = |v: Option<u64>| -> bool { match v { Some(v) => v & 0x7FFFFFFF == 0, None => false } };
+        if op == ADD { if zero(p) { return Some(y); } if zero(q) { return Some(x); } }
+        else if op == MUL {
+            if known(p, ONE) { return Some(y); }
+            if known(q, ONE) { return Some(x); }
+            if !self.exact && (zero(p) || zero(q)) { return Some(self.number(a, 0)); }
+            if known(p, 0xBF800000) { return Some(self.one(a, NEG, y)); }
+            if known(q, 0xBF800000) { return Some(self.one(a, NEG, x)); }
+        } else if op == MAD {
+            if zero(p) || zero(q) { return Some(z); }
+            if known(p, ONE) { return Some(self.two(a, ADD, y, z)); }
+            if known(q, ONE) { return Some(self.two(a, ADD, x, z)); }
+            if zero(r) { return Some(self.two(a, MUL, x, y)); }
+        } else if op == DIV {
+            if known(q, ONE) { return Some(x); }
+            if let Some(v) = q { if v & 0x7FFFFFFF != 0 { let w = self.number(a, to_single(bits(1.0 / real(of_single(v))))); return Some(self.two(a, MUL, x, w)); } }
+        } else if op == NEG || op == INEG { let i = self.at(x); if g(i, I_OP) == op { return Some(g(g(i, I_A), x & 3)); } }
+        else if op == ABS { let i = self.at(x); if g(i, I_OP) == ABS { return Some(x); } if g(i, I_OP) == NEG { return Some(self.one(a, ABS, g(g(i, I_A), x & 3))); } }
+        else if op == SAT { let i = self.at(x); if g(i, I_OP) == SAT { return Some(x); } }
+        else if op == IADD { if known(p, 0) { return Some(y); } if known(q, 0) { return Some(x); } }
+        else if op == IMUL {
+            if known(p, 0) || known(q, 0) { return Some(self.number(a, 0)); }
+            if known(p, 1) { return Some(y); }
+            if known(q, 1) { return Some(x); }
+        } else if op == IMAD {
+            if known(p, 0) || known(q, 0) { return Some(z); }
+            if known(p, 1) { return Some(self.two(a, IADD, y, z)); }
+            if known(q, 1) { return Some(self.two(a, IADD, x, z)); }
+        } else if op == AND {
+            if known(p, 0) || known(q, 0) { return Some(self.number(a, 0)); }
+            if known(p, YES) || x == y { return Some(y); }
+            if known(q, YES) { return Some(x); }
+        } else if op == OR {
+            if known(p, 0) || x == y { return Some(y); }
+            if known(q, 0) { return Some(x); }
+            if known(p, YES) || known(q, YES) { return Some(self.number(a, YES)); }
+        } else if op == XOR { if known(p, 0) { return Some(y); } if known(q, 0) { return Some(x); } }
+        else if op == SHL || op == USHR || op == ISHR { if known(q, 0) { return Some(x); } }
+        else if op == UDIV {
+            if let Some(v) = q { if v != 0 && v & (v - 1) == 0 { let mut n = 0u64; while v >> n as u32 != 1 { n += 1; } let w = self.number(a, n); return Some(self.two(a, USHR, x, w)); } }
+        } else if op == UREM { if let Some(v) = q { if v != 0 && v & (v - 1) == 0 { let w = self.number(a, v - 1); return Some(self.two(a, AND, x, w)); } } }
+        else if op == INE && !self.old { if known(q, 0) && self.is_truth(x) { return Some(x); } if known(p, 0) && self.is_truth(y) { return Some(y); } }
+        else if op == IEQ && !self.old && known(q, 0) && self.is_truth(x) { return Some(self.one(a, NOT, x)); }
+        else if op == NE && self.old && zero(q) && self.is_truth(x) { return Some(x); }
+        else if op == NOT { let i = self.at(x); let o = g(i, I_OP); let (l, m) = (g(i, I_A), g(i, I_A + 1)); let k = x & 3;
+            if o == NOT { return Some(g(l, k)); }
+            let turned = if o == ILT { IGE } else if o == IGE { ILT } else if o == ULT { UGE } else if o == UGE { ULT } else if o == IEQ { INE } else if o == INE { IEQ } else if o == EQ { NE } else if o == NE { EQ } else { 0 };
+            if turned != 0 { return Some(self.two(a, turned, g(l, k), g(m, k))); }
+        }
+        None
+    }
+    fn single_of(&mut self, a: &mut Arena, op: u64, u: u64) -> Option<u64> {
+        let f = real(of_single(u));
+        let v = if op == NEG { u ^ 0x80000000 } else if op == ABS { u & 0x7FFFFFFF } else if op == INEG { minus(u) } else if op == NOT { !u }
+            else if op == SAT { if f >= 1.0 { ONE } else if f > 0.0 { u } else { 0 } }
+            else if op == RCP { to_single(bits(1.0 / f)) }
+            else if op == FTOI { to_int(of_single(u), true) } else if op == FTOU { if u >> 31 != 0 { 0 } else { to_int(of_single(u), false) } }
+            else if op == ITOF { to_single(of_int(extended(u))) } else if op == UTOF { to_single(of_int(u)) }
+            else if op == DDX || op == DDY || op >= DDX_COARSE && op <= DDY_FINE { 0 }
+            else if op == MOVE { u }
+            else if op == COUNT_BITS { u.count_ones() as u64 }
+            else if op == HTOF { half_to_single(u & 0xFFFF) } else if op == FTOH { single_to_half(u) }
+            else {
+                let which = if op == SQRT || op == RSQ { 1 } else if op == EXP { 2 } else if op == LOG { 3 } else if op == SIN { 4 } else if op == COS { 5 } else if op == FLOOR || op == FRC { 6 } else if op == CEIL { 7 } else if op == TRUNC { 8 } else if op == NEAR { 9 } else { return None; };
+                let w = real(math(which, of_single(u), 0));
+                to_single(bits(if op == RSQ { 1.0 / w } else if op == FRC { f - w } else { w }))
+            };
+        Some(self.number(a, v))
+    }
+    fn double_of(&mut self, a: &mut Arena, op: u64, u: u64, v: u64) -> Option<u64> {
+        let (x, y) = (real(of_single(u)), real(of_single(v)));
+        let (i, j) = (extended(u), extended(v));
+        let shift = (v & 31) as u32;
+        if op == LT { return self.truth(a, x < y); }
+        if op == GE { return self.truth(a, x >= y); }
+        if op == EQ { return self.truth(a, x == y); }
+        if op == NE { return self.truth(a, x != y); }
+        if op == ILT { return self.truth(a, before(i, j)); }
+        if op == IGE { return self.truth(a, !before(i, j)); }
+        if op == ULT { return self.truth(a, u < v); }
+        if op == UGE { return self.truth(a, u >= v); }
+        if op == IEQ { return self.truth(a, u == v); }
+        if op == INE { return self.truth(a, u != v); }
+        let w = if op == ADD { to_single(bits(x + y)) } else if op == MUL { to_single(bits(x * y)) } else if op == DIV { to_single(bits(x / y)) }
+            else if op == MIN { if y < x || x != x { v } else { u } } else if op == MAX { if y > x || x != x { v } else { u } }
+            else if op == IADD { u.wrapping_add(v) } else if op == IMUL { u.wrapping_mul(v) }
+            else if op == UHIGH { (u * v) >> 32 } else if op == IHIGH { i.wrapping_mul(j) >> 32 }
+            else if op == UDIV { if v == 0 { YES } else { u / v } } else if op == UREM { if v == 0 { YES } else { u % v } }
+            else if op == IMIN { if before(j, i) { v } else { u } } else if op == IMAX { if before(i, j) { v } else { u } }
+            else if op == UMIN { least(u, v) } else if op == UMAX { most(u, v) }
+            else if op == AND { u & v } else if op == OR { u | v } else if op == XOR { u ^ v }
+            else if op == SHL { u << shift } else if op == USHR { u >> shift } else if op == ISHR { if shift == 0 { i } else if u & 0x80000000 == 0 { u >> shift } else { (u >> shift) | !(YES >> shift) } }
+            else { return None; };
+        Some(self.number(a, w))
+    }
+}
+
+/// a / b and a % b with signs, for the evaluation of known numbers.
+pub fn quotient(u: u64, v: u64) -> (u64, u64) { if v == 0 { (YES, YES) } else { divided(extended(u), extended(v)) } }
+fn half_to_single(h: u64) -> u64 {
+    let (s, e, m) = ((h >> 15) << 31, (h >> 10) & 31, h & 1023);
+    if e == 31 { return s | 0x7F800000 | m << 13; }
+    if e != 0 { return s | (e + 112) << 23 | m << 13; }
+    s | to_single(bits(m as f64 / 16777216.0))
+}
+/// Toward zero, as the instruction does.
+fn single_to_half(v: u64) -> u64 {
+    let (s, e, m) = ((v >> 16) & 0x8000, (v >> 23) & 255, v & 0x7FFFFF);
+    if e == 255 { return s | 0x7C00 | if m != 0 { 0x200 } else { 0 }; }
+    if e >= 143 { return s | 0x7BFF; }
+    if e >= 113 { return s | (e - 112) << 10 | m >> 13; }
+    if e < 102 { return s; }
+    s | (m | 0x800000) >> (126 - e) as u32
+}

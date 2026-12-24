@@ -4,19 +4,20 @@
 // Font families, collections and fonts, from Core Text. A family of Windows' that the Mac hasn't got is one of the Mac's
 // under the name that was asked for: the same ones as host/draw.c takes for GDI.
 #include "bytes.hpp"
+#include "../../host/fonts.h"
 
 std::u16string text_of(CFStringRef s) { std::u16string t(s ? size_t(CFStringGetLength(s)) : 0, 0); if (s) CFStringGetCharacters(s, CFRangeMake(0, CFIndex(t.size())), reinterpret_cast<UniChar *>(t.data())); return t; }
 static std::u16string lower(const std::u16string &s) { Held<CFStringRef> c = cf(s); Held<CFMutableStringRef> m(CFStringCreateMutableCopy(nullptr, 0, c)); CFStringLowercase(m, nullptr); return text_of(m); }
 
 static constexpr const char *SUBSTITUTES[][2] = {
-    { "MS Shell Dlg", "Helvetica" }, { "MS Shell Dlg 2", "Helvetica" }, { "Segoe UI", "Helvetica Neue" }, { "MS Sans Serif", "Helvetica" }, { "System", "Helvetica" }, { "Calibri", "Helvetica Neue" },
-    { "Consolas", "Menlo" }, { "Lucida Console", "Menlo" }, { "Courier", "Courier New" }, { "Fixedsys", "Menlo" }, { "Terminal", "Menlo" }, { "Cambria", "Georgia" }, { "Segoe UI Symbol", "Apple Symbols" },
+    { "MS Shell Dlg", "Helvetica" }, { "MS Shell Dlg 2", "Helvetica" }, { "Segoe UI", "Selawik" }, { "MS Sans Serif", "Helvetica" }, { "System", "Helvetica" }, { "Calibri", "Carlito" },
+    { "Consolas", "Inconsolata" }, { "Lucida Console", "Menlo" }, { "Courier", "Courier New" }, { "Fixedsys", "Menlo" }, { "Terminal", "Menlo" }, { "Cambria", "Caladea" }, { "Segoe UI Symbol", "Apple Symbols" },
     { "MS Gothic", "Hiragino Sans" }, { "MS UI Gothic", "Hiragino Sans" }, { "Meiryo", "Hiragino Sans" }, { "MS Mincho", "Hiragino Mincho ProN" }, { "SimSun", "STSong" }, { "Microsoft YaHei", "PingFang SC" },
     { "Malgun Gothic", "Apple SD Gothic Neo" }, { "Gulim", "Apple SD Gothic Neo" } };
 // More that every Windows has, by what each is like.
 static constexpr const char *RELATED[][2] = {
-    { "Segoe UI Light", "Helvetica Neue" }, { "Segoe UI Semibold", "Helvetica Neue" }, { "Segoe UI Semilight", "Helvetica Neue" }, { "Segoe UI Black", "Helvetica Neue" }, { "Segoe UI Variable", "Helvetica Neue" },
-    { "Candara", "Helvetica Neue" }, { "Corbel", "Helvetica Neue" }, { "Bahnschrift", "Helvetica Neue" }, { "Constantia", "Georgia" }, { "Cambria Math", "Georgia" }, { "Palatino Linotype", "Palatino" }, { "Book Antiqua", "Palatino" },
+    { "Segoe UI Light", "Selawik" }, { "Segoe UI Semibold", "Selawik" }, { "Segoe UI Semilight", "Selawik" }, { "Segoe UI Black", "Selawik" }, { "Segoe UI Variable", "Selawik" },
+    { "Candara", "Helvetica Neue" }, { "Corbel", "Helvetica Neue" }, { "Bahnschrift", "Helvetica Neue" }, { "Constantia", "Georgia" }, { "Cambria Math", "Caladea" }, { "Palatino Linotype", "Palatino" }, { "Book Antiqua", "Palatino" },
     { "Franklin Gothic Medium", "Helvetica" }, { "Lucida Sans Unicode", "Lucida Grande" }, { "Microsoft Sans Serif", "Helvetica" }, { "Cascadia Mono", "Menlo" }, { "Cascadia Code", "Menlo" }, { "Segoe UI Emoji", "Apple Color Emoji" },
     { "MS PGothic", "Hiragino Sans" }, { "MS PMincho", "Hiragino Mincho ProN" }, { "Meiryo UI", "Hiragino Sans" }, { "Yu Gothic", "Hiragino Sans" }, { "Yu Gothic UI", "Hiragino Sans" }, { "NSimSun", "STSong" }, { "SimHei", "PingFang SC" },
     { "Microsoft YaHei UI", "PingFang SC" }, { "Microsoft JhengHei", "PingFang TC" }, { "PMingLiU", "PingFang TC" }, { "MingLiU", "PingFang TC" }, { "Dotum", "Apple SD Gothic Neo" }, { "Batang", "AppleMyungjo" }, { "Arial Unicode MS", "Arial Unicode MS" } };
@@ -82,12 +83,21 @@ const Face *Family::face(INT style) const {
 }
 bool Family::has(INT style) const { return face(style) != nullptr; }
 
-static const std::map<std::u16string, std::string> &mac_families() {
-    static const auto all = [] {
-        std::map<std::u16string, std::string> m;
+// Made anew when the program adds fonts.
+using Names = std::map<std::u16string, std::string>;
+static std::shared_ptr<const Names> mac_families() {
+    static std::mutex lock;
+    static std::shared_ptr<const Names> all;
+    static unsigned long made;
+    unsigned long now = mast_fonts_version();
+    std::lock_guard held(lock);
+    if (all && made == now) return all;
+    made = now;
+    all = [] {
+        Names m;
         Held<CFArrayRef> names(CTFontManagerCopyAvailableFontFamilyNames());
         for (CFIndex i = 0; names && i < CFArrayGetCount(names); i++) { auto s = text_of(static_cast<CFStringRef>(CFArrayGetValueAtIndex(names, i))); if (!s.empty() && s[0] != '.') m[lower(s)] = narrow(s.c_str()); }
-        return m;
+        return std::make_shared<const Names>(std::move(m));
     }();
     return all;
 }
@@ -97,10 +107,13 @@ FamilyRef family_named(const std::u16string &name, Collection *in) {
     if (in && !in->installed) { for (auto &f : in->families) if (lower(f->name) == key) return f; return nullptr; }
     static std::mutex lock;
     static std::map<std::u16string, FamilyRef> known;
+    static std::shared_ptr<const Names> of;
+    auto all = mac_families();
     std::lock_guard g(lock);
+    if (of != all) { of = all; known.clear(); }
     auto i = known.find(key);
     if (i != known.end()) return i->second;
-    auto &mac = mac_families();
+    auto &mac = *all;
     std::string found, called;
     for (auto &s : SUBSTITUTES) if (lower(widen(s[0])) == key) { called = s[0]; found = s[1]; }
     if (found.empty()) if (auto m = mac.find(key); m != mac.end()) called = found = m->second;
@@ -140,11 +153,19 @@ METRIC(LineSpacing, spacing)
 
 // Collections.
 static Collection *installed() {
-    static Collection *const all = [] {
+    static std::mutex lock;
+    static std::shared_ptr<const Names> of;
+    static Collection *all;
+    auto now = mac_families();
+    std::lock_guard held(lock);
+    if (all && of == now) return all;
+    of = now;
+    // Whoever has the one before keeps it.
+    all = [&] {
         auto *c = new Collection;
         c->installed = true;
         std::map<std::u16string, std::u16string> names;
-        for (auto &m : mac_families()) names[m.first] = widen(m.second);
+        for (auto &m : *now) names[m.first] = widen(m.second);
         for (auto &s : SUBSTITUTES) { auto n = widen(s[0]); names[lower(n)] = n; }
         names[u"microsoft sans serif"] = u"Microsoft Sans Serif";
         for (auto &n : names) if (auto f = family_named(n.second, nullptr)) c->families.push_back(f);

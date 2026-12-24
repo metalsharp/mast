@@ -10,12 +10,18 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // Whether this is mast-host-game: a game's threads are work that someone looks at, where a console program's are not.
 static int game;
+// Whether a person wants the Mac's other work to come before this program's, see runtime/src/options.rt.
+static int low;
 static void look(void) {
     char path[2048];
+    const char *wanted = getenv("MAST_GAME_PRIORITY");
+    low = wanted && !strcmp(wanted, "low");
     uint32_t size = sizeof path;
     game = !_NSGetExecutablePath(path, &size) && strstr(path, "/mast-host-game.app/") != NULL;
 }
@@ -45,8 +51,60 @@ void mast_thread_level(uint64_t given) {
     }
     qos_class_t class = level <= -15 ? QOS_CLASS_BACKGROUND : level < 0 ? QOS_CLASS_UTILITY : level >= 15 || (game && level > 0) ? QOS_CLASS_USER_INTERACTIVE
         : level > 0 || game ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT;
+    if (low && level > -15) class = level > 0 ? QOS_CLASS_DEFAULT : QOS_CLASS_UTILITY;
     if (pthread_set_qos_class_self_np(class, 0)) {
         thread_precedence_policy_data_t p = { level > 0 ? 16 : level < 0 ? -16 : 0 };
         thread_policy_set(self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&p, THREAD_PRECEDENCE_POLICY_COUNT);
     }
+}
+
+// Puts `new` in the bits `part` of the aligned word at `at` if they are `old`, and leaves its others alone.
+static int exchange_part(uint64_t *at, uint64_t part, uint64_t old, uint64_t new) {
+    for (uint64_t word = __atomic_load_n(at, __ATOMIC_SEQ_CST); (word & part) == old;)
+        if (__atomic_compare_exchange_n(at, &word, (word & ~part) | new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 1;
+    return 0;
+}
+
+// Words that the program's own code changes too, without the runtime's lock: see `signatures/guest.s`. Whether the word of 4 or
+// 8 bytes was `old` and is `new` now. What this thread reads afterwards is read after that. The word is anywhere, as a program may
+// have its critical section in a packed structure. The Mac's atomic instructions take only what lies in 16 aligned bytes: what
+// crosses them is changed as `exchange` of cpu/src/memory.rt does it, under the same lock.
+extern void x86_host_split(uint64_t on);
+uint64_t mast_exchange(uint64_t at, uint64_t size, uint64_t old, uint64_t new) {
+    int done;
+    if ((at & 15) + size > 16) {
+        uint64_t *low = (uint64_t *)(at & ~7ull), all = size == 4 ? 0xFFFFFFFF : ~0ull;
+        int by = (int)(at & 7) * 8;
+        old &= all, new &= all;
+        x86_host_split(1);
+        done = exchange_part(low, all << by, old << by, new << by);
+        if (done && !exchange_part(low + 1, all >> (64 - by), old >> (64 - by), new >> (64 - by))) {
+            exchange_part(low, all << by, new << by, old << by);
+            done = 0;
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        x86_host_split(0);
+        return (uint64_t)done;
+    }
+    uint32_t narrow = (uint32_t)old;
+    done = size == 4 ? __atomic_compare_exchange_n((uint32_t *)at, &narrow, (uint32_t)new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+                     : __atomic_compare_exchange_n((uint64_t *)at, &old, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return (uint64_t)done;
+}
+
+// How many units of 100 ns a turn of the processor's counter is, as a fraction of 2^64, rounded up. With it the program's
+// own code makes of rdtsc what clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100 is. 0 where the two aren't the same clock.
+uint64_t mast_counter_scale(void) {
+    uint64_t rate, count;
+    __asm__("mrs %0, cntfrq_el0" : "=r"(rate));
+    if (rate <= 10000000) return 0;
+    uint64_t scale = (uint64_t)((((unsigned __int128)10000000 << 64) + rate - 1) / rate);
+    for (int i = 0; i < 8; i++) {
+        uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100;
+        __asm__ volatile("isb\n mrs %0, cntvct_el0\n isb" : "=r"(count));
+        uint64_t after = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100, made = (uint64_t)((unsigned __int128)count * scale >> 64);
+        if (made >= before && made <= after) return scale;
+    }
+    return 0;
 }

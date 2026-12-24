@@ -14,13 +14,22 @@ for tool in coreutils findutils gawk gnu-sed grep; do
 done
 export PATH="$(brew --prefix)/bin:$PATH" TARGET=arm64-macos EXPORTS="$crate/exports"
 [ ! -f "$crate/imports" ] || export IMPORTS="$crate/imports"
-export ANTT="$root/build/cargo/release/antt" JOBS="${JOBS:-4}" WORK="$root/build/$name"
+# What antt has proved already, under build/ like all that is generated, not in the home folder.
+export ANTT_CACHE_DIR="${ANTT_CACHE_DIR:-$root/build/antt-cache}"
+export ANTT="${ANTT:-$root/build/cargo/release/antt}" JOBS="${JOBS:-4}" WORK="$root/build/$name"
 # The guest's code calls the runtime, which calls the guest's window procedures, which call the runtime again: each
 # entry from C may use 4 MB of a guest thread's stack (32 or 64 MB), not Rattle's default 128 KB.
 export RATTLE_STACK_PAGES="${RATTLE_STACK_PAGES:-1024}"
 # Each run of antt that writes arm64 code loads the whole program first, about 1.6 s and 1 GB, and then takes about
 # 4 ms an item: 120 items a run make that step about five times faster than 24, at about 1.3 GB a run.
 export RATTLE_ARM64_BATCH="${RATTLE_ARM64_BATCH:-120}"
+# Each process that translates a batch of the runtime loads all of its names, at up to 7.5 GB, and antt's own limit of
+# its memory works on Linux only. So as many run at once as the Mac's memory holds beside everything else: with 8 on
+# a Mac of 16 GB, its window server stopped answering and macOS restarted it.
+# Most take 1 to 2 GB, though. ANTT may name a command that waits for free memory before it starts antt, and then
+# MIR_JOBS=4 is right for 16 GB, and three times as fast.
+export MIR_JOBS="${MIR_JOBS:-$((($(sysctl -n hw.memsize) >> 30) / 12))}"
+[ "$MIR_JOBS" -gt 0 ] || MIR_JOBS=1
 # A build in which an item of the crate's own was skipped stops before its code is made.
 export RATTLE_STOP_ON_SKIP="${RATTLE_STOP_ON_SKIP-$name::}"
 core="$root/build/stage0-core"
@@ -30,8 +39,11 @@ if [ -d "$core" ] && [ -n "$(find "$core" -maxdepth 1 \( -name 'Crate_*' ! -name
   echo "note: $core has another build's results and is made anew" >&2
   rm -rf "$core"
 fi
-rm -rf "$WORK"
-if [ -d "$core" ]; then cp -R "$core" "$WORK"; else mkdir -p "$WORK"; fi
+# KEEP=1 goes on with a build that was stopped: what it has made is taken as it is.
+if [ -z "${KEEP:-}" ] || [ ! -d "$WORK" ]; then
+  rm -rf "$WORK"
+  if [ -d "$core" ]; then cp -R "$core" "$WORK"; else mkdir -p "$WORK"; fi
+fi
 status=0
 bash "$root/src/mast-rattle/rattle/reference/stage0/stage0.sh" --unproved "$crate/crates" "$root/build/$name.o" \
   2> "$WORK/messages" || status=$?

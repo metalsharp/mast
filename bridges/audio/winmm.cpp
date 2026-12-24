@@ -150,9 +150,11 @@ public:
             blocks.pop_front();
         }
     }
-    // Gives all blocks back, and begins at 0.
+    // Gives all blocks back, and begins at 0. Streams begin and go without `lock`: both wait for the engine's thread, which may
+    // be in turn(), waiting for `lock`.
     void reset() {
         std::vector<Header> done;
+        std::unique_ptr<audio::Stream> other = input ? nullptr : fresh();
         {
             Hold h(lock);
             stream->stop();
@@ -163,22 +165,22 @@ public:
             put = 0;
             in_loop = false;
             base = stream->position(nullptr);
-            if (!input) { reopen(); stream->start(); started = true; } else started = false;
+            if (other) { std::swap(stream, other); base = 0; set_volume(); }
+            started = !input;
+            if (started) stream->start();
         }
+        other.reset();
         for (auto h : done) finish(h);
     }
     uint64_t base = 0;
     audio::Device device;
     void set_volume() { if (!input) { stream->volume(0, static_cast<float>(volume & 0xFFFF) / 65535); stream->volume(1, static_cast<float>(volume >> 16) / 65535); } }
     // A stream whose position starts at 0.
-    bool reopen() {
+    std::unique_ptr<audio::Stream> fresh() {
         auto s = audio::open(device, format, std::max(format.rate / 10, 256u), 0);
-        if (!s) return false;
-        stream = std::move(s);
-        base = 0;
-        set_volume();
-        stream->on_turn([this] { turn(); });
-        return true;
+        if (s) s->lenient();
+        if (s) s->on_turn([this] { turn(); });
+        return s;
     }
 };
 Handles<Wave> waves(0x10000);
@@ -195,7 +197,8 @@ MMRESULT wave_open(bool input, mbi::out<HANDLE_MM> out, UINT id, const WAVEFORMA
     wave->format = f;
     wave->device = d;
     wave->id = id == WAVE_MAPPER ? 0 : id;
-    if (!wave->reopen()) return MMSYSERR_ALLOCATED;
+    if (!(wave->stream = wave->fresh())) return MMSYSERR_ALLOCATED;
+    wave->set_volume();
     if (!input) { wave->stream->start(); wave->started = true; }
     HANDLE_MM h = waves.add(wave);
     wave->teller.open(h, callback, instance, flags);
@@ -206,9 +209,8 @@ MMRESULT wave_open(bool input, mbi::out<HANDLE_MM> out, UINT id, const WAVEFORMA
 MMRESULT wave_close(bool input, HANDLE_MM h) {
     auto w = waves.get(h);
     if (!w || w->input != input) return MMSYSERR_INVALHANDLE;
-    { Hold g(w->lock); if (!w->blocks.empty()) return WAVERR_STILLPLAYING; w->closing = true; }
+    { Hold g(w->lock); if (!w->blocks.empty()) return WAVERR_STILLPLAYING; w->closing = true; w->stream->stop(); }
     waves.remove(h);
-    w->stream->stop();
     w->teller.tell(input ? 0x3BF : 0x3BC, 0, 0);
     return NOERROR;
 }
@@ -283,8 +285,8 @@ MMRESULT waveOutClose(HANDLE_MM h) { return wave_close(false, h); }
 MMRESULT waveInClose(HANDLE_MM h) { return wave_close(true, h); }
 MMRESULT waveOutWrite(HANDLE_MM h, void *p, UINT n) { return add_block(false, h, { static_cast<uint8_t *>(p) }, n); }
 MMRESULT waveInAddBuffer(HANDLE_MM h, void *p, UINT n) { return add_block(true, h, { static_cast<uint8_t *>(p) }, n); }
-MMRESULT waveOutPause(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->stream->stop(); return NOERROR; }
-MMRESULT waveOutRestart(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->stream->start(); return NOERROR; }
+MMRESULT waveOutPause(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; Hold g(w->lock); w->stream->stop(); return NOERROR; }
+MMRESULT waveOutRestart(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; Hold g(w->lock); w->stream->start(); return NOERROR; }
 MMRESULT waveOutReset(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; w->reset(); return NOERROR; }
 MMRESULT waveOutBreakLoop(HANDLE_MM h) { auto w = waves.get(h); if (!w || w->input) return MMSYSERR_INVALHANDLE; Hold g(w->lock); w->loops = 0; return NOERROR; }
 MMRESULT waveOutGetPosition(HANDLE_MM h, MMTIME *t, UINT n) { return position(false, h, t, n); }
@@ -313,7 +315,29 @@ MMRESULT waveOutSetVolume(HANDLE_MM h, DWORD v) {
 }
 MMRESULT waveOutGetPitch(HANDLE_MM, DWORD *) { return MMSYSERR_NOTSUPPORTED; }
 MMRESULT waveOutSetPitch(HANDLE_MM, DWORD) { return MMSYSERR_NOTSUPPORTED; }
-MMRESULT wave_message(HANDLE_MM, UINT, uintptr_t, uintptr_t) { return MMSYSERR_NOTSUPPORTED; }
+MMRESULT no_message(HANDLE_MM, UINT, uintptr_t, uintptr_t) { return MMSYSERR_NOTSUPPORTED; }
+// The messages that are documented for programs: which device the mapper takes, and a device's name for WASAPI.
+MMRESULT wave_message(bool input, uint64_t id, UINT message, uintptr_t a, uintptr_t b) {
+    auto w = waves.get(id);
+    if (message == 0x2015) {            // DRVM_MAPPER_PREFERRED_GET: the first, and no flags
+        if (!a || !b) return MMSYSERR_INVALPARAM;
+        *reinterpret_cast<DWORD *>(a) = input ? !waveInGetNumDevs() ? WAVE_MAPPER : 0 : !waveOutGetNumDevs() ? WAVE_MAPPER : 0;
+        *reinterpret_cast<DWORD *>(b) = 0;
+        return NOERROR;
+    }
+    if (message != 0x811 && message != 0x812) return MMSYSERR_NOTSUPPORTED;     // DRV_QUERYFUNCTIONINSTANCEID, …IDSIZE
+    audio::Device d;
+    if (w) d = w->device; else if (!wave_device(static_cast<UINT>(id), input, d)) return MMSYSERR_BADDEVICEID;
+    auto name = endpoint_id(d);
+    size_t size = 2 * (name.size() + 1);
+    if (!a) return MMSYSERR_INVALPARAM;
+    if (message == 0x812) { *reinterpret_cast<DWORD *>(a) = static_cast<DWORD>(size); return NOERROR; }
+    if (b < size) return MMSYSERR_INVALPARAM;
+    memcpy(reinterpret_cast<void *>(a), name.c_str(), size);
+    return NOERROR;
+}
+MMRESULT waveOutMessage(HANDLE_MM h, UINT m, uintptr_t a, uintptr_t b) { return wave_message(false, h, m, a, b); }
+MMRESULT waveInMessage(HANDLE_MM h, UINT m, uintptr_t a, uintptr_t b) { return wave_message(true, h, m, a, b); }
 const char *error_text(MMRESULT e) {
     switch (e) {
         case 0: return "The specified command was carried out.";
@@ -330,6 +354,14 @@ const char *error_text(MMRESULT e) {
         case 32: return "The specified format is not supported or cannot be translated.";
         case 33: return "Media data is still playing.";
         case 34: return "The wave header was not prepared.";
+        case 35: return "The device can only be opened with the WAVE_ALLOWSYNC flag.";
+        case 64: return "The MIDI header was not prepared.";
+        case 65: return "MIDI data is still playing or being recorded.";
+        case 66: return "There is no MIDI map.";
+        case 67: return "The MIDI port is busy or not ready.";
+        case 68: return "The MIDI device is no longer there.";
+        case 69: return "The MIDI setup is not valid.";
+        case 70: return "The operation is not supported in the mode that the device was opened with.";
         default: return nullptr;
     }
 }
@@ -437,7 +469,7 @@ template <class Text> BOOL play_sound(const Text *what, uint64_t module, DWORD f
     auto done = std::make_shared<bool>(false);
     p->play(0, p->length(), false, [over, done] { std::lock_guard g(over->first); *done = true; over->second.notify_all(); });
     Hold h(over->first);
-    over->second.wait_for(h, std::chrono::milliseconds(p->length() + 2000), [&] { return *done; });
+    over->second.wait_for(h, std::chrono::milliseconds(p->length() / PER_MS + 2000), [&] { return *done; });
     return 1;
 }
 BOOL PlaySoundA(const char *w, HANDLE m, DWORD f) { return play_sound(w, m, f); }
@@ -639,7 +671,7 @@ std::vector<mbi_export> wave_exports() {
         MBI_EXPORT(waveOutBreakLoop, waveOutBreakLoop), MBI_EXPORT(waveOutGetPosition, waveOutGetPosition), MBI_EXPORT(waveInGetPosition, waveInGetPosition), MBI_EXPORT(waveInStart, waveInStart), MBI_EXPORT(waveInStop, waveInStop),
         MBI_EXPORT(waveInReset, waveInReset), MBI_EXPORT(waveOutGetID, wave_id), MBI_EXPORT(waveInGetID, wave_id), MBI_EXPORT(waveOutGetVolume, waveOutGetVolume), MBI_EXPORT(waveOutSetVolume, waveOutSetVolume),
         MBI_EXPORT(waveOutGetPitch, waveOutGetPitch), MBI_EXPORT(waveOutSetPitch, waveOutSetPitch), MBI_EXPORT(waveOutGetPlaybackRate, waveOutGetPitch), MBI_EXPORT(waveOutSetPlaybackRate, waveOutSetPitch),
-        MBI_EXPORT(waveOutMessage, wave_message), MBI_EXPORT(waveInMessage, wave_message), MBI_EXPORT(waveOutGetErrorTextA, get_error<char>), MBI_EXPORT(waveOutGetErrorTextW, get_error<WCHAR>),
+        MBI_EXPORT(waveOutMessage, waveOutMessage), MBI_EXPORT(waveInMessage, waveInMessage), MBI_EXPORT(waveOutGetErrorTextA, get_error<char>), MBI_EXPORT(waveOutGetErrorTextW, get_error<WCHAR>),
         MBI_EXPORT(waveInGetErrorTextA, get_error<char>), MBI_EXPORT(waveInGetErrorTextW, get_error<WCHAR>),
         MBI_EXPORT(midiOutGetErrorTextA, get_error<char>), MBI_EXPORT(midiOutGetErrorTextW, get_error<WCHAR>), MBI_EXPORT(midiInGetErrorTextA, get_error<char>), MBI_EXPORT(midiInGetErrorTextW, get_error<WCHAR>),
         MBI_EXPORT(timeGetTime, timeGetTime), MBI_EXPORT(timeGetSystemTime, timeGetSystemTime), MBI_EXPORT(timeBeginPeriod, timeBeginPeriod), MBI_EXPORT(timeEndPeriod, timeBeginPeriod), MBI_EXPORT(timeGetDevCaps, timeGetDevCaps),
@@ -647,7 +679,7 @@ std::vector<mbi_export> wave_exports() {
         MBI_EXPORT(sndPlaySoundA, sndPlaySoundA), MBI_EXPORT(sndPlaySoundW, sndPlaySoundW), MBI_EXPORT(mixerGetNumDevs, mixerGetNumDevs), MBI_EXPORT(mixerOpen, mixerOpen), MBI_EXPORT(mixerClose, mixerClose), MBI_EXPORT(mixerGetID, mixerGetID),
         MBI_EXPORT(mixerGetDevCapsA, mixerGetDevCapsA), MBI_EXPORT(mixerGetDevCapsW, mixerGetDevCapsW), MBI_EXPORT(mixerGetLineInfoA, mixerGetLineInfoA), MBI_EXPORT(mixerGetLineInfoW, mixerGetLineInfoW),
         MBI_EXPORT(mixerGetLineControlsA, mixerGetLineControlsA), MBI_EXPORT(mixerGetLineControlsW, mixerGetLineControlsW), MBI_EXPORT(mixerGetControlDetailsA, mixerGetControlDetails), MBI_EXPORT(mixerGetControlDetailsW, mixerGetControlDetails),
-        MBI_EXPORT(mixerSetControlDetails, mixerSetControlDetails), MBI_EXPORT(mixerMessage, wave_message), MBI_EXPORT(auxGetNumDevs, none), MBI_EXPORT(auxGetDevCapsA, aux_caps), MBI_EXPORT(auxGetDevCapsW, aux_caps),
+        MBI_EXPORT(mixerSetControlDetails, mixerSetControlDetails), MBI_EXPORT(mixerMessage, no_message), MBI_EXPORT(auxOutMessage, no_message), MBI_EXPORT(auxGetNumDevs, none), MBI_EXPORT(auxGetDevCapsA, aux_caps), MBI_EXPORT(auxGetDevCapsW, aux_caps),
         MBI_EXPORT(auxGetVolume, aux_volume), MBI_EXPORT(auxSetVolume, aux_volume), MBI_EXPORT(joyGetNumDevs, joyGetNumDevs), MBI_EXPORT(joyGetPosEx, joyGetPosEx), MBI_EXPORT(joyGetPos, joyGetPos),
         MBI_EXPORT(joyGetDevCapsA, joyGetDevCapsA), MBI_EXPORT(joyGetDevCapsW, joyGetDevCapsW), MBI_EXPORT(joyGetThreshold, joyGetThreshold), MBI_EXPORT(joySetThreshold, joySetThreshold), MBI_EXPORT(joyConfigChanged, joyConfigChanged),
         MBI_EXPORT(joySetCapture, joySetCapture), MBI_EXPORT(joyReleaseCapture, joyReleaseCapture), MBI_EXPORT(mmsystemGetVersion, mmsystemGetVersion),
@@ -656,7 +688,7 @@ std::vector<mbi_export> wave_exports() {
 std::vector<mbi_module> winmm_modules() {
     static const std::vector<mbi_export> all = [] {
         std::vector<mbi_export> v;
-        for (auto &p : { wave_exports(), midi_exports(), mci_exports(), mmio_exports() }) v.insert(v.end(), p.begin(), p.end());
+        for (auto &p : { wave_exports(), midi_exports(), midi_in_exports(), mci_exports(), mmio_exports() }) v.insert(v.end(), p.begin(), p.end());
         return v;
     }();
     return { { "winmm.dll", all.data(), all.size(), "10.0.19041.1" } };

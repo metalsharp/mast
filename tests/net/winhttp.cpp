@@ -6,6 +6,10 @@
 #include <winhttp.h>
 #include <wincrypt.h>
 
+#ifndef WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED
+#define WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED 145
+#endif
+static const int POINTER_BITS = 8 * sizeof(void *);
 static HINTERNET session;
 static const wchar_t AGENT[] = L"Mast test/2.0";
 static const wchar_t HERE[] = L"127.0.0.1";
@@ -261,6 +265,334 @@ static void logins() {
     FAILS(WinHttpSetCredentials(n, 0, 3, L"user", L"secret", nullptr), ERROR_INVALID_PARAMETER);
 }
 
+// NTLM and Negotiate, whose server is strict (ntlm.py). A login holds for its connection.
+static std::string user_is(const char *server, const std::string &path, DWORD scheme, const wchar_t *user, const wchar_t *pass, const wchar_t *verb = L"GET", const std::string &body = "") {
+    Request r(server, verb, path);
+    if (strcmp(server, "http")) set_number(r, WINHTTP_OPTION_SECURITY_FLAGS, SECURITY_FLAG_IGNORE_UNKNOWN_CA);
+    if (scheme) CHECK(WinHttpSetCredentials(r, WINHTTP_AUTH_TARGET_SERVER, scheme, user, pass, nullptr));
+    return go(r, body.data(), (DWORD)body.size()) ? std::to_string(status(r)) + " " + read_all(r) : "error " + std::to_string(GetLastError());
+}
+static void strong_logins() {
+    const wchar_t *USER_ = L"TESTS\\j\xF6rg", *PASS = L"P\xE4ssword 1";
+    const std::string IN_ = "200 TESTS\\j\xC3\xB6rg ";
+    const DWORD NTLM_ = WINHTTP_AUTH_SCHEME_NTLM, NEGOTIATE_ = WINHTTP_AUTH_SCHEME_NEGOTIATE;
+    auto in = [&](const std::string &t) { SAYS(t.substr(0, IN_.size()), IN_); return atoi(t.c_str() + std::min(t.size(), IN_.size())); };
+    for (const char *server : { "http", "good" }) {
+        in(user_is(server, "/ntlm", NTLM_, USER_, PASS));
+        in(user_is(server, "/ntlm", NEGOTIATE_, USER_, PASS));
+        in(user_is(server, "/ntlm/only", NTLM_, USER_, PASS));
+        in(user_is(server, "/ntlm/old", NTLM_, USER_, PASS));
+        in(user_is(server, "/ntlm/negotiate", NEGOTIATE_, USER_, PASS));
+        in(user_is(server, "/ntlm/close", NTLM_, USER_, PASS));
+        SAYS(user_is(server, "/ntlm", 0, nullptr, nullptr), "401 out");      // not on another's connection
+        SAYS(user_is(server, "/ntlm", NTLM_, USER_, L"wrong"), "401 out: password");
+        SAYS(user_is(server, "/ntlm", NEGOTIATE_, USER_, L"wrong"), "401 out: password");
+        SAYS(user_is(server, "/ntlm", NTLM_, nullptr, nullptr), "401 out");  // and never the Mac's user
+        SAYS(user_is(server, "/ntlm/only", NEGOTIATE_, USER_, PASS), "401 out");
+        // The connection stays logged in for the same name.
+        int one = in(user_is(server, "/ntlm", NTLM_, USER_, PASS));
+        IS(in(user_is(server, "/ntlm", NTLM_, USER_, PASS)), one);
+        SAYS(user_is(server, "/ntlm/away", NTLM_, USER_, PASS).substr(0, 13), "200 GET /echo");
+    }
+    SAYS(user_is("http", "/ntlm?any", NTLM_, L"j\xF6rg@tests.test", PASS).substr(0, 20), "200 j\xC3\xB6rg@tests.test");
+    // Bodies come whole, whether they are given at once or in parts, and any scheme will do by options.
+    std::string big(300000, 'b');
+    auto t = user_is("http", "/ntlm", NTLM_, USER_, PASS, L"POST", "the body");
+    in(t);
+    CHECK(has(t, " 8 the body"));
+    CHECK(has(user_is("http", "/ntlm/negotiate", NEGOTIATE_, USER_, PASS, L"POST", big), " 300000 bbb"));
+    {
+        Request r("http", L"POST", "/ntlm/close");
+        CHECK(WinHttpSetOption(r, WINHTTP_OPTION_USERNAME, (void *)USER_, (DWORD)wcslen(USER_)));
+        CHECK(WinHttpSetOption(r, WINHTTP_OPTION_PASSWORD, (void *)PASS, (DWORD)wcslen(PASS)));
+        BOOL done = FALSE;
+        int times = 0;
+        for (; !done && times < 5; times++) {
+            CHECK(WinHttpSendRequest(r, nullptr, 0, nullptr, 0, 9, 0));
+            for (const char *part : { "one ", "two ", "3" }) { DWORD put; CHECK(WinHttpWriteData(r, part, (DWORD)strlen(part), &put)); }
+            done = WinHttpReceiveResponse(r, nullptr);
+            if (!done) IS(GetLastError(), ERROR_WINHTTP_RESEND_REQUEST);
+        }
+        CHECK(done);
+        IS(times, 2);
+        CHECK(has(read_all(r), " 9 one two 3"));
+    }
+    // The name that a login was for.
+    for (DWORD with_port : { 0, 1 }) {
+        Request r("http", L"GET", "/ntlm?any");
+        wchar_t b[64];
+        DWORD n = sizeof b;
+        FAILS(WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_SPN_USED, b, &n), ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+        CHECK(set_number(r, WINHTTP_OPTION_SPN, with_port));
+        CHECK(WinHttpSetCredentials(r, WINHTTP_AUTH_TARGET_SERVER, NTLM_, L"nobody", L"", nullptr));
+        CHECK(go(r));
+        IS(status(r), 401);
+        CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_SPN_USED, b, &n));
+        SAYS(narrow(b), "HTTP/127.0.0.1" + (with_port ? ":" + std::to_string(ports["http"]) : ""));
+    }
+    // At a proxy, for a request that it answers itself and for a connection through it.
+    for (const char *server : { "http", "good" }) for (DWORD scheme : { NTLM_, NEGOTIATE_ }) for (bool right : { true, false }) {
+        auto name = L"127.0.0.1:" + std::to_wstring(ports["strong"]);
+        HINTERNET s = WinHttpOpen(AGENT, WINHTTP_ACCESS_TYPE_NAMED_PROXY, name.c_str(), nullptr, 0);
+        {
+            Request r(server, L"GET", "/plain", s, L"named.test");
+            if (strcmp(server, "http")) set_number(r, WINHTTP_OPTION_SECURITY_FLAGS, SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID);
+            CHECK(go(r));
+            IS(status(r), 407);
+            CHECK(WinHttpSetCredentials(r, WINHTTP_AUTH_TARGET_PROXY, scheme, USER_, right ? PASS : L"wrong", nullptr));
+            CHECK(go(r));
+            IS(status(r), right ? 200 : 407);
+            CHECK(!right || has(read_all(r), strcmp(server, "http") ? "hello, world" : "GET http://named.test:"));
+        }
+        WinHttpCloseHandle(s);
+    }
+}
+
+// The program's own certificates.
+static std::string known_as(const char *server, PCCERT_CONTEXT c, DWORD protocols, bool none = false) {
+    Request r(server, L"GET", "/who");
+    set_number(r, WINHTTP_OPTION_SECURITY_FLAGS, SECURITY_FLAG_IGNORE_UNKNOWN_CA);
+    if (protocols) CHECK(set_number(r.r, WINHTTP_OPTION_SECURE_PROTOCOLS, protocols));
+    if (c) CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, (void *)c, sizeof *c));
+    if (none) CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, WINHTTP_NO_CLIENT_CERT_CONTEXT, 0));
+    return go(r) ? read_all(r) : "error " + std::to_string(GetLastError());
+}
+static void identities() {
+    PCCERT_CONTEXT client = own_certificate("client"), curve = own_certificate("curve"), stranger = own_certificate("stranger");
+    if (!client || !curve || !stranger) return;
+    {
+        const DWORD v = 0x800;
+        const std::string tls = " TLSv1.2";
+        for (const char *server : { "demands", "asks" }) {
+            SAYS(known_as(server, client, v), "client" + tls);
+            SAYS(known_as(server, curve, v), "curve" + tls);
+            SAYS(known_as(server, client, v), "client" + tls);
+            SAYS(known_as(server, nullptr, v), "error 12044");
+        }
+        SAYS(known_as("asks", nullptr, v, true), "nobody" + tls);
+        SAYS(known_as("asks", nullptr, v), "error 12044");      // not on the connection of who said it had none
+        SAYS(known_as("demands", nullptr, v, true), "error 12044");
+        SAYS(known_as("good", client, v), "nobody" + tls);      // which doesn't ask
+        CHECK(known_as("demands", stranger, v).rfind("error", 0) == 0);
+    }
+    // TLS 1.3, where the server's refusal comes after the handshake: a server of openssl's.
+    CHECK(has(known_as("newest", client, 0x2000), "CN=client"));
+    CHECK(has(known_as("newest", curve, 0x2000), "CN=curve"));
+    CHECK(has(known_as("newest", client, 0), "TLSv1.3"));
+    SAYS(known_as("newest", nullptr, 0x2000), "error 12044");
+    SAYS(known_as("newest", nullptr, 0x2000, true), "error 12044");
+    // A certificate alone.
+    PCCERT_CONTEXT bare = CertCreateCertificateContext(X509_ASN_ENCODING, client->pbCertEncoded, client->cbCertEncoded);
+    SAYS(known_as("asks", bare, 0), "error 12185");
+    CertFreeCertificateContext(bare);
+    // The error, then the authorities that the server names, the certificate, and the request once more.
+    Request r("newest", L"GET", "/who");
+    set_number(r, WINHTTP_OPTION_SECURITY_FLAGS, SECURITY_FLAG_IGNORE_UNKNOWN_CA);
+    CHECK(set_number(r.r, WINHTTP_OPTION_SECURE_PROTOCOLS, 0x800));     // openssl names none in TLS 1.3
+    struct Issuers { CERT_NAME_BLOB *names; DWORD count; } *list = nullptr;
+    DWORD n = sizeof list;
+    FAILS(WinHttpQueryOption(r, WINHTTP_OPTION_CLIENT_CERT_ISSUER_LIST, &list, &n), ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+    FAILS(go(r), ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED);
+    n = 0;
+    FAILS(WinHttpQueryOption(r, WINHTTP_OPTION_CLIENT_CERT_ISSUER_LIST, nullptr, &n), ERROR_INSUFFICIENT_BUFFER);
+    IS(n, sizeof list);
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_CLIENT_CERT_ISSUER_LIST, &list, &n));
+    if (list) {
+        IS(list->count, 1);
+        CHECK(list->count && CertCompareCertificateName(X509_ASN_ENCODING, list->names, &client->pCertInfo->Issuer));
+        GlobalFree(list);
+    }
+    FAILS(WinHttpSetOption(r, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, (void *)client, 7), ERROR_INVALID_PARAMETER);
+    CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, (void *)client, sizeof *client));
+    CertFreeCertificateContext(client);
+    CertFreeCertificateContext(curve);
+    CertFreeCertificateContext(stranger);
+    CHECK(go(r));
+    CHECK(has(read_all(r), "client"));
+}
+
+// HTTP/2, whose server is http2.py.
+static HINTERNET two(const std::string &path, const wchar_t *verb = L"GET", const char *server = "two", DWORD protocols = 1, HINTERNET s = nullptr) {
+    HINTERNET c = WinHttpConnect(s ? s : session, HERE, (INTERNET_PORT)ports[server], 0), r = WinHttpOpenRequest(c, verb, widen(path).c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE);
+    WinHttpCloseHandle(c);
+    set_number(r, WINHTTP_OPTION_SECURITY_FLAGS, SECURITY_FLAG_IGNORE_UNKNOWN_CA);
+    CHECK(set_number(r, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, protocols));
+    return r;
+}
+static std::string said(HINTERNET r, const std::string &body = "") {
+    auto t = go(r, body.data(), (DWORD)body.size()) ? std::to_string(status(r)) + " " + read_all(r) : "error " + std::to_string(GetLastError());
+    WinHttpCloseHandle(r);
+    return t;
+}
+static std::string counted(const std::string &what) { return get("/counted?" + what); }
+static DWORD WINAPI said_there(void *p) { auto *t = (std::pair<HINTERNET, std::string> *)p; t->second = said(t->first); return 0; }
+static void http2() {
+    HINTERNET r = two("/plain");
+    IS(number(r, WINHTTP_OPTION_HTTP_PROTOCOL_USED), 0);
+    CHECK(go(r));
+    IS(number(r, WINHTTP_OPTION_HTTP_PROTOCOL_USED), WINHTTP_PROTOCOL_FLAG_HTTP2);
+    SAYS(info(r, WINHTTP_QUERY_RAW_HEADERS_CRLF), "HTTP/2.0 200\r\ncontent-length: 12\r\ncontent-type: text/plain\r\nx-one: 1\r\nset-cookie: two=2\r\nx-one: 11\r\n\r\n");
+    SAYS(read_all(r), "hello, world");
+    WinHttpCloseHandle(r);
+    // Only for who asks for it, of a server that speaks it.
+    r = two("/plain", L"GET", "two", 0);
+    CHECK(go(r));
+    IS(number(r, WINHTTP_OPTION_HTTP_PROTOCOL_USED), 0);
+    CHECK(info(r, WINHTTP_QUERY_RAW_HEADERS_CRLF).rfind("HTTP/1.1 ", 0) == 0);
+    WinHttpCloseHandle(r);
+    r = two("/plain", L"GET", "good");
+    CHECK(go(r));
+    IS(number(r, WINHTTP_OPTION_HTTP_PROTOCOL_USED), 0);
+    WinHttpCloseHandle(r);
+    r = two("/plain", L"GET", "good");
+    CHECK(set_number(r, WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED, 1));
+    SAYS(said(r), "error 12190");
+    r = two("/plain");
+    CHECK(set_number(r, WINHTTP_OPTION_HTTP_PROTOCOL_REQUIRED, 1));
+    SAYS(said(r), "200 hello, world");
+    r = two("/plain");
+    FAILS(set_number(r, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, 8), ERROR_INVALID_PARAMETER);
+    FAILS(set_number(session, WINHTTP_OPTION_HTTP2_KEEPALIVE, 100), ERROR_INVALID_PARAMETER);
+    WinHttpCloseHandle(r);
+    // What is sent.
+    r = two("/echo?a=b c", L"POST");
+    CHECK(WinHttpAddRequestHeaders(r, L"X-First: One\r\nConnection: X-First\r\nTE: gzip", (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD));
+    auto t = said(r, "the body");
+    CHECK(has(t, ":method: POST\n:scheme: https\n:authority: 127.0.0.1:" + std::to_string(ports["two"]) + "\n:path: /echo?a=b%20c\nx-first: One\n"));
+    if (!(has(t, "\nuser-agent: Mast test/2.0\n") && has(t, "\ncontent-length: 8\n") && has(t, "\ncookie: ") && has(t, "two=2") && has(t, "\n\nthe body") && !has(t, "\nte:"))) SAYS(t, "the request's fields");
+    // The same connection for all of these, and only one.
+    auto number_of = [](const char *path = "/number") { return said(two(path)); };
+    auto same = number_of();
+    SAYS(number_of(), same);
+    SAYS(said(two("/status?204")), "204 ");
+    SAYS(said(two("/status?404")), "404 ");
+    SAYS(said(two("/plain", L"HEAD")), "200 ");
+    SAYS(said(two("/to?/plain")), "200 hello, world");
+    SAYS(said(two("/frames")), "200 one two");
+    SAYS(said(two("/later")), "200 done");
+    SAYS(said(two("/longer")), "200 done");
+    r = two("/longer");
+    CHECK(set_number(r, WINHTTP_OPTION_REQUIRE_STREAM_END, 1));
+    SAYS(said(r), "200 done, and more");
+    r = two("/frames");
+    CHECK(go(r));
+    IS(info(r, WINHTTP_QUERY_CUSTOM, L"x-end") == "yes", 1);
+    WinHttpCloseHandle(r);
+    SAYS(number_of(), same);
+    // Bodies beyond every window, both ways, given at once, in parts, and in chunks for HTTP/1.1.
+    std::string big(3000000, 0);
+    for (size_t i = 0; i < big.size(); i++) big[i] = (char)big_byte(i);
+    SAYS(said(two("/count", L"POST"), big), "200 3000000 1");
+    SAYS(said(two("/count", L"POST", "tight"), big.substr(0, 100000)), "error 12044");
+    for (const char *server : { "two", "tight" }) {
+        r = two("/count", L"PUT", server);
+        CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, WINHTTP_NO_CLIENT_CERT_CONTEXT, 0));
+        CHECK(WinHttpSendRequest(r, nullptr, 0, nullptr, 0, 200000, 0));
+        DWORD put;
+        for (size_t at = 0; at < 200000; at += put) if (!WinHttpWriteData(r, &big[at], (DWORD)std::min<size_t>(33333, 200000 - at), &put)) { CHECK(!"written"); break; }
+        CHECK(WinHttpReceiveResponse(r, nullptr));
+        SAYS(read_all(r), "200000 1");
+        WinHttpCloseHandle(r);
+    }
+    r = two("/echo", L"POST");
+    CHECK(WinHttpSendRequest(r, L"Transfer-Encoding: chunked", (DWORD)-1, nullptr, 0, 0, 0));
+    DWORD put, n;
+    for (const char *part : { "3\r", "\nabc\r\n2;x=y\r\nd", "e\r\n0\r\n", "\r\n" }) CHECK(WinHttpWriteData(r, part, (DWORD)strlen(part), &put));
+    CHECK(WinHttpReceiveResponse(r, nullptr));
+    t = read_all(r);
+    CHECK(has(t, "\n\nabcde") && !has(t, "chunked"));
+    WinHttpCloseHandle(r);
+    t = said(two("/big?20000000"));
+    CHECK(t.size() == 20000004);
+    bool good = true;
+    for (size_t i = 0; i + 4 < t.size(); i++) good = good && (unsigned char)t[i + 4] == big_byte(i % (256 * 251));
+    CHECK(good);
+    // An answer that doesn't wait for the body.
+    SAYS(said(two("/early", L"POST"), big), "200 enough");
+    // One that nobody reads doesn't hold the others, and is given up when its handle goes.
+    counted("h2+reset+8");
+    r = two("/big?100000000");
+    CHECK(go(r));
+    SAYS(number_of(), same);
+    WinHttpCloseHandle(r);
+    for (int i = 0; i < 100 && (t = counted("h2+reset+8")) == "200 0"; i++) Sleep(20);
+    SAYS(t, "200 1");
+    SAYS(number_of(), same);
+    // Three at once on one connection.
+    auto meet = [&](const char *name, const char *server, DWORD queue_off = 0) {
+        std::pair<HINTERNET, std::string> all[3];
+        HANDLE threads[3];
+        for (int i = 0; i < 3; i++) {
+            all[i].first = two("/" + std::string(name) + std::to_string(i + 1), L"GET", server);
+            if (queue_off) CHECK(set_number(all[i].first, WINHTTP_OPTION_DISABLE_STREAM_QUEUE, 1));
+            threads[i] = CreateThread(nullptr, 0, said_there, &all[i], 0, nullptr);
+        }
+        std::string t;
+        for (int i = 0; i < 3; i++) { WaitForSingleObject(threads[i], INFINITE); CloseHandle(threads[i]); t += all[i].second + ";"; }
+        return t;
+    };
+    SAYS(meet("meet/a?", "two"), "200 1 of 3;200 2 of 3;200 3 of 3;");
+    SAYS(number_of(), same);
+    // Where the server lets only one go on, the others wait, or get connections of their own.
+    auto first = said(two("/number", L"GET", "few"));
+    SAYS(meet("slowly?10", "few"), first + ";" + first + ";" + first + ";");
+    SAYS(counted("h2+too+many"), "200 0");
+    CHECK(meet("slowly?20", "few", 1) != first + ";" + first + ";" + first + ";");
+    SAYS(counted("h2+too+many"), "200 0");
+    SAYS(counted("h2+too+much"), "200 0");
+    // What a server ends, and what it wants otherwise.
+    r = two("/reset?11");
+    FAILS(go(r), ERROR_WINHTTP_CONNECTION_ERROR + 1);
+    IS(number(r, WINHTTP_OPTION_STREAM_ERROR_CODE), 11);
+    WinHttpCloseHandle(r);
+    r = two("/half");
+    CHECK(go(r));
+    char b[64];
+    CHECK(WinHttpReadData(r, b, 4, &n) && n == 4);
+    CHECK(!WinHttpReadData(r, b, 4, &n));
+    WinHttpCloseHandle(r);
+    SAYS(number_of(), same);
+    SAYS(said(two("/refused?w" + std::to_string(sizeof b + POINTER_BITS), L"POST"), "again"), "200 at last again");
+    SAYS(said(two("/goaway?w" + std::to_string(POINTER_BITS))), "200 elsewhere");
+    r = two("/older");
+    CHECK(go(r));
+    IS(number(r, WINHTTP_OPTION_HTTP_PROTOCOL_USED), 0);
+    CHECK(info(r, WINHTTP_QUERY_VERSION) == "HTTP/1.1");
+    WinHttpCloseHandle(r);
+    // NTLM is for a connection of its own.
+    r = two("/ntlm", L"POST");
+    CHECK(WinHttpSetCredentials(r, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_NTLM, L"TESTS\\J\xF6rg", L"P\xE4ssword 1", nullptr));
+    t = said(r, "body");
+    CHECK(t.rfind("200 TESTS", 0) == 0 && has(t, "body"));
+    // Wrong answers end the stream or the connection, and nothing of them gets through.
+    for (const char *what : { "early", "case", "lines", "name", "nothing", "late", "pseudo" }) SAYS(said(two("/wrong/" + std::string(what))), "error 12152");
+    auto now = number_of();
+    SAYS(number_of(), now);
+    counted("h2+goaway+1");
+    for (const char *what : { "push", "idle", "between", "size", "table", "huffman" }) { SAYS(said(two("/wrong/" + std::string(what))), "error 12152"); CHECK(number_of() != now); now = number_of(); }
+    for (int i = 0; i < 50 && (t = counted("h2+goaway+1")) == "200 0"; i++) Sleep(20);
+    CHECK(t != "200 0");
+    // Through a proxy, and with a certificate of the program's.
+    auto proxy = L"127.0.0.1:" + std::to_wstring(ports["proxy"]);
+    HINTERNET s = WinHttpOpen(AGENT, WINHTTP_ACCESS_TYPE_NAMED_PROXY, proxy.c_str(), nullptr, 0);
+    r = two("/plain", L"GET", "two", 1, s);
+    CHECK(go(r));
+    IS(number(r, WINHTTP_OPTION_HTTP_PROTOCOL_USED), 1);
+    WinHttpCloseHandle(r);
+    CHECK(set_number(s, WINHTTP_OPTION_ENABLE_HTTP2_PLUS_CLIENT_CERT, 1));
+    if (PCCERT_CONTEXT c = own_certificate("client")) {
+        for (HINTERNET one : { s, session }) {
+            r = two("/plain", L"GET", one == s ? "tight" : "two", 1, one);
+            CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, (void *)c, sizeof *c));
+            CHECK(go(r));
+            IS(number(r, WINHTTP_OPTION_HTTP_PROTOCOL_USED), one == s);
+            WinHttpCloseHandle(r);
+        }
+        CertFreeCertificateContext(c);
+    }
+    WinHttpCloseHandle(s);
+}
+
 static void cookies() {
     HINTERNET s = WinHttpOpen(AGENT, WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     { Request r("http", L"GET", "/cookies/set", s); CHECK(go(r)); }
@@ -492,7 +824,7 @@ static void CALLBACK listener(HINTERNET h, DWORD_PTR context, DWORD status, void
     if (status == WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE) c->count = *(DWORD *)info;
     if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE) c->count = n;
     if (status == WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE) c->count = *(DWORD *)info;
-    if (!c->drives) { if (status & (WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS & ~WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)) ReleaseSemaphore(c->step, 1, nullptr); return; }
+    if (!c->drives) { if (status & ((WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS & ~WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) | WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE | WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE)) ReleaseSemaphore(c->step, 1, nullptr); return; }
     BOOL good = TRUE;
     if (status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) good = WinHttpReceiveResponse(h, nullptr);
     if (status == WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE) good = WinHttpQueryDataAvailable(h, nullptr);
@@ -640,10 +972,104 @@ static void sockets() {
         IS(WinHttpWebSocketSend(w, TEXT_, (void *)"late", 4), ERROR_INVALID_OPERATION);
         CHECK(WinHttpCloseHandle(w));
     }
-    HINTERNET half = upgrade(session, "http", "/ws");
+    // After a shutdown the server may go on until it closes too.
+    HINTERNET half = upgrade(session, "http", "/ws/more");
     IS(WinHttpWebSocketShutdown(half, 1001, nullptr, 0), 0);
+    IS(WinHttpWebSocketShutdown(half, 1001, nullptr, 0), ERROR_INVALID_OPERATION);
     IS(WinHttpWebSocketSend(half, TEXT_, (void *)"late", 4), ERROR_INVALID_OPERATION);
+    SAYS(message(half, kind), "one more");
+    SAYS(message(half, kind), "and another");
+    IS(kind, BINARY);
+    SAYS(message(half, kind), "");
+    IS(kind, WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE);
+    IS(WinHttpWebSocketReceive(half, why, sizeof why, &n, &kind), ERROR_INVALID_OPERATION);
+    IS(WinHttpWebSocketQueryCloseStatus(half, &code, why, sizeof why, &n), 0);
+    IS(code, 1001);
+    IS(WinHttpWebSocketClose(half, 1000, nullptr, 0), 0);
     CHECK(WinHttpCloseHandle(half));
+    half = upgrade(session, "http", "/ws/more");
+    IS(WinHttpWebSocketShutdown(half, 1001, nullptr, 0), 0);
+    IS(WinHttpWebSocketClose(half, 1000, nullptr, 0), 0);
+    IS(WinHttpWebSocketReceive(half, why, sizeof why, &n, &kind), ERROR_INVALID_OPERATION);
+    CHECK(WinHttpCloseHandle(half));
+    // The server's fragments, and what comes between them.
+    HINTERNET f = upgrade(session, "http", "/ws");
+    IS(WinHttpWebSocketSend(f, TEXT_, (void *)"fragments", 9), 0);
+    char part[64];
+    IS(WinHttpWebSocketReceive(f, part, sizeof part, &n, &kind), 0);
+    SAYS(std::string(part, n), "first ");
+    IS(kind, TEXT_PART);
+    IS(WinHttpWebSocketReceive(f, part, sizeof part, &n, &kind), 0);
+    SAYS(std::string(part, n), "second");
+    IS(kind, TEXT_);
+    SAYS(message(f, kind), "pong ");
+    IS(WinHttpWebSocketSend(f, TEXT_, (void *)"ping", 4), 0);
+    SAYS(message(f, kind), "pong me");
+    IS(WinHttpWebSocketSend(f, TEXT_, (void *)"slowly", 6), 0);
+    std::string parts(300, 0);
+    IS(WinHttpWebSocketReceive(f, &parts[0], 300, &n, &kind), 0);
+    IS(n, 256);
+    CHECK(parts.substr(0, 256) == std::string(100, 'a') + std::string(100, 'b') + std::string(56, 'c'));
+    IS(kind, BINARY);
+    // What isn't UTF-8 is no text, though a fragment may end within a character.
+    IS(WinHttpWebSocketSend(f, TEXT_, (void *)"\xC3(", 2), ERROR_INVALID_PARAMETER);
+    IS(WinHttpWebSocketSend(f, TEXT_PART, (void *)"\xC3", 1), 0);
+    IS(WinHttpWebSocketSend(f, BINARY, (void *)"x", 1), ERROR_INVALID_PARAMETER);
+    IS(WinHttpWebSocketSend(f, TEXT_, (void *)"\xA9", 1), 0);
+    SAYS(message(f, kind, 1), "\xC3\xA9");
+    // The time of a receive, after which the socket still works.
+    IS(WinHttpWebSocketClose(f, 1000, nullptr, 4), ERROR_INVALID_PARAMETER);
+    IS(WinHttpWebSocketClose(f, 1000, parts.data(), 124), ERROR_INVALID_PARAMETER);
+    IS(WinHttpWebSocketClose(f, 1000, nullptr, 0), 0);
+    WinHttpCloseHandle(f);
+    {
+        HINTERNET own = WinHttpOpen(AGENT, WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+        WinHttpSetTimeouts(own, 0, 5000, 5000, 200);
+        CHECK(set_number(own, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT, 300));
+        FAILS(set_number(own, WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE_INTERVAL, 14999), ERROR_INVALID_PARAMETER);
+        HINTERNET q = upgrade(own, "http", "/ws/hang");
+        DWORD t = GetTickCount();
+        SAYS(message(q, kind), "error 12002");
+        CHECK(GetTickCount() - t < 2000);
+        IS(WinHttpWebSocketSend(q, TEXT_, (void *)"after", 5), 0);
+        SAYS(message(q, kind), "after");
+        t = GetTickCount();
+        IS(WinHttpWebSocketClose(q, 1000, nullptr, 0), ERROR_WINHTTP_TIMEOUT);
+        t = GetTickCount() - t;
+        CHECK(t >= 250 && t < 2000);
+        WinHttpCloseHandle(q);
+        WinHttpCloseHandle(own);
+    }
+    // What a server must not send ends the connection, and it is told why.
+    const std::pair<const char *, int> wrong[] = { { "masked", 1002 }, { "bits", 1002 }, { "kind", 1002 }, { "long-ping", 1002 }, { "part-of-ping", 1002 }, { "more", 1002 }, { "again", 1002 }, { "text", 1007 }, { "half", 1007 },
+        { "surrogate", 1007 }, { "status", 1002 }, { "one-byte", 1002 } };
+    for (auto &one : wrong) {
+        HINTERNET q = upgrade(session, "http", std::string("/ws/wrong/") + one.first);
+        SAYS(message(q, kind) + " " + one.first, std::string("error 12152 ") + one.first);
+        IS(WinHttpWebSocketSend(q, TEXT_, (void *)"late", 4), ERROR_INVALID_OPERATION);
+        WinHttpCloseHandle(q);
+        Sleep(20);
+        SAYS(get(std::string("/closing/") + one.first), "200 " + std::to_string(one.second));
+    }
+    {
+        Request r("http", L"GET", "/ws/unaccepted");
+        CHECK(WinHttpSetOption(r, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0));
+        CHECK(WinHttpSendRequest(r, nullptr, 0, nullptr, 0, 0, 0));
+        FAILS(WinHttpReceiveResponse(r, nullptr), ERROR_WINHTTP_INVALID_SERVER_RESPONSE);
+        FAILS(WinHttpWebSocketCompleteUpgrade(r, 0), ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+    }
+    // Through a proxy, by CONNECT though it isn't secure.
+    {
+        auto name = L"127.0.0.1:" + std::to_wstring(ports["proxy"]);
+        HINTERNET own = WinHttpOpen(AGENT, WINHTTP_ACCESS_TYPE_NAMED_PROXY, name.c_str(), nullptr, 0);
+        auto before = get("/proxied");
+        HINTERNET q = upgrade(own, "http", "/ws");
+        CHECK(get("/proxied") != before);
+        IS(WinHttpWebSocketSend(q, TEXT_, (void *)"far", 3), 0);
+        SAYS(message(q, kind), "far");
+        WinHttpCloseHandle(q);
+        WinHttpCloseHandle(own);
+    }
     // The server closes first.
     HINTERNET w = upgrade(session, "http", "/ws/bye");
     SAYS(message(w, kind), "");
@@ -653,6 +1079,12 @@ static void sockets() {
     IS(WinHttpWebSocketQueryCloseStatus(w, &code, why, sizeof why, &n), 0);
     IS(code, 4001);
     SAYS(std::string(why, n), "so long");
+    WinHttpCloseHandle(w);
+    IS(WinHttpWebSocketReceive(w = upgrade(session, "http", "/ws/quiet"), why, sizeof why, &n, &kind), 0);
+    IS(WinHttpWebSocketQueryCloseStatus(w, &code, why, sizeof why, &n), 0);
+    IS(code, WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS);
+    IS(n, 0);
+    IS(WinHttpWebSocketClose(w, 1000, nullptr, 0), 0);
     WinHttpCloseHandle(w);
     w = upgrade(session, "http", "/ws/drop");
     SAYS(message(w, kind), "error 12030");
@@ -695,7 +1127,104 @@ static void sockets() {
     CHECK(WaitForSingleObject(d.closed, 5000) == WAIT_OBJECT_0);
     IS(d.error, ERROR_WINHTTP_OPERATION_CANCELLED);
     SAYS(d.take(), "200000 800");
+    // A close ends a receive that waits, and waits itself for the server's.
+    {
+        Conversation u, v;
+        Request q("http", L"GET", "/ws", s);
+        CHECK(WinHttpSetOption(q, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0));
+        CHECK(WinHttpSendRequest(q, nullptr, 0, nullptr, 0, 0, (DWORD_PTR)&u));
+        CHECK(u.wait());
+        CHECK(WinHttpReceiveResponse(q, nullptr));
+        CHECK(u.wait());
+        w = WinHttpWebSocketCompleteUpgrade(q, (DWORD_PTR)&v);
+        IS(WinHttpWebSocketReceive(w, b, sizeof b, nullptr, nullptr), 0);
+        Sleep(50);
+        v.take();
+        IS(WinHttpWebSocketClose(w, 1000, (void *)"bye", 3), 0);
+        CHECK(v.wait());
+        CHECK(v.wait());
+        IS(v.error, ERROR_WINHTTP_OPERATION_CANCELLED);
+        auto both = v.take();
+        CHECK(both == "200000 2000000" || both == "2000000 200000");
+        IS(WinHttpWebSocketQueryCloseStatus(w, &code, why, sizeof why, &n), 0);
+        SAYS(std::string(why, n), "done");
+        // And a shutdown tells when it is done.
+        Conversation x;
+        Request p("http", L"GET", "/ws", s);
+        CHECK(WinHttpSetOption(p, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0));
+        CHECK(WinHttpSendRequest(p, nullptr, 0, nullptr, 0, 0, (DWORD_PTR)&u));
+        CHECK(u.wait());
+        CHECK(WinHttpReceiveResponse(p, nullptr));
+        CHECK(u.wait());
+        HINTERNET y = WinHttpWebSocketCompleteUpgrade(p, (DWORD_PTR)&x);
+        x.take();
+        IS(WinHttpWebSocketShutdown(y, 1000, nullptr, 0), 0);
+        CHECK(x.wait());
+        SAYS(x.take(), "4000000");
+        IS(WinHttpWebSocketReceive(y, b, sizeof b, nullptr, nullptr), 0);
+        CHECK(x.wait());
+        SAYS(x.take(), "80000");
+        WinHttpCloseHandle(w);
+        WinHttpCloseHandle(y);
+        CHECK(WaitForSingleObject(v.closed, 5000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(x.closed, 5000) == WAIT_OBJECT_0);
+    }
     WinHttpCloseHandle(s);
+}
+
+// Connections that a program marks, and how many there are.
+static void groups() {
+    struct Group { ULONG n; GUID id; };
+    struct Host { const wchar_t *name; ULONG n; Group *groups; };
+    struct Result { ULONG n; Host *hosts; };
+    struct Match { GUID id; ULONGLONG flags; };
+    HMODULE dll = GetModuleHandleA("winhttp.dll");
+    auto ask = (DWORD(WINAPI *)(HINTERNET, const GUID *, ULONGLONG, Result **))(void *)GetProcAddress(dll, "WinHttpQueryConnectionGroup");
+    auto let_go = (void(WINAPI *)(Result *))(void *)GetProcAddress(dll, "WinHttpFreeQueryConnectionGroupResult");
+    const GUID one = { 0x11111111, 1, 2, { 3 } }, two = { 0x22222222, 1, 2, { 3 } };
+    // A name of its own, as the other tests have connections too.
+    HINTERNET c = WinHttpConnect(session, L"localhost", (INTERNET_PORT)ports["http"], 0);
+    auto count = [&](const GUID *g) {
+        Result *r = nullptr;
+        DWORD e = ask(c, g, 1, &r);
+        if (e) return "error " + std::to_string(e);
+        std::string t;
+        for (ULONG i = 0; i < r->n; i++) for (ULONG k = 0; k < r->hosts[i].n; k++) t += narrow(r->hosts[i].name) + " " + std::to_string(r->hosts[i].groups[k].n) + (r->hosts[i].groups[k].id.Data1 ? " marked " : " plain ");
+        let_go(r);
+        return t;
+    };
+    auto fetch = [&](const GUID *mark, const Match *match) {
+        HINTERNET r = WinHttpOpenRequest(c, nullptr, L"/connection", nullptr, nullptr, nullptr, 0);
+        if (mark) CHECK(WinHttpSetOption(r, WINHTTP_OPTION_CONNECTION_GUID, (void *)mark, sizeof *mark));
+        if (match) CHECK(WinHttpSetOption(r, WINHTTP_OPTION_MATCH_CONNECTION_GUID, (void *)match, sizeof *match));
+        std::string t = go(r) ? read_all(r) : "error";
+        WinHttpCloseHandle(r);
+        return t.substr(0, t.find(' '));
+    };
+    SAYS(count(nullptr), "");
+    auto first = fetch(&one, nullptr);
+    SAYS(count(nullptr), "localhost 1 marked ");
+    SAYS(count(&two), "");
+    Match a = { one, 1 }, b = { two, 0 }, d = { two, 1 };
+    SAYS(fetch(nullptr, &a), first);
+    auto second = fetch(nullptr, &d);
+    CHECK(second != first);
+    SAYS(fetch(nullptr, &b), second);
+    SAYS(count(&two), "localhost 1 marked ");
+    IS(ask(session, nullptr, 0, nullptr), ERROR_INVALID_PARAMETER);
+    WinHttpCloseHandle(c);
+    // Changes of the proxies, which don't happen here.
+    auto version = (DWORD(WINAPI *)(HINTERNET, DWORD *))(void *)GetProcAddress(dll, "WinHttpGetProxySettingsVersion");
+    auto listen = (DWORD(WINAPI *)(ULONGLONG, void *, void *, void **))(void *)GetProcAddress(dll, "WinHttpRegisterProxyChangeNotification");
+    auto stop = (DWORD(WINAPI *)(void *))(void *)GetProcAddress(dll, "WinHttpUnregisterProxyChangeNotification");
+    DWORD v = 0;
+    IS(version(session, &v), 0);
+    CHECK(v);
+    void *h = nullptr;
+    IS(listen(1, (void *)+[](ULONGLONG, void *) {}, nullptr, &h), 0);
+    CHECK(h);
+    IS(stop(h), 0);
+    IS(stop(h), ERROR_INVALID_PARAMETER);
 }
 
 // Run where the network is denied to the process.
@@ -710,8 +1239,8 @@ static void denied() {
 
 int main(int argc, char **argv) {
     session = WinHttpOpen(AGENT, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    static const Test tests[] = { { "headers", headers }, { "sending", sending }, { "bodies", bodies }, { "big", big }, { "redirects", redirects }, { "logins", logins }, { "cookies", cookies }, { "certificates", certificates },
-        { "failures", failures_ }, { "options", options }, { "proxies", proxies }, { "async", async }, { "sockets", sockets } };
+    static const Test tests[] = { { "headers", headers }, { "sending", sending }, { "bodies", bodies }, { "big", big }, { "redirects", redirects }, { "logins", logins }, { "strong", strong_logins }, { "identities", identities }, { "http2", http2 }, { "cookies", cookies }, { "certificates", certificates },
+        { "failures", failures_ }, { "options", options }, { "proxies", proxies }, { "async", async }, { "sockets", sockets }, { "groups", groups } };
     static const Test alone[] = { { "denied", denied } };
     if (argc > 1 && !strcmp(argv[1], "denied")) return run_tests(alone, 1, argc, argv);
     return run_tests(tests, sizeof tests / sizeof *tests, argc, argv);

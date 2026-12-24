@@ -23,6 +23,7 @@ use crate::path::SOCKET_DEVICE;
 use crate::rtl::set_last_error;
 use crate::state::*;
 use crate::status::*;
+use crate::sync;
 
 // What the host's side of `Net` does.
 pub const NET_SOCKET: u64 = 1;
@@ -114,6 +115,7 @@ const EINTR: u64 = 4;
 const EAGAIN: u64 = 35;
 const EINPROGRESS: u64 = 36;
 const EPIPE: u64 = 32;
+const ECONNREFUSED: u64 = 61;
 const POLLIN: u64 = 1;
 const POLLPRI: u64 = 2;
 const POLLOUT: u64 = 4;
@@ -174,6 +176,10 @@ const EXCLUSIVE: u64 = 256;
 /// connect began without waiting, and FD_CONNECT told of its end.
 const CONNECT_ASKED: u64 = 0x1000;
 const CONNECT_TOLD: u64 = 0x2000;
+/// Something came that the program hasn't received yet, since it was last looked for.
+const UNREAD: u64 = 0x4000;
+/// The last connect failed, which select's errors tell until the next one.
+const FAILED: u64 = 0x8000;
 /// The events of WSAEventSelect that may be recorded again: FD_READ, FD_WRITE and the rest by their bits.
 const ENABLED_SHIFT: u64 = 16;
 
@@ -193,7 +199,8 @@ pub fn wsa_ok<S: Sys>(s: &S, value: u64) -> Answer { set_last_error(s, 0); Ok(va
 /// Sockets took BSD's numbers.
 pub fn wsa_error(number: u64) -> u64 {
     match number {
-        1 | 13 => WSAEACCES,
+        1 => 10051,
+        13 => WSAEACCES,
         4 => WSAEINTR,
         9 => WSAENOTSOCK,
         12 => WSAENOBUFS,
@@ -212,14 +219,15 @@ fn status_of(number: u64) -> u64 {
         61 => CONNECTION_REFUSED,
         53 => CONNECTION_ABORTED,
         60 => IO_TIMEOUT,
-        51 => NETWORK_UNREACHABLE,
+        // The Mac refuses a way out with 1: to a program without a network, or one that the user keeps from it.
+        1 | 51 => NETWORK_UNREACHABLE,
         65 => HOST_UNREACHABLE,
         48 => ADDRESS_ALREADY_EXISTS,
         49 => INVALID_ADDRESS_COMPONENT,
         57 => INVALID_CONNECTION,
         40 => BUFFER_OVERFLOW,
         12 | 55 => INSUFFICIENT_RESOURCES,
-        1 | 13 => ACCESS_DENIED,
+        13 => ACCESS_DENIED,
         _ => UNSUCCESSFUL,
     }
 }
@@ -433,6 +441,7 @@ fn connect_result<S: Sys>(s: &S, o: u64) -> u64 {
         poke(record(o) + SR_CONNECTED_AT, s.now());
     } else {
         poke(record(o) + SR_ERROR, wsa_error(e));
+        set_flag(o, FAILED);
     }
     e
 }
@@ -606,9 +615,13 @@ fn wanted(o: u64) -> u64 {
     let mut events = 0u64;
     if peek(r + SR_READS) != 0 { events |= POLLIN; }
     if peek(r + SR_WRITES) != 0 { events |= POLLOUT; }
-    let selected = peek(r + SR_SELECTED) & (state_of(o) >> ENABLED_SHIFT);
-    if selected & (FD_READ | FD_ACCEPT | FD_CLOSE | FD_OOB) != 0 { events |= POLLIN; }
-    if selected & (FD_WRITE | FD_CONNECT) != 0 { events |= POLLOUT; }
+    let state = state_of(o);
+    let selected = peek(r + SR_SELECTED) & (state >> ENABLED_SHIFT);
+    // What is always so must not be waited for, or the waiter never sleeps: with something unread the descriptor stays
+    // readable, and FD_CLOSE comes only after the last of it; and a connected socket stays writable, long after FD_CONNECT.
+    if selected & (FD_READ | FD_ACCEPT) != 0 || (selected & (FD_CLOSE | FD_OOB) != 0 && state & UNREAD == 0) { events |= POLLIN; }
+    if selected & FD_WRITE != 0 && (state & (CONNECTED | CONNECTING) != 0 || peek(r + SR_TYPE) != 1) { events |= POLLOUT; }
+    if selected & FD_CONNECT != 0 && (state & CONNECTING != 0 || state & (CONNECT_ASKED | CONNECT_TOLD) == CONNECT_ASKED) { events |= POLLOUT; }
     events
 }
 
@@ -739,6 +752,7 @@ fn serve_reads<S: Sys>(s: &S, o: u64) {
                     }
                 }
                 enable(o, FD_READ);
+                if record(o) != 0 { clear_flag(o, UNREAD); }
             }
         }
     }
@@ -816,12 +830,13 @@ fn check_events<S: Sys>(s: &S, o: u64) {
     }
     if ready & POLLIN != 0 {
         let waiting = waiting_bytes(s, o);
-        if waiting > 0 { note(s, o, FD_READ, 0); } else { note(s, o, FD_CLOSE, 0); }
+        // A datagram may be empty.
+        if waiting > 0 || peek(r + SR_TYPE) != 1 { set_flag(o, UNREAD); note(s, o, FD_READ, 0); } else { note(s, o, FD_CLOSE, 0); }
     } else if ready & POLLHUP != 0 {
         note(s, o, FD_CLOSE, if ready & POLLERR != 0 { 10054 } else { 0 });
     }
-    if ready & POLLPRI != 0 { note(s, o, FD_OOB, 0); }
-    if ready & POLLOUT != 0 && state & CONNECTED != 0 { note(s, o, FD_WRITE, 0); }
+    if urgent(ready) { note(s, o, FD_OOB, 0); }
+    if ready & POLLOUT != 0 && (state & CONNECTED != 0 || peek(r + SR_TYPE) != 1) { note(s, o, FD_WRITE, 0); }
 }
 
 /// Sets an event that the socket holds a reference to.
@@ -1030,7 +1045,8 @@ fn send_now<S: Sys>(s: &S, o: u64, buffers: u64, count: u64, flags: u64, to: u64
 fn rearm<S: Sys>(s: &S, o: u64, event: u64) {
     if record(o) == 0 { return; }
     enable(o, event);
-    if peek(record(o) + SR_SELECTED) & event != 0 {
+    if event == FD_READ { clear_flag(o, UNREAD); }
+    if peek(record(o) + SR_SELECTED) & (if event == FD_READ { FD_READ | FD_CLOSE | FD_OOB } else { event }) != 0 {
         check_events(s, o);
         let _ = watch(s, o);
     }
@@ -1178,6 +1194,7 @@ pub fn connect<S: Sys>(s: &S, h: u64, address: u64, size: u64) -> Answer {
     if state_of(o) & LISTENING != 0 { return wsa_fail(s, WSAEINVAL); }
     let (a, n) = match to_host(s, address, size & 0xFFFFFFFF) { Ok(x) => x, Err(e) => return wsa_fail(s, e) };
     poke(record(o) + SR_ERROR, 0);
+    clear_flag(o, FAILED);
     match s.net(NET_CONNECT, fd(o), a, n, 0, 0, 0) {
         Ok(_) => {
             set_flag(o, CONNECTED | BOUND);
@@ -1201,6 +1218,14 @@ pub fn connect<S: Sys>(s: &S, h: u64, address: u64, size: u64) -> Answer {
                 Ok(_) => { let e = connect_result(s, o); if e == 0 { wsa_ok(s, 0) } else { wsa_fail(s, wsa_error(e)) } }
                 Err(e) => wsa_fail(s, wsa_error(e)),
             }
+        }
+        // The host may know at once that a machine refuses, this one above all. A socket that doesn't wait is told later here too.
+        Err(ECONNREFUSED) if state_of(o) & NONBLOCKING != 0 && stream => {
+            poke(record(o) + SR_ERROR, wsa_error(ECONNREFUSED));
+            set_flag(o, FAILED | CONNECT_ASKED);
+            clear_flag(o, CONNECT_TOLD);
+            check_events(s, o);
+            wsa_fail(s, WSAEWOULDBLOCK)
         }
         Err(e) => wsa_fail(s, wsa_error(e)),
     }
@@ -1741,11 +1766,14 @@ fn own_export<S: Sys>(s: &S, name: &[u8]) -> u64 {
 
 // Waiting for many sockets.
 
+/// Whether there is urgent data. The host says so of each stream that ended as well.
+fn urgent(events: u64) -> bool { events & (POLLPRI | POLLHUP) == POLLPRI }
+
 /// What poll gave for a socket, as WSAPoll's flags: POLLRDNORM, POLLRDBAND, POLLWRNORM, POLLERR, POLLHUP, POLLNVAL.
 fn poll_to_windows(events: u64) -> u64 {
     let mut w = 0u64;
     if events & POLLIN != 0 { w |= 0x100; }
-    if events & POLLPRI != 0 { w |= 0x200; }
+    if urgent(events) { w |= 0x200; }
     if events & POLLOUT != 0 { w |= 0x10; }
     if events & POLLERR != 0 { w |= 1; }
     if events & POLLHUP != 0 { w |= 2; }
@@ -1853,7 +1881,8 @@ pub fn select<S: Sys>(s: &S, _count: u64, reads: u64, writes: u64, errors: u64, 
                 let mut slot = 0u64;
                 while slot < unique && peek32(fds + 8 * slot) != fd(o) { slot += 1; }
                 if slot == unique { poke32(fds + 8 * slot, fd(o)); poke32(fds + 8 * slot + 4, 0); unique += 1; }
-                let events = if k == 0 { POLLIN } else if k == 1 { POLLOUT } else { POLLPRI | POLLOUT };
+                // A failed connection shows as writable; a connection that is there nearly always is, and that is no error.
+                let events = if k == 0 { POLLIN } else if k == 1 { POLLOUT } else if state_of(o) & CONNECTING != 0 { POLLPRI | POLLOUT } else { POLLPRI };
                 poke16(fds + 8 * slot + 4, peek16(fds + 8 * slot + 4) | events);
                 poke(objects + 8 * at, o | (slot << 48));
                 at += 1;
@@ -1866,14 +1895,18 @@ pub fn select<S: Sys>(s: &S, _count: u64, reads: u64, writes: u64, errors: u64, 
         let (Ok(seconds), Ok(micro)) = (s.r32(time), s.r32(time + 4)) else { give_back(fds); give_back(objects); return wsa_fail(s, WSAEFAULT); };
         least(seconds * 1000 + (micro + 999) / 1000, 0x7FFFFFFF)
     };
-    if let Err(e) = poll_many(s, fds, unique, ms) { give_back(fds); give_back(objects); return wsa_fail(s, e); }
+    // What is ready is chosen first. The host also tells of what nobody asked for, as the end of a stream whose errors alone are
+    // wanted, and again at once: the wait then goes on without that socket, for a while each time.
+    let chosen = keep(total_count);
+    let end = sync::deadline(s, if ms == FOREVER { sync::FOREVER } else { ms * 10000 });
     let mut ready = 0u64;
-    at = 0;
-    k = 0;
-    while k < 3 {
-        if sets[k] != 0 {
-            let n = peek32(sets[k]);
-            let mut kept = 0u64;
+    let mut wait = ms;
+    loop {
+        if let Err(e) = poll_many(s, fds, unique, wait) { give_back(chosen); give_back(fds); give_back(objects); return wsa_fail(s, e); }
+        at = 0;
+        k = 0;
+        while k < 3 {
+            let n = if sets[k] != 0 { peek32(sets[k]) } else { 0 };
             let mut i = 0u64;
             while i < n {
                 let o = peek(objects + 8 * at) & 0xFFFFFFFFFFFF;
@@ -1884,17 +1917,44 @@ pub fn select<S: Sys>(s: &S, _count: u64, reads: u64, writes: u64, errors: u64, 
                 let yes = match k {
                     0 => got & (POLLIN | POLLHUP | POLLERR) != 0,
                     1 => got & POLLOUT != 0 && !failed && (record(o) == 0 || state_of(o) & CONNECTING == 0),
-                    _ => got & POLLPRI != 0 || failed || (connecting && got & POLLERR != 0),
+                    _ => urgent(got) || failed || (record(o) != 0 && state_of(o) & FAILED != 0) || (connecting && got & POLLERR != 0),
                 };
-                if yes { poke(sets[k] + 8 + 8 * kept, peek(sets[k] + 8 + 8 * i)); kept += 1; }
+                poke8(chosen + at, if yes { 1 } else { 0 });
+                if yes { ready += 1; }
+                at += 1;
+                i += 1;
+            }
+            k += 1;
+        }
+        let left = sync::left(s, end);
+        if ready != 0 || left == 0 { break; }
+        let mut slot = 0u64;
+        let mut quiet = true;
+        while slot < unique { if peek16(fds + 8 * slot + 6) != 0 { poke32(fds + 8 * slot, 0xFFFFFFFF ^ peek32(fds + 8 * slot)); quiet = false; } slot += 1; }
+        if quiet { wait = if left == sync::FOREVER { FOREVER } else { (left + 9999) / 10000 }; continue; }
+        let r = poll_many(s, fds, unique, least(if left == sync::FOREVER { 10 } else { (left + 9999) / 10000 }, 10));
+        slot = 0;
+        while slot < unique { if peek32(fds + 8 * slot) >> 31 != 0 { poke32(fds + 8 * slot, 0xFFFFFFFF ^ peek32(fds + 8 * slot)); } slot += 1; }
+        if let Err(e) = r { give_back(chosen); give_back(fds); give_back(objects); return wsa_fail(s, e); }
+        wait = 0;
+    }
+    at = 0;
+    k = 0;
+    while k < 3 {
+        if sets[k] != 0 {
+            let n = peek32(sets[k]);
+            let mut kept = 0u64;
+            let mut i = 0u64;
+            while i < n {
+                if peek8(chosen + at) != 0 { poke(sets[k] + 8 + 8 * kept, peek(sets[k] + 8 + 8 * i)); kept += 1; }
                 at += 1;
                 i += 1;
             }
             poke32(sets[k], kept);
-            ready += kept;
         }
         k += 1;
     }
+    give_back(chosen);
     give_back(fds);
     give_back(objects);
     wsa_ok(s, ready)
@@ -2358,6 +2418,10 @@ fn name_info<S: Sys>(s: &S, address: u64, size: u64, want_host: bool, want_servi
     if s.p(WSA_STARTED) == 0 { return Err(WSANOTINITIALISED); }
     if !want_host && !want_service { return Err(WSANO_DATA); }
     let (h, n) = to_host(s, address, size & 0xFFFFFFFF)?;
+    host_info(s, h, n, want_host, want_service, flags)
+}
+/// The same of an address in the host's form.
+fn host_info<S: Sys>(s: &S, h: u64, n: u64, want_host: bool, want_service: bool, flags: u64) -> Result<(u64, u64), u64> {
     let host = scratch(s, 1025);
     let service = scratch(s, 32);
     poke8(host, 0);
@@ -2503,11 +2567,13 @@ pub fn gethostbyaddr<S: Sys>(s: &S, address: u64, size: u64, family: u64) -> Ans
     if size < want { set_last_error(s, WSAEFAULT); return Ok(0); }
     let Ok(p) = s.span(address, want, READ) else { set_last_error(s, WSAEFAULT); return Ok(0); };
     let w = scratch(s, 28);
+    let (n, own) = if family == AF_INET { (16, AF_INET) } else { (28, HOST_INET6) };
     fill(w, 0, 28);
-    poke16(w, family);
+    poke8(w, n);
+    poke8(w + 1, own);
     if family == AF_INET { copy(w + 4, p, 4); } else { copy(w + 8, p, 16); }
     // NI_NAMEREQD: an address without a name isn't found.
-    match name_info(s, w, if family == AF_INET { 16 } else { 28 }, true, false, 4) {
+    match host_info(s, w, n, true, false, 4) {
         Ok((name, _)) => {
             let h = host_entry(s, name, p, 1, want, family);
             set_last_error(s, if h == 0 { WSAENOBUFS } else { 0 });
@@ -2680,6 +2746,7 @@ pub fn ConnectEx<S: Sys>(s: &S, h: u64, address: u64, size: u64, from: u64, coun
     let count = count & 0xFFFFFFFF;
     if count != 0 && s.span(from, count, READ).is_err() { set_last_error(s, WSAEFAULT); return Ok(0); }
     poke(record(o) + SR_ERROR, 0);
+    clear_flag(o, FAILED);
     match s.net(NET_CONNECT, fd(o), a, n, 0, 0, 0) {
         Ok(_) => { set_flag(o, CONNECTED); poke(record(o) + SR_CONNECTED_AT, s.now()); }
         Err(EINPROGRESS) | Err(EINTR) => set_flag(o, CONNECTING),
@@ -2701,6 +2768,58 @@ pub fn ConnectEx<S: Sys>(s: &S, h: u64, address: u64, size: u64, from: u64, coun
 }
 
 /// DisconnectEx: the connection ends, and with TF_REUSE_SOCKET the socket may connect or accept again.
+/// Sends all of a piece, also through a socket that doesn't block. It gives the error, or 0.
+fn send_whole<S: Sys>(s: &S, h: u64, o: u64, from: u64, size: u64) -> Result<u64, Fault> {
+    let mut sent = 0u64;
+    while sent < size {
+        match send_now(s, o, one_buffer(s, from + sent, size - sent), 1, 0, 0, 0) {
+            Ok(n) => sent += n,
+            Err(WSAEWOULDBLOCK) => { crate::sync::pause(s, 10000, false)?; if socket_of(s, h).is_err() { return Ok(10053); } }
+            Err(e) => return Ok(e),
+        }
+    }
+    Ok(0)
+}
+/// How much of a file TransmitFile reads at once.
+const PIECE: u64 = 0x10000;
+/// TransmitFile: what is before the file, the file from where it stands or from the request's offset, and what is after it. It has
+/// all been sent when the function returns, for a request too. TF_DISCONNECT 1 and TF_REUSE_SOCKET 2 end the connection then.
+pub fn TransmitFile<S: Sys>(s: &S, h: u64, file: u64, count: u64, _each: u64, overlapped: u64, around: u64, flags: u64) -> Answer {
+    let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
+    if state_of(o) & CONNECTED == 0 { set_last_error(s, WSAENOTCONN); return Ok(0); }
+    let mut total = 0u64;
+    let (head, tail) = if around == 0 { ((0, 0), (0, 0)) } else {
+        let w = s.word(around);
+        ((s.rp(around)?, s.r32(around + w)?), (s.rp(around + 2 * w)?, s.r32(around + 3 * w)?))
+    };
+    let mut error = if head.1 != 0 { total += head.1; send_whole(s, h, o, head.0, head.1)? } else { 0 };
+    if error == 0 && file != 0 {
+        if overlapped != 0 {
+            let offset = s.r64(overlapped + 2 * s.word(overlapped))?;
+            if crate::k_files::SetFilePointerEx(s, file, offset, 0, 0)? == 0 { return Ok(0); }
+        }
+        let (room, got) = (crate::process::guest_keep(s, PIECE + 16), crate::process::guest_keep(s, 16));
+        let limit = count & 0xFFFFFFFF;
+        let mut left = if limit == 0 { 0xFFFFFFFFFFFFFFFF } else { limit };
+        while error == 0 && left != 0 {
+            if crate::k_files::ReadFile(s, file, room, if left < PIECE { left } else { PIECE }, got, 0)? == 0 { error = crate::rtl::last_error(s); break; }
+            let n = s.r32(got)?;
+            if n == 0 { break; }
+            error = send_whole(s, h, o, room, n)?;
+            total += n;
+            left -= n;
+        }
+        crate::k_memory::free_guest(s, room);
+        crate::k_memory::free_guest(s, got);
+    }
+    if error == 0 && tail.1 != 0 { total += tail.1; error = send_whole(s, h, o, tail.0, tail.1)?; }
+    if error != 0 { set_last_error(s, error); return Ok(0); }
+    if flags & 3 != 0 { DisconnectEx(s, h, 0, flags & 2, 0)?; }
+    if overlapped != 0 { finish_request(s, o, overlapped, 0, s.thread(), SUCCESS, total, 0, false); }
+    set_last_error(s, 0);
+    Ok(1)
+}
+
 pub fn DisconnectEx<S: Sys>(s: &S, h: u64, overlapped: u64, flags_given: u64, _reserved: u64) -> Answer {
     let o = match socket_of(s, h) { Ok(o) => o, Err(e) => { set_last_error(s, e); return Ok(0); } };
     if state_of(o) & CONNECTED == 0 { set_last_error(s, WSAENOTCONN); return Ok(0); }

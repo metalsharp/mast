@@ -9,6 +9,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include "host/bridge.h"
@@ -60,14 +61,19 @@ static void on_main_and_wait(void (^work)(void)) {
 // The view that a layer is in, above the window's own: AppKit shows a layer that a view has as its own, and not
 // always one that was put into the layer of a view of its making. The mouse goes through it to the window's view.
 @interface MastLayerView : NSView @end
+// Which view shows a layer is kept with the layer. The layer's delegate doesn't say it: AppKit leaves that of a layer that a
+// view was given empty.
+static char shown_by;
+static MastLayerView *host_of(CAMetalLayer *layer) { return layer ? objc_getAssociatedObject(layer, &shown_by) : nil; }
+static void set_host(CAMetalLayer *layer, MastLayerView *host) { objc_setAssociatedObject(layer, &shown_by, host, OBJC_ASSOCIATION_ASSIGN); }
 @implementation MastLayerView
+- (void)dealloc { CAMetalLayer *l = (CAMetalLayer *)[self layer]; if (host_of(l) == self) set_host(l, nil); [super dealloc]; }
 - (NSView *)hitTest:(NSPoint)at { return nil; }
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)isOpaque { return [[self layer] isOpaque]; }
 @end
 
 // Puts a layer where its window's client area is. On the main thread.
-static MastLayerView *host_of(CAMetalLayer *layer) { id v = [layer delegate]; return [v isKindOfClass:[MastLayerView class]] ? v : nil; }
 static void put(CAMetalLayer *layer, uint64_t slot, int64_t x, int64_t y, int64_t w, int64_t h, BOOL visible) {
     NSView *view = mast_ui_view_of(slot);
     if (!view) return;
@@ -79,6 +85,7 @@ static void put(CAMetalLayer *layer, uint64_t slot, int64_t x, int64_t y, int64_
         // The layer first: the view is then the layer's host, and AppKit leaves what is in it alone.
         [host setLayer:layer];
         [host setWantsLayer:YES];
+        set_host(layer, host);
         [view addSubview:host];
         [host release];
     } else if ([host superview] != view) { [host retain]; [host removeFromSuperview]; [view addSubview:host]; [host release]; }
@@ -97,7 +104,7 @@ static void put(CAMetalLayer *layer, uint64_t slot, int64_t x, int64_t y, int64_
 static void place_layer(uint64_t hwnd, CAMetalLayer *layer, const int64_t *n, BOOL was_foreign) {
     if (n[WINDOW_FOREIGN]) {
         MastLayerView *host = host_of(layer);
-        if (host) { [layer retain]; [host removeFromSuperview]; [host setLayer:nil]; [layer setDelegate:nil]; [layer autorelease]; }
+        if (host) { [layer retain]; set_host(layer, nil); [host retain]; [host removeFromSuperview]; [host setLayer:nil]; [host release]; [layer autorelease]; }
         mast_remote_draw(hwnd, (MastLayer *)layer, 1);
         return;
     }
@@ -105,6 +112,14 @@ static void place_layer(uint64_t hwnd, CAMetalLayer *layer, const int64_t *n, BO
     put(layer, n[WINDOW_SLOT], n[WINDOW_X], n[WINDOW_Y], n[WINDOW_WIDTH], n[WINDOW_HEIGHT], n[WINDOW_VISIBLE] != 0);
 }
 
+// Whether an engine draws in this window, which makes it a game's.
+int mast_bridge_draws_in(uint64_t slot) {
+    int found = 0;
+    pthread_mutex_lock(&lock);
+    for (Layer *l = layers; l && !found; l = l->next) found = l->layer && !l->gone && (uint64_t)l->last[WINDOW_SLOT] == slot;
+    pthread_mutex_unlock(&lock);
+    return found;
+}
 // host/ui.m, on the main thread: how the pictures lie in a window has changed.
 void mast_bridge_place_layers(uint64_t slot) {
     struct { CAMetalLayer *layer; int64_t n[WINDOW_NUMBERS]; } found[16];
@@ -270,6 +285,9 @@ static mbi_status window_info(mbi_hwnd window, mbi_window *out) {
     // AppKit's state is the main thread's. What a present asks for each frame doesn't wait for it: the last known goes.
     static _Atomic int known_state[4096];
     static _Atomic uint32_t known_display[4096];
+    // When it was last asked for: engines ask several times a frame, and waking the main thread each time costs the frame more
+    // than all the rest of this.
+    static _Atomic uint64_t asked[4096];
     uint32_t on = 0;
     if (slot && slot <= 4096) {
         int s = known_state[slot - 1];
@@ -282,7 +300,9 @@ static mbi_status window_info(mbi_hwnd window, mbi_window *out) {
             known_display[slot - 1] = [[[[w screen] deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
             known_state[slot - 1] = now;
         };
-        if (!(s & 1)) { on_main_and_wait(look); s = known_state[slot - 1]; } else on_main(look);
+        uint64_t time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = asked[slot - 1];
+        if (!(s & 1)) { on_main_and_wait(look); s = known_state[slot - 1]; }
+        else if (time - last > 4000000 && __c11_atomic_compare_exchange_strong(&asked[slot - 1], &last, time, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) on_main(look);
         on = known_display[slot - 1];
         if (s & 1) { full = (s & 2) != 0; hidden = (s & 4) != 0; scale = (s >> 8) / 256.0; }
     }
@@ -321,12 +341,37 @@ static const uint16_t sizes[][2] = {
     {1600,900},{1600,1200},{1680,1050},{1920,1080},{1920,1200},{2048,1536},{2560,1080},{2560,1440},{2560,1600},{2880,1800},{3024,1964},
     {3440,1440},{3456,2234},{3840,1600},{3840,2160},{5120,1440},{5120,2160},{5120,2880},{6016,3384} };
 #define SIZES (sizeof sizes / sizeof *sizes)
+// The size of the main display that a person has the game see, see runtime/src/options.rt: any size, or with "retina yes" the display's own
+// pixels instead of points. A window that fills the screen shows it as large as fits. 0 if it is the display's own.
+int mast_ui_screen_wanted(uint32_t *width, uint32_t *height) {
+    static uint32_t w, h;
+    static _Atomic int known;
+    if (!known) {
+        unsigned a = 0, b = 0;
+        int end = 0;
+        const char *size = getenv("MAST_GAME_SCREEN"), *retina = getenv("MAST_GAME_RETINA");
+        if (size && sscanf(size, "%5ux%5u%n", &a, &b, &end) == 2 && !size[end] && a >= 320 && b >= 200 && a <= 16384 && b <= 16384) { w = a; h = b; }
+        else if (retina && !strcmp(retina, "yes")) {
+            CGDisplayModeRef now = CGDisplayCopyDisplayMode(CGMainDisplayID());
+            if (now) { w = (uint32_t)CGDisplayModeGetPixelWidth(now); h = (uint32_t)CGDisplayModeGetPixelHeight(now); CGDisplayModeRelease(now); }
+        }
+        known = 1;
+    }
+    *width = w; *height = h;
+    return w && h;
+}
 static uint32_t modes(CGDirectDisplayID id, uint32_t wanted, mbi_display_mode *out, mbi_display_mode *current) {
     CGDisplayModeRef now = CGDisplayCopyDisplayMode(id);
     size_t pw = 0, ph = 0, w = CGDisplayPixelsWide(id), h = CGDisplayPixelsHigh(id);
     double rate = 0;
     if (now) { pw = CGDisplayModeGetPixelWidth(now); ph = CGDisplayModeGetPixelHeight(now); rate = CGDisplayModeGetRefreshRate(now); CGDisplayModeRelease(now); }
     if (rate < 1) rate = 60;
+    uint32_t ww, wh;
+    if (id == CGMainDisplayID()) {
+        const char *retina = getenv("MAST_GAME_RETINA");
+        if (mast_ui_screen_wanted(&ww, &wh)) { w = ww; h = wh; if (pw < w) pw = w; if (ph < h) ph = h; }
+        else if (retina && !strcmp(retina, "no")) { pw = w; ph = h; }
+    }
     uint32_t top = (uint32_t)(rate + 0.5);
     if (current) *current = (mbi_display_mode){ (uint32_t)w, (uint32_t)h, top, 1 };
     uint32_t n = 0;
@@ -421,6 +466,7 @@ static mbi_status display_info(uint32_t number, mbi_display *out) {
     CGRect r = CGDisplayBounds(id);
     d.x = (int32_t)r.origin.x; d.y = (int32_t)r.origin.y; d.width = (int32_t)r.size.width; d.height = (int32_t)r.size.height;
     d.mode_count = modes(id, UINT32_MAX, NULL, &d.mode);
+    if (id == CGMainDisplayID()) { d.width = (int32_t)d.mode.width; d.height = (int32_t)d.mode.height; }
     // The mode that the program gave its screen, see ChangeDisplaySettings in runtime/src/display.rt.
     uint64_t asked = number == 0 ? mast_bridge_asks(ASK_SCREEN, 0, 0, 0, 0) : 0;
     if (asked) { d.width = (int32_t)asked; d.height = (int32_t)(asked >> 32); d.mode.width = (uint32_t)asked; d.mode.height = (uint32_t)(asked >> 32); }

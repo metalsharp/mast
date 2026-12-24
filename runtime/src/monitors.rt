@@ -6,8 +6,9 @@
 
 use crate::effects::*;
 use crate::state::*;
-use crate::own::{Wide, ascii, fill, same, scratch};
+use crate::own::{Buffer, Wide, ascii, fill, same, scratch};
 use crate::region::Rect;
+use crate::registry;
 use crate::window;
 
 /// The primary monitor's handle; the others' follow it, as in host/bridge-ui.m.
@@ -148,6 +149,101 @@ pub fn EnumDisplayMonitors<S: Sys>(s: &S, dc: u64, clip: u64, proc: u64, data: u
     Ok(go as u64)
 }
 
+/// The EDID's maker, "MST" in letters of five bits, as its two bytes read.
+pub const MAKER: u64 = 0x7436;
+const DEVICE: &[u8] = b"4&1a2b3c4&0&UID";
+const CLASS: &[u8] = b"{4d36e96e-e325-11ce-bfc1-08002be10318}";
+/// The path of a monitor's device interface, which SetupAPI, QueryDisplayConfig and EnumDisplayDevices name it by.
+pub fn interface<S: Sys>(s: &S, number: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\\\?\\DISPLAY#MST0001#");
+    b.ascii(DEVICE);
+    b.number(256 + number, true);
+    b.ascii(b"#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}");
+    b.done()
+}
+/// What a monitor says of itself: VESA's E-EDID, version 1.3, one block of 128 bytes. Its size is the display's own, in dots of 96
+/// an inch as GetDeviceCaps has it, and its one timing 60 pictures a second, which is what fits into the block's numbers.
+fn edid<S: Sys>(s: &S, number: u64) -> u64 {
+    let b = scratch(s, 128);
+    fill(b, 0, 128);
+    let own = crate::display::mode(s, 0xFFFFFFFFFFFFFFFF, number).0;
+    let (mut w, mut h) = (own[0], own[1]);
+    let (wide, high) = (least(w * 254 / 960, 4095), least(h * 254 / 960, 4095));
+    // A size has twelve bits. What is larger says half of it.
+    while w > 4095 || h > 4095 { w /= 2; h /= 2; }
+    poke(b, 0x00FFFFFFFFFFFF00);
+    poke16(b + 8, MAKER);
+    poke16(b + 10, 1);
+    poke32(b + 12, number + 1);
+    // Made in 2026.
+    poke8(b + 17, 36);
+    poke8(b + 18, 1);
+    poke8(b + 19, 3);
+    // Digital; centimetres; gamma 2.2; sRGB, and the first timing is its own.
+    poke8(b + 20, 0x80);
+    poke8(b + 21, least(wide / 10, 255));
+    poke8(b + 22, least(high / 10, 255));
+    poke8(b + 23, 120);
+    poke8(b + 24, 0x06);
+    let red_to_white: [u64; 10] = [0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54];
+    for i in 0..10u64 { poke8(b + 25 + i, red_to_white[i as usize]); }
+    // No other timings.
+    for i in 38..54u64 { poke8(b + i, 1); }
+    let (blank, lines) = (160u64, 45u64);
+    let t = b + 54;
+    poke16(t, least((w + blank) * (h + lines) * 60 / 10000, 65535));
+    poke8(t + 2, w & 0xFF); poke8(t + 3, blank); poke8(t + 4, w >> 8 << 4);
+    poke8(t + 5, h & 0xFF); poke8(t + 6, lines); poke8(t + 7, h >> 8 << 4);
+    // Its pulses: 48 and 32 dots, 3 and 5 lines.
+    poke8(t + 8, 48); poke8(t + 9, 32); poke8(t + 10, 0x35);
+    poke8(t + 12, wide & 0xFF); poke8(t + 13, high & 0xFF); poke8(t + 14, wide >> 8 << 4 | high >> 8);
+    poke8(t + 17, 0x1E);
+    // Its name, ended by a new line and filled with spaces, and two empty descriptors.
+    let name: &[u8] = b"Mast Display\n";
+    poke8(b + 72 + 3, 0xFC);
+    for i in 0..13u64 { poke8(b + 72 + 5 + i, name[i as usize] as u64); }
+    poke8(b + 90 + 3, 0x10);
+    poke8(b + 108 + 3, 0x10);
+    let mut sum = 0u64;
+    for i in 0..127u64 { sum += peek8(b + i); }
+    poke8(b + 127, 256 - (sum & 0xFF) & 0xFF);
+    b
+}
+/// The monitor's keys in the registry, with its EDID, as Windows' has them for each. They go with the last process.
+fn describe<S: Sys>(s: &S, number: u64) {
+    let e = edid(s, number);
+    let mut b = Buffer::new(s);
+    b.ascii(b"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\DISPLAY\\MST0001\\");
+    b.ascii(DEVICE);
+    b.number(256 + number, true);
+    let whole = b.done();
+    let mut b = Buffer::new(s);
+    b.wide(whole);
+    b.ascii(b"\\Device Parameters");
+    let Ok((k, _)) = registry::create(s, 0, b.done(), true) else { return; };
+    let name = ascii(s, b"EDID");
+    if let Ok(v) = registry::get(k, name) { if peek(v + registry::SIZE) == 128 && same(peek(v + registry::DATA), e, 128) { return; } }
+    let Ok((of, _)) = registry::create(s, 0, whole, true) else { return; };
+    let text = |name: &[u8], w: Wide| { let _ = registry::set(s, of, ascii(s, name), 1, w.at, 2 * w.count + 2); };
+    text(b"DeviceDesc", ascii(s, b"Generic PnP Monitor"));
+    text(b"Class", ascii(s, b"Monitor"));
+    text(b"ClassGUID", ascii(s, CLASS));
+    text(b"Mfg", ascii(s, b"(Standard monitor types)"));
+    let mut b = Buffer::new(s);
+    b.ascii(CLASS);
+    b.ascii(b"\\000");
+    b.number(number, true);
+    text(b"Driver", b.done());
+    // A list of one text, whose end is a second zero.
+    let mut b = Buffer::new(s);
+    b.ascii(b"MONITOR\\MST0001");
+    b.unit(0);
+    b.unit(0);
+    let _ = registry::set(s, of, ascii(s, b"HardwareID"), 7, b.at, b.size);
+    let _ = registry::set(s, k, name, 3, e, 128);
+}
+
 /// DISPLAY_DEVICE for each display of the adapter and its monitor: cb 0, DeviceName 4 (32 units), DeviceString (128 units),
 /// StateFlags, DeviceID, DeviceKey.
 fn put(at: u64, text: Wide, room: u64, narrow: bool) {
@@ -157,7 +253,7 @@ fn put(at: u64, text: Wide, room: u64, narrow: bool) {
 /// The GPU that all of Mast says there is, whatever the Mac's is: games offer DLSS and ray tracing by it. The graphics
 /// bridges have the same, with its PCI numbers and driver version, and so does `resources/registry.txt`.
 pub const GPU: &[u8] = b"NVIDIA GeForce RTX 4080";
-fn display_device<S: Sys>(s: &S, of: u64, index: u64, to: u64, narrow: bool) -> Answer {
+fn display_device<S: Sys>(s: &S, of: u64, index: u64, to: u64, flags: u64, narrow: bool) -> Answer {
     let index = index & 0xFFFFFFFF;
     if to == 0 { return Ok(0); }
     let number = if of == 0 { index } else {
@@ -181,9 +277,17 @@ fn display_device<S: Sys>(s: &S, of: u64, index: u64, to: u64, narrow: bool) -> 
     let id: &[u8] = if monitor { b"MONITOR\\MST0001\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000" } else { b"PCI\\VEN_10DE&DEV_2704&SUBSYS_16EB10DE&REV_A1" };
     let key: &[u8] = if monitor { b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000" }
         else { b"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{4D535400-0000-4000-8000-000000000001}\\0000" };
-    put(b + 8 + 160 * unit, ascii(s, id), 128, narrow);
-    put(b + 8 + 288 * unit, ascii(s, key), 128, narrow);
+    let (id, key) = (ascii(s, id), ascii(s, key));
+    let id = if monitor {
+        describe(s, number);
+        poke16(id.at + 2 * (id.count - 1), 0x30 + number);
+        poke16(key.at + 2 * (key.count - 1), 0x30 + number);
+        // EDD_GET_DEVICE_INTERFACE_NAME.
+        if flags & 1 != 0 { interface(s, number) } else { id }
+    } else { id };
+    put(b + 8 + 160 * unit, id, 128, narrow);
+    put(b + 8 + 288 * unit, key, 128, narrow);
     Ok(1)
 }
-pub fn EnumDisplayDevicesW<S: Sys>(s: &S, device: u64, index: u64, to: u64, _flags: u64) -> Answer { display_device(s, device, index, to, false) }
-pub fn EnumDisplayDevicesA<S: Sys>(s: &S, device: u64, index: u64, to: u64, _flags: u64) -> Answer { display_device(s, device, index, to, true) }
+pub fn EnumDisplayDevicesW<S: Sys>(s: &S, device: u64, index: u64, to: u64, flags: u64) -> Answer { display_device(s, device, index, to, flags, false) }
+pub fn EnumDisplayDevicesA<S: Sys>(s: &S, device: u64, index: u64, to: u64, flags: u64) -> Answer { display_device(s, device, index, to, flags, true) }

@@ -14,12 +14,20 @@ mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 for p in wininet winhttp; do
   $compiler -O2 -Wall -Wno-missing-field-initializers -static "$here/$p.cpp" -o "$out/$p.exe" -l$p -lcrypt32
 done
+xcrun clang++ -std=c++20 -O1 -Wall "$here/vectors.cpp" "$PWD/bridges/net/ntlm.cpp" "$PWD/bridges/net/hpack.cpp" -o "$out/vectors"
+echo vectors
+"$out/vectors" || { echo "net: the specifications' examples come out otherwise"; exit 1; }
 "$here/certificates.sh" "$out/server"
 python3 "$here/server.py" "$out/server" > "$out/server.log" 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null || true' EXIT
+# Python's TLS may not know of 1.3; openssl's server does, and demands a certificate.
+newest=$((20000 + RANDOM % 20000))
+(cd "$out/server" && exec /usr/bin/openssl s_server -accept $newest -key good.key -cert good.pem -CAfile ca.pem -Verify 3 -verify_return_error -www) > "$out/openssl.log" 2>&1 &
+openssl=$!
+trap 'kill $server $openssl 2>/dev/null || true' EXIT
 for _ in $(seq 100); do [ ! -s "$out/server/ports" ] || break; sleep 0.1; done
 [ -s "$out/server/ports" ] || { echo "net: the server doesn't start, see $out/server.log"; exit 1; }
+echo "newest $newest" >> "$out/server/ports"
 export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_BUNDLES="$out/bundles" MAST_PASTEBOARD="mast.test.net$$" MAST_AUDIO=null
 cd "$out"        # the program sees the folder that it was started in
 failed=0

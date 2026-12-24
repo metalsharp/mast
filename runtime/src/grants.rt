@@ -5,7 +5,12 @@
 //! from F: to Y:, as the specification's policy has it. A program sees its container as C:, its own folder as D:
 //! and the folder it was started in as E:; any other folder of the Mac it sees only once the user picks something
 //! in it. The container keeps its grants in `.mast.grants`, a line each: the letter, a tab, the folder's path, so
-//! that the program and the programs it starts have them the next time too.
+//! that the program and the programs it starts have them the next time too, and those that run by now hear of them.
+//!
+//! A folder that the user picks is a folder on its drive too, `F:\SteamLibrary`, for programs like Steam don't take a
+//! drive's root. Its line has a second tab. The root of such a drive is a folder of the container's, `.mast.drives/F`, with an
+//! empty folder of the name in it, and can't be written. What a path has below the name is in the folder of the Mac's, see
+//! `below`. Within `file` that root is a drive of its own, whose number is the small letter's.
 
 use crate::effects::*;
 use crate::state::*;
@@ -15,82 +20,157 @@ use crate::text;
 const FIRST: u64 = 70; // F
 const LAST: u64 = 89; // Y
 /// The table: a descriptor for each letter from A, then the path of each, UTF-8 with a zero after it, then whether
-/// each is read-only.
+/// each is read-only, the name of a folder that is one on its drive too, as a kept Wide, and the descriptor of that
+/// drive's root. After them, how much of the file was read.
 const PATHS: u64 = 8 * 26;
 const READ_ONLY: u64 = 16 * 26;
+const NAMES: u64 = 24 * 26;
+const TOPS: u64 = 40 * 26;
+const TAKEN: u64 = 48 * 26;
+const TABLE: u64 = 49 * 26;
 const FILE: &[u8] = b".mast.grants";
+/// From a drive's letter to the number of its root.
+const TOP: u64 = 32;
 
 fn table<S: Sys>(s: &S) -> u64 {
     let t = s.p(GRANTS);
     if t != 0 { return t; }
-    let t = keep(24 * 26);
-    fill(t, 0, 24 * 26);
+    let t = keep(TABLE);
+    fill(t, 0, TABLE);
     s.set_p(GRANTS, t);
     load(s, t);
     t
 }
+/// Reads the lines of the container's file that are new since the last time.
 fn load<S: Sys>(s: &S, t: u64) {
     let mut b = Buffer::new(s);
     b.text(FILE);
-    let file = match s.open(s.p(ROOT_OVERLAY), b.ended(), O_READ) { Ok(f) => f, Err(_) => return };
+    let from = peek(t + TAKEN);
+    let name = b.ended();
+    match s.stat(s.p(ROOT_OVERLAY), name) { Ok(stat) => if stat.size <= from { return; }, Err(_) => return }
+    let file = match s.open(s.p(ROOT_OVERLAY), name, O_READ) { Ok(f) => f, Err(_) => return };
     let room = 16384u64;
     let at = scratch(s, room + 1);
-    let n = match s.read(file, at, room, Some(0)) { Ok(n) => n, Err(_) => 0 };
+    let n = match s.read(file, at, room, Some(from)) { Ok(n) => n, Err(_) => 0 };
     s.close(file);
     poke8(at + n, 0);
     let mut i = 0u64;
     while i < n {
         let mut end = i;
         while end < n && peek8(at + end) != 10 { end += 1; }
-        if end > i + 2 && peek8(at + i + 1) == 9 {
+        // A line that another process is writing isn't whole yet.
+        if end == n { break; }
+        if end > i + 3 && peek8(at + i + 1) == 9 {
             let letter = text::upper(peek8(at + i));
-            if letter >= FIRST && letter <= LAST {
-                let p = keep(end - i - 2 + 1);
-                copy(p, at + i + 2, end - i - 2);
-                poke8(p + end - i - 2, 0);
-                match s.open_granted(p, O_FOLDER) {
-                    Ok(fd) => {
-                        poke(t + 8 * (letter - 65), fd);
-                        poke(t + PATHS + 8 * (letter - 65), p);
-                        poke(t + READ_ONLY + 8 * (letter - 65), if peek8(at + i) >= 97 { 1 } else { 0 });
-                    }
-                    Err(_) => give_back(p),
-                }
+            let named = peek8(at + i + 2) == 9;
+            let start = i + if named { 3 } else { 2 };
+            if letter >= FIRST && letter <= LAST && peek(t + PATHS + 8 * (letter - 65)) == 0 {
+                let p = keep(end - start + 1);
+                copy(p, at + start, end - start);
+                poke8(p + end - start, 0);
+                // One whose folder isn't there now keeps its letter: a volume may come back.
+                poke(t + PATHS + 8 * (letter - 65), p);
+                poke(t + READ_ONLY + 8 * (letter - 65), if peek8(at + i) >= 97 { 1 } else { 0 });
+                match s.open_granted(p, O_FOLDER) { Ok(fd) => poke(t + 8 * (letter - 65), fd), Err(_) => {} }
+                if named { name_drive(s, t, letter); }
             }
         }
         i = end + 1;
     }
+    poke(t + TAKEN, from + i);
+}
+fn first_of<S: Sys>(s: &S, path: u64, n: u64) -> u64 { let at = scratch(s, n + 1); copy(at, path, n); poke8(at + n, 0); at }
+/// Where the last name of a path of the Mac's starts.
+fn last_name(p: u64) -> u64 { let mut i = length(p); while i > 0 && peek8(p + i - 1) != 47 { i -= 1; } i }
+/// Gives the folder of a letter its name on the drive, and the drive its root.
+fn name_drive<S: Sys>(s: &S, t: u64, letter: u64) {
+    let p = peek(t + PATHS + 8 * (letter - 65));
+    let last = last_name(p);
+    let mut b = Buffer::new(s);
+    b.text(b".mast.drives/");
+    let short = b.size - 1;
+    b.byte(letter);
+    let middle = b.size;
+    b.byte(47);
+    b.bytes(p + last, length(p) - last);
+    let whole = b.ended();
+    let (all, top) = (first_of(s, whole, short), first_of(s, whole, middle));
+    let root = s.p(ROOT_OVERLAY);
+    // Those that are there already stay.
+    let _ = s.make_folder(root, all);
+    let _ = s.make_folder(root, top);
+    let _ = s.make_folder(root, whole);
+    let Ok(fd) = s.open(root, top, O_READ | O_FOLDER) else { return; };
+    poke(t + TOPS + 8 * (letter - 65), fd);
+    let w = keep_wide(text::widen(s, text::UTF8, p + last, length(p) - last).0);
+    poke(t + NAMES + 16 * (letter - 65), w.at);
+    poke(t + NAMES + 16 * (letter - 65) + 8, w.count);
+}
+fn name_of(t: u64, drive: u64) -> Wide { let at = t + NAMES + 16 * (drive - 65); Wide { at: peek(at), count: peek(at + 8) } }
+
+/// Of a path below a drive's root, the drive as `file` has it and the rest: on a drive whose folder has a name, what is below
+/// that name is in the folder, and all else in the drive's own root.
+pub fn below<S: Sys>(s: &S, drive: u64, path: Wide) -> (u64, Wide) {
+    if drive < FIRST || drive > LAST { return (drive, path); }
+    let own = name_of(table(s), drive);
+    if own.count == 0 { return (drive, path); }
+    let first = path.first(path.find(92));
+    if !text::same(first, own) { return (drive + TOP, path); }
+    (drive, path.from(least(first.count + 1, path.count)))
 }
 
 /// The folder of the Mac's that a granted letter is, as a descriptor; 0 for a letter without a grant.
 pub fn root<S: Sys>(s: &S, drive: u64) -> u64 {
+    if drive >= FIRST + TOP && drive <= LAST + TOP { return peek(table(s) + TOPS + 8 * (drive - TOP - 65)); }
     if drive < FIRST || drive > LAST { return 0; }
-    peek(table(s) + 8 * (drive - 65))
+    let t = table(s);
+    // Another process of the container may have it by now.
+    if peek(t + 8 * (drive - 65)) == 0 { load(s, t); }
+    peek(t + 8 * (drive - 65))
 }
+/// For the number of a drive's own root, the folder that the drive is for; else 0.
+pub fn volume_of<S: Sys>(s: &S, drive: u64) -> u64 { if drive >= FIRST + TOP && drive <= LAST + TOP { root(s, drive - TOP) } else { 0 } }
 /// Whether a drive is a grant that may only be read.
 pub fn read_only<S: Sys>(s: &S, drive: u64) -> bool {
+    if drive >= FIRST + TOP && drive <= LAST + TOP { return true; }
     if drive < FIRST || drive > LAST { return false; }
     peek(table(s) + READ_ONLY + 8 * (drive - 65)) != 0
 }
 /// The letters there are grants for, a bit each from A at bit 0, as GetLogicalDrives gives them.
 pub fn drives<S: Sys>(s: &S) -> u64 {
     let t = table(s);
+    load(s, t);
     let mut bits = 0u64;
     let mut d = FIRST;
     while d <= LAST { if peek(t + 8 * (d - 65)) != 0 { bits |= 1 << (d - 65); } d += 1; }
     bits
 }
 
+/// Whether a folder of the Mac's may have its name on a drive: one that Windows takes, and no volume, which is a drive itself.
+fn nameable<S: Sys>(s: &S, folder: u64) -> bool {
+    let last = last_name(folder);
+    let n = length(folder) - last;
+    if last == 0 || n == 0 || (last == 9 && same(folder, scratch_text(s, b"/Volumes/"), 9)) { return false; }
+    let (w, _) = text::widen(s, text::UTF8, folder + last, n);
+    crate::path::usable(w)
+}
+fn scratch_text<S: Sys>(s: &S, t: &[u8]) -> u64 { let mut b = Buffer::new(s); b.text(t); b.ended() }
+
 /// Grants a folder, by its full path: the letter that it has or now gets, or None when the letters are all
-/// taken or it can't be opened.
-pub fn grant<S: Sys>(s: &S, folder: u64) -> Option<u64> {
+/// taken or it can't be opened. If `named`, it is a folder on the drive, and else the drive's root.
+pub fn grant<S: Sys>(s: &S, folder: u64, named: bool) -> Option<u64> {
     let t = table(s);
+    load(s, t);
     let n = length(folder);
     let mut free = 0u64;
     let mut d = FIRST;
     while d <= LAST {
         let p = peek(t + PATHS + 8 * (d - 65));
-        if p != 0 && length(p) == n && same_bytes(p, folder, n) { return Some(d); }
+        if p != 0 && length(p) == n && same_bytes(p, folder, n) && (name_of(t, d).count != 0) == named {
+            if peek(t + 8 * (d - 65)) != 0 { return Some(d); }
+            // It wasn't there when the program started.
+            return match s.open_granted(folder, O_FOLDER) { Ok(fd) => { poke(t + 8 * (d - 65), fd); Some(d) } Err(_) => None };
+        }
         if p == 0 && free == 0 { free = d; }
         d += 1;
     }
@@ -100,6 +180,7 @@ pub fn grant<S: Sys>(s: &S, folder: u64) -> Option<u64> {
     copy(p, folder, n + 1);
     poke(t + 8 * (free - 65), fd);
     poke(t + PATHS + 8 * (free - 65), p);
+    if named { name_drive(s, t, free); }
     // Remembered for the container, after those there are.
     let mut name = Buffer::new(s);
     name.text(FILE);
@@ -108,6 +189,7 @@ pub fn grant<S: Sys>(s: &S, folder: u64) -> Option<u64> {
             let mut line = Buffer::new(s);
             line.byte(free);
             line.byte(9);
+            if named { line.byte(9); }
             line.bytes(folder, n);
             line.byte(10);
             let _ = s.write(file, line.at, line.size, None);
@@ -125,14 +207,16 @@ fn same_bytes(a: u64, b: u64, n: u64) -> bool {
 fn length(at: u64) -> u64 { let mut n = 0u64; while peek8(at + n) != 0 { n += 1; } n }
 
 /// The full path of a file or folder of the Mac's as the program names it: below one of its drives, the
-/// deepest that has it, or else on the letter of a new grant of its folder (of it, for a folder). UTF-8 in,
-/// with a zero after it. None if it can't be named.
+/// deepest that has it, or else on the letter of a new grant of its folder (of it, for a folder, which then has a name on
+/// the drive if it may). UTF-8 in, with a zero after it. None if it can't be named.
 pub fn windows_of<S: Sys>(s: &S, mac: u64, is_folder: bool) -> Option<Wide> {
     // The path as the Mac resolves it, as the drives' own are: /tmp is /private/tmp.
     let real = scratch(s, 1100);
     let full = if s.real_path(mac, real) { real } else { mac };
     let n = length(full);
     let t = table(s);
+    load(s, t);
+    let named = is_folder && nameable(s, full);
     let mut best = 0u64;
     let mut best_size = 0u64;
     let mut d = 65u64;
@@ -143,7 +227,12 @@ pub fn windows_of<S: Sys>(s: &S, mac: u64, is_folder: bool) -> Option<Wide> {
                 Ok(p) => {
                     let m = length(p);
                     let m = if m > 1 && peek8(p + m - 1) == 47 { m - 1 } else { m };
-                    if m <= n && m > best_size && same_bytes(p, full, m) && (m == n || peek8(full + m) == 47) { best = d; best_size = m; }
+                    if m <= n && same_bytes(p, full, m) && (m == n || peek8(full + m) == 47) {
+                        let has = d >= FIRST && name_of(t, d).count != 0;
+                        // A folder that is only a drive's root so far gets a drive where it has its name.
+                        let bare = named && m == n && d >= FIRST && !has;
+                        if !bare && (m > best_size || (m == best_size && has)) { best = d; best_size = m; }
+                    }
                 }
                 Err(_) => {}
             }
@@ -158,13 +247,17 @@ pub fn windows_of<S: Sys>(s: &S, mac: u64, is_folder: bool) -> Option<Wide> {
         let folder = scratch(s, slash + 1);
         copy(folder, full, slash);
         poke8(folder + slash, 0);
-        best = grant(s, folder)?;
+        // The letters may be taken but for the one where it is the root.
+        best = match grant(s, folder, named) { Some(d) => d, None => grant(s, folder, false)? };
         rest = slash;
     }
     let mut b = Buffer::new(s);
     b.unit(best);
     b.unit(58);
     b.unit(92);
+    let own = if best >= FIRST { name_of(t, best) } else { Wide { at: 0, count: 0 } };
+    b.wide(own);
+    if own.count != 0 && rest < n { b.unit(92); }
     let tail_at = full + rest + if rest < n && peek8(full + rest) == 47 { 1 } else { 0 };
     let tail_size = n - (tail_at - full);
     let (w, _) = text::widen(s, text::UTF8, tail_at, tail_size);

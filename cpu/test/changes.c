@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     static const uint8_t code[] = {0x89, 0x73, 0x02, 0xB9, 0xE8, 0x03, 0x00, 0x00, 0xFF, 0xD3, 0x49, 0x01, 0xC0,
                                    0xFF, 0xC6, 0x39, 0xFE, 0x75, 0xED, 0xCC};
     memcpy((void *)CODE, code, sizeof code);
-    _Alignas(16) static uint64_t state[0x200];
+    _Alignas(16) static uint64_t state[0x280];
     state[3] = MADE;
     state[4] = DATA + 0xF00;
     state[7] = (uint64_t)rounds;

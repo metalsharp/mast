@@ -105,6 +105,7 @@ static void tell(const char *name, long fast, long slow) {
 // For 32-bit code: x87 as each line starts, in the order of the state from CPU_X87_CONTROL. Mostly a few doubles or
 // floats, as its instructions leave them, with the precision that Windows, Direct3D or a C runtime sets.
 static uint64_t x87[24];
+static int all_wide;
 static void numbers(void) {
     static const uint16_t controls[] = {0x27F, 0x27F, 0x27F, 0x7F, 0x7F, 0x37F, 0xE7F, 0xC7F, 0x67F, 0xA7F, 0x17F, 0x27E, 0x25F};
     int top = rand() % 8, used = rand() % 5 == 0 ? 0 : rand() % 6 + 2, tags = 0;
@@ -130,7 +131,14 @@ static void numbers(void) {
         // A denormal is none with 80 bits, and is left out.
         x87[4 + 2 * i] = e == 0 ? 0 : 1ull << 63 | u << 11;
         x87[5 + 2 * i] = (u >> 63) << 15 | (e == 0 ? 0 : e == 0x7FF ? 0x7FFF : e + 15360);
-        if (k == 15) x87[4 + 2 * i] |= (uint64_t)rand() & 0x7FF;
+        if (k == 15 || (all_wide && e != 0 && e != 0x7FF && rand() % 3)) x87[4 + 2 * i] |= (uint64_t)rand() & 0x7FF;
+        // All bits of the significand, with exponents near each other, and now and then only a few bits.
+        if (all_wide && e != 0 && e != 0x7FF && rand() % 2) {
+            x87[4 + 2 * i] = 1ull << 63 | (uint64_t)rand() << 32 | (uint64_t)rand() << 1 | (rand() & 1);
+            if (rand() % 4 == 0) x87[4 + 2 * i] &= ~0ull << rand() % 64;
+            if (rand() % 8 == 0) x87[4 + 2 * i] |= ~0ull >> 1 >> rand() % 63;
+            if (rand() % 4) x87[5 + 2 * i] = (x87[5 + 2 * i] & 0x8000) | (16383 + rand() % 70 - 35);
+        }
     }
     if (rand() % 3) return;
     // As MMX leaves x87.
@@ -151,6 +159,8 @@ static void prepare(uint64_t *state, const uint8_t *code, size_t size, const uin
     memcpy((void *)(up + CODE), code, size);
     memcpy((void *)(up + LOW), data, BYTES);
     memset(state, 0, 0x400);
+    // The upper halves of AVX's registers, which only instructions with a VEX prefix may change.
+    for (int i = 0; i < 0x100; i++) ((uint8_t *)state)[CPU_UPPERS + i] = i & 16 && i < 0x80 ? 0 : vectors[0xFF - i];
     if (up) state[CPU_NARROW / 8] = 1, state[CPU_FS / 8] = DATA;
     memcpy(state, regs, 16 * 8);
     state[CPU_RIP / 8] = CODE;
@@ -172,6 +182,9 @@ int main(void) {
     char name[32] = "", before[32] = "";
     long loaded = 0;
     if (getenv("NARROW")) {
+        // WIDE has every instruction of x87 translated in the form for numbers that aren't doubles.
+        extern uint64_t x86_wide_from(uint64_t all);
+        if (getenv("WIDE")) x86_wide_from(1), all_wide = 1;
         open_low_memory();
         x86_mode(1);
         CODE = 0x40001000;
@@ -187,7 +200,7 @@ int main(void) {
         part[((CODE + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
         part[((DATA + BY) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE;
     }
-    _Alignas(16) static uint64_t one[0x200], two[0x200];
+    _Alignas(16) static uint64_t one[0x280], two[0x280];
     static uint8_t data[BYTES], after[BYTES], vectors[0x100];
     long alike = 0, differ = 0, n = 0;
     srand(7);
@@ -266,9 +279,9 @@ int main(void) {
                 high = DATA + BY + 0x1000;
             }
             uint64_t start = low;
-            uint64_t size = x86_ahead(two, &start, 1, low, high, saved, sizeof saved);
+            uint64_t size = translate_ahead(two, &start, 1, low, high, saved, sizeof saved, 0);
             x86_forget(two, CODE, 0x1000);
-            if (size != 0) loaded += x86_load(two, saved, size, CODE);
+            if (size != 0) loaded += load_all(two, (const uint64_t *)saved, CODE);
         }
         if (each) { if (x86_translated(two, 1) == 0) slow++; else fast++; }
         uint64_t stop2;
@@ -280,6 +293,7 @@ int main(void) {
         for (int i = 0; i < (up ? 8 : 16); i++) bad |= one[i] != two[i];
         bad |= one[CPU_RIP / 8] != two[CPU_RIP / 8];
         bad |= memcmp((uint8_t *)one + VECTORS, (uint8_t *)two + VECTORS, 0x100) != 0;
+        bad |= memcmp((uint8_t *)one + CPU_UPPERS, (uint8_t *)two + CPU_UPPERS, 0x100) != 0;
         bad |= one[CPU_FLAGS / 8] != two[CPU_FLAGS / 8];
         bad |= one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8];
         // All of x87 but C1, and but what empty registers had.
@@ -300,6 +314,8 @@ int main(void) {
                 if (one[i] != two[i]) printf("  register %d: %016llx interpreted, %016llx translated\n", i, one[i], two[i]);
             for (int i = 0; i < 16; i++)
                 if (memcmp((uint8_t *)one + VECTORS + 16 * i, (uint8_t *)two + VECTORS + 16 * i, 16) != 0) printf("  xmm%d differs\n", i);
+            for (int i = 0; i < 16; i++)
+                if (memcmp((uint8_t *)one + CPU_UPPERS + 16 * i, (uint8_t *)two + CPU_UPPERS + 16 * i, 16) != 0) printf("  ymm%d's upper half differs\n", i);
             if (one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8]) printf("  mxcsr %llx and %llx\n", one[CPU_MXCSR / 8], two[CPU_MXCSR / 8]);
             if (one[CPU_FLAGS / 8] != two[CPU_FLAGS / 8]) printf("  flags %03llx and %03llx\n", one[CPU_FLAGS / 8], two[CPU_FLAGS / 8]);
             if (stop1 == STOP_ACCESS) printf("  faults at %llx, %llu and %llx, %llu\n", one[CPU_FAULT_AT / 8], one[CPU_FAULT_KIND / 8], two[CPU_FAULT_AT / 8], two[CPU_FAULT_KIND / 8]);
@@ -313,6 +329,6 @@ int main(void) {
     // With MAST_JIT_STATS: what the translator left to the interpreter, as "count op sub", for the test to name.
     const uint64_t *counts = (const uint64_t *)x86_counts();
     if (counts && getenv("MAST_JIT_STATS"))
-        for (int i = 0; i < 128 * 256; i++) if (counts[i]) fprintf(stderr, "%llu %d %d\n", counts[i], i >> 8, i & 255);
+        for (int i = 0; i < 256 * 256; i++) if (counts[i]) fprintf(stderr, "%llu %d %d\n", counts[i], i >> 8, i & 255);
     return differ != 0;
 }

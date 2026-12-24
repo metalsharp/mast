@@ -6,12 +6,19 @@
 
 PROBE is what `model/Probe.lean` prints, and PROBE32 what it prints with 32. TABLES gets an assembly file with two
 tables. The first has a number for each map, opcode, prefix, `reg` field, kind of operand and W, and after those one
-for each of the same but W in the code of 32-bit programs. The second has the description with that number, 64 bits
-that `describe` puts together. OPS gets the numbers of the operations, for Rattle.
+for each of the same but W in the code of 32-bit programs, and then one for each map, opcode, prefix, W, L and kind of
+operand after a VEX prefix. The second has the description with that number, 64 bits that `describe` puts together.
+OPS gets the numbers of the operations, for Rattle.
 An instruction of the model that nothing here names is an error.
+
+The model has no VEX prefix, nor BMI, FMA, AES and the like. Those are here by hand, after the opcode maps and the
+instructions' pages of Intel's manual (SDM volume 2): SAME for the forms of SSE with a VEX prefix, NEW for the others,
+and PLAIN for those without one.
 """
 
+import hashlib
 import itertools
+import os
 import re
 import sys
 
@@ -20,14 +27,153 @@ CONDITIONS = "overflow notOverflow below notBelow equal notEqual belowOrEqual ab
 
 OPS = """INVALID UNSUPPORTED ALU TEST UNARY MULDIV IMUL MOV EXTEND CWD BSWAP LEA CMOV SETCC XCHG XADD CMPXCHG
 CMPXCHG_PAIR PUSH POP ENTER LEAVE PUSHF POPF SHIFT DOUBLE_SHIFT BIT SCAN POPCNT CRC32 JCC JRCXZ LOOP JMP CALL RET
-FLAG STRING NOP CLFLUSH CPUID RDTSC SYSCALL INT3 INT INT1 PRIVILEGED XLAT SEG_STORE SEG_LOAD NARROW FXSAVE FXRSTOR
+FLAG STRING NOP CLFLUSH CPUID RDTSC SYSCALL INT3 INT INT1 PRIVILEGED XLAT SEG_STORE SEG_LOAD NARROW SYSTEM_STORE
+COUNT_ZEROS MOVBE ANDN LOWEST_BIT ZERO_HIGH BIT_FIELD SHIFT_PLAIN MULX DEPOSIT GATHER_BITS XGETBV
+FXSAVE FXRSTOR XSAVE XRSTOR
 LDMXCSR STMXCSR X87 EMMS
 PACKED PAIRWISE PMADDWD PMADDUBSW PSADBW PHMINPOSUW MPSADBW VSHIFT SHIFT_BYTES PACK UNPCK PSHUFB PALIGNR PSHUF
 SHUFP BLEND BLENDV PTEST PCMPSTR WIDEN INSERTPS EXTRACT INSERT PMOVMSKB MOVMSK VMOV VSTORE SCALAR_LOAD SCALAR_STORE
 SCALAR_MERGE MOVQ HALF_LOAD HALF_STORE HALF_MERGE DUPLICATE FROM_GPR TO_GPR MASKMOVDQU
 FARITH FSQRT FCMP FCOMI FPAIRWISE FADDSUB FDOT FESTIMATE FROUND INT_TO_FLOAT INT_TO_FLOATS FLOAT_TO_GPR
 FLOATS_TO_INTS FLOAT_TO_FLOAT
-MOVQ2DQ MOVDQ2Q MOVNTQ MASKMOVQ FROM_MMX TO_MMX""".split()
+MOVQ2DQ MOVDQ2Q MOVNTQ MASKMOVQ FROM_MMX TO_MMX
+CLEAR_UPPER BROADCAST PERMUTE_LANES TEST_SIGNS PERMUTE_WORDS PERMUTE_QUADS PERMUTE_HALVES INSERT_HALF EXTRACT_HALF
+MASKED_MOVE SHIFT_EACH GATHER FUSED FROM_HALF_FLOAT TO_HALF_FLOAT AES AES_KEY CARRYLESS""".split()
+
+# The forms of SSE that a VEX prefix goes with: map, prefix, flags and opcodes. The flags: `x` both widths, `0` only 128
+# bits, `i` one lane, whatever L says; N the first source is VEX.vvvv, R only if the other is a register, D the
+# destination is, w W is the size of a general register, d the opcode's instructions are told apart by `reg`.
+SAME = """
+1 0 x 10 11 28 29 2B 50 51 52 53 5A 5B
+1 0 xN 14 15 54 55 56 57 58 59 5C 5D 5E 5F C2 C6
+1 0 0N 12 16
+1 0 0 13 17
+1 0 0d AE
+1 0 i 2E 2F
+1 1 x 10 11 28 29 2B 50 51 5A 5B 6F 70 7F D7 E6 E7
+1 1 xN 14 15 54 55 56 57 58 59 5C 5D 5E 5F 60 61 62 63 64 65 66 67 68 69 6A 6B 6C 6D 74 75 76 7C 7D C2 C6
+1 1 xN D0 D1 D2 D3 D4 D5 D8 D9 DA DB DC DD DE DF E0 E1 E2 E3 E4 E5 E8 E9 EA EB EC ED EE EF
+1 1 xN F1 F2 F3 F4 F5 F6 F8 F9 FA FB FC FD FE
+1 1 0N 12 16 C4
+1 1 0 13 17 C5 D6 F7
+1 1 0w 6E 7E
+1 1 i 2E 2F
+1 1 xDd 71 72 73
+1 2 iR 10 11
+1 2 x 12 16 5B 6F 70 7F E6
+1 2 iN 51 52 53 58 59 5A 5C 5D 5E 5F C2
+1 2 iNw 2A
+1 2 iw 2C 2D
+1 2 0 7E
+1 3 iR 10 11
+1 3 x 12 70 E6 F0
+1 3 iN 51 58 59 5A 5C 5D 5E 5F C2
+1 3 xN 7C 7D D0
+1 3 iNw 2A
+1 3 iw 2C 2D
+2 1 xN 00 01 02 03 04 05 06 07 08 09 0A 0B 28 29 2B 37 38 39 3A 3B 3C 3D 3E 3F 40
+2 1 x 17 1C 1D 1E 20 21 22 23 24 25 2A 30 31 32 33 34 35
+2 1 0 41
+3 1 xN 0C 0D 0E 0F 40 42
+3 1 x 08 09
+3 1 iN 0A 0B
+3 1 0 14 15 17 60 61 62 63
+3 1 0w 16
+3 1 0N 20 21 41
+3 1 0Nw 22
+"""
+# Those that SSE lacks: the same, with 0, 1 or - for what W has to be, W for a size that it says, and the kind of the
+# other operand, m memory, r a register or - both; then the opcode, and the fields for `describe`. V says that the index
+# of the address is a vector, and 4 that the constant names a register. `1` alone among the flags is only 256 bits.
+NEW = """
+1 0 0 - - 77 CLEAR_UPPER plain
+1 0 1 - - 77 CLEAR_UPPER plain sub=1
+2 1 xN 0 - 0C PERMUTE_LANES size=2
+2 1 xN 0 - 0D PERMUTE_LANES size=3
+2 1 x 0 - 0E TEST_SIGNS size=2
+2 1 x 0 - 0F TEST_SIGNS size=3
+2 1 x 0 - 13 FROM_HALF_FLOAT size=2
+2 1 1N 0 - 16 PERMUTE_WORDS size=2
+2 1 x 0 - 18 BROADCAST size=2
+2 1 1 0 - 19 BROADCAST size=3
+2 1 1 0 m 1A BROADCAST size=4
+2 1 xN 0 m 2C MASKED_MOVE size=2
+2 1 xN 0 m 2D MASKED_MOVE size=3
+2 1 xN 0 m 2E MASKED_MOVE size=2 x=1
+2 1 xN 0 m 2F MASKED_MOVE size=3 x=1
+2 1 1N 0 - 36 PERMUTE_WORDS size=2
+2 1 xN W - 45 SHIFT_EACH sub=1
+2 1 xN 0 - 46 SHIFT_EACH sub=2 size=2
+2 1 xN W - 47 SHIFT_EACH
+2 1 x 0 - 58 BROADCAST size=2
+2 1 x 0 - 59 BROADCAST size=3
+2 1 1 0 m 5A BROADCAST size=4
+2 1 x 0 - 78 BROADCAST
+2 1 x 0 - 79 BROADCAST size=1
+2 1 xN W m 8C MASKED_MOVE
+2 1 xN W m 8E MASKED_MOVE x=1
+2 1 xNV W m 90 GATHER
+2 1 xNV W m 91 GATHER sub=1
+2 1 xNV W m 92 GATHER
+2 1 xNV W m 93 GATHER sub=1
+2 1 0 - - DB AES sub=4
+2 1 0N - - DC AES
+2 1 0N - - DD AES sub=1
+2 1 0N - - DE AES sub=2
+2 1 0N - - DF AES sub=3
+2 0 0Nw W - F2 ANDN b=2
+2 0 0Dwd W - F3/1 LOWEST_BIT b=2
+2 0 0Dwd W - F3/2 LOWEST_BIT sub=1 b=2
+2 0 0Dwd W - F3/3 LOWEST_BIT sub=2 b=2
+2 0 0Nw W - F5 ZERO_HIGH b=2
+2 0 0Nw W - F7 BIT_FIELD b=2
+2 1 0Nw W - F7 SHIFT_PLAIN sub=4 b=2
+2 2 0Nw W - F7 SHIFT_PLAIN sub=7 b=2
+2 3 0Nw W - F7 SHIFT_PLAIN sub=5 b=2
+2 2 0Nw W - F5 GATHER_BITS b=2
+2 3 0Nw W - F5 DEPOSIT b=2
+2 3 0Nw W - F6 MULX b=2
+3 3 0w W - F0 SHIFT_PLAIN sub=1 x=1 b=2 imm=1
+3 1 1 1 - 00 PERMUTE_QUADS size=3 imm=1
+3 1 1 1 - 01 PERMUTE_QUADS size=3 imm=1
+3 1 xN 0 - 02 BLEND size=2 imm=1
+3 1 x 0 - 04 PERMUTE_LANES size=2 x=1 imm=1
+3 1 x 0 - 05 PERMUTE_LANES size=3 x=1 imm=1
+3 1 1N 0 - 06 PERMUTE_HALVES imm=1
+3 1 1N 0 - 18 INSERT_HALF imm=1
+3 1 1 0 - 19 EXTRACT_HALF imm=1
+3 1 x 0 - 1D TO_HALF_FLOAT size=2 imm=1
+3 1 1N 0 - 38 INSERT_HALF imm=1
+3 1 1 0 - 39 EXTRACT_HALF imm=1
+3 1 0N - - 44 CARRYLESS imm=1
+3 1 1N 0 - 46 PERMUTE_HALVES imm=1
+3 1 xN4 0 - 4A BLENDV size=2 imm=1
+3 1 xN4 0 - 4B BLENDV size=3 imm=1
+3 1 xN4 0 - 4C BLENDV imm=1
+3 1 0 - - DF AES_KEY imm=1
+"""
+# Without a VEX prefix: map, prefix, `reg` or -, kind of operand, opcode and fields. W is the size where it says `size=w`,
+# which is 2 bytes after 66.
+PLAIN = """
+1 2 - - BC COUNT_ZEROS b=2 size=w
+1 4 - - BC COUNT_ZEROS b=2 size=w
+1 2 - - BD COUNT_ZEROS sub=1 b=2 size=w
+1 4 - - BD COUNT_ZEROS sub=1 b=2 size=w
+2 0 - m F0 MOVBE b=2 size=w
+2 1 - m F0 MOVBE b=2 size=w
+2 0 - m F1 MOVBE x=1 b=2 size=w
+2 1 - m F1 MOVBE x=1 b=2 size=w
+1 0 2 r 01 XGETBV
+1 0 4 m AE XSAVE size=w
+1 0 5 m AE XRSTOR size=w
+2 1 - - DB AES sub=4
+2 1 - - DC AES
+2 1 - - DD AES sub=1
+2 1 - - DE AES sub=2
+2 1 - - DF AES sub=3
+3 1 - - 44 CARRYLESS imm=1
+3 1 - - DF AES_KEY imm=1
+"""
 
 # What NARROW does, which only 32-bit programs have. CALL_FAR and the ones after it exist in 64-bit code too, where
 # the interpreter lacks them.
@@ -294,6 +440,8 @@ def operation(text, map, opcode):
     if family == "cet":
         return dict(op="NOP")
     if family == "system":
+        if name in ("sldt", "str", "sgdt", "sidt", "smsw"):
+            return dict(op="SYSTEM_STORE", sub=["sldt", "str", "sgdt", "sidt", "smsw"].index(name), size=size, a=RM)
         return dict(op=name.upper()) if name in ("cpuid", "rdtsc") else dict(op="UNSUPPORTED", sub=2)
     if family == "state":
         return dict(op=name.upper(), size=size)
@@ -426,9 +574,91 @@ def operation(text, map, opcode):
     raise Unknown
 
 
-def describe(op, sub=0, x=0, size=0, a=0, b=0, imm=0, modrm=0, lock=0, mmx=0):
+def describe(op, sub=0, x=0, size=0, a=0, b=0, imm=0, modrm=0, lock=0, mmx=0, vex=0, source=0, target=0, indexed=0, named=0, general=0):
+    """`vex` is 1 for 128 bits after a VEX prefix, or for a general instruction, and 2 for 256. `source` and `target` say
+    that VEX.vvvv is one, `indexed` that the address has a vector, `named` that the constant names a register, and
+    `general` that W is a general register's size, which 32-bit code ignores."""
     return (OPS.index(op) | int(sub) << 8 | int(x) << 16 | size << 24 | a << 28 | b << 32
-            | imm << 36 | modrm << 39 | lock << 40 | mmx << 41)
+            | imm << 36 | modrm << 39 | lock << 40 | mmx << 41
+            | vex << 42 | source << 44 | target << 45 | indexed << 46 | named << 47 | general << 48)
+
+
+# A description that says that the eight after it are for each value of `reg`.
+BY_REG = 1 << 49
+
+
+def vex_index(map, opcode, pfx, w, l, register):
+    return ((((map - 1) * 256 + opcode) * 4 + pfx) * 2 + w) * 4 + l * 2 + register
+
+
+def widths(flags):
+    """The values of L that an instruction takes, with the width that `describe` gets."""
+    return {"x": ((0, 1), (1, 2)), "0": ((0, 1),), "1": ((1, 2),), "i": ((0, 1), (1, 1))}[flags[0]]
+
+
+def vex_entries(table, forms):
+    """The descriptions for each place of the table of VEX. `table` and `forms` are those of 64-bit code without it.
+    An instruction with `reg` in its opcode gets a list of eight."""
+    found = {}
+    def put(place, digit, number):
+        if digit is None:
+            assert place not in found, f"two instructions at {place}"
+            found[place] = number
+        else:
+            assert found.setdefault(place, [0] * 8)[digit] == 0
+            found[place][digit] = number
+    for line in SAME.split("\n")[1:-1]:
+        map, pfx, flags, *opcodes = line.split()
+        map, pfx = int(map), int(pfx)
+        for opcode in opcodes:
+            opcode = int(opcode, 16)
+            for register, w in itertools.product((0, 1), (0, 1)):
+                of = lambda digit: forms[table[(((map * 256 + opcode) * 8 + pfx) * 8 + digit) * 4 + register * 2 + (w if "w" in flags else 0)]]
+                here = [of(digit) for digit in range(8)]
+                if "d" not in flags and any(it != here[0] for it in here):
+                    sys.exit(f"error: `reg` tells {map} {opcode:x} {pfx} apart")
+                for l, wide in widths(flags):
+                    more = wide << 42 | ("N" in flags or "R" in flags and register) << 44 | ("D" in flags) << 45 | ("w" in flags) << 48
+                    for digit in range(8) if "d" in flags else (None,):
+                        form = here[digit or 0]
+                        # Of the group of LDMXCSR and STMXCSR only those have a VEX form.
+                        if form & 255 < 2 or (opcode == 0xAE and OPS[form & 255] not in ("LDMXCSR", "STMXCSR")):
+                            continue
+                        put(vex_index(map, opcode, pfx, w, l, register), digit, form | more)
+                    # An instruction that has neither kind of operand is a mistake above.
+            if not any(vex_index(map, opcode, pfx, 0, l, r) in found for l in (0, 1) for r in (0, 1)):
+                sys.exit(f"error: SSE has no {map} {opcode:x} {pfx}")
+    new = [line.split() for line in NEW.split("\n")[1:-1]]
+    # FMA: 132, 213 and 231 from 90, A0 and B0 on, of which the operations and packed or scalar are the low digit.
+    for order, k in itertools.product(range(3), range(6, 16)):
+        one = k >= 8 and k & 1
+        kind = {6: 4, 7: 5}.get(k, (k - 8) >> 1)
+        new.append(["2", "1", "iN" if one else "xN", "W", "-", f"{0x90 + 16 * order + k:x}", "FUSED", f"sub={order * 8 + kind}", f"x={int(not one)}"])
+    for map, pfx, flags, which, kind, opcode, op, *rest in new:
+        opcode, _, digit = opcode.partition("/")
+        fields = {it.split("=")[0]: int(it.split("=")[1]) for it in rest if "=" in it}
+        for register, w in itertools.product((0, 1), (0, 1)):
+            if kind == "rm"[register] or which in "01" and int(which) != w:
+                continue
+            it = dict(fields, size=2 + w) if which == "W" else fields
+            for l, wide in widths(flags):
+                number = describe(op, **it, modrm=int("plain" not in rest), vex=wide, source=int("N" in flags), target=int("D" in flags),
+                                  indexed=int("V" in flags), named=int("4" in flags), general=int("w" in flags))
+                put(vex_index(int(map), int(opcode, 16), int(pfx), w, l, register), int(digit) if digit else None, number)
+    return found
+
+
+def plain_entries():
+    """Places in the table of 64-bit code, with 32-bit code's place and the descriptions of PLAIN."""
+    for line in PLAIN.split("\n")[1:-1]:
+        map, pfx, digits, kind, opcode, op, *rest = line.split()
+        fields = {it.split("=")[0]: it.split("=")[1] for it in rest}
+        for digit, register, w in itertools.product(range(8), (0, 1), (0, 1)):
+            if kind == "rm"[register] or digits not in ("-", str(digit)):
+                continue
+            it = {name: (3 if w else 1 if pfx in "145" else 2) if value == "w" else int(value) for name, value in fields.items()}
+            index = (((int(map) * 256 + int(opcode, 16)) * 8 + int(pfx)) * 8 + digit) * 2 + register
+            yield index, w, describe(op, **it, modrm=1)
 
 
 class Entry:
@@ -494,6 +724,16 @@ def entries(path, narrow):
             yield line.split(" ", 8)[8].strip()
 
 
+def sources():
+    """40 bits of a hash of the translator's sources: with another, translations that were kept aren't used."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    names = [os.path.join(here, "src", n) for n in sorted(os.listdir(os.path.join(here, "src"))) if n.endswith(".rt") and n != "ops.rt"]
+    h = hashlib.sha256()
+    for name in names + [os.path.abspath(__file__), os.path.join(here, "host.s")]:
+        h.update(open(name, "rb").read() + b"\0")
+    return int(h.hexdigest()[:10], 16)
+
+
 def main():
     wide = 4 * 256 * 8 * 8 * 4
     table, descriptions, unknown, instructions = [0] * (wide + wide // 2), {0: 0}, set(), set()
@@ -509,24 +749,47 @@ def main():
         instructions.add(it.text)
         index = (((it.map * 256 + it.opcode) * 8 + it.pfx) * 8 + it.digit) * 2 + it.register
         table[wide + index if it.narrow else index * 2 + it.w] = descriptions.setdefault(number, len(descriptions))
+    for index, w, number in plain_entries():
+        table[index * 2 + w] = descriptions.setdefault(number, len(descriptions))
+        if not w:
+            table[wide + index] = descriptions[number]
+        instructions.add(f"plain {number:x}")
+    vex, groups = [0] * (3 * 256 * 32), []
+    for index, number in vex_entries(table, list(descriptions)).items():
+        instructions.add(f"VEX {number}")
+        if isinstance(number, list):
+            groups.append((index, number))
+        else:
+            vex[index] = descriptions.setdefault(number, len(descriptions))
+    # Those that `reg` tells apart come after all the others, by eights, and so not once each.
+    forms = list(descriptions)
+    for index, group in groups:
+        vex[index] = len(forms)
+        forms += [BY_REG] + group
+    table += vex
+    if len(forms) > 0xFFFF:
+        sys.exit("error: too many descriptions for 16 bits")
     if unknown:
         sys.exit("error: nothing says what these are:\n" + "\n".join(sorted(unknown)[:40]))
     with open(sys.argv[3], "w") as out:
         out.write("// Made by cpu/tables.py from the decode tables of Rattle's x86 model, which are modified from the data\n"
-                  "// files of Intel XED, Copyright (c) 2016-2024 Intel Corporation, under the Apache License, Version 2.0.\n"
+                  "// files of Intel XED, Copyright (c) 2016-2024 Intel Corporation, under the Apache License, Version 2.0, and\n"
+                  "// from what cpu/tables.py says of the instructions that the model lacks.\n"
                   ".section __TEXT,__const\n.globl _x86_opcodes\n.p2align 3\n_x86_opcodes:\n")
         for i in range(0, len(table), 16):
             out.write(".short " + ",".join(str(it) for it in table[i:i + 16]) + "\n")
         out.write(".globl _x86_forms\n.p2align 3\n_x86_forms:\n")
-        out.write("".join(f".quad {it:#x}\n" for it in descriptions))
+        out.write("".join(f".quad {it:#x}\n" for it in forms))
     with open(sys.argv[4], "w") as out:
         out.write("// Made by cpu/tables.py.\n\n")
+        out.write("/// A number for all that the translator is made of, as kept translations are for one translator only.\n")
+        out.write(f"pub const SOURCES: u64 = {sources():#x};\n\n// The operations.\n")
         out.write("".join(f"pub const {name}: u64 = {i};\n" for i, name in enumerate(OPS)))
         out.write("\n// The operations on lanes.\n")
         out.write("".join(f"pub const {name.upper().replace('.', '_')}: u64 = {i};\n" for i, name in enumerate(PACKED)))
         out.write("\n// What NARROW does.\n")
         out.write("".join(f"pub const {name}: u64 = {i};\n" for i, name in enumerate(NARROW)))
-    print(f"{len(instructions)} forms of instructions in {len(descriptions)} descriptions")
+    print(f"{len(instructions)} forms of instructions in {len(forms)} descriptions")
 
 
 if __name__ == "__main__":

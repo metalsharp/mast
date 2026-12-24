@@ -1,9 +1,28 @@
+<sub>[Mast](README.md) / [Docs](README.md#docs) / Clean-room rules</sub>
+
 # Clean-room rules
 
 Mast's core has no code that derives from Wine, ReactOS, Microsoft or any other implementation of Windows. These
 rules make that statement one that can be defended. They bind everyone who writes core code, and every tool.
 
-## What core API code may come from
+| At a glance | |
+| --- | --- |
+| **Who** | Everyone who writes core code, people and language models alike |
+| **May use** | Microsoft's public documentation, public standards, and what programs do when they run |
+| **May not use** | Wine, ReactOS, Microsoft's source or its disassembled programs, or anything made from them |
+| **What is kept** | A row in [PROVENANCE.md](PROVENANCE.md) for every function, attestations, and scans |
+| **Still to come** | The review by a person and the scan, when the project is finished |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/docs/cleanroom-fence-dark.svg">
+  <img src="assets/docs/cleanroom-fence-light.svg" width="100%" alt="Two groups with a fence between them. The core group writes the loader, the translator, the runtime and the Windows API, and has not worked on Wine or ReactOS. The bridge group ports the graphics engines, whose code faces Wine, and writes no core API code. Only mbi.h, which is Mast's own, crosses the fence. Below: what may be used, such as Microsoft's public pages and standards, and what may not, such as Wine, ReactOS, Microsoft's source and the text of the SDK's headers.">
+</picture>
+
+**On this page:** [Sources](#sources) · [How the work is done](#how-the-work-is-done) · [What was seen by accident](#what-was-seen-by-accident) · [The attestation](#the-attestation)
+
+## Sources
+
+### What core API code may come from
 
 - Microsoft's public documentation, and its published open specifications of formats and protocols.
 - Public standards: the PE format, RFCs, ECMA and ISO standards, Unicode's data files, and Arm's and Intel's
@@ -13,7 +32,7 @@ rules make that statement one that can be defended. They bind everyone who write
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 
-## What it may not come from
+### What it may not come from
 
 - Wine, Proton, CrossOver, ReactOS and what derives from them, as source or decompiled.
 - Microsoft's source, leaked or licensed, and disassembly of its programs.
@@ -40,8 +59,17 @@ rules make that statement one that can be defended. They bind everyone who write
 The compiler, the proof checker and the processor model are no Windows code. Their rule is only that whatever is
 taken from elsewhere keeps its licence and its notices.
 
-The owner decided on 20 December 2026 that the reviews and scans of rules 4 and 5 happen when the project is finished.
-Until then PROVENANCE.md lists what waits for them.
+> [!IMPORTANT]
+> The owner decided on 20 December 2026 that the reviews and scans of rules 4 and 5 happen when the project is finished.
+> Until then PROVENANCE.md lists what waits for them.
+
+## What was seen by accident
+
+Rule 7 keeps these too, so that the review can look at the code in question.
+
+| Date | What | The code | What it rests on instead |
+| --- | --- | --- | --- |
+| 24 December 2026 | A web search about the order of window messages answered with a summary that paraphrased an old document of Wine's. No page of it was opened | The first WM_SIZE of an overlapped window, `F_FIRST_SIZE` in `runtime/src/window.rt` | The idea was written down before the search. A game's dialog needs it, as a trace of its calls shows, and Microsoft's page on WM_WINDOWPOSCHANGED |
 
 ## The attestation
 
@@ -50,3 +78,7 @@ Each core API author adds a signed file to `attestations/` with this text:
 > I have read CLEANROOM.md. I have not contributed to Wine, ReactOS or a project based on them, and I have not
 > read their source or Microsoft's unpublished source for what I write here. Everything I submit comes from the
 > permitted sources, and I name them in PROVENANCE.md.
+
+---
+
+[Docs](README.md#docs) · Next: [Provenance](PROVENANCE.md) →

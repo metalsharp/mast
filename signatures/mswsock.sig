@@ -4,3 +4,4 @@ dll mswsock.dll 0x182600000
 
 AcceptEx = ws2_32.AcceptEx
 GetAcceptExSockaddrs = ws2_32.GetAcceptExSockaddrs
+TransmitFile = ws2_32.TransmitFile

@@ -614,13 +614,13 @@ pub fn _resetstkoflw<S: Sys>(_s: &S) -> Answer { Ok(1) }
 fn most_memory<S: Sys>(s: &S, n: u64) -> bool { n > 0xFFFFFFE0 && (n > 0xFFFFFFFFFFFFFFE0 || s.narrow()) }
 pub fn get<S: Sys>(s: &S, size: u64, zero: bool) -> Answer {
     loop {
-        if !most_memory(s, size) { let at = heap::allocate(s, s.p(HEAP), size, zero); if at != 0 { return Ok(at); } }
+        if !most_memory(s, size) { let at = heap::allocate_and_stock(s, s.p(HEAP), size, zero); if at != 0 { return Ok(at); } }
         if c(s, NEW_MODE) == 0 || _callnewh(s, size)? == 0 { return bad(s, ENOMEM, 0); }
     }
 }
 pub fn malloc<S: Sys>(s: &S, size: u64) -> Answer { get(s, size, false) }
 pub fn calloc<S: Sys>(s: &S, count: u64, size: u64) -> Answer { if size != 0 && count > 0xFFFFFFFFFFFFFFE0 / size { return bad(s, ENOMEM, 0); } get(s, count * size, true) }
-pub fn free<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 && !heap::free(s, s.p(HEAP), at) { return Err(Fault::Raise(HEAP_CORRUPTION)); } Ok(0) }
+pub fn free<S: Sys>(s: &S, at: u64) -> Answer { if at != 0 && !heap::free_and_stock(s, s.p(HEAP), at) { return Err(Fault::Raise(HEAP_CORRUPTION)); } Ok(0) }
 pub fn realloc<S: Sys>(s: &S, at: u64, size: u64) -> Answer {
     if at == 0 { return get(s, size, false); }
     if size == 0 { free(s, at)?; return Ok(0); }
@@ -750,7 +750,8 @@ fn choose<S: Sys>(s: &S, category: u64, name: Option<Wide>, wide: bool) -> Answe
                 else if dot == 0 || w.first(dot).is(b"en-US") || w.first(dot).is(b"en_US") || w.first(dot).is(b"English_United States") || w.first(dot).is(b"English") || w.first(dot).is(b"en") || w.first(dot).is(b"American") || w.first(dot).is(b"english-us") { text::ANSI }
                 else { return Ok(0); };
             // LC_ALL is 0 and LC_CTYPE 2. The other categories differ from "C" in nothing that depends on the page.
-            if category == 0 || category == 2 { set_locale(s, page); publish(s); }
+            // `shared` makes what set_locale fills, if this is the first call of all.
+            if category == 0 || category == 2 { shared(s); set_locale(s, page); publish(s); }
         }
         None => {}
     }
@@ -785,7 +786,7 @@ fn status(m: u64) -> u64 {
 fn set_control<S: Sys>(s: &S, v: u64) {
     let bit = |value: u64, at: u64| -> u64 { if v & value != 0 { 1 << (at as u32) } else { 0 } };
     let m = bit(0x10, 7) | bit(0x80000, 8) | bit(8, 9) | bit(4, 10) | bit(2, 11) | bit(1, 12) | ((v >> 8) & 3) << 13 | if v & 0x3000000 != 0 { 0x8040 } else { 0 };
-    s.set_t(MXCSR, (s.t(MXCSR) & 0x3F) | m);
+    crate::arm::set_float_mode(s, (crate::arm::float_mode(s) & 0x3F) | m);
     if s.narrow() {
         // The older unit's word: the same masks from bit 0, the precision, and the rounding from bit 10.
         let precision = match (v >> 16) & 3 { 0 => 0x300, 1 => 0x200, _ => 0 };
@@ -795,37 +796,37 @@ fn set_control<S: Sys>(s: &S, v: u64) {
 /// The state of both units in the terms of `_controlfp`. A 32-bit program computes in the older one, which has
 /// a precision too.
 fn control_now<S: Sys>(s: &S) -> u64 {
-    let v = control(s.t(MXCSR));
+    let v = control(crate::arm::float_mode(s));
     if !s.narrow() { return v; }
     let w = s.t(X87_CONTROL);
     let bit = |at: u64, value: u64| -> u64 { if w & (1 << (at as u32)) != 0 { value } else { 0 } };
     bit(0, 0x10) | bit(1, 0x80000) | bit(2, 8) | bit(3, 4) | bit(4, 2) | bit(5, 1) | ((w >> 10) & 3) << 8 | (match (w >> 8) & 3 { 3 => 0, 2 => 0x10000, _ => 0x20000 }) | bit(12, 0x40000) | (v & 0x3000000)
 }
-fn status_now<S: Sys>(s: &S) -> u64 { status(if s.narrow() { s.t(MXCSR) | (s.t(X87_STATUS) & 0x3F) } else { s.t(MXCSR) }) }
+fn status_now<S: Sys>(s: &S) -> u64 { status(if s.narrow() { crate::arm::float_mode(s) | (s.t(X87_STATUS) & 0x3F) } else { crate::arm::float_mode(s) }) }
 pub fn _control87<S: Sys>(s: &S, new: u64, mask: u64) -> Answer { let old = control_now(s); let v = (old & !mask) | (new & mask); if mask != 0 { set_control(s, v); } Ok(control_now(s)) }
 /// It leaves the mask for denormals alone.
 pub fn _controlfp<S: Sys>(s: &S, new: u64, mask: u64) -> Answer { _control87(s, new, mask & !0x80000) }
 pub fn _controlfp_s<S: Sys>(s: &S, to: u64, new: u64, mask: u64) -> Answer { let v = _control87(s, new, mask & !0x80000)?; s.want32(to, v)?; Ok(0) }
 pub fn _statusfp<S: Sys>(s: &S) -> Answer { Ok(status_now(s)) }
-pub fn _clearfp<S: Sys>(s: &S) -> Answer { let old = status_now(s); s.set_t(MXCSR, s.t(MXCSR) & !0x3F); s.set_t(X87_STATUS, s.t(X87_STATUS) & !0x7F); Ok(old) }
-pub fn _fpreset<S: Sys>(s: &S) -> Answer { s.set_t(MXCSR, 0x1F80); s.set_t(X87_CONTROL, 0x27F); s.set_t(X87_STATUS, 0); s.set_t(X87_TAGS, 0); Ok(0) }
-pub fn fegetround<S: Sys>(s: &S) -> Answer { Ok(((s.t(MXCSR) >> 13) & 3) << 8) }
-pub fn fesetround<S: Sys>(s: &S, way: u64) -> Answer { if way & 0xFFFFFCFF != 0 { return Ok(1); } s.set_t(MXCSR, (s.t(MXCSR) & !0x6000) | ((way >> 8) & 3) << 13); if s.narrow() { s.set_t(X87_CONTROL, (s.t(X87_CONTROL) & !0xC00) | ((way >> 8) & 3) << 10); } Ok(0) }
-pub fn fegetenv<S: Sys>(s: &S, to: u64) -> Answer { let m = s.t(MXCSR); s.w32(to, control(m))?; s.w32(to + 4, status(m))?; Ok(0) }
+pub fn _clearfp<S: Sys>(s: &S) -> Answer { let old = status_now(s); crate::arm::set_float_mode(s, crate::arm::float_mode(s) & !0x3F); s.set_t(X87_STATUS, s.t(X87_STATUS) & !0x7F); Ok(old) }
+pub fn _fpreset<S: Sys>(s: &S) -> Answer { crate::arm::set_float_mode(s, 0x1F80); s.set_t(X87_CONTROL, 0x27F); s.set_t(X87_STATUS, 0); s.set_t(X87_TAGS, 0); Ok(0) }
+pub fn fegetround<S: Sys>(s: &S) -> Answer { Ok(((crate::arm::float_mode(s) >> 13) & 3) << 8) }
+pub fn fesetround<S: Sys>(s: &S, way: u64) -> Answer { if way & 0xFFFFFCFF != 0 { return Ok(1); } crate::arm::set_float_mode(s, (crate::arm::float_mode(s) & !0x6000) | ((way >> 8) & 3) << 13); if s.narrow() { s.set_t(X87_CONTROL, (s.t(X87_CONTROL) & !0xC00) | ((way >> 8) & 3) << 10); } Ok(0) }
+pub fn fegetenv<S: Sys>(s: &S, to: u64) -> Answer { let m = crate::arm::float_mode(s); s.w32(to, control(m))?; s.w32(to + 4, status(m))?; Ok(0) }
 pub fn fesetenv<S: Sys>(s: &S, from: u64) -> Answer {
     let (v, st) = (s.r32(from)?, s.r32(from + 4)?);
     set_control(s, v);
     let bit = |value: u64, at: u64| -> u64 { if st & value != 0 { 1 << (at as u32) } else { 0 } };
-    s.set_t(MXCSR, (s.t(MXCSR) & !0x3F) | bit(0x10, 0) | bit(0x80000, 1) | bit(8, 2) | bit(4, 3) | bit(2, 4) | bit(1, 5));
+    crate::arm::set_float_mode(s, (crate::arm::float_mode(s) & !0x3F) | bit(0x10, 0) | bit(0x80000, 1) | bit(8, 2) | bit(4, 3) | bit(2, 4) | bit(1, 5));
     Ok(0)
 }
 /// FE_INEXACT 1, FE_UNDERFLOW 2, FE_OVERFLOW 4, FE_DIVBYZERO 8 and FE_INVALID 16, as `_statusfp` has them.
 fn raised(v: u64) -> u64 { let bit = |value: u64, at: u64| -> u64 { if v & value != 0 { 1 << (at as u32) } else { 0 } }; bit(0x10, 0) | bit(8, 2) | bit(4, 3) | bit(2, 4) | bit(1, 5) }
-pub fn fetestexcept<S: Sys>(s: &S, which: u64) -> Answer { Ok(status(s.t(MXCSR) | (s.t(X87_STATUS) & 0x3F)) & which & 0x1F) }
-pub fn feclearexcept<S: Sys>(s: &S, which: u64) -> Answer { let m = raised(which); s.set_t(MXCSR, s.t(MXCSR) & !m); s.set_t(X87_STATUS, s.t(X87_STATUS) & !m); Ok(0) }
+pub fn fetestexcept<S: Sys>(s: &S, which: u64) -> Answer { Ok(status(crate::arm::float_mode(s) | (s.t(X87_STATUS) & 0x3F)) & which & 0x1F) }
+pub fn feclearexcept<S: Sys>(s: &S, which: u64) -> Answer { let m = raised(which); crate::arm::set_float_mode(s, crate::arm::float_mode(s) & !m); s.set_t(X87_STATUS, s.t(X87_STATUS) & !m); Ok(0) }
 pub fn fegetexceptflag<S: Sys>(s: &S, to: u64, which: u64) -> Answer { let v = fetestexcept(s, which)?; s.w32(to, v)?; Ok(0) }
-pub fn fesetexceptflag<S: Sys>(s: &S, from: u64, which: u64) -> Answer { let v = s.r32(from)?; let m = raised(which); s.set_t(MXCSR, (s.t(MXCSR) & !m) | (raised(v) & m)); s.set_t(X87_STATUS, s.t(X87_STATUS) & !m); Ok(0) }
-pub fn feholdexcept<S: Sys>(s: &S, to: u64) -> Answer { fegetenv(s, to)?; s.set_t(MXCSR, (s.t(MXCSR) & !0x3F) | 0x1F80); Ok(0) }
+pub fn fesetexceptflag<S: Sys>(s: &S, from: u64, which: u64) -> Answer { let v = s.r32(from)?; let m = raised(which); crate::arm::set_float_mode(s, (crate::arm::float_mode(s) & !m) | (raised(v) & m)); s.set_t(X87_STATUS, s.t(X87_STATUS) & !m); Ok(0) }
+pub fn feholdexcept<S: Sys>(s: &S, to: u64) -> Answer { fegetenv(s, to)?; crate::arm::set_float_mode(s, (crate::arm::float_mode(s) & !0x3F) | 0x1F80); Ok(0) }
 pub fn __setusermatherr<S: Sys>(_s: &S, _f: u64) -> Answer { Ok(0) }
 
 // Threads of the C runtime.
@@ -906,10 +907,11 @@ pub fn prepare<S: Sys>(s: &S, m: u64) {
     if c(s, OLD_FILE_MODE) == 0 { set_c(s, OLD_FILE_MODE, crate::module::own(s, m, b"_fmode")); }
     // Windows 10.0 and its build.
     number(s, m, b"_osplatform", 2);
-    number(s, m, b"_osver", process::BUILD);
-    number(s, m, b"_winver", 0xA00);
-    number(s, m, b"_winmajor", 10);
-    number(s, m, b"_winminor", 0);
+    let (major, minor) = (crate::options::major(s), crate::options::minor(s));
+    number(s, m, b"_osver", crate::options::build(s));
+    number(s, m, b"_winver", major << 8 | minor);
+    number(s, m, b"_winmajor", major);
+    number(s, m, b"_winminor", minor);
     number(s, m, b"_amblksiz", 16);
     let at = crate::module::own(s, m, b"_HUGE");
     if at != 0 { poke(at, 0x7FF0000000000000); }

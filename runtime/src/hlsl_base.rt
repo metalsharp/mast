@@ -1,0 +1,238 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the HLSL compiler's parts share: memory that goes when the shader is done, lists and texts that grow, messages,
+//! and numbers.
+
+use crate::effects::Fault;
+use crate::hlsl::Bytes;
+use crate::own::{copy, give_back, keep, real_of, same};
+use crate::state::*;
+
+/// Why the compiler stops: a message was written, or the program's own include function failed.
+pub enum Halt { Said, Fault(Fault), Again }
+pub type Got<T> = Result<T, Halt>;
+
+/// The word number `k` of the record at `at`.
+pub fn g(at: u64, k: u64) -> u64 { peek(at + 8 * k) }
+pub fn put(at: u64, k: u64, value: u64) { poke(at + 8 * k, value) }
+
+/// Memory in large pieces, zeroed, that is given back all at once.
+#[derive(Clone, Copy)]
+pub struct Arena { at: u64, end: u64, last: u64 }
+impl Arena {
+    pub fn new() -> Arena { Arena { at: 0, end: 0, last: 0 } }
+    pub fn take(&mut self, size: u64) -> u64 {
+        let size = (size + 7) & !7;
+        if self.end - self.at < size {
+            let whole = if size > 0x3FFF0 { size + 16 } else { 0x40000 };
+            let piece = keep(whole);
+            poke(piece, self.last);
+            self.last = piece;
+            self.at = piece + 16;
+            self.end = piece + whole;
+        }
+        let at = self.at;
+        self.at += size;
+        at
+    }
+    pub fn words(&mut self, count: u64) -> u64 { self.take(8 * count) }
+    pub fn release(&mut self) {
+        while self.last != 0 { let next = peek(self.last); give_back(self.last); self.last = next; }
+        self.at = 0;
+        self.end = 0;
+    }
+}
+
+/// Records of `each` bytes, one after another. They move when the list grows, so a place in it is a number.
+#[derive(Clone, Copy)]
+pub struct List { pub at: u64, pub count: u64, room: u64, each: u64 }
+impl List {
+    pub fn of(at: u64, count: u64, each: u64) -> List { List { at, count, room: count, each } }
+    pub fn new(each: u64) -> List { List { at: 0, count: 0, room: 0, each } }
+    pub fn push(&mut self, a: &mut Arena) -> u64 {
+        if self.count == self.room {
+            let room = if self.room == 0 { 16 } else { 2 * self.room };
+            let at = a.take(room * self.each);
+            copy(at, self.at, self.count * self.each);
+            self.at = at;
+            self.room = room;
+        }
+        let at = self.at + self.count * self.each;
+        crate::own::fill(at, 0, self.each);
+        self.count += 1;
+        at
+    }
+    pub fn add(&mut self, a: &mut Arena, value: u64) { let at = self.push(a); poke(at, value); }
+    pub fn record(&self, i: u64) -> u64 { self.at + i * self.each }
+    pub fn get(&self, i: u64) -> u64 { peek(self.at + i * self.each) }
+    pub fn last(&self) -> u64 { if self.count == 0 { 0 } else { self.get(self.count - 1) } }
+}
+
+/// Bytes that grow, in memory of their own.
+#[derive(Clone, Copy)]
+pub struct Text { pub at: u64, pub size: u64, room: u64 }
+impl Text {
+    pub fn new() -> Text { Text { at: 0, size: 0, room: 0 } }
+    pub fn reserve(&mut self, more: u64) {
+        if self.size + more > self.room {
+            let room = 2 * self.room + more + 256;
+            let at = keep(room);
+            copy(at, self.at, self.size);
+            give_back(self.at);
+            self.at = at;
+            self.room = room;
+        }
+    }
+    pub fn byte(&mut self, value: u64) { self.reserve(1); poke8(self.at + self.size, value); self.size += 1; }
+    pub fn u32(&mut self, value: u64) { self.reserve(4); poke32(self.at + self.size, value & 0xFFFFFFFF); self.size += 4; }
+    pub fn u16(&mut self, value: u64) { self.reserve(2); poke16(self.at + self.size, value & 0xFFFF); self.size += 2; }
+    pub fn bytes(&mut self, b: Bytes) { self.reserve(b.size); copy(self.at + self.size, b.at, b.size); self.size += b.size; }
+    pub fn text(&mut self, t: &[u8]) { for i in 0..t.len() { self.byte(t[i] as u64); } }
+    pub fn number(&mut self, value: u64) { if value >= 10 { self.number(value / 10); } self.byte(48 + value % 10); }
+    pub fn signed(&mut self, value: u64) { if negative(value) { self.byte(45); self.number(minus(value)); } else { self.number(value); } }
+    /// Zeros up to a multiple of `by`, with `with` in their place.
+    pub fn align(&mut self, by: u64, with: u64) { while self.size % by != 0 { self.byte(with); } }
+    pub fn set(&mut self, at: u64, value: u64) { poke32(self.at + at, value & 0xFFFFFFFF); }
+    pub fn whole(&self) -> Bytes { Bytes { at: self.at, size: self.size } }
+    pub fn release(&mut self) { give_back(self.at); self.at = 0; self.size = 0; self.room = 0; }
+}
+
+pub const NOTHING: Bytes = Bytes { at: 0, size: 0 };
+impl Bytes {
+    pub fn get(self, i: u64) -> u64 { if i < self.size { peek8(self.at + i) } else { 0 } }
+    pub fn is(self, t: &[u8]) -> bool { self.size == t.len() as u64 && self.starts(t) }
+    pub fn starts(self, t: &[u8]) -> bool {
+        if self.size < t.len() as u64 { return false; }
+        for i in 0..t.len() { if self.get(i as u64) != t[i] as u64 { return false; } }
+        true
+    }
+    /// The same in either case.
+    pub fn alike(self, t: &[u8]) -> bool {
+        if self.size != t.len() as u64 { return false; }
+        for i in 0..t.len() { if crate::own::lower(self.get(i as u64)) != crate::own::lower(t[i] as u64) { return false; } }
+        true
+    }
+    pub fn same(self, o: Bytes) -> bool { self.size == o.size && same(self.at, o.at, self.size) }
+    pub fn same_name(self, o: Bytes) -> bool {
+        if self.size != o.size { return false; }
+        let mut i = 0u64;
+        while i < self.size { if crate::own::lower(self.get(i)) != crate::own::lower(o.get(i)) { return false; } i += 1; }
+        true
+    }
+    pub fn first(self, n: u64) -> Bytes { Bytes { at: self.at, size: if n < self.size { n } else { self.size } } }
+    pub fn from(self, n: u64) -> Bytes { let n = if n < self.size { n } else { self.size }; Bytes { at: self.at + n, size: self.size - n } }
+}
+/// A copy of a constant text in the arena.
+pub fn text_in(a: &mut Arena, t: &[u8]) -> Bytes {
+    let at = a.take(t.len() as u64 + 1);
+    for i in 0..t.len() { poke8(at + i as u64, t[i] as u64); }
+    Bytes { at, size: t.len() as u64 }
+}
+pub fn copy_in(a: &mut Arena, b: Bytes) -> Bytes { let at = a.take(b.size + 1); copy(at, b.at, b.size); Bytes { at, size: b.size } }
+
+pub fn letter(c: u64) -> bool { c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 }
+pub fn digit(c: u64) -> bool { c >= 48 && c <= 57 }
+pub fn blank(c: u64) -> bool { c == 32 || c == 9 || c == 11 || c == 12 || c == 13 }
+/// The digits at the end of a name as a number, and the name without them.
+pub fn numbered(b: Bytes) -> (Bytes, u64) {
+    let mut n = b.size;
+    while n > 0 && digit(b.get(n - 1)) { n -= 1; }
+    let mut v = 0u64;
+    let mut i = n;
+    while i < b.size { v = (v * 10 + b.get(i) - 48) & 0xFFFFFFFF; i += 1; }
+    (b.first(n), v)
+}
+
+/// A place in the source: a file's name and a line and column in it.
+#[derive(Clone, Copy)]
+pub struct Place { pub file: Bytes, pub line: u64, pub column: u64, pub size: u64 }
+#[derive(Clone, Copy)]
+pub struct Log {
+    pub text: Text,
+    pub errors: u64,
+    pub strict: bool,
+    /// Whether each warning is an error, as D3DCOMPILE_WARNINGS_ARE_ERRORS asks.
+    pub fatal: bool,
+    /// The warnings that `#pragma warning(disable: …)` names, in the first `quiet_count`.
+    pub quiet: [u64; 16],
+    pub quiet_count: u64,
+}
+impl Log {
+    pub fn new() -> Log { Log { text: Text::new(), errors: 0, strict: false, fatal: false, quiet: [0; 16], quiet_count: 0 } }
+    fn begin(&mut self, p: Place, kind: &[u8], code: u64) {
+        let t = &mut self.text;
+        t.bytes(p.file);
+        t.byte(40);
+        t.number(p.line);
+        t.byte(44);
+        t.number(p.column);
+        if p.size > 1 { t.byte(45); t.number(p.column + p.size - 1); }
+        t.text(b"): ");
+        t.text(kind);
+        if code != 0 { t.text(b" X"); t.number(code); }
+        t.text(b": ");
+    }
+    pub fn error(&mut self, p: Place, code: u64, parts: &[Bytes]) -> Halt {
+        self.begin(p, b"error", code);
+        for b in parts.iter() { self.text.bytes(*b); }
+        self.text.byte(10);
+        self.errors += 1;
+        Halt::Said
+    }
+    /// An error of the whole, which has no place.
+    pub fn plain(&mut self, code: u64, parts: &[Bytes]) -> Halt {
+        self.text.text(b"error X");
+        self.text.number(code);
+        self.text.text(b": ");
+        for b in parts.iter() { self.text.bytes(*b); }
+        self.text.byte(10);
+        self.errors += 1;
+        Halt::Said
+    }
+    pub fn warning(&mut self, p: Place, code: u64, parts: &[Bytes]) {
+        for q in self.quiet.iter() { if *q == code { return; } }
+        if self.fatal { let _ = self.error(p, 3129, &[said(b"warning treated as error")]); let _ = self.error(p, code, parts); return; }
+        self.begin(p, b"warning", code);
+        for b in parts.iter() { self.text.bytes(*b); }
+        self.text.byte(10);
+    }
+}
+/// A constant text as `Bytes`. It lives as long as the program.
+pub fn said(t: &[u8]) -> Bytes { Bytes { at: t.as_ptr() as usize as u64, size: t.len() as u64 } }
+
+// Numbers. Constants are kept as the bits of an f64, as an integer of 32 bits with its sign extended, or as 0 or 1.
+
+pub fn real(v: u64) -> f64 { f64::from_bits(v) }
+pub fn bits(v: f64) -> u64 { v.to_bits() }
+/// The f64 nearest to what an f32 can hold of it.
+pub fn single(v: u64) -> u64 { (f64::from_bits(v) as f32 as f64).to_bits() }
+pub fn to_single(v: u64) -> u64 { (f64::from_bits(v) as f32).to_bits() as u64 }
+pub fn of_single(v: u64) -> u64 { (f32::from_bits((v & 0xFFFFFFFF) as u32) as f64).to_bits() }
+pub fn of_int(v: u64) -> u64 { if negative(v) { (-(minus(v) as f64)).to_bits() } else { (v as f64).to_bits() } }
+pub fn extended(v: u64) -> u64 { if v & 0x80000000 != 0 { v | 0xFFFFFFFF00000000 } else { v & 0xFFFFFFFF } }
+/// To an integer, toward zero, the nearest that fits, and 0 for what is no number.
+pub fn to_int(v: u64, signed: bool) -> u64 {
+    let f = f64::from_bits(v);
+    if signed {
+        if f >= 2147483647.0 { 0x7FFFFFFF } else if f <= -2147483648.0 { extended(0x80000000) } else if f < 0.0 { minus((-f) as u64) } else if f >= 0.0 { f as u64 } else { 0 }
+    } else if f >= 4294967295.0 { extended(0xFFFFFFFF) } else if f >= 0.0 { extended(f as u64) } else if f < 0.0 && f > -2147483649.0 { minus((-f) as u64) } else { 0 }
+}
+pub fn strtod(b: Bytes) -> u64 {
+    // The text may go on, so it is copied with a zero after it.
+    let at = keep(b.size + 1);
+    copy(at, b.at, b.size);
+    let v = real_of(at);
+    give_back(at);
+    v
+}
+
+/// The next word of a text of words with one space after each but the last. A table of names is such a text beside its
+/// numbers: Rattle's compiler gives up on a function with a long array of texts in it.
+pub fn next_word<'a>(t: &'a [u8], from: &mut usize) -> &'a [u8] {
+    let start = *from;
+    let mut end = start;
+    while end < t.len() && t[end] != 32 { end += 1; }
+    *from = end + 1;
+    &t[start..end]
+}

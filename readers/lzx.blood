@@ -1,0 +1,253 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/// LZX as cabinets have it: the LZX DELTA pages of [MS-PATCH] without its deltas.
+namespace readers
+
+/// The words of `kept`: what stays from one block of the cabinet to the next, and then four codes.
+const AT: u64 = 0
+const R0: u64 = 1
+const R1: u64 = 2
+const R2: u64 = 3
+/// The kind of the block of LZX's own, how much is left of it, and how much there was.
+const KIND: u64 = 4
+const LEFT: u64 = 5
+const WAS: u64 = 6
+const STARTED: u64 = 7
+/// The size for calls' targets, or 0, and how much came out.
+const CALLS: u64 = 8
+const CAME: u64 = 9
+const MAIN: u64 = 16
+const LENGTH: u64 = 16 + 1716
+const ALIGNED: u64 = 16 + 2 * 1716
+const BEFORE: u64 = 16 + 3 * 1716
+const KEPT: u64 = 16 + 4 * 1716
+/// The bytes of `lengths`: of the main code, and of the one for lengths.
+const OF_LENGTH: u64 = 656
+const LENGTHS: u64 = 656 + 249
+
+/// The words of `kept` and the bytes of `lengths`, for who gives them. They have to be zeros at a folder's start.
+@export("mast_lzx_words") pub fn mast_lzx_words() -> u64 { KEPT }
+@export("mast_lzx_bytes") pub fn mast_lzx_bytes() -> u64 { LENGTHS }
+
+@inline
+fn fill_high(data: [u8], mut b: Bits) {
+    while b.have <= 48 {
+        b.hold |= word(data, b.at) << (48 - b.have)
+        b.at += 2
+        b.have += 16
+    }
+}
+@inline
+fn drop_high(mut b: Bits, n: u64) { b.hold = b.hold << n; b.have -= n }
+/// The next `n` bits, up to 17.
+@inline
+fn high(data: [u8], mut b: Bits, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    fill_high(data, mut b)
+    let v = b.hold >> (64 - n)
+    drop_high(mut b, n)
+    v
+}
+/// The next symbol, with 16 bits there at least.
+@inline
+fn high_symbol(mut b: Bits, code: [u32]) -> u64 {
+    let e = code[b.hold >> 54].to_u64()
+    if e == 0 { e = long(code, b.hold >> 48) }
+    let n = e & 0xFF
+    if n == 0 { return NONE }
+    drop_high(mut b, n)
+    e >> 8
+}
+
+/// Lengths of codes, told as differences from those before them, with a code of their own.
+fn differences(data: [u8], mut b: Bits, mut before: [u32], mut to: [u8]) -> bool {
+    let pre: [u8; 20] = [0u8; 20]
+    for i: u64 in 0..20 { pre[i] = high(data, mut b, 4).to_u8() }
+    if !make(pre, mut before, false) { return false }
+    let i: u64 = 0
+    while i < to.len {
+        fill_high(data, mut b)
+        let c = high_symbol(mut b, before)
+        if c > 19 { return false }
+        if c < 17 { to[i] = ((to[i].to_u64() + 17 - c) % 17).to_u8(); i += 1; continue }
+        let v: u8 = 0
+        let times: u64 = 0
+        if c == 17 { times = 4 + high(data, mut b, 4) }
+        else if c == 18 { times = 20 + high(data, mut b, 5) }
+        else {
+            times = 4 + high(data, mut b, 1)
+            fill_high(data, mut b)
+            let d = high_symbol(mut b, before)
+            if d > 16 { return false }
+            v = ((to[i].to_u64() + 17 - d) % 17).to_u8()
+        }
+        if i + times > to.len { return false }
+        std.slice.fill<u8>(mut to[i..i + times], v)
+        i += times
+    }
+    true
+}
+
+@inline
+fn extra_of(slot: u64) -> u64 { if slot < 4 { 0 } else if slot < 36 { (slot - 2) >> 1 } else { 17 } }
+@inline
+fn base_of(slot: u64) -> u64 { if slot < 4 { slot } else if slot < 36 { (2 + (slot & 1)) << ((slot - 2) >> 1) } else { (slot - 34) << 17 } }
+
+/// Copies `count` bytes from `far` back in the window, which goes round. `far` may be less than `count`.
+@inline
+fn again(mut window: [u8], to: u64, far: u64, count: u64) {
+    let mask = window.len - 1
+    if to >= far && to + count <= window.len {
+        let i: u64 = 0
+        if far >= 8 { while i + 8 <= count { std.bytes.store_u64_le_slice(mut window, to + i, std.bytes.load_u64_le(window, to + i - far)); i += 8 } }
+        while i < count { window[to + i] = window[to + i - far]; i += 1 }
+        return
+    }
+    let from = to.wrapping_sub(far)
+    for i in 0..count { window[(to + i) & mask] = window[from.wrapping_add(i) & mask] }
+}
+
+/// The start of a block of LZX's own: its kind, its size and its codes. False if it is none.
+fn begin_lzx(data: [u8], mut b: Bits, mut kept: [u32], mut lengths: [u8], slots: u64) -> bool {
+    // One that isn't packed has a byte more if its size is odd.
+    if kept[KIND] == 3 && (kept[WAS] & 1) != 0 && b.have == 0 { b.at += 1 }
+    let kind = high(data, mut b, 3)
+    let size = high(data, mut b, 16) << 8
+    size |= high(data, mut b, 8)
+    kept[KIND] = kind.to_u32()
+    kept[LEFT] = size.to_u32()
+    kept[WAS] = size.to_u32()
+    if kind == 3 {
+        // From the next word on, or the one after it if a word was just done.
+        fill_high(data, mut b)
+        let skip = if (b.have & 15) == 0 { 16 } else { b.have & 15 }
+        let at = b.at - (b.have - skip) / 8
+        for i: u64 in 0..3 { kept[R0 + i] = (word(data, at + 4 * i) | word(data, at + 4 * i + 2) << 16).to_u32() }
+        b = Bits { at: at + 12, hold: 0, have: 0 }
+        return true
+    }
+    if kind != 1 && kind != 2 { return false }
+    if kind == 2 {
+        let eight: [u8; 8] = [0u8; 8]
+        for i: u64 in 0..8 { eight[i] = high(data, mut b, 3).to_u8() }
+        if !make(eight, mut kept[ALIGNED..ALIGNED + CODE], false) { return false }
+    }
+    let all = 256 + 8 * slots
+    if !differences(data, mut b, mut kept[BEFORE..KEPT], mut lengths[0..256]) { return false }
+    if !differences(data, mut b, mut kept[BEFORE..KEPT], mut lengths[256..all]) { return false }
+    if !make(lengths[0..all], mut kept[MAIN..MAIN + CODE], false) { return false }
+    if !differences(data, mut b, mut kept[BEFORE..KEPT], mut lengths[OF_LENGTH..LENGTHS]) { return false }
+    make(lengths[OF_LENGTH..LENGTHS], mut kept[LENGTH..LENGTH + CODE], false)
+}
+
+/// Unpacks one block of a cabinet into `frame`, which is as long as the block says. The window has the size that the folder
+/// says, a power of two from 32 KB to 2 MB. 1, or 0 if the data is bad.
+@export("mast_lzx") pub fn mast_lzx(data: [u8], mut frame: [u8], mut window: [u8], mut kept: [u32], mut lengths: [u8]) -> u32 {
+    if unpack_lzx(data, mut frame, mut window, mut kept, mut lengths) { 1 } else { 0 }
+}
+fn unpack_lzx(data: [u8], mut frame: [u8], mut window: [u8], mut kept: [u32], mut lengths: [u8]) -> bool {
+    let slots: u64 = match window.len { 0x8000 => 30, 0x10000 => 32, 0x20000 => 34, 0x40000 => 36, 0x80000 => 38, 0x100000 => 42, 0x200000 => 50, _ => 0 }
+    if slots == 0 || frame.len > 0x8000 || kept.len != KEPT || lengths.len != LENGTHS { return false }
+    let mask = window.len - 1
+    let plain = frame.len
+    let b = Bits { at: 0, hold: 0, have: 0 }
+    if kept[STARTED] == 0 {
+        kept[STARTED] = 1
+        for i: u64 in 0..3 { kept[R0 + i] = 1 }
+        if high(data, mut b, 1) != 0 { let h = high(data, mut b, 16) << 16; kept[CALLS] = (h | high(data, mut b, 16)).to_u32() }
+    }
+    let begin = kept[AT].to_u64()
+    let n: u64 = 0
+    while n < plain {
+        if kept[LEFT] == 0 && !begin_lzx(data, mut b, mut kept, mut lengths, slots) { return false }
+        let left = kept[LEFT].to_u64()
+        let run = if left < plain - n { left } else { plain - n }
+        if kept[KIND] == 3 {
+            if b.at + run > data.len { return false }
+            for i in 0..run { window[(begin + n + i) & mask] = data[b.at + i] }
+            b.at += run
+            n += run
+            kept[LEFT] = (left - run).to_u32()
+            continue
+        }
+        let start = n
+        if !run_lzx(data, mut b, mut window, mut kept, begin, mut n, n + run, plain) { return false }
+        // A copy may not go on into the next block.
+        if n - start > left { return false }
+        kept[LEFT] = (left - (n - start)).to_u32()
+    }
+    kept[AT] = ((begin + plain) & mask).to_u32()
+    let from = begin & mask
+    let first = if plain < window.len - from { plain } else { window.len - from }
+    std.slice.copy_from<u8>(mut frame[0..first], window[from..from + first])
+    std.slice.copy_from<u8>(mut frame[first..plain], window[0..plain - first])
+    calls(mut frame, kept[CALLS], kept[CAME])
+    kept[CAME] = kept[CAME].wrapping_add(plain.to_u32())
+    true
+}
+
+/// Letters and copies until `stop`, or a little past it.
+fn run_lzx(data: [u8], mut b: Bits, mut window: [u8], mut kept: [u32], begin: u64, mut n: u64, stop: u64, plain: u64) -> bool {
+    let mask = window.len - 1
+    let aligned = kept[KIND] == 2
+    let r0 = kept[R0].to_u64()
+    let r1 = kept[R1].to_u64()
+    let r2 = kept[R2].to_u64()
+    let main = kept[MAIN..MAIN + CODE]
+    let longer = kept[LENGTH..LENGTH + CODE]
+    let low = kept[ALIGNED..ALIGNED + CODE]
+    while n < stop {
+        fill_high(data, mut b)
+        let c = high_symbol(mut b, main)
+        if c < 256 { window[(begin + n) & mask] = c.to_u8(); n += 1; continue }
+        if c == NONE { return false }
+        let slot = (c - 256) >> 3
+        let count = c & 7
+        // 32 bits are left at least: enough for one more code.
+        if count == 7 { let more = high_symbol(mut b, longer); if more == NONE { return false }; count += more }
+        count += 2
+        let far = r0
+        if slot == 1 { far = r1; r1 = r0; r0 = far }
+        else if slot == 2 { far = r2; r2 = r0; r0 = far }
+        else if slot > 2 {
+            let extra = extra_of(slot)
+            let v: u64 = 0
+            if aligned && extra >= 3 {
+                v = high(data, mut b, extra - 3) << 3
+                fill_high(data, mut b)
+                let a = high_symbol(mut b, low)
+                if a == NONE { return false }
+                v += a
+            } else { v = high(data, mut b, extra) }
+            far = base_of(slot) + v - 2
+            r2 = r1
+            r1 = r0
+            r0 = far
+        }
+        if n + count > plain || far > mask || far == 0 { return false }
+        again(mut window, (begin + n) & mask, far, count)
+        n += count
+    }
+    kept[R0] = r0.to_u32()
+    kept[R1] = r1.to_u32()
+    kept[R2] = r2.to_u32()
+    true
+}
+
+/// The targets of x86 calls were made absolute, for the whole file to pack better.
+@overflow(wrap)
+fn calls(mut frame: [u8], whole: u32, came: u32) {
+    if whole == 0 || came >= 0x40000000u32 || frame.len <= 10 { return }
+    let end = frame.len - 10
+    let i: u64 = 0
+    while i < end {
+        i = std.bytes.find_byte(frame, i, end, 0xE8)
+        if i >= end { return }
+        let place = came + i.to_u32()
+        let v = std.bytes.load_u32_le(frame, i + 1)
+        if (v >> 31) == 0 { if v < whole { std.bytes.store_u32_le_slice(mut frame, i + 1, v - place) } }
+        else if v + place < place { std.bytes.store_u32_le_slice(mut frame, i + 1, v + whole) }
+        i += 5
+    }
+}

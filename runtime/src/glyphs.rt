@@ -5,7 +5,7 @@
 //! glyph index, where a character stands for its glyph; and a few functions of DCs that few programs call.
 
 use crate::effects::*;
-use crate::gdi::{D_FONT, GetPixel, GetTextExtentExPointW, GetTextExtentPoint32W, dc_of, host_font, text_width};
+use crate::gdi::{GetPixel, GetTextExtentExPointW, GetTextExtentPoint32W, char_width, dc_of, drawn_font, drawn_width, shorter};
 use crate::k_base::fail;
 use crate::own::{Wide, copy, fill, scratch};
 use crate::state::*;
@@ -192,18 +192,8 @@ fn polygons<S: Sys>(s: &S, at: u64, n: u64, cubic: bool) -> (u64, u64) {
     (o.at, o.n)
 }
 
-/// GetGlyphOutline: GGO_METRICS 0, _BITMAP 1, _NATIVE 2, _BEZIER 3, _GRAY2_BITMAP 4, _GRAY4_BITMAP 5, _GRAY8_BITMAP 6.
-/// GGO_GLYPH_INDEX 0x80 changes nothing, as a character is its own glyph. GLYPHMETRICS is the black box, its origin 8
-/// and the step to the next glyph 16.
-fn outline<S: Sys>(s: &S, h: u64, c: u64, format: u64, metrics: u64, size: u64, to: u64, matrix: u64) -> Answer {
-    let d = dc_of(s, h);
-    let format = format & 0x7F;
-    if d == 0 || format > 6 { return Ok(GDI_ERROR); }
-    let font = peek(d + D_FONT);
-    let (at, n) = parts(s, host_font(s, font), c, matrix)?;
-    let most = 12 * n + 1;
-    let l = scratch(s, 32 * most);
-    let count = lines(at, n, l, most);
+/// The whole pixels that the lines of an outline are in: the first across, the top above the line of writing, and how many.
+fn black_box(l: u64, count: u64) -> (i64, i64, i64, i64) {
     let (mut x0, mut y0, mut x1, mut y1) = (0i64, 0i64, 0i64, 0i64);
     let mut i = 0u64;
     while i < count {
@@ -216,10 +206,37 @@ fn outline<S: Sys>(s: &S, h: u64, c: u64, format: u64, metrics: u64, size: u64, 
     }
     // Shifts round down, below zero too.
     let (left, top) = (x0 >> 16, (y1 + 65535) >> 16);
-    let (width, height) = (((x1 + 65535) >> 16) - left, top - (y0 >> 16));
+    (left, top, ((x1 + 65535) >> 16) - left, top - (y0 >> 16))
+}
+/// A character's A, B and C widths in a DC's logical units: what is before its black box, the box, and what is after it, below
+/// zero where the box goes over the character's step. Together they are the step. One without an outline has a box of 1.
+pub fn abc<S: Sys>(s: &S, d: u64, c: u64) -> Result<(i64, i64, i64), Fault> {
+    let mark = s.t(crate::own::SCRATCH);
+    let (at, n) = parts(s, drawn_font(s, d), c, 0)?;
+    let most = 12 * n + 1;
+    let l = scratch(s, 32 * most);
+    let (left, _, width, _) = black_box(l, lines(at, n, l, most));
+    s.set_t(crate::own::SCRATCH, mark);
+    let across = crate::gdi::across(s, d);
+    let (a, b) = (shorter(left, across), shorter(if width < 1 { 1 } else { width }, across));
+    Ok((a, b, char_width(s, d, c) - a - b))
+}
+
+/// GetGlyphOutline: GGO_METRICS 0, _BITMAP 1, _NATIVE 2, _BEZIER 3, _GRAY2_BITMAP 4, _GRAY4_BITMAP 5, _GRAY8_BITMAP 6.
+/// GGO_GLYPH_INDEX 0x80 changes nothing, as a character is its own glyph. GLYPHMETRICS is the black box, its origin 8
+/// and the step to the next glyph 16.
+fn outline<S: Sys>(s: &S, h: u64, c: u64, format: u64, metrics: u64, size: u64, to: u64, matrix: u64) -> Answer {
+    let d = dc_of(s, h);
+    let format = format & 0x7F;
+    if d == 0 || format > 6 { return Ok(GDI_ERROR); }
+    let (at, n) = parts(s, drawn_font(s, d), c, matrix)?;
+    let most = 12 * n + 1;
+    let l = scratch(s, 32 * most);
+    let count = lines(at, n, l, most);
+    let (left, top, width, height) = black_box(l, count);
     let b = scratch(s, 2);
     poke16(b, c);
-    let step = text_width(s, font, Wide { at: b, count: 1 }, 0);
+    let step = drawn_width(s, d, Wide { at: b, count: 1 });
     s.w32(metrics, if width < 1 { 1 } else { width as u64 })?;
     s.w32(metrics + 4, if height < 1 { 1 } else { height as u64 })?;
     s.w32(metrics + 8, left as u64)?;
@@ -276,18 +293,17 @@ pub fn GetGlyphOutlineA<S: Sys>(s: &S, h: u64, c: u64, format: u64, metrics: u64
 pub fn GetTextExtentPointI<S: Sys>(s: &S, h: u64, at: u64, count: u64, to: u64) -> Answer { GetTextExtentPoint32W(s, h, at, count, to) }
 pub fn GetTextExtentExPointI<S: Sys>(s: &S, h: u64, at: u64, count: u64, most: u64, fit: u64, dx: u64, to: u64) -> Answer { GetTextExtentExPointW(s, h, at, count, most, fit, dx, to) }
 fn width_of<S: Sys>(s: &S, d: u64, first: u64, at: u64, i: u64) -> Result<u64, Fault> {
-    let b = scratch(s, 2);
-    poke16(b, if at != 0 { s.r16(at + 2 * i)? } else { first + i });
-    Ok(text_width(s, peek(d + D_FONT), Wide { at: b, count: 1 }, 0) as u64)
+    Ok(char_width(s, d, if at != 0 { s.r16(at + 2 * i)? } else { first + i }) as u64)
 }
 pub fn GetCharABCWidthsI<S: Sys>(s: &S, h: u64, first: u64, count: u64, at: u64, to: u64) -> Answer {
     let d = dc_of(s, h);
     if d == 0 { return Ok(0); }
     let mut i = 0u64;
     while i < count & 0xFFFFFFFF {
-        s.w32(to + 12 * i, 0)?;
-        s.w32(to + 12 * i + 4, width_of(s, d, first & 0xFFFF, at, i)?)?;
-        s.w32(to + 12 * i + 8, 0)?;
+        let (a, b, c) = abc(s, d, if at != 0 { s.r16(at + 2 * i)? } else { (first & 0xFFFF) + i })?;
+        s.w32(to + 12 * i, a as u64)?;
+        s.w32(to + 12 * i + 4, b as u64)?;
+        s.w32(to + 12 * i + 8, c as u64)?;
         i += 1;
     }
     Ok(1)
@@ -323,20 +339,12 @@ pub fn GetFontUnicodeRanges<S: Sys>(s: &S, h: u64, to: u64) -> Answer {
 // Others.
 
 pub fn CancelDC<S: Sys>(s: &S, h: u64) -> Answer { Ok(if dc_of(s, h) != 0 { 1 } else { 0 }) }
-/// Escape and ExtEscape: 0, as QUERYESCSUPPORT says of each that the driver doesn't have it.
-pub fn Escape<S: Sys>(_s: &S, _h: u64, _what: u64, _size: u64, _from: u64, _to: u64) -> Answer { Ok(0) }
-pub fn ExtEscape<S: Sys>(_s: &S, _h: u64, _what: u64, _size: u64, _from: u64, _room: u64, _to: u64) -> Answer { Ok(0) }
 /// GetICMProfile: no profile is set for the DC.
 pub fn GetICMProfileW<S: Sys>(s: &S, h: u64, size: u64, _to: u64) -> Answer { if dc_of(s, h) == 0 || size == 0 { return fail(s, 87); } fail(s, 2) }
 pub fn GetICMProfileA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer { GetICMProfileW(s, h, size, to) }
 /// The bounds of what was drawn aren't kept: DCB_RESET 1, an empty rectangle.
 pub fn GetBoundsRect<S: Sys>(s: &S, h: u64, to: u64, _flags: u64) -> Answer { if dc_of(s, h) == 0 { return Ok(0); } s.clear(to, 16)?; Ok(1) }
 pub fn SetBoundsRect<S: Sys>(s: &S, h: u64, _at: u64, _flags: u64) -> Answer { Ok(if dc_of(s, h) == 0 { 0 } else { 9 }) }
-/// WidenPath: as no path is kept, there is none: ERROR_CAN_NOT_COMPLETE.
-pub fn WidenPath<S: Sys>(s: &S, _h: u64) -> Answer { fail(s, 1003) }
-pub fn RemoveFontResourceW<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
-pub fn RemoveFontResourceA<S: Sys>(_s: &S, _path: u64) -> Answer { Ok(1) }
-
 /// ExtFloodFill: FLOODFILLBORDER 0 up to the color, FLOODFILLSURFACE 1 what has the color, filled with the DC's brush. Row by
 /// row from the point: each run of pixels, then the runs above and below it that touch it.
 pub fn ExtFloodFill<S: Sys>(s: &S, h: u64, x: u64, y: u64, color: u64, kind: u64) -> Answer {

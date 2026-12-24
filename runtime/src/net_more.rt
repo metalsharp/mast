@@ -78,7 +78,9 @@ pub fn WSALookupServiceEnd<S: Sys>(s: &S, handle: u64) -> Answer {
 pub fn WSASetServiceW<S: Sys>(s: &S, _set: u64, _what: u64, _flags: u64) -> Answer { wsa_fail(s, 10043) }
 /// WSAEnumNameSpaceProviders: WSANAMESPACE_INFO is an id, the name space 16 (NS_DNS 12), active 20, a version 24 and
 /// a name, at 32 or, with addresses of 4 bytes, at 28.
-pub fn WSAEnumNameSpaceProvidersW<S: Sys>(s: &S, size: u64, to: u64) -> Answer {
+pub fn WSAEnumNameSpaceProvidersW<S: Sys>(s: &S, size: u64, to: u64) -> Answer { name_spaces(s, size, to, true) }
+pub fn WSAEnumNameSpaceProvidersA<S: Sys>(s: &S, size: u64, to: u64) -> Answer { name_spaces(s, size, to, false) }
+fn name_spaces<S: Sys>(s: &S, size: u64, to: u64, wide: bool) -> Answer {
     let (name, whole) = if s.small(to) { (28u64, 32u64) } else { (32, 40) };
     if s.r32(size)? < 48 || to == 0 { s.w32(size, 48)?; return wsa_fail(s, 10014); }
     s.clear(to, whole)?;
@@ -87,7 +89,7 @@ pub fn WSAEnumNameSpaceProvidersW<S: Sys>(s: &S, size: u64, to: u64) -> Answer {
     s.w32(to + 16, 12)?;
     s.w32(to + 20, 1)?;
     s.wp(to + name, to + whole)?;
-    s.give_wide(to + whole, crate::own::ascii(s, b"DNS"))?;
+    if wide { s.give_wide(to + whole, crate::own::ascii(s, b"DNS"))?; } else { s.w32(to + whole, 0x534E44)?; }
     wsa_ok(s, 1)
 }
 
@@ -135,11 +137,21 @@ pub fn WSCGetProviderPath<S: Sys>(s: &S, _provider: u64, to: u64, size: u64, err
 /// the four numbers.
 /// Partial: the answer is there at once, which the page allows, so no routine is called and an OVERLAPPED is done.
 pub fn GetAddrInfoExW<S: Sys>(s: &S, name: u64, service: u64, _space: u64, _provider: u64, hints: u64, to: u64, _time: u64, overlapped: u64, _routine: u64, handle: u64) -> Answer {
+    info_ex(s, name, service, hints, to, overlapped, handle, 2)
+}
+/// GetAddrInfoExA: the page wants its last four arguments to be NULL. 10022 is WSAEINVAL.
+pub fn GetAddrInfoExA<S: Sys>(s: &S, name: u64, service: u64, _space: u64, _provider: u64, hints: u64, to: u64, time: u64, overlapped: u64, routine: u64, handle: u64) -> Answer {
+    if time | overlapped | routine | handle != 0 { set_last_error(s, 10022); return Ok(10022); }
+    info_ex(s, name, service, hints, to, 0, 0, 1)
+}
+/// `unit` is a character's size.
+fn info_ex<S: Sys>(s: &S, name: u64, service: u64, hints: u64, to: u64, overlapped: u64, handle: u64, unit: u64) -> Answer {
     let room = guest_keep(s, 64);
     if room == 0 { return Ok(8); }
     s.clear(room, 64)?;
     if hints != 0 { let from = s.span(hints, 16, READ)?; s.give(room + 8, from, 16)?; }
-    let e = GetAddrInfoW(s, name, service, if hints != 0 { room + 8 } else { 0 }, room)?;
+    let asked = if hints != 0 { room + 8 } else { 0 };
+    let e = if unit == 2 { GetAddrInfoW(s, name, service, asked, room)? } else { getaddrinfo(s, name, service, asked, room)? };
     let list = s.rp(room)?;
     let word = if s.narrow() { 4u64 } else { 8 };
     crate::heap::free(s, s.p(HEAP), room);
@@ -150,20 +162,20 @@ pub fn GetAddrInfoExW<S: Sys>(s: &S, name: u64, service: u64, _space: u64, _prov
         while from != 0 {
             // The address and the canonical name go in the same block, as FreeAddrInfoEx frees one for each.
             let (size, address, text) = (s.rp(from + 16)?, s.rp(from + 16 + 2 * word)?, s.rp(from + 16 + word)?);
-            let n = if text != 0 { s.length(text, 2)? + 1 } else { 0 };
+            let n = if text != 0 { unit * (s.length(text, unit)? + 1) } else { 0 };
             let start = 72 + round_up(size, 8);
-            let o = guest_keep(s, start + 2 * n);
+            let o = guest_keep(s, start + n);
             if o == 0 { break; }
             s.clear(o, 72)?;
             let head = s.span(from, 16 + word, READ)?;
             s.give(o, head, 16 + word)?;
             if size != 0 { let p = s.span(address, size, READ)?; s.give(o + 72, p, size)?; s.wp(o + 16 + 2 * word, o + 72)?; }
-            if n != 0 { let p = s.span(text, 2 * n, READ)?; s.give(o + start, p, 2 * n)?; s.wp(o + 16 + word, o + start)?; }
+            if n != 0 { let p = s.span(text, n, READ)?; s.give(o + start, p, n)?; s.wp(o + 16 + word, o + start)?; }
             s.wp(last, o)?;
             last = o + 16 + 6 * word;
             from = s.rp(from + 16 + 3 * word)?;
         }
-        FreeAddrInfoW(s, list)?;
+        if unit == 2 { FreeAddrInfoW(s, list)?; } else { freeaddrinfo(s, list)?; }
     }
     if overlapped != 0 {
         s.wp(overlapped, e)?;
@@ -173,6 +185,7 @@ pub fn GetAddrInfoExW<S: Sys>(s: &S, name: u64, service: u64, _space: u64, _prov
     set_last_error(s, e);
     Ok(e)
 }
+pub fn FreeAddrInfoEx<S: Sys>(s: &S, list: u64) -> Answer { FreeAddrInfoExW(s, list) }
 pub fn FreeAddrInfoExW<S: Sys>(s: &S, list: u64) -> Answer {
     let mut at = list;
     while at != 0 { let next = s.rp(at + 16 + 6 * s.word(at))?; crate::heap::free(s, s.p(HEAP), at); at = next; }
@@ -228,42 +241,89 @@ pub fn MastAsyncSelect<S: Sys>(s: &S, at: u64) -> Answer {
     if room != 0 { crate::heap::free(s, s.p(HEAP), room); }
     Ok(0)
 }
-/// WSAAsyncGetHostByName: partial, asked at once, and the message is posted before this returns. The HOSTENT is an
-/// address's name, its aliases, two numbers of 2 bytes and the addresses, each of the four with a pointer's room.
-pub fn WSAAsyncGetHostByName<S: Sys>(s: &S, window: u64, message: u64, name: u64, to: u64, size: u64) -> Answer {
-    if s.p(WSA_STARTED) == 0 { set_last_error(s, 10093); return Ok(0); }
-    let size = size & 0xFFFFFFFF;
-    let from = gethostbyname(s, name)?;
-    let (mut error, mut need) = (0u64, 0u64);
-    if from == 0 { error = last_error(s) & 0xFFFF; } else {
-        let word = s.word(from);
-        let text = s.rp(from)?;
-        let n = s.length(text, 1)? + 1;
-        let list = s.rp(from + 3 * word)?;
-        let mut count = 0u64;
-        while s.rp(list + word * count)? != 0 { count += 1; }
-        // The structure, an empty list of aliases, the list of addresses, the addresses and the name.
-        need = 5 * word + word * (count + 1) + 4 * count + n;
-        if need > size { error = 10055; } else {
-            s.clear(to, need)?;
-            let addresses = to + 5 * word;
-            let data = addresses + word * (count + 1);
-            let mut i = 0u64;
-            while i < count { s.wp(addresses + word * i, data + 4 * i)?; s.w32(data + 4 * i, s.r32(s.rp(list + word * i)?)?)?; i += 1; }
-            let p = s.span(text, n, READ)?;
-            s.give(data + 4 * count, p, n)?;
-            s.wp(to, data + 4 * count)?;
-            s.wp(to + word, to + 4 * word)?;
-            s.w16(to + 2 * word, 2)?;
-            s.w16(to + 2 * word + 2, 4)?;
-            s.wp(to + 3 * word, addresses)?;
+const TEXT: u64 = 0;
+const TEXTS: u64 = 1;
+/// Copies a structure of `head` bytes, a HOSTENT, SERVENT or PROTOENT of this thread's, into the program's buffer with
+/// all that it leads to. Each part has its place in the structure and its kind: a text, a list of texts, or a list of
+/// addresses of so many bytes. Gives an error's number, and the size that it takes.
+fn pack<S: Sys>(s: &S, from: u64, head: u64, parts: &[(u64, u64)], to: u64, size: u64) -> Result<(u64, u64), Fault> {
+    let word = s.word(from);
+    // First the size of the lists, which stand before the texts and addresses, and that of everything.
+    let (mut lists, mut data) = (0u64, 0u64);
+    for &(place, kind) in parts {
+        let at = s.rp(from + place)?;
+        if at == 0 { continue; }
+        if kind == TEXT { data += s.length(at, 1)? + 1; continue; }
+        let mut n = 0u64;
+        loop {
+            let one = s.rp(at + word * n)?;
+            if one == 0 { break; }
+            data += if kind == TEXTS { s.length(one, 1)? + 1 } else { kind };
+            n += 1;
         }
+        lists += word * (n + 1);
     }
+    let need = head + lists + data;
+    if need > size { return Ok((10055, need)); }
+    if s.span(to, need, WRITE).is_err() { return Ok((10014, 0)); }
+    let p = s.span(from, head, READ)?;
+    s.give(to, p, head)?;
+    let (mut list, mut next) = (to + head, to + head + lists);
+    // The addresses come first, so that they are aligned.
+    let mut turn = 0u64;
+    while turn < 2 {
+        for &(place, kind) in parts {
+            let at = s.rp(from + place)?;
+            if at == 0 || (kind > TEXTS) != (turn == 0) { continue; }
+            if kind != TEXT { s.wp(to + place, list)?; }
+            let mut n = 0u64;
+            loop {
+                let one = if kind == TEXT { at } else { s.rp(at + word * n)? };
+                if one == 0 { s.wp(list, 0)?; list += word; break; }
+                let k = if kind > TEXTS { kind } else { s.length(one, 1)? + 1 };
+                let p = s.span(one, k, READ)?;
+                s.give(next, p, k)?;
+                s.wp(if kind == TEXT { to + place } else { list }, next)?;
+                next += k;
+                if kind == TEXT { break; }
+                list += word;
+                n += 1;
+            }
+        }
+        turn += 1;
+    }
+    Ok((0, need))
+}
+/// The WSAAsyncGet functions: partial, as they ask at once, and the message is posted before they return. `from` is what
+/// the blocking function gave, or 0.
+fn tell<S: Sys>(s: &S, window: u64, message: u64, from: u64, head: u64, parts: &[(u64, u64)], to: u64, size: u64) -> Answer {
+    if s.p(WSA_STARTED) == 0 { set_last_error(s, 10093); return Ok(0); }
+    let (error, need) = if from == 0 { (last_error(s) & 0xFFFF, 0) } else { pack(s, from, head, parts, to, size & 0xFFFFFFFF)? };
     // Any number but 0 is a task's.
     let task = 0x4D31;
-    if crate::window::PostMessageW(s, window, message, task, need | (error << 16))? == 0 { set_last_error(s, 10022); return Ok(0); }
+    if crate::window::PostMessageW(s, window, message, task, need & 0xFFFF | (error << 16))? == 0 { set_last_error(s, 10022); return Ok(0); }
     Ok(task)
 }
+fn tell_host<S: Sys>(s: &S, window: u64, message: u64, from: u64, to: u64, size: u64) -> Answer {
+    let word = s.word(to);
+    let each = if from == 0 { 4 } else { s.r16(from + 2 * word + 2)? };
+    tell(s, window, message, from, 4 * word, &[(0, TEXT), (word, TEXTS), (3 * word, each)], to, size)
+}
+/// The protocol of a SERVENT is before the port in 64 bits, and behind it in 32.
+fn tell_service<S: Sys>(s: &S, window: u64, message: u64, from: u64, to: u64, size: u64) -> Answer {
+    let word = s.word(to);
+    tell(s, window, message, from, 4 * word, &[(0, TEXT), (word, TEXTS), (if word == 4 { 12 } else { 16 }, TEXT)], to, size)
+}
+fn tell_protocol<S: Sys>(s: &S, window: u64, message: u64, from: u64, to: u64, size: u64) -> Answer {
+    let word = s.word(to);
+    tell(s, window, message, from, 3 * word, &[(0, TEXT), (word, TEXTS)], to, size)
+}
+pub fn WSAAsyncGetHostByName<S: Sys>(s: &S, window: u64, message: u64, name: u64, to: u64, size: u64) -> Answer { let from = gethostbyname(s, name)?; tell_host(s, window, message, from, to, size) }
+pub fn WSAAsyncGetHostByAddr<S: Sys>(s: &S, window: u64, message: u64, address: u64, n: u64, family: u64, to: u64, size: u64) -> Answer { let from = gethostbyaddr(s, address, n, family)?; tell_host(s, window, message, from, to, size) }
+pub fn WSAAsyncGetServByName<S: Sys>(s: &S, window: u64, message: u64, name: u64, protocol: u64, to: u64, size: u64) -> Answer { let from = getservbyname(s, name, protocol)?; tell_service(s, window, message, from, to, size) }
+pub fn WSAAsyncGetServByPort<S: Sys>(s: &S, window: u64, message: u64, port: u64, protocol: u64, to: u64, size: u64) -> Answer { let from = getservbyport(s, port, protocol)?; tell_service(s, window, message, from, to, size) }
+pub fn WSAAsyncGetProtoByName<S: Sys>(s: &S, window: u64, message: u64, name: u64, to: u64, size: u64) -> Answer { let from = getprotobyname(s, name)?; tell_protocol(s, window, message, from, to, size) }
+pub fn WSAAsyncGetProtoByNumber<S: Sys>(s: &S, window: u64, message: u64, number: u64, to: u64, size: u64) -> Answer { let from = getprotobynumber(s, number)?; tell_protocol(s, window, message, from, to, size) }
 /// WSACancelAsyncRequest: WSAEALREADY, as every request is done.
 pub fn WSACancelAsyncRequest<S: Sys>(s: &S, _task: u64) -> Answer { wsa_fail(s, 10037) }
 
@@ -387,19 +447,21 @@ pub fn IcmpParseReplies<S: Sys>(s: &S, to: u64, room: u64) -> Answer { if room &
 
 // The IP helper.
 
-/// NotifyAddrChange: partial. Mast doesn't watch the Mac's addresses, so the OVERLAPPED stays pending; without one the call
-/// waits for a change, which here never comes.
-pub fn NotifyAddrChange<S: Sys>(s: &S, handle: u64, overlapped: u64) -> Answer {
-    if handle == 0 || overlapped == 0 { loop { crate::k_base::Sleep(s, 0x7FFFFFFF)?; } }
+/// NotifyAddrChange and NotifyRouteChange: the OVERLAPPED ends with the next change, and without one the call waits for it.
+pub fn NotifyAddrChange<S: Sys>(s: &S, handle: u64, overlapped: u64) -> Answer { notify(s, handle, overlapped, crate::netwatch::ADDRESSES) }
+pub fn NotifyRouteChange<S: Sys>(s: &S, handle: u64, overlapped: u64) -> Answer { notify(s, handle, overlapped, crate::netwatch::ROUTES) }
+fn notify<S: Sys>(s: &S, handle: u64, overlapped: u64, kind: u64) -> Answer {
+    if handle == 0 || overlapped == 0 { crate::netwatch::sleep_until(s, kind)?; return Ok(0); }
     s.wp(overlapped, 0x103)?;
     // A handle that isn't to be closed, as the page says.
     crate::layout::set_handle(s, handle, crate::k_process::kept(s, crate::k_process::MORE))?;
+    crate::netwatch::end_with(s, kind, overlapped);
     Ok(997)
 }
-pub fn NotifyRouteChange<S: Sys>(s: &S, handle: u64, overlapped: u64) -> Answer { NotifyAddrChange(s, handle, overlapped) }
 /// CancelIPChangeNotify: the request ends with STATUS_CANCELLED.
 pub fn CancelIPChangeNotify<S: Sys>(s: &S, overlapped: u64) -> Answer {
     if overlapped == 0 || crate::layout::status(s, overlapped)? != 0x103 { return Ok(0); }
+    crate::netwatch::forget(s, overlapped);
     s.wp(overlapped, 0xC0000120)?;
     let event = crate::layout::event(s, overlapped)?;
     if event != 0 { crate::k_base::SetEvent(s, event)?; }

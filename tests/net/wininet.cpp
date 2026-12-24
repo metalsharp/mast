@@ -325,7 +325,12 @@ static void logins() {
     SAYS(as_user("/basic", "user", "secret", INTERNET_FLAG_NO_AUTH), "401 out");
     SAYS(as_user("/digest", "user", "secret", 0), "200 in");
     SAYS(as_user("/digest", "user", "wrong", 0), "401 out");
-    SAYS(as_user("/ntlm", "user", "secret", 0), "401 out");
+    SAYS(as_user("/ntlm", "user", "secret", 0), "401 out: password");
+    // NTLM, or what a server has instead of it, is chosen by itself.
+    auto t = as_user("/ntlm", "TESTS\\J\xC3\xB6RG", "P\xC3\xA4ssword 1", 0);
+    SAYS(t.substr(0, 16), "200 TESTS\\J\xC3\xB6RG ");
+    t = as_user("/ntlm/kerberos", "TESTS\\J\xC3\xB6RG", "P\xC3\xA4ssword 1", 0);
+    SAYS(t.substr(0, 16), "200 TESTS\\J\xC3\xB6RG ");
     // By options after the first answer, on the same request.
     Request r("http", "GET", "/basic");
     CHECK(HttpSendRequestA(r, nullptr, 0, nullptr, 0));
@@ -412,6 +417,231 @@ static void certificates() {
         CHECK(InternetSetOptionA(q, INTERNET_OPTION_SECURITY_FLAGS, &v, sizeof v));
         if (f) CHECK(HttpSendRequestA(q, nullptr, 0, nullptr, 0)); else FAILS(HttpSendRequestA(q, nullptr, 0, nullptr, 0), ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR);
     }
+}
+
+// The program's own certificates: the server's question ends the first request, and the second goes on with one, or without.
+static void identities() {
+    PCCERT_CONTEXT client = own_certificate("client");
+    DWORD ignore = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+    char b[64];
+    DWORD n;
+    for (const char *server : { "demands", "asks" }) for (bool with : { true, false }) {
+        Request r(server, "GET", "/who", INTERNET_FLAG_SECURE);
+        CHECK(InternetSetOptionA(r, INTERNET_OPTION_SECURITY_FLAGS, &ignore, sizeof ignore));
+        FAILS(HttpSendRequestA(r, nullptr, 0, nullptr, 0), ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED);
+        if (with) CHECK(InternetSetOptionA(r, INTERNET_OPTION_CLIENT_CERT_CONTEXT, (void *)client, sizeof *client));
+        if (!with && !strcmp(server, "demands")) { FAILS(HttpSendRequestA(r, nullptr, 0, nullptr, 0), ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED); continue; }
+        CHECK(HttpSendRequestA(r, nullptr, 0, nullptr, 0));
+        CHECK(InternetReadFile(r, b, sizeof b, &n));
+        SAYS(std::string(b, std::min(n, 7ul)), with ? "client " : "nobody ");
+    }
+    CertFreeCertificateContext(client);
+}
+
+static void http2() {
+    DWORD ignore = SECURITY_FLAG_IGNORE_UNKNOWN_CA, protocols = 2, used = 0, n;      // HTTP_PROTOCOL_FLAG_HTTP2
+    auto ask = [&](const char *server, const char *path, bool wanted, const char *verb = "GET", const std::string &body = "") {
+        Request r(server, verb, path, INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD);
+        CHECK(InternetSetOptionA(r, INTERNET_OPTION_SECURITY_FLAGS, &ignore, sizeof ignore));
+        if (wanted) CHECK(InternetSetOptionA(r, INTERNET_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof protocols));
+        if (!HttpSendRequestA(r, nullptr, 0, (void *)body.data(), (DWORD)body.size())) return "error " + std::to_string(GetLastError());
+        CHECK(InternetQueryOptionA(r, INTERNET_OPTION_HTTP_PROTOCOL_USED, &used, &(n = sizeof used)));
+        return std::to_string(status(r)) + " " + read_all(r);
+    };
+    SAYS(ask("two", "/plain", false), "200 hello, world");
+    IS(used, 0);
+    SAYS(ask("two", "/plain", true), "200 hello, world");
+    IS(used, 2);
+    SAYS(ask("good", "/plain", true).substr(0, 4), "200 ");
+    IS(used, 0);
+    auto same = ask("two", "/number", true);
+    SAYS(ask("two", "/number", true), same);
+    SAYS(ask("two", "/to?/plain", true), "200 hello, world");
+    SAYS(ask("two", "/frames", true), "200 one two");
+    SAYS(ask("two", "/older", true).substr(0, 4), "404 ");     // as HTTP/1.1 has no such page
+    IS(used, 0);
+    std::string big(500000, 0);
+    for (size_t i = 0; i < big.size(); i++) big[i] = (char)(i * 7 + i / 251);
+    SAYS(ask("two", "/count", true, "POST", big), "200 500000 1");
+    SAYS(ask("two", "/wrong/lines", true).substr(0, 6), "error ");
+    // It is a session's setting too.
+    HINTERNET old = session;
+    session = InternetOpenA(AGENT, INTERNET_OPEN_TYPE_DIRECT, nullptr, nullptr, 0);
+    CHECK(InternetSetOptionA(session, INTERNET_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof protocols));
+    SAYS(ask("two", "/plain", false), "200 hello, world");
+    IS(used, 2);
+    InternetCloseHandle(session);
+    session = old;
+}
+
+// FTP, whose server is ftp.py. Each connection finds its files anew.
+static std::string reply() {
+    DWORD e = 0, n = 0;
+    char b[1024];
+    if (InternetGetLastResponseInfoA(&e, nullptr, &n)) return "";
+    IS(GetLastError(), ERROR_INSUFFICIENT_BUFFER);
+    CHECK(n < sizeof b);
+    CHECK(InternetGetLastResponseInfoA(&e, b, &n) && n == strlen(b));
+    return b;
+}
+static std::string listed(HINTERNET c, const char *what) {
+    WIN32_FIND_DATAA d;
+    HINTERNET f = FtpFindFirstFileA(c, what, &d, INTERNET_FLAG_RELOAD, 0);
+    if (!f) return "error " + std::to_string(GetLastError());
+    std::string t;
+    do {
+        SYSTEMTIME s;
+        FileTimeToSystemTime(&d.ftLastWriteTime, &s);
+        char b[400];
+        snprintf(b, sizeof b, "%s %s%llu %04d-%02d-%02d %02d:%02d;", d.cFileName, d.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY ? "folder " : "", (unsigned long long)d.nFileSizeHigh << 32 | d.nFileSizeLow, s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute);
+        t += b;
+    } while (InternetFindNextFileA(f, &d));
+    IS(GetLastError(), ERROR_NO_MORE_FILES);
+    CHECK(InternetCloseHandle(f));
+    return t;
+}
+static std::string contents(const char *path) {
+    std::string t;
+    if (FILE *f = fopen(path, "rb")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f))) t.append(b, n); fclose(f); } else t = "no file";
+    return t;
+}
+static void ftp() {
+    auto port = (INTERNET_PORT)ports["ftp"];
+    FAILS(InternetConnectA(session, "127.0.0.1", port, "nobody", "x", INTERNET_SERVICE_FTP, 0, 0), ERROR_INTERNET_INCORRECT_USER_NAME);
+    FAILS(InternetConnectA(session, "127.0.0.1", port, "anonymous", "x", INTERNET_SERVICE_FTP, 0, 0), ERROR_INTERNET_INCORRECT_PASSWORD);
+    SAYS(reply(), "530 Login incorrect.\r\n");
+    FAILS(InternetConnectA(session, "127.0.0.1", port, nullptr, "x", INTERNET_SERVICE_FTP, 0, 0), ERROR_INVALID_PARAMETER);
+    FAILS(InternetConnectA(session, "127.0.0.1", (INTERNET_PORT)ports["closed"], nullptr, nullptr, INTERNET_SERVICE_FTP, 0, 0), ERROR_INTERNET_CANNOT_CONNECT);
+    HINTERNET w = InternetConnectW(session, L"127.0.0.1", port, L"J\xF6rg", L"geheim: /@", INTERNET_SERVICE_FTP, INTERNET_FLAG_PASSIVE, 0);
+    CHECK(w);
+    HINTERNET c = InternetConnectA(session, "127.0.0.1", port, nullptr, nullptr, INTERNET_SERVICE_FTP, 0, 0);
+    CHECK(c);
+    DWORD v = 0, n = sizeof v;
+    CHECK(InternetQueryOptionA(c, INTERNET_OPTION_HANDLE_TYPE, &v, &n));
+    IS(v, INTERNET_HANDLE_TYPE_CONNECT_FTP);
+    FAILS(HttpOpenRequestA(c, "GET", "/", nullptr, nullptr, nullptr, 0, 0), ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+    // Folders.
+    char b[1000];
+    CHECK(FtpCreateDirectoryA(c, "\\pub\\new \"one\""));
+    CHECK(FtpSetCurrentDirectoryA(c, "pub/new \"one\""));
+    n = sizeof b;
+    CHECK(FtpGetCurrentDirectoryA(c, b, &n));
+    SAYS(b, "/pub/new \"one\"");
+    IS(n, strlen(b));
+    n = 14;
+    FAILS(FtpGetCurrentDirectoryA(c, b, &n), ERROR_INSUFFICIENT_BUFFER);
+    IS(n, 15);
+    WCHAR wide[100];
+    n = 100;
+    CHECK(FtpGetCurrentDirectoryW(c, wide, &n) && !wcscmp(wide, L"/pub/new \"one\""));
+    CHECK(FtpSetCurrentDirectoryW(c, L"/"));
+    CHECK(FtpRemoveDirectoryA(c, "pub/new \"one\""));
+    FAILS(FtpRemoveDirectoryA(c, "pub/new \"one\""), ERROR_INTERNET_EXTENDED_ERROR);
+    SAYS(reply(), "550 not there\r\n");
+    // Two commands in one name are none.
+    FAILS(FtpDeleteFileA(c, "x\r\nDELE small.txt"), ERROR_INVALID_PARAMETER);
+    // Listings of two kinds, and what is found in them.
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    auto all = listed(c, nullptr);
+    SAYS(all.substr(0, all.find("now.log")), "folder folder 0 2020-01-31 00:00;small.txt 10 2021-02-03 00:00;more than 4 GB 5000000000 1999-12-31 00:00;link 9 2022-03-04 00:00;");
+    snprintf(b, sizeof b, "now.log 0 %04d-%02d-%02d", now.wYear, now.wMonth, now.wDay);
+    CHECK(has(all, b));
+    SAYS(listed(c, "*.TXT"), "small.txt 10 2021-02-03 00:00;");
+    SAYS(listed(c, "/f?lder"), "folder folder 0 2020-01-31 00:00;");
+    CHECK(listed(c, "*.*") == all);
+    SAYS(listed(c, "*.none"), "error 18");
+    SAYS(listed(c, "none"), "error 12003");
+    CHECK(FtpCommandA(c, FALSE, FTP_TRANSFER_TYPE_ASCII, "SITE dos", 0, nullptr));
+    SAYS(listed(c, ""), "folder folder 0 2020-01-31 00:05;small.txt 10 2021-02-03 15:04;");
+    WIN32_FIND_DATAW dw;
+    HINTERNET f = FtpFindFirstFileW(c, L"small*", &dw, 0, 0);
+    CHECK(f && !wcscmp(dw.cFileName, L"small.txt") && dw.nFileSizeLow == 10);
+    FAILS(InternetFindNextFileW(f, &dw), ERROR_NO_MORE_FILES);
+    InternetCloseHandle(f);
+    // Reading.
+    FAILS(FtpOpenFileA(c, "none", GENERIC_READ, FTP_TRANSFER_TYPE_BINARY, 0), ERROR_INTERNET_EXTENDED_ERROR);
+    SAYS(reply(), "550 none: No such file or directory\r\n");
+    FAILS(FtpOpenFileA(c, "small.txt", GENERIC_READ | GENERIC_WRITE, 0, 0), ERROR_INVALID_PARAMETER);
+    f = FtpOpenFileA(c, "small.txt", GENERIC_READ, FTP_TRANSFER_TYPE_ASCII, 0);
+    CHECK(f);
+    IS(FtpGetFileSize(f, &v), 10);
+    FAILS(FtpDeleteFileA(c, "small.txt"), ERROR_FTP_TRANSFER_IN_PROGRESS);
+    FAILS(InternetWriteFile(f, "x", 1, &n), ERROR_INTERNET_INVALID_OPERATION);
+    CHECK(InternetQueryDataAvailable(f, &n, 0, 0) && n == 10);
+    SAYS(read_all(f), "one\r\ntwo\r\n");
+    CHECK(InternetReadFile(f, b, 1, &n) && n == 0);
+    CHECK(InternetCloseHandle(f));
+    std::string big(1024000, 0);
+    for (size_t i = 0; i < big.size(); i++) big[i] = (char)i;
+    CHECK(FtpSetCurrentDirectoryA(c, "/pub/deep"));
+    f = FtpOpenFileA(c, "a b.bin", GENERIC_READ, FTP_TRANSFER_TYPE_BINARY, 0);
+    IS(FtpGetFileSize(f, nullptr), big.size());
+    CHECK(read_all(f) == big);
+    CHECK(InternetCloseHandle(f));
+    // One that is closed before its end leaves the connection as it was, also with EPSV.
+    CHECK(FtpCommandA(c, FALSE, 0, "SITE epsv", 0, nullptr));
+    f = FtpOpenFileA(c, "a b.bin", GENERIC_READ, FTP_TRANSFER_TYPE_BINARY, 0);
+    CHECK(InternetReadFile(f, b, 10, &n) && n == 10);
+    CHECK(InternetCloseHandle(f));
+    CHECK(FtpSetCurrentDirectoryA(c, "/"));
+    // Writing.
+    f = FtpOpenFileA(c, "up.bin", GENERIC_WRITE, FTP_TRANSFER_TYPE_BINARY, 0);
+    FAILS(InternetReadFile(f, b, 1, &n), ERROR_INTERNET_INVALID_OPERATION);
+    for (size_t at = 0; at < big.size(); at += n) if (!InternetWriteFile(f, &big[at], (DWORD)std::min<size_t>(100000, big.size() - at), &n)) { CHECK(!"written"); break; }
+    CHECK(InternetCloseHandle(f));
+    FAILS(FtpOpenFileA(c, "forbidden", GENERIC_WRITE, FTP_TRANSFER_TYPE_BINARY, 0), ERROR_INTERNET_EXTENDED_ERROR);
+    f = FtpOpenFileA(c, "full", GENERIC_WRITE, FTP_TRANSFER_TYPE_BINARY, 0);
+    CHECK(InternetWriteFile(f, "x", 1, &n));
+    FAILS(InternetCloseHandle(f), ERROR_INTERNET_EXTENDED_ERROR);
+    // Whole files, to and from the program's own.
+    CHECK(FtpRenameFileA(c, "up.bin", "pub/up.bin"));
+    CHECK(FtpGetFileA(c, "pub/up.bin", "down.bin", TRUE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0));
+    CHECK(contents("down.bin") == big);
+    FAILS(FtpGetFileA(c, "pub/up.bin", "down.bin", TRUE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0), ERROR_FILE_EXISTS);
+    FAILS(FtpGetFileW(c, L"none", L"down.bin", FALSE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0), ERROR_INTERNET_EXTENDED_ERROR);
+    CHECK(contents("down.bin") == big);
+    CHECK(FtpPutFileA(c, "down.bin", "again.bin", FTP_TRANSFER_TYPE_BINARY, 0));
+    CHECK(FtpGetFileW(c, L"again.bin", L"down.bin", FALSE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0));
+    CHECK(contents("down.bin") == big);
+    FAILS(FtpPutFileA(c, "nothing.bin", "x", FTP_TRANSFER_TYPE_BINARY, 0), ERROR_FILE_NOT_FOUND);
+    FAILS(FtpPutFileA(c, "down.bin", "full", FTP_TRANSFER_TYPE_BINARY, 0), ERROR_INTERNET_EXTENDED_ERROR);
+    DeleteFileA("down.bin");
+    CHECK(FtpDeleteFileA(c, "again.bin"));
+    // Any command.
+    CHECK(FtpCommandA(c, FALSE, FTP_TRANSFER_TYPE_BINARY, "TYPE I", 0, nullptr));
+    CHECK(FtpCommandA(c, FALSE, FTP_TRANSFER_TYPE_BINARY, "SIZE pub/up.bin", 0, nullptr));
+    SAYS(reply(), "213 1024000\r\n");
+    FAILS(FtpCommandA(c, FALSE, FTP_TRANSFER_TYPE_BINARY, "NONSENSE", 0, nullptr), ERROR_INTERNET_EXTENDED_ERROR);
+    f = nullptr;
+    CHECK(FtpCommandA(c, TRUE, FTP_TRANSFER_TYPE_ASCII, "RETR small.txt", 0, &f) && f);
+    SAYS(read_all(f), "one\r\ntwo\r\n");
+    CHECK(InternetCloseHandle(f));
+    get("/counted?ftp+QUIT");
+    CHECK(InternetCloseHandle(w));
+    CHECK(InternetCloseHandle(c));
+    int left = 0;
+    for (int i = 0; i < 100 && left < 2; i++) { left += atoi(get("/counted?ftp+QUIT").c_str() + strlen("200 ")); Sleep(20); }
+    IS(left, 2);
+    // By URL.
+    auto at = [&](const std::string &who, const std::string &path, DWORD flags = 0) {
+        HINTERNET h = InternetOpenUrlA(session, ("ftp://" + who + "127.0.0.1:" + std::to_string(port) + path).c_str(), nullptr, 0, flags, 0);
+        if (!h) return "error " + std::to_string(GetLastError());
+        auto t = read_all(h);
+        CHECK(InternetCloseHandle(h));
+        return t;
+    };
+    SAYS(at("", "/small.txt"), "one\r\ntwo\r\n");
+    SAYS(at("J%C3%B6rg:geheim%3A%20%2F%40@", "/small.txt;type=a"), "one\r\ntwo\r\n");
+    CHECK(at("", "/pub/deep/a%20b.bin") == big);
+    SAYS(at("", "/none.txt"), "error 12003");
+    SAYS(reply(), "550 none.txt: No such file or directory\r\n");
+    SAYS(at("nobody@", "/small.txt"), "error 12013");
+    CHECK(has(at("", "/"), "<a href=\"folder/\">folder/</a>") && has(at("", "/"), "<a href=\"more%20than%204%20GB\">more than 4 GB</a> 5000000000"));
+    CHECK(has(at("", "/pub"), "<title>/pub</title>"));
+    auto raw = at("", "/", INTERNET_FLAG_RAW_DATA);
+    IS(raw.size(), 5 * sizeof(WIN32_FIND_DATAA));
+    CHECK(!strcmp(((WIN32_FIND_DATAA *)raw.data())[1].cFileName, "small.txt"));
 }
 
 static void failures_() {
@@ -583,6 +813,36 @@ static void async() {
         sequence();
     }
     CHECK(wait_done(closed_));
+    {
+        // FTP gives its handles by the callback.
+        sequence();
+        FAILS(InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)ports["ftp"], nullptr, nullptr, INTERNET_SERVICE_FTP, 0, 42), ERROR_IO_PENDING);
+        CHECK(wait_done());
+        IS(last_error, 0);
+        HINTERNET c = (HINTERNET)last_result;
+        CHECK(sequence().rfind("10 11 20 21 41 30 31 40 41 30 31 40 41 60 100", 0) == 0);
+        FAILS(FtpSetCurrentDirectoryA(c, "none"), ERROR_IO_PENDING);
+        CHECK(wait_done());
+        IS(last_error, ERROR_INTERNET_EXTENDED_ERROR);
+        SAYS(reply(), "550 none: No such directory\r\n");
+        FAILS(FtpOpenFileA(c, "small.txt", GENERIC_READ, FTP_TRANSFER_TYPE_BINARY, 51), ERROR_IO_PENDING);
+        CHECK(wait_done());
+        HINTERNET f = (HINTERNET)last_result;
+        char b[100];
+        DWORD n = 0;
+        if (!InternetReadFile(f, b, sizeof b, &n)) { IS(GetLastError(), ERROR_IO_PENDING); CHECK(wait_done()); IS(last_error, 0); }
+        IS(n, 10);
+        CHECK(InternetCloseHandle(c));                          // with the file on it
+        CHECK(wait_done(closed_));
+        FAILS(InternetReadFile(f, b, sizeof b, &n), ERROR_INVALID_HANDLE);
+        FAILS(InternetOpenUrlA(s, ("ftp://127.0.0.1:" + std::to_string(ports["ftp"]) + "/none").c_str(), nullptr, 0, 0, 52), ERROR_IO_PENDING);
+        CHECK(wait_done());
+        IS(last_result, 0);
+        IS(last_error, ERROR_INTERNET_EXTENDED_ERROR);
+        Sleep(50);
+        ResetEvent(closed_);
+        sequence();
+    }
     // Closed while it waits: the operation ends with 12017, then the handle's end is told, and nothing after it.
     HINTERNET c = InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)ports["silent"], nullptr, nullptr, INTERNET_SERVICE_HTTP, 0, 0);
     HINTERNET r = HttpOpenRequestA(c, "GET", "/", nullptr, nullptr, nullptr, 0, 42);
@@ -778,7 +1038,7 @@ static void denied() {
 int main(int argc, char **argv) {
     session = InternetOpenA(AGENT, INTERNET_OPEN_TYPE_DIRECT, nullptr, nullptr, 0);
     static const Test tests[] = { { "first", first }, { "structures", structures }, { "urls", urls }, { "headers", headers }, { "sending", sending }, { "parts", parts }, { "bodies", bodies }, { "redirects", redirects }, { "files", files },
-        { "decoding", decoding }, { "logins", logins }, { "cookies", cookies }, { "certificates", certificates }, { "failures", failures_ }, { "options", options }, { "proxies", proxies }, { "async", async }, { "many", many } };
+        { "decoding", decoding }, { "logins", logins }, { "cookies", cookies }, { "certificates", certificates }, { "identities", identities }, { "http2", http2 }, { "ftp", ftp }, { "failures", failures_ }, { "options", options }, { "proxies", proxies }, { "async", async }, { "many", many } };
     static const Test alone[] = { { "denied", denied } };
     if (argc > 1 && !strcmp(argv[1], "denied")) return run_tests(alone, 1, argc, argv);
     return run_tests(tests, sizeof tests / sizeof *tests, argc, argv);

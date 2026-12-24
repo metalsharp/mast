@@ -150,12 +150,13 @@ fn describe<S: Place>(s: &S, function: u64, callback: u64) {
 }
 
 // The room above 4 GB. Each call that uses it leaves an entry with the guest's stack pointer, so that what a call left
-// that never returned, for an exception or longjmp, is found by the next one, whose stack is above.
+// that never returned, for an exception or longjmp, is found by the next one, whose stack is above. A message that a function of
+// the runtime sends has that function's stack, and the function's own entry stays.
 const ENTRY_STACK: u64 = 0;
 const ENTRY_BEFORE: u64 = 8;
 const ENTRY_USED: u64 = 16;
 
-fn enter<S: Sys>(s: &S, stack: u64) -> Result<u64, Fault> {
+fn enter<S: Sys>(s: &S, stack: u64, inside: bool) -> Result<u64, Fault> {
     if s.t(NARROW_ROOM) == 0 {
         let Some(at) = vm::window(s, ROOM) else { return Err(Fault::Raise(crate::status::NO_MEMORY)); };
         s.set_t(NARROW_ROOM, at);
@@ -163,7 +164,7 @@ fn enter<S: Sys>(s: &S, stack: u64) -> Result<u64, Fault> {
     }
     loop {
         let top = s.t(NARROW_TOP);
-        if top == 0 || peek(top + ENTRY_STACK) > stack { break; }
+        if top == 0 || peek(top + ENTRY_STACK) > stack || (inside && peek(top + ENTRY_STACK) == stack) { break; }
         s.set_t(NARROW_USED, peek(top + ENTRY_USED));
         s.set_t(NARROW_TOP, peek(top + ENTRY_BEFORE));
     }
@@ -532,7 +533,7 @@ fn run<S: Sys>(s: &S, id: u64, d: u64, own: u64, stack: u64) -> Answer {
         return Ok(if kind(carries(class, peek(at - 8) & 0xFFFFFFFF).2) == HANDLE { handle_out(s, v) } else { v });
     }
     if !copies { return called(s, id, flags, list, n, d); }
-    let e = enter(s, stack)?;
+    let e = enter(s, stack, false)?;
     let before = scratch(s, 16 * n);
     copy(before, list + 8, 8 * n);
     let mut i = 0u64;
@@ -685,7 +686,7 @@ pub fn call_guest(s: &Mac, function: u64, arguments: &[u64], d: u64) -> Answer {
         // Changes come back into the runtime's structure. The room for what its pointers lead to is a call's of its own.
         if kind(peek(l + 16)) != IN {
             let id = other(peek(l + 16));
-            let e = enter(s, frame)?;
+            let e = enter(s, frame, true)?;
             let (mut k, mut kept) = (0u64, Ok(()));
             while k < peek(l + 24) && kept.is_ok() { kept = widen(s, id, peek(l + 8) + size(id, false) * k, peek(l) + size(id, true) * k); k += 1; }
             leave(s, e);
@@ -770,6 +771,36 @@ pub fn send(s: &Mac, proc: u64, arguments: &[u64], class: u64) -> Answer {
     call_guest(s, proc, arguments, d)
 }
 
+/// What lParam of a message leads to, in the 32-bit layout on the guest's stack: for hooks, which only look at it. The caller puts
+/// RSP back. What the guest can't be given is 0.
+pub fn lend<S: Sys>(s: &S, class: u64, message: u64, wp: u64, lp: u64) -> Answer {
+    if !is_wide(lp) { return Ok(lp); }
+    let message = message & 0xFFFFFFFF;
+    let (_, mut l, _) = carries(class, message);
+    if l == 0 { return Ok(if lp >> 63 != 0 { lp } else { lp & 0xFFFFFFFF }); }
+    if message == WM_NOTIFY || message == REFLECTED_NOTIFY { let n = notice(s, peek(lp), peek32(lp + 16)); if n != 0 { l = IO | n << 16; } }
+    let mut spare = s.t(RSP).wrapping_sub(16) & !15;
+    let at;
+    if kind(l) == IN || kind(l) == IO {
+        let (a, b, c) = (size(other(l), false), size(other(l), true), several(l, wp));
+        if c > 4096 { return Ok(0); }
+        spare = (spare - a * c) & !15;
+        s.span(spare, a * c, WRITE)?;
+        fill(spare, 0, a * c);
+        at = spare;
+        let mut k = 0u64;
+        while k < c { shrink(s, other(l), lp + b * k, at + a * k, &mut spare)?; k += 1; }
+    } else if kind(l) == TEXT || kind(l) == WIDE_TEXT {
+        let unit = kind(l) - TEXT + 1;
+        let n = (s.length(lp, unit)? + 1) * unit;
+        spare = (spare - n) & !15;
+        copy(s.span(spare, n, WRITE)?, s.span(lp, n, READ)?, n);
+        at = spare;
+    } else { return Ok(0); }
+    s.set_t(RSP, spare - 16);
+    Ok(at)
+}
+
 /// A message on its way to a procedure of Mast's: wParam and lParam in the 64-bit layout, and what `done` needs.
 #[derive(Clone, Copy)]
 pub struct Received { pub wp: u64, pub lp: u64, entry: u64, was_wp: u64, was_lp: u64, w: u64, l: u64 }
@@ -789,7 +820,7 @@ pub fn receive<S: Sys>(s: &S, class: u64, message: u64, wp: u64, lp: u64) -> Res
     if (message == WM_NOTIFY || message == REFLECTED_NOTIFY) && lp >= LEAST && lp >> 32 == 0 { let n = notice(s, handle_in(s, s.r32(lp)?), s.r32(lp + 8)?); if n != 0 { l = IO | n << 16; } }
     let (a, b) = (kind(w) >= IN && wp >= LEAST && wp >> 32 == 0, kind(l) >= IN && lp >= LEAST && lp >> 32 == 0);
     if !a && !b { return Ok(r); }
-    r.entry = enter(s, s.t(RSP))?;
+    r.entry = enter(s, s.t(RSP), true)?;
     if a { r.w = w; r.wp = taken(s, other(w), wp, 1, true)?; }
     if b { r.l = l; r.lp = taken(s, other(l), lp, several(l, wp), kind(l) != OUT)?; }
     Ok(r)

@@ -4,10 +4,15 @@
 //! Enhanced metafiles, by the published format [MS-EMF]. Playing one maps each record's coordinates by the metafile's own
 //! window, viewport and world transform into the rectangle asked for, and draws with gdi32's functions. Partial: a DC that
 //! records draws into a bitmap, and the metafile that comes of it has that picture and the program's comments rather than
-//! a record for each call; paths and palettes are left out when playing.
+//! a record for each call; when playing, palettes, color spaces and a layout from right to left are left out.
+//!
+//! A metafile that turns or shears is played by the DC's own world transform instead, as boxes and texts can't be mapped by
+//! their corners then: `P_TURNED`.
 
 use crate::effects::*;
 use crate::gdi::{self, of_type};
+use crate::gdi_shapes::{self, Map};
+use crate::region::Rect;
 use crate::k_base::fail;
 use crate::k_memory::free_guest;
 use crate::k_process::{PLAYING, RECORDINGS, kept};
@@ -340,7 +345,12 @@ const P_MODE: u64 = 160;
 const P_STATE: u64 = 168;
 const P_DEPTH: u64 = 168;
 pub const P_BEFORE: u64 = 176;
-const P_STACK: u64 = 184;
+/// Whether the DC's world transform does the mapping, which is then made of the state's, the base and the DC's own at P_OWN; and
+/// the DC's whole mapping before the playing, for regions, which have the device's coordinates.
+const P_TURNED: u64 = 184;
+const P_OWN: u64 = 192;
+const P_OUT: u64 = 240;
+const P_STACK: u64 = 288;
 const P_LEVELS: u64 = 16;
 pub const P_SIZE: u64 = P_STACK + P_STATE * P_LEVELS;
 
@@ -358,8 +368,28 @@ fn scales(p: u64) -> (f64, f64) {
     if peek(p + P_MODE) == 1 || wx == 0 || wy == 0 { return (1.0, 1.0); }
     (vx as f64 / wx as f64, vy as f64 / wy as f64)
 }
+fn map_at(m: u64) -> Map { Map { a: real(m), b: real(m + 8), c: real(m + 16), d: real(m + 24), e: real(m + 32), f: real(m + 40) } }
+/// Gives the DC the transform of the state as it is now, if it is the DC's to do.
+fn turn<S: Sys>(s: &S, p: u64, h: u64) {
+    if peek(p + P_TURNED) == 0 { return; }
+    let (sx, sy) = scales(p);
+    let page = Map { a: sx, b: 0.0, c: 0.0, d: sy, e: (peek(p + P_VIEW) as i64) as f64 - (peek(p + P_WINDOW) as i64) as f64 * sx, f: (peek(p + P_VIEW + 8) as i64) as f64 - (peek(p + P_WINDOW + 8) as i64) as f64 * sy };
+    gdi::replace_world(s, gdi::dc_of(s, h), map_at(p + P_WORLD).then(page).then(map_at(p + P_BASE)).then(map_at(p + P_OWN)));
+}
+/// Whether a record of the metafile turns what comes after it.
+fn turns<S: Sys>(s: &S, data: u64, size: u64) -> Result<bool, Fault> {
+    let mut at = 0u64;
+    while at + 8 <= size {
+        let (kind, n) = (s.r32(data + at)?, s.r32(data + at + 4)?);
+        if n < 8 || at + n > size { break; }
+        if (kind == 35 || kind == 36) && n >= 32 && (single(s.r32(data + at + 12)?) != 0.0 || single(s.r32(data + at + 16)?) != 0.0) { return Ok(true); }
+        at += n;
+    }
+    Ok(false)
+}
 /// A record's point in the DC's units.
 pub fn point(p: u64, x: i64, y: i64) -> (i64, i64) {
+    if peek(p + P_TURNED) != 0 { return (x, y); }
     let (x, y) = applied(p + P_WORLD, x as f64, y as f64);
     let (sx, sy) = scales(p);
     let x = (x - (peek(p + P_WINDOW) as i64) as f64) * sx + (peek(p + P_VIEW) as i64) as f64;
@@ -369,6 +399,7 @@ pub fn point(p: u64, x: i64, y: i64) -> (i64, i64) {
 }
 /// A length across or up, for widths of pens and heights of fonts.
 pub fn length_of(p: u64, v: i64, up: bool) -> i64 {
+    if peek(p + P_TURNED) != 0 { return v; }
     let (x0, y0) = point(p, 0, 0);
     let (x1, y1) = if up { point(p, 0, 1000) } else { point(p, 1000, 0) };
     let (dx, dy) = ((x1 - x0) as f64, (y1 - y0) as f64);
@@ -470,8 +501,69 @@ fn picture<S: Sys>(s: &S, h: u64, kind: u64, to: (u64, u64, u64, u64), from: (u6
 }
 
 fn long<S: Sys>(s: &S, at: u64) -> Result<u64, Fault> { s.r32(at) }
+/// The region of a record: RGNDATA at `at`, whose rectangles begin at 32, in the record's units. 0 if it doesn't fit.
+fn region_at<S: Sys>(s: &S, p: u64, at: u64, room: u64) -> Answer {
+    if room < 32 { return Ok(0); }
+    let n = long(s, at + 8)?;
+    if 32 + 16 * n > room { return Ok(0); }
+    let r = crate::region::new();
+    let mut i = 0u64;
+    while i < n {
+        let e = at + 32 + 16 * i;
+        let ((a, b), (c, d)) = (point(p, number(s, e)?, number(s, e + 4)?), point(p, number(s, e + 8)?, number(s, e + 12)?));
+        crate::region::add(r, Rect::new(if a < c { a } else { c }, if b < d { b } else { d }, if a < c { c } else { a }, if b < d { d } else { b }));
+        i += 1;
+    }
+    Ok(gdi::region_object(s, r))
+}
+/// A DC with the picture of a record, whose header and bits are that far from its start, and the bitmap in it: of one bit for a
+/// mask. The DC is 0 if there is none.
+fn source<S: Sys>(s: &S, h: u64, r: u64, size: u64, info: u64, bits: u64, usage: u64, mask: bool) -> Result<(u64, u64), Fault> {
+    if info == 0 || bits == 0 || info + 40 > size || bits >= size { return Ok((0, 0)); }
+    let dc = gdi::CreateCompatibleDC(s, 0)?;
+    let bitmap = if mask {
+        let rows = signed32(long(s, r + info + 8)?) as i64;
+        let rows = if rows < 0 { -rows } else { rows } as u64;
+        let b = gdi::CreateBitmap(s, long(s, r + info + 4)?, rows, 1, 1, 0)?;
+        gdi::SetDIBits(s, dc, b, 0, rows, r + bits, r + info, usage)?;
+        b
+    } else { gdi::CreateDIBitmap(s, h, r + info, 4, r + bits, r + info, usage)? };
+    if !mask { gdi::SelectObject(s, dc, bitmap)?; }
+    Ok((dc, bitmap))
+}
+fn end_source<S: Sys>(s: &S, one: (u64, u64)) -> Result<(), Fault> {
+    if one.0 != 0 { gdi::DeleteDC(s, one.0)?; }
+    if one.1 != 0 { gdi::DeleteObject(s, one.1)?; }
+    Ok(())
+}
+/// EMR_EXTCREATEPEN: an EXTLOGPEN of 32 bits at 28, with its picture, if it has one, at the places that 12 and 20 tell.
+fn long_pen<S: Sys>(s: &S, p: u64, r: u64, size: u64) -> Answer {
+    let (style, brush, count) = (long(s, r + 28)?, long(s, r + 36)?, long(s, r + 48)?);
+    let geometric = style & 0x10000 != 0;
+    let wide = if geometric { length_of(p, long(s, r + 32)? as i64, false) } else { 1 };
+    let g = guest_keep(s, 16 + 4 * 16);
+    if g == 0 { return Ok(0); }
+    s.clear(g, 16)?;
+    let (info, bits) = (long(s, r + 12)?, long(s, r + 20)?);
+    let pattern = info != 0 && info < size && bits == info + long(s, r + 16)?;
+    // BS_DIBPATTERNPT 6 for all that have a picture.
+    s.w32(g, if brush < 3 { brush } else if pattern { 6 } else { 0 })?;
+    s.w32(g + 4, if brush >= 3 && pattern { 0 } else { long(s, r + 40)? })?;
+    s.w64(g + 8, if brush >= 3 && pattern { r + info } else { long(s, r + 44)? })?;
+    let n = if style & 0xF == 7 && count <= 16 && 52 + 4 * count <= size { count } else { 0 };
+    let mut i = 0u64;
+    while i < n { let v = long(s, r + 52 + 4 * i)?; s.w32(g + 16 + 4 * i, if geometric { length_of(p, v as i64, false) as u64 } else { v })?; i += 1; }
+    let o = gdi::ExtCreatePen(s, style, wide as u64, g, n, if n != 0 { g + 16 } else { 0 })?;
+    free_guest(s, g);
+    if o != 0 { Ok(o) } else { gdi::CreatePen(s, if style & 15 > 6 { 0 } else { style & 15 }, wide as u64, long(s, r + 40)?) }
+}
 /// Draws one record: `r` is in the program's memory, `table` the handles of the metafile, `handles` of them.
 pub fn play<S: Sys>(s: &S, p: u64, h: u64, table: u64, handles: u64, r: u64) -> Result<bool, Fault> {
+    let good = play_one(s, p, h, table, handles, r)?;
+    match s.r32(r)? { 9..=12 | 17 | 31 | 32 | 34 | 35 | 36 => turn(s, p, h), _ => {} }
+    Ok(good)
+}
+fn play_one<S: Sys>(s: &S, p: u64, h: u64, table: u64, handles: u64, r: u64) -> Result<bool, Fault> {
     let (kind, size) = (s.r32(r)?, s.r32(r + 4)?);
     match kind {
         2..=6 | 85..=89 => {
@@ -495,6 +587,86 @@ pub fn play<S: Sys>(s: &S, p: u64, h: u64, table: u64, handles: u64, r: u64) -> 
             if g == 0 { return Ok(false); }
             points(s, p, r + 32 + 4 * count, n, small, g)?;
             if kind == 7 || kind == 90 { gdi::PolyPolyline(s, h, g, r + 32, count)?; } else { gdi::PolyPolygon(s, h, g, r + 32, count)?; }
+            free_guest(s, g);
+        }
+        56 | 92 => {
+            let small = kind == 92;
+            let n = long(s, r + 24)?;
+            let kinds = 28 + n * (if small { 4 } else { 8 });
+            if kinds + n > size || n == 0 { return Ok(true); }
+            let g = guest_keep(s, 8 * n);
+            if g == 0 { return Ok(false); }
+            points(s, p, r + 28, n, small, g)?;
+            gdi::poly_draw(s, h, g, r + kinds, n)?;
+            free_guest(s, g);
+        }
+        41 => {
+            let (x, y) = at_point(s, p, r + 8)?;
+            gdi::AngleArc(s, h, x, y, length_of(p, long(s, r + 16)? as i64, false) as u64, long(s, r + 20)?, long(s, r + 24)?)?;
+        }
+        // The limit is a float; the format's text has it as a whole number, so a small one is that.
+        58 => { let v = long(s, r + 8)?; gdi::SetMiterLimit(s, h, if v < 0x10000 { (v as f32).to_bits() as u64 } else { v }, 0)?; }
+        59 => { gdi_shapes::BeginPath(s, h)?; }
+        60 => { gdi_shapes::EndPath(s, h)?; }
+        61 => { gdi_shapes::CloseFigure(s, h)?; }
+        62 => { gdi_shapes::FillPath(s, h)?; }
+        63 => { gdi_shapes::StrokeAndFillPath(s, h)?; }
+        64 => { gdi_shapes::StrokePath(s, h)?; }
+        65 => { gdi_shapes::FlattenPath(s, h)?; }
+        66 => { gdi_shapes::WidenPath(s, h)?; }
+        67 => { gdi_shapes::SelectClipPath(s, h, long(s, r + 8)?)?; }
+        68 => { gdi_shapes::AbortPath(s, h)?; }
+        71 | 72 | 73 | 74 => {
+            let from = match kind { 71 => 32, 72 => 40, _ => 28 };
+            if size < from { return Ok(true); }
+            let rgn = region_at(s, p, r + from, size - from)?;
+            if rgn == 0 { return Ok(true); }
+            let i = if kind < 73 { long(s, r + 28)? } else { 0 };
+            let brush = if i & 0x80000000 != 0 { gdi::GetStockObject(s, i & 0x7FFFFFFF)? } else if i < handles { s.r64(table + 8 * i)? } else { 0 };
+            match kind {
+                71 => gdi::FillRgn(s, h, rgn, brush)?,
+                72 => gdi::FrameRgn(s, h, rgn, brush, length_of(p, number(s, r + 32)?, false) as u64, length_of(p, number(s, r + 36)?, true) as u64)?,
+                73 => gdi::InvertRgn(s, h, rgn)?,
+                _ => gdi::PaintRgn(s, h, rgn)?,
+            };
+            gdi::DeleteObject(s, rgn)?;
+        }
+        78 => {
+            let to = at_box(s, p, r + 24, r + 32)?;
+            let from = source(s, h, r, size, long(s, r + 84)?, long(s, r + 92)?, long(s, r + 80)?, false)?;
+            let mask = source(s, h, r, size, long(s, r + 112)?, long(s, r + 120)?, long(s, r + 108)?, true)?;
+            // The mask has the record's own size; if the picture gets another, it can't be used.
+            let fits = to.2 == long(s, r + 32)? && to.3 == long(s, r + 36)?;
+            let how = long(s, r + 40)?;
+            if mask.1 != 0 && fits { gdi::MaskBlt(s, h, to.0, to.1, to.2, to.3, from.0, long(s, r + 44)?, long(s, r + 48)?, mask.1, long(s, r + 100)?, long(s, r + 104)?, how)?; }
+            else if from.0 != 0 { gdi::StretchBlt(s, h, to.0, to.1, to.2, to.3, from.0, long(s, r + 44)?, long(s, r + 48)?, long(s, r + 32)?, long(s, r + 36)?, how & 0xFFFFFF)?; }
+            else { gdi::PatBlt(s, h, to.0, to.1, to.2, to.3, how & 0xFFFFFF)?; }
+            end_source(s, from)?;
+            end_source(s, mask)?;
+        }
+        79 => {
+            let from = source(s, h, r, size, long(s, r + 96)?, long(s, r + 104)?, long(s, r + 92)?, false)?;
+            let mask = source(s, h, r, size, long(s, r + 124)?, long(s, r + 132)?, long(s, r + 120)?, true)?;
+            let g = guest_keep(s, 24);
+            if from.0 != 0 && g != 0 {
+                points(s, p, r + 24, 3, false, g)?;
+                gdi::PlgBlt(s, h, g, from.0, long(s, r + 48)?, long(s, r + 52)?, long(s, r + 56)?, long(s, r + 60)?, mask.1, long(s, r + 112)?, long(s, r + 116)?)?;
+            }
+            if g != 0 { free_guest(s, g); }
+            end_source(s, from)?;
+            end_source(s, mask)?;
+        }
+        118 => {
+            // The corners, TRIVERTEX, at 36, then the numbers of each rectangle's or triangle's.
+            let (n, m, mode) = (long(s, r + 24)?, long(s, r + 28)?, long(s, r + 32)?);
+            if n == 0 || 36 + 16 * n + m * (if mode == 2 { 12 } else { 8 }) > size { return Ok(true); }
+            let g = guest_keep(s, 16 * n);
+            if g == 0 { return Ok(false); }
+            let from = s.span(r + 36, 16 * n, READ)?;
+            s.give(g, from, 16 * n)?;
+            let mut i = 0u64;
+            while i < n { let (x, y) = at_point(s, p, r + 36 + 16 * i)?; s.w32(g + 16 * i, x)?; s.w32(g + 16 * i + 4, y)?; i += 1; }
+            crate::gradient::GdiGradientFill(s, h, g, n, r + 36 + 16 * n, m, mode)?;
             free_guest(s, g);
         }
         9 => { poke(p + P_WINDOW + 16, signed32(long(s, r + 8)?)); poke(p + P_WINDOW + 24, signed32(long(s, r + 12)?)); }
@@ -565,13 +737,7 @@ pub fn play<S: Sys>(s: &S, p: u64, h: u64, table: u64, handles: u64, r: u64) -> 
             if o != 0 { gdi::SelectObject(s, h, o)?; }
         }
         38 => { let w = length_of(p, signed32(long(s, r + 16)?) as i64, false); let o = gdi::CreatePen(s, long(s, r + 12)?, w as u64, long(s, r + 24)?)?; placed(s, table, handles, long(s, r + 8)?, o)?; }
-        // EMR_EXTCREATEPEN: an EXTLOGPEN at 28; a cosmetic one is a pixel wide.
-        95 => {
-            let style = long(s, r + 28)?;
-            let w = if style & 0x10000 == 0 { 1 } else { length_of(p, long(s, r + 32)? as i64, false) };
-            let o = gdi::CreatePen(s, if style & 15 > 6 { 0 } else { style & 15 }, w as u64, long(s, r + 40)?)?;
-            placed(s, table, handles, long(s, r + 8)?, o)?;
-        }
+        95 => { let o = long_pen(s, p, r, size)?; placed(s, table, handles, long(s, r + 8)?, o)?; }
         39 => {
             // BS_SOLID 0, BS_NULL 1, BS_HATCHED 2
             let o = match long(s, r + 12)? { 1 => gdi::GetStockObject(s, 5)?, 2 => gdi::CreateHatchBrush(s, long(s, r + 20)?, long(s, r + 16)?)?, _ => gdi::CreateSolidBrush(s, long(s, r + 16)?)? };
@@ -634,17 +800,19 @@ pub fn play<S: Sys>(s: &S, p: u64, h: u64, table: u64, handles: u64, r: u64) -> 
             if long(s, r + 8)? < 32 { gdi::SelectClipRgn(s, h, 0)?; return Ok(true); }
             let n = long(s, r + 24)?;
             if 48 + 16 * n > size { return Ok(true); }
-            let whole_one = gdi::CreateRectRgn(s, 0, 0, 0, 0)?;
+            let all = crate::region::new();
+            // From the reference device's pixels to the device's.
+            let m = map_at(p + P_BASE).then(map_at(p + P_OUT));
             let mut i = 0u64;
             while i < n {
-                // In the reference device's pixels.
                 let e = r + 48 + 16 * i;
-                let ((a, b), (c, d)) = (applied(p + P_BASE, number(s, e)? as f64, number(s, e + 4)? as f64), applied(p + P_BASE, number(s, e + 8)? as f64, number(s, e + 12)? as f64));
-                let one = gdi::CreateRectRgn(s, whole(a) as u64, whole(b) as u64, whole(c) as u64, whole(d) as u64)?;
-                gdi::CombineRgn(s, whole_one, whole_one, one, 2)?;
-                gdi::DeleteObject(s, one)?;
+                let one = Rect::new(number(s, e)?, number(s, e + 4)?, number(s, e + 8)?, number(s, e + 12)?);
                 i += 1;
+                if m.turned() { let part = gdi_shapes::box_region(s, m, one); crate::region::combine(all, all, part, 2); crate::region::free(part); continue; }
+                let ((a, b), (c, d)) = (m.of(one.l as f64, one.t as f64), m.of(one.r as f64, one.b as f64));
+                crate::region::add(all, Rect::new(whole(if a < c { a } else { c }), whole(if b < d { b } else { d }), whole(if a < c { c } else { a }), whole(if b < d { d } else { b })));
             }
+            let whole_one = gdi::region_object(s, all);
             gdi::ExtSelectClipRgn(s, h, whole_one, mode)?;
             gdi::DeleteObject(s, whole_one)?;
         }
@@ -689,6 +857,12 @@ fn go<S: Sys>(s: &S, h: u64, file: u64, routine: u64, param: u64, rect: u64) -> 
     poke(kept(s, PLAYING), p);
     let level = if h != 0 { gdi::SaveDC(s, h)? } else { 0 };
     if h != 0 {
+        let d = gdi::dc_of(s, h);
+        gdi::refresh(s, d);
+        gdi::world_of(d).put(p + P_OWN);
+        gdi::matrix(d).put(p + P_OUT);
+        poke(p + P_TURNED, if turns(s, data, size)? { 1 } else { 0 });
+        turn(s, p, h);
         // What a new DC has.
         gdi::SelectObject(s, h, gdi::GetStockObject(s, 7)?)?;
         gdi::SelectObject(s, h, gdi::GetStockObject(s, 0)?)?;

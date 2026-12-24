@@ -79,7 +79,7 @@ pub fn headers(b: u64, size: u64, whole: u64) -> Result<Headers, u64> {
     let file_alignment = peek32(o + 36);
     if h.alignment == 0 || h.alignment & (h.alignment - 1) != 0 || file_alignment == 0 || file_alignment & (file_alignment - 1) != 0
         || file_alignment > h.alignment || h.size == 0 || h.size > LARGEST || h.headers == 0 || h.headers > h.size || h.headers > whole
-        || h.section_table + 40 * sections > h.headers || h.section_table + 40 * sections > size
+        || h.section_table > h.headers || h.section_table + 40 * sections > size
         || sections > 96 || (h.entry >= h.size && h.entry != 0) || h.base & 0xFFFF != 0 {
         return Err(INVALID_IMAGE_FORMAT);
     }
@@ -97,6 +97,37 @@ pub fn read_headers<S: Sys>(s: &S, file: u64) -> Result<(Headers, u64), u64> {
     Ok((headers(b, got, whole)?, b))
 }
 
+/// COMIMAGE_FLAGS_: ILONLY, 32BITREQUIRED.
+const IL_ONLY: u64 = 1;
+const NARROW_ONLY: u64 = 2;
+/// What the runtime's header of a file for .NET says, from ECMA-335's II.25.3.3: its flags, and where the metadata begins in
+/// the file. `b` is what `read_headers` gave with `h`. None for a file that isn't for .NET.
+pub fn runtime<S: Sys>(s: &S, file: u64, h: &Headers, b: u64) -> Option<(u64, u64)> {
+    if !h.managed { return None; }
+    let o = b + h.at + 24;
+    let at = place(h, b, peek32(o + if peek16(o) == 0x20B { 224 } else { 208 }))?;
+    let c = scratch(s, 24);
+    if s.read(file, c, 24, Some(at)).unwrap_or(0) != 24 { return None; }
+    Some((peek32(c + 16), place(h, b, peek32(c + 8)).unwrap_or(0)))
+}
+/// Where in the file an offset in the image is.
+fn place(h: &Headers, b: u64, offset: u64) -> Option<u64> {
+    let mut i = 0u64;
+    while i < h.sections {
+        let x = b + h.section_table + 40 * i;
+        let (at, raw, from) = (peek32(x + 12), peek32(x + 16), peek32(x + 20));
+        if offset >= at && offset - at < raw { return Some(from + offset - at); }
+        i += 1;
+    }
+    None
+}
+/// Whether an image has nothing but .NET's own code, which runs in processes of either kind.
+pub fn only_il<S: Sys>(s: &S, file: u64, h: &Headers, b: u64) -> bool { match runtime(s, file, h, b) { Some((flags, _)) => flags & IL_ONLY != 0, None => false } }
+/// Whether a program runs in a 32-bit process: one for 32-bit x86, unless it is for .NET and for any processor.
+pub fn is_narrow<S: Sys>(s: &S, file: u64, h: &Headers, b: u64) -> bool {
+    h.machine == 0x14C && match runtime(s, file, h, b) { Some((flags, _)) => flags & IL_ONLY == 0 || flags & NARROW_ONLY != 0, None => true }
+}
+
 /// Puts an image into the guest's memory: where, and whether that is where it wanted to be.
 pub fn map<S: Sys>(s: &S, file: u64) -> Result<(u64, Headers), u64> {
     let (h, b) = read_headers(s, file)?;
@@ -111,8 +142,11 @@ pub fn map<S: Sys>(s: &S, file: u64) -> Result<(u64, Headers), u64> {
 pub fn fill_image<S: Sys>(s: &S, file: u64, h: &Headers, b: u64, whole: u64, base: u64) -> Result<(), u64> {
     // An image with sections smaller than a page is one block with all rights, at the places of the file.
     let flat = h.alignment < 4096;
-    if !vm::image_pages(s, base, if flat { h.size } else { h.headers }, if flat { 0x40 } else { 0x02 }) { return Err(NO_MEMORY); }
-    load(s, file, base, h.headers, 0)?;
+    if !vm::image_pages(s, base, if flat { h.size } else { h.headers }, if flat { 0x40 } else { 0x04 }) { return Err(NO_MEMORY); }
+    // A tool that adds a section to a finished program may leave its entry past what the header says the headers take, as the
+    // one that Steam's own protection is in. Windows runs such a program.
+    let table = h.section_table + 40 * h.sections;
+    load(s, file, base, if h.headers < table && !flat && table <= 4096 { table } else { h.headers }, 0)?;
     let mut last = round_up(h.headers, h.alignment);
     let mut i = 0u64;
     while i < h.sections {
@@ -132,8 +166,13 @@ pub fn fill_image<S: Sys>(s: &S, file: u64, h: &Headers, b: u64, whole: u64, bas
         }
         i += 1;
     }
-    if base != h.base { relocate(s, base, h)?; }
+    if base != h.base {
+        relocate(s, base, h)?;
+        // Its header says where it is now, as Windows has it.
+        base_field(base, h.at, base);
+    }
     // The rights come last, since the relocations may be in pages that the program can't write.
+    if !flat && !vm::image_pages(s, base, h.headers, 0x02) { return Err(NO_MEMORY); }
     let mut i = 0u64;
     while i < h.sections && !flat {
         let x = b + h.section_table + 40 * i;
@@ -200,6 +239,9 @@ impl Image {
     }
 }
 
+/// Writes the address that the headers at `b`, with their PE header at `at`, say the image is for.
+pub fn base_field(b: u64, at: u64, base: u64) { if peek16(b + at + 24) == 0x20B { poke(b + at + 48, base); } else { poke32(b + at + 52, base); } }
+
 fn relocate<S: Sys>(s: &S, base: u64, h: &Headers) -> Result<(), u64> {
     if h.stripped { return Err(CONFLICTING_ADDRESSES); }
     let image = Image { base, size: h.size };
@@ -231,7 +273,8 @@ fn relocate<S: Sys>(s: &S, base: u64, h: &Headers) -> Result<(), u64> {
 
 /// Puts back the bytes from `offset` to `offset + size` of an image that was moved from its preferred base, as they
 /// were at that base, in the copy at `to`: what each relocation in that range added is taken away. False if its
-/// relocations aren't as `relocate` found them.
+/// relocations aren't as `relocate` found them, and if x86-64 code there has an address of 32 bits: the translator can't
+/// tell it from a number.
 pub fn unrelocate<S: Sys>(s: &S, image: Image, preferred: u64, offset: u64, size: u64, to: u64) -> bool {
     let by = image.base.wrapping_sub(preferred);
     if by == 0 { return true; }
@@ -251,6 +294,7 @@ pub fn unrelocate<S: Sys>(s: &S, image: Image, preferred: u64, offset: u64, size
                 let wide = match entry >> 12 { 0 => 0, 10 => 8, 3 => 4, _ => return false };
                 // A relocation may start before the range or end after it: only its bytes inside change.
                 if wide != 0 && place + wide > offset && place < offset + size {
+                    if wide == 4 && !s.narrow() { return false; }
                     let Ok(p) = image.at(s, place, wide) else { return false; };
                     let old = if wide == 8 { peek(p) } else { peek32(p) };
                     let value = old.wrapping_sub(by);
@@ -314,7 +358,7 @@ pub fn by_name<S: Sys>(s: &S, image: Image, name: u64, count: u64) -> Result<Exp
 }
 
 /// Finds a resource by its three keys: a number, or a name if it is a Wide with units. Language 0 takes the one
-/// that fits best: English, then neutral, then the first. It gives the place of its IMAGE_RESOURCE_DATA_ENTRY.
+/// that fits best: the thread's or the user's, then English, then neutral, then the first. It gives the place of its IMAGE_RESOURCE_DATA_ENTRY.
 pub fn resource<S: Sys>(s: &S, image: Image, kind: (u64, Wide), name: (u64, Wide), language: u64) -> Result<u64, u64> {
     let (start, size) = image.directory(s, RESOURCES);
     if start == 0 || size < 16 { return Err(ERROR_RESOURCE_DATA_NOT_FOUND); }
@@ -324,7 +368,7 @@ pub fn resource<S: Sys>(s: &S, image: Image, kind: (u64, Wide), name: (u64, Wide
     if b >> 31 == 0 { return Err(ERROR_RESOURCE_NAME_NOT_FOUND); }
     let table = start + (b & 0x7FFFFFFF);
     let nothing = Wide { at: 0, count: 0 };
-    let order: [u64; 4] = if language != 0 { [language, language, language, language] } else { [0x409, 0x09, 0, 0xFFFFFFFF] };
+    let order: [u64; 7] = if language != 0 { [language, language, language, language, language, language, language] } else { crate::locale::for_resources(s) };
     for wanted in order.iter() {
         match entry(s, image, start, table, (*wanted, nothing), ERROR_RESOURCE_LANG_NOT_FOUND) {
             Ok(c) => if c >> 31 == 0 { image.at(s, start + c, 16).map_err(|_| ERROR_RESOURCE_DATA_NOT_FOUND)?; return Ok(image.base + start + c); },
@@ -364,6 +408,7 @@ pub fn function_entry<S: Sys>(s: &S, image: Image, address: u64) -> Option<u64> 
     if start == 0 { return None; }
     let Ok(table) = image.at(s, start, size) else { return None; };
     let offset = address - image.base;
+    if s.arm() { return crate::arm::entry_in(s, table, size / 8, image.base, offset); }
     let (mut low, mut high) = (0u64, size / 12);
     while low < high {
         let middle = (low + high) / 2;

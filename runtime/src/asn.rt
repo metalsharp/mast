@@ -32,6 +32,7 @@ const PUBLIC_KEY_INFO: u64 = 8;
 const ALTERNATE_NAME: u64 = 12;
 const KEY_USAGE: u64 = 14;
 const BASIC_CONSTRAINTS2: u64 = 15;
+const UTC_TIME: u64 = 17;
 const RSA_CSP_PUBLIC: u64 = 19;
 const UNICODE_NAME: u64 = 20;
 const OCTET_STRING: u64 = 25;
@@ -47,10 +48,19 @@ const ECC_SIGNATURE: u64 = 47;
 const RSA_CNG_PUBLIC: u64 = 72;
 const OBJECT_IDENTIFIER: u64 = 73;
 const ECC_PRIVATE: u64 = 82;
+const SIGNER_INFO: u64 = 500;
+const CMS_SIGNER: u64 = 501;
+/// SPC_SP_OPUS_INFO_STRUCT, what a signer of code says about the program.
+const OPUS: u64 = 2007;
+/// SPC_INDIRECT_DATA_CONTENT_STRUCT, what a signature of a file signs: what kind of file it is, and its digest. And
+/// SPC_PE_IMAGE_DATA_STRUCT, which it has of a program.
+const INDIRECT: u64 = 2003;
+const PE_IMAGE: u64 = 2004;
 
-const BY_OID: [(&[u8], u64); 6] = [
+const BY_OID: [(&[u8], u64); 11] = [
     (b"2.5.29.14", OCTET_STRING), (b"2.5.29.15", KEY_USAGE), (b"2.5.29.17", ALTERNATE_NAME), (b"2.5.29.18", ALTERNATE_NAME),
-    (b"2.5.29.19", BASIC_CONSTRAINTS2), (b"2.5.29.37", ENHANCED_KEY_USAGE),
+    (b"2.5.29.19", BASIC_CONSTRAINTS2), (b"2.5.29.37", ENHANCED_KEY_USAGE), (b"1.2.840.113549.1.9.5", UTC_TIME), (b"1.2.840.113549.1.9.6", SIGNER_INFO),
+    (b"1.3.6.1.4.1.311.2.1.12", OPUS), (b"1.3.6.1.4.1.311.2.1.4", INDIRECT), (b"1.3.6.1.4.1.311.2.1.15", PE_IMAGE),
 ];
 /// The number of a kind: one below 0x10000 is it, and else it is a text with an OID. 0 for one that isn't known.
 fn kind_of<S: Sys>(s: &S, kind: u64) -> Answer {
@@ -637,7 +647,7 @@ fn decode<S: Sys>(m: &mut Image<S>, kind: u64, at: u64, n: u64) -> Option<()> {
     let w = m.word;
     let (tag, c, l, _) = tlv(at, at + n)?;
     let end = c + l;
-    let wanted = match kind { OCTET_STRING => 4, BITS | KEY_USAGE => 3, INTEGER | MULTI_BYTE_INTEGER => 2, ENUMERATED => 10, OBJECT_IDENTIFIER => 6, CHOICE_OF_TIME => tag, _ => 0x30 };
+    let wanted = match kind { OCTET_STRING => 4, BITS | KEY_USAGE => 3, INTEGER | MULTI_BYTE_INTEGER => 2, ENUMERATED => 10, OBJECT_IDENTIFIER => 6, CHOICE_OF_TIME => tag, UTC_TIME => 0x17, _ => 0x30 };
     if tag != wanted { return None; }
     match kind {
         NAME | UNICODE_NAME => { m.room(2 * w); name_out(m, c, l, kind == UNICODE_NAME)?; }
@@ -751,11 +761,64 @@ fn decode<S: Sys>(m: &mut Image<S>, kind: u64, at: u64, n: u64) -> Option<()> {
         BITS | KEY_USAGE => { if l == 0 { return None; } m.room(3 * w); m.bits(0, c, l); }
         INTEGER | ENUMERATED => { if l == 0 || l > 4 { return None; } m.room(4); m.number(0, value_of(c, l)); }
         MULTI_BYTE_INTEGER => { m.room(2 * w); m.reversed(0, c, l); }
-        CHOICE_OF_TIME => { if tag != 0x17 && tag != 0x18 { return None; } m.room(8); let t = time_of(tag, c, l); m.number(0, t); m.number(4, t >> 32); }
+        CHOICE_OF_TIME | UTC_TIME => { if tag != 0x17 && tag != 0x18 { return None; } m.room(8); let t = time_of(tag, c, l); m.number(0, t); m.number(4, t >> 32); }
+        SIGNER_INFO | CMS_SIGNER => { if !crate::crypt_msg::signer_image(m, c, l, kind == CMS_SIGNER) { return None; } }
+        OPUS => {
+            // The program's name [0] and where to read more [1], both explicit. The third field, the publisher's link, has no place in the encoding.
+            m.room(3 * w);
+            let mut p = c;
+            while p < end {
+                let (tag, v, vl, next) = tlv(p, end)?;
+                let (inner, x, xl, _) = tlv(v, v + vl)?;
+                if tag == 0xA0 { let t = spc_text(m.s, inner, x, xl); m.wide(0, t); }
+                if tag == 0xA1 { link_out(m, w, inner, x, xl)?; }
+                p = next;
+            }
+        }
+        INDIRECT => {
+            // Data, a CRYPT_ATTRIBUTE_TYPE_VALUE whose value stays encoded; DigestAlgorithm; Digest.
+            m.room(8 * w);
+            let (0x30, a, al, next) = tlv(c, end)? else { return None; };
+            let (0x30, d, dl, _) = tlv(next, end)? else { return None; };
+            let (0x30, g, gl, rest) = tlv(d, d + dl)? else { return None; };
+            let (4, h, hl, _) = tlv(rest, d + dl)? else { return None; };
+            if !m.algorithm(0, a, al) || !m.algorithm(3 * w, g, gl) { return None; }
+            m.blob(6 * w, h, hl);
+        }
+        PE_IMAGE => {
+            m.room(4 * w);
+            let mut p = c;
+            while p < end {
+                let (tag, v, vl, next) = tlv(p, end)?;
+                if tag == 3 { if vl == 0 { return None; } m.bits(0, v, vl); }
+                if tag == 0xA0 { let (inner, x, xl, _) = tlv(v, v + vl)?; link_out(m, 3 * w, inner, x, xl)?; }
+                p = next;
+            }
+        }
         OBJECT_IDENTIFIER => { m.room(w); m.oid(0, c, l); }
         _ => return None,
     }
     Some(())
+}
+/// An SPC_LINK, to which a field leads: SPC_URL_LINK_CHOICE 1, SPC_MONIKER_LINK_CHOICE 2, which is left out, and
+/// SPC_FILE_LINK_CHOICE 3.
+fn link_out<S: Sys>(m: &mut Image<S>, field: u64, inner: u64, x: u64, xl: u64) -> Option<()> {
+    if inner == 0xA1 { return Some(()); }
+    let w = m.word;
+    let link = m.room(w + 16 + 2 * w);
+    m.point(field, link);
+    m.number(link, if inner == 0x80 { 1 } else { 3 });
+    let t = if inner == 0x80 { spc_text(m.s, 0x81, x, xl) } else { let (k, f, fl, _) = tlv(x, x + xl)?; spc_text(m.s, k, f, fl) };
+    m.wide(link + w, t);
+    Some(())
+}
+/// An SpcString: [0] in UTF-16 with the high byte first, [1] in ASCII.
+fn spc_text<S: Sys>(s: &S, tag: u64, at: u64, n: u64) -> Wide {
+    if tag != 0x80 { return crate::text::widen(s, crate::text::ANSI, at, n).0; }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i + 1 < n { b.unit(peek8(at + i) << 8 | peek8(at + i + 1)); i += 2; }
+    b.done()
 }
 /// A small INTEGER with its sign.
 fn value_of(at: u64, n: u64) -> u64 {
@@ -768,7 +831,7 @@ fn value_of(at: u64, n: u64) -> u64 {
 pub fn CryptDecodeObjectEx<S: Sys>(s: &S, _encoding: u64, kind: u64, from: u64, n: u64, flags: u64, parameters: u64, to: u64, size: u64) -> Answer {
     let kind = kind_of(s, kind)?;
     let n = n & 0xFFFFFFFF;
-    if !known(kind) { return fail(s, NOT_FOUND); }
+    if !known(kind) && kind != UTC_TIME && kind != SIGNER_INFO && kind != CMS_SIGNER && kind != OPUS && kind != INDIRECT && kind != PE_IMAGE { return fail(s, NOT_FOUND); }
     if size == 0 || flags & ALLOCATE != 0 && (to == 0 || own_memory(s, parameters)?) { return fail(s, BAD_ARGUMENT); }
     let p = s.span(from, n, READ)?;
     let room = s.r32(size)?;

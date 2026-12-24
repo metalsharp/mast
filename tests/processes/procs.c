@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 
 static HANDLE start(const wchar_t *rest, DWORD flags, STARTUPINFOW *si, BOOL inherit, void *env, const wchar_t *folder, PROCESS_INFORMATION *pi);
 
@@ -47,10 +48,26 @@ static int child(int argc, char **argv) {
         fflush(stdout);
         return 0;
     }
+    if (!strcmp(what, "registry")) {
+        HKEY k;
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, argv[3], 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return 1;
+        LONG r = !strcmp(argv[4], "set") ? RegSetValueExA(k, "news", 0, REG_SZ, (const BYTE *)argv[5], (DWORD)strlen(argv[5]) + 1)
+            : !strcmp(argv[4], "unset") ? RegDeleteValueA(k, "news") : !strcmp(argv[4], "delete") ? RegDeleteKeyA(k, argv[5]) : ERROR_SUCCESS;
+        RegCloseKey(k);
+        return (int)r;
+    }
     if (!strcmp(what, "handle")) {
         HANDLE h = (HANDLE)(ULONG_PTR)strtoull(argv[3], NULL, 10);
         DWORD n;
         return WriteFile(h, "inherited", 9, &n, NULL) ? 0 : 2;
+    }
+    if (!strcmp(what, "temp")) {
+        // What the parent wrote in the temporary folder is there, and what this writes is there for the parent.
+        wchar_t folder[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
+        GetTempPathW(MAX_PATH, folder);
+        swprintf(from, MAX_PATH, L"%lsfrom parent.txt", folder);
+        swprintf(to, MAX_PATH, L"%lsfrom child.txt", folder);
+        return MoveFileW(from, to) && !wcsncmp(self, folder, wcslen(folder)) ? 0 : 4;
     }
     if (!strcmp(what, "sleep")) { Sleep(60000); return 3; }
     if (!strcmp(what, "args")) {
@@ -282,6 +299,19 @@ static void inherited(void) {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE r, w, w2;
     CHECK(CreatePipe(&r, &w, NULL, 0));
+    // Files say it too, also in a structure whose length is left at 0.
+    DWORD flags = 0;
+    SECURITY_ATTRIBUTES unsized = { 0, NULL, TRUE };
+    HANDLE f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, &unsized, OPEN_EXISTING, 0, NULL);
+    CHECK(GetHandleInformation(f, &flags) && flags == HANDLE_FLAG_INHERIT);
+    CloseHandle(f);
+    CREATEFILE2_EXTENDED_PARAMETERS more = { .dwSize = sizeof more, .dwFileAttributes = FILE_ATTRIBUTE_NORMAL, .lpSecurityAttributes = &unsized };
+    f = CreateFile2(self, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, &more);
+    CHECK(f != INVALID_HANDLE_VALUE && GetHandleInformation(f, &flags) && flags == HANDLE_FLAG_INHERIT);
+    CloseHandle(f);
+    f = CreateFile2(self, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && GetHandleInformation(f, &flags) && flags == 0);
+    CloseHandle(f);
     // Not inheritable: DuplicateHandle makes one that is.
     CHECK(DuplicateHandle(GetCurrentProcess(), w, GetCurrentProcess(), &w2, 0, TRUE, DUPLICATE_SAME_ACCESS));
     CloseHandle(w);
@@ -355,6 +385,31 @@ static void suspended(void) {
     CHECK(finish(&pi) == 5);
 }
 
+static void temporary(void) {
+    // An installer's way: a program that is unpacked in the temporary folder and started from there.
+    wchar_t folder[MAX_PATH], inner[MAX_PATH], program[MAX_PATH], from[MAX_PATH], to[MAX_PATH], line[1024];
+    GetTempPathW(MAX_PATH, folder);
+    swprintf(inner, MAX_PATH, L"%ls{A-1}", folder);
+    CHECK(CreateDirectoryW(inner, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+    wcscat(inner, L"\\.x");
+    CHECK(CreateDirectoryW(inner, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+    swprintf(program, MAX_PATH, L"%ls\\inner.exe", inner);
+    CHECK(CopyFileW(self, program, FALSE));
+    swprintf(from, MAX_PATH, L"%lsfrom parent.txt", folder);
+    swprintf(to, MAX_PATH, L"%lsfrom child.txt", folder);
+    HANDLE h = CreateFileW(from, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    swprintf(line, 1024, L"\"%ls\" child temp", program);
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    CHECK(CreateProcessW(program, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(finish(&pi) == 0);
+    CHECK(GetFileAttributesW(from) == INVALID_FILE_ATTRIBUTES);
+    CHECK(DeleteFileW(to));
+    CHECK(DeleteFileW(program));
+    CHECK(RemoveDirectoryW(inner));
+}
 static void missing(void) {
     STARTUPINFOW si = { sizeof si };
     PROCESS_INFORMATION pi;
@@ -443,6 +498,34 @@ static void shell(void) {
     CHECK(popened("shell.bat & echo N=%N%", got, sizeof got) == 3);
     CHECK(!strstr(got, "N=3"));
     DeleteFileA("shell.bat");
+    // CreateProcess runs a batch file itself, as Steam has it do: by the line, by the name, and with spaces in both. This
+    // one starts a program from its own folder, waits for it and hands on its code.
+    CreateDirectoryA("two words", NULL);
+    CHECK(CopyFileA("C:\\Windows\\System32\\cmd.exe", "two words\\again.exe", FALSE));
+    b = fopen("two words\\set up.cmd", "wb");
+    CHECK(b);
+    fputs("@ECHO OFF\r\nif not \"%~1\"==\"a b\" exit /b 1\r\nstart /w \"\" \"%~dp0\\again.exe\" /c exit %2\r\n"
+          "IF %ERRORLEVEL% == 3010 EXIT /B 0\r\nEXIT /B %ERRORLEVEL%\r\n", b);
+    fclose(b);
+    const char *names[4] = {NULL, "two words\\set up.cmd", NULL, NULL};
+    const char *lines[4] = {"\"two words\\set up.cmd\" \"a b\" 7", "anything \"a b\" 3010", "two words\\set up.cmd \"a b\" 5", "\"two words\\SET UP.CMD\" c"};
+    const DWORD codes[4] = {7, 0, 5, 1};
+    for (int i = 0; i < 4; i++) {
+        STARTUPINFOA si = {sizeof si};
+        PROCESS_INFORMATION pi;
+        char line[200];
+        DWORD code = 99;
+        strcpy(line, lines[i]);
+        CHECK(CreateProcessA(names[i], line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        CHECK(WaitForSingleObject(pi.hProcess, 30000) == 0 && GetExitCodeProcess(pi.hProcess, &code));
+        if (code != codes[i]) printf("batch file %d ended with %lu\n", i, code);
+        CHECK(code == codes[i]);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    DeleteFileA("two words\\set up.cmd");
+    DeleteFileA("two words\\again.exe");
+    RemoveDirectoryA("two words");
     CHECK(popened("nosuch_program_here", got, sizeof got) == 9009);
 }
 
@@ -650,6 +733,16 @@ static void peers(void) {
     wchar_t image[MAX_PATH];
     DWORD size = MAX_PATH;
     CHECK(QueryFullProcessImageNameW(p, 0, image, &size) && size == wcslen(image) && size > 9 && !_wcsicmp(image + size - 9, L"procs.exe"));
+    // What asks for a process's name does it in one of these ways.
+    HANDLE q = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, id);
+    HMODULE at = NULL; DWORD need = 0; char narrow[MAX_PATH] = ""; MODULEINFO about = { 0 };
+    CHECK(K32GetModuleFileNameExA(q, NULL, narrow, MAX_PATH) == strlen(narrow) && strlen(narrow) > 9 && !_stricmp(narrow + strlen(narrow) - 9, "procs.exe"));
+    CHECK(K32EnumProcessModules(q, &at, sizeof at, &need) && need >= 4 * sizeof at && at);
+    CHECK(K32GetModuleBaseNameW(q, at, image, MAX_PATH) == 9 && !_wcsicmp(image, L"procs.exe"));
+    CHECK(K32GetModuleInformation(q, at, &about, sizeof about) && about.lpBaseOfDll == (void *)at && about.SizeOfImage && about.EntryPoint > (void *)at);
+    WORD mz = 0; SIZE_T had = 0;
+    CHECK(ReadProcessMemory(q, at, &mz, 2, &had) && mz == 0x5A4D);
+    CloseHandle(q);
     // Its parent, the spawner, has ended.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     PROCESSENTRY32W e = { sizeof e };
@@ -696,6 +789,56 @@ static VOID CALLBACK routine(DWORD error, DWORD count, OVERLAPPED *ov) {
 }
 typedef struct { LONG_PTR status; ULONG_PTR information; } io_status;
 typedef LONG (NTAPI *nt_read)(HANDLE, HANDLE, void *, void *, io_status *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+// Writes of a file opened with FILE_FLAG_OVERLAPPED: each is pending when WriteFile returns, and its event says that it ended.
+static void writes(void) {
+    enum { N = 40, SIZE = 5000 };
+    static char data[N][SIZE], back[N * SIZE + 1];
+    static OVERLAPPED ov[N];
+    HANDLE f = CreateFileA("writes.bin", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    int pending = 0, wrong = 0;
+    for (int i = 0; i < N; i++) {
+        memset(data[i], 'A' + i % 26, SIZE);
+        ov[i].hEvent = CreateEventA(NULL, TRUE, TRUE, NULL);
+        ov[i].Offset = i * SIZE;
+        SetLastError(0);
+        BOOL done = WriteFile(f, data[i], SIZE, NULL, &ov[i]);
+        if (!done && GetLastError() == ERROR_IO_PENDING) pending++; else if (!done) wrong++;
+        // With no other under way the first can't have been done at once.
+        if (i == 0) CHECK(pending == 1);
+    }
+    CHECK(wrong == 0);
+    // The file is closed before they have all ended, which they do all the same.
+    CHECK(CloseHandle(f));
+    for (int i = 0; i < N; i++) {
+        CHECK(WaitForSingleObject(ov[i].hEvent, 10000) == WAIT_OBJECT_0);
+        CHECK(ov[i].Internal == 0 && ov[i].InternalHigh == SIZE);
+        CloseHandle(ov[i].hEvent);
+    }
+    f = CreateFileA("writes.bin", GENERIC_READ | FILE_APPEND_DATA, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    DWORD n = 0;
+    CHECK(ReadFile(f, back, sizeof back, &n, NULL) && n == N * SIZE && !memcmp(back, data, N * SIZE));
+    CloseHandle(f);
+    // At the file's end, and without an event: WriteFile or GetOverlappedResult tells that all is written.
+    f = CreateFileA("writes.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    for (int i = 0; i < 2; i++) {
+        OVERLAPPED end = { .Offset = 0xFFFFFFFF, .OffsetHigh = 0xFFFFFFFF };
+        if (i) end.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(WriteFile(f, "end", 3, NULL, &end) || GetLastError() == ERROR_IO_PENDING);
+        CHECK(GetOverlappedResult(f, &end, &n, TRUE) && n == 3);
+        if (i) { CHECK(WaitForSingleObject(end.hEvent, 0) == WAIT_OBJECT_0); CloseHandle(end.hEvent); }
+    }
+    CHECK(GetFileSize(f, NULL) == N * SIZE + 6);
+    CloseHandle(f);
+    // One that may not write says so at once.
+    f = CreateFileA("writes.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    OVERLAPPED no = { .hEvent = CreateEventA(NULL, TRUE, FALSE, NULL) };
+    CHECK(!WriteFile(f, "no", 2, NULL, &no) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(no.hEvent);
+    CloseHandle(f);
+    CHECK(DeleteFileA("writes.bin"));
+}
 static void file_ex(void) {
     // A file: the routine runs in the next alertable wait, and not before.
     HANDLE f = CreateFileA("ex.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED, NULL);
@@ -754,12 +897,49 @@ static void file_ex(void) {
     CloseHandle(cv.hEvent);
 }
 
+// A key's watch hears of what other processes change, and not a second time of what this one does.
+static void registry_news(void) {
+    HKEY k;
+    PROCESS_INFORMATION pi;
+    HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
+    const DWORD kinds = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+    CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\MastNews", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    static const struct { const wchar_t *what; DWORD filter; int hit; } steps[] = {
+        { L"child registry Software\\MastNews set one", REG_NOTIFY_CHANGE_LAST_SET, 1 },
+        { L"child registry Software\\MastNews set two", REG_NOTIFY_CHANGE_NAME, 0 },
+        { L"child registry Software\\MastNews\\Below create x", REG_NOTIFY_CHANGE_NAME, 1 },
+        { L"child registry Software\\MastNews unset x", REG_NOTIFY_CHANGE_LAST_SET, 1 },
+        { L"child registry Software\\MastNews delete Below", REG_NOTIFY_CHANGE_NAME, 1 },
+        { L"child registry Software\\MastOther set three", REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, 0 },
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        HANDLE one = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(!RegNotifyChangeKeyValue(k, TRUE, steps[i].filter, one, TRUE));
+        CHECK(start(steps[i].what + 6, 0, NULL, FALSE, NULL, NULL, &pi));
+        CHECK(finish(&pi) == 0);
+        DWORD r = WaitForSingleObject(one, steps[i].hit ? 5000 : 200);
+        if (r != (steps[i].hit ? WAIT_OBJECT_0 : WAIT_TIMEOUT)) { printf("  step %d: %lu\n", (int)i, r); failures++; }
+        CloseHandle(one);
+    }
+    char v[16];
+    DWORD n = sizeof v;
+    CHECK(RegQueryValueExA(k, "news", NULL, NULL, (BYTE *)v, &n) == ERROR_FILE_NOT_FOUND);
+    // This process's own change is told of once: what it wrote is read from the file again later.
+    CHECK(!RegNotifyChangeKeyValue(k, TRUE, kinds, e, TRUE));
+    CHECK(!RegSetValueExA(k, "own", 0, REG_SZ, (const BYTE *)"1", 2));
+    CHECK(WaitForSingleObject(e, 2000) == WAIT_OBJECT_0);
+    CHECK(!RegNotifyChangeKeyValue(k, TRUE, kinds, e, TRUE));
+    CHECK(WaitForSingleObject(e, 300) == WAIT_TIMEOUT);
+    CloseHandle(e);
+    RegCloseKey(k);
+}
+
 static struct { const char *name; void (*run)(void); } checks[] = {
     { "exit_codes", exit_codes }, { "pipes", pipes }, { "environments", environments }, { "folders", folders },
     { "arguments", arguments }, { "inherited", inherited }, { "handle_lists", handle_lists },
-    { "termination", termination }, { "suspended", suspended }, { "missing", missing }, { "many", many },
+    { "termination", termination }, { "suspended", suspended }, { "temporary", temporary }, { "missing", missing }, { "many", many },
     { "crt_spawn", crt_spawn }, { "shell", shell },
-    { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex },
+    { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex }, { "writes", writes }, { "registry_news", registry_news },
 };
 
 int main(int argc, char **argv) {

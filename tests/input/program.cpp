@@ -86,6 +86,43 @@ static void xinput() {
     IS(XInputGetState(0, &s), ERROR_DEVICE_NOT_CONNECTED);
 }
 
+static BOOL CALLBACK count_devices(const DIDEVICEINSTANCEW *i, void *p) { if (i->guidProduct.Data1 == 0x028E045E) ++*(int *)p; return DIENUM_CONTINUE; }
+// The controllers that the Mac's own framework leaves out: a Steam Controller, an Xbox 360 one with a cable, and an 8BitDo.
+static void controllers() {
+    XINPUT_STATE s;
+    IS(XInputGetState(0, &s), 0);
+    IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_DPAD_LEFT);
+    CHECK(s.Gamepad.sThumbLX == 32767 && s.Gamepad.sThumbLY == 32767 && s.Gamepad.sThumbRX == -5000 && s.Gamepad.sThumbRY == -5001);
+    CHECK(s.Gamepad.bLeftTrigger == 255 && s.Gamepad.bRightTrigger == 0);
+    IS(XInputGetState(1, &s), 0);
+    IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_THUMB);
+    CHECK(s.Gamepad.bRightTrigger == 127 && !s.Gamepad.sThumbLX && !s.Gamepad.sThumbLY && !s.Gamepad.sThumbRX && !s.Gamepad.sThumbRY);
+    IS(XInputGetState(2, &s), 0);
+    IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_RIGHT_SHOULDER);
+    IS(XInputGetState(3, &s), ERROR_DEVICE_NOT_CONNECTED);
+    XINPUT_CAPABILITIES c;
+    for (DWORD i = 0; i < 3; i++) { IS(XInputGetCapabilities(i, 0, &c), 0); CHECK(c.Vibration.wLeftMotorSpeed); }
+    IDirectInput8W *d;
+    OK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void **)&d, NULL));
+    int count = 0;
+    OK(d->EnumDevices(DI8DEVCLASS_GAMECTRL, count_devices, &count, DIEDFL_ATTACHEDONLY));
+    IS(count, 3);
+    d->Release();
+    XINPUT_VIBRATION v = { 40000, 2000 };
+    IS(XInputSetState(1, &v), 0);
+    Sleep(50);
+    v = { 0, 0 };
+    IS(XInputSetState(1, &v), 0);
+    Sleep(50);
+    CHECK(get(pads + "-sdl.motors") == "045e:028e 40000 2000\n045e:028e 0 0\n");
+    // One goes, and the others keep their places.
+    put(pads + "-sdl", "28de 1102 0 0 0 0 0 0 0\n2dc8 6001 1 0 0 0 0 0 0\n");
+    Sleep(600);
+    IS(XInputGetState(1, &s), ERROR_DEVICE_NOT_CONNECTED);
+    IS(XInputGetState(0, &s), 0); IS(s.Gamepad.wButtons, 0);
+    IS(XInputGetState(2, &s), 0); IS(s.Gamepad.wButtons, XINPUT_GAMEPAD_A);
+}
+
 static LRESULT CALLBACK plain(HWND w, UINT m, WPARAM a, LPARAM l) { return DefWindowProcW(w, m, a, l); }
 static HWND window(WNDPROC p, bool shown = true) {
     WNDCLASSW c = {}; c.lpfnWndProc = p; c.hInstance = GetModuleHandleW(NULL); c.lpszClassName = L"input"; c.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
@@ -151,6 +188,7 @@ static void dinput() {
     CHECK(b1);
     put(pads, "");
     r = j->GetDeviceState(sizeof s, &s);
+    for (int i = 0; i < 100 && r == DI_OK; i++) { Sleep(10); r = j->GetDeviceState(sizeof s, &s); }      // Mast reads the file now and then
     CHECK(r == DIERR_INPUTLOST); CHECK(FAILED(j->Acquire()));
 
     // The keyboard and the mouse: the script presses W and the left Shift, moves by (30, -12), clicks and scrolls.
@@ -236,6 +274,15 @@ static void rawinput() {
 static const char stick[] = "05 01 09 04 a1 01 85 03 09 01 a1 00 09 30 09 31 16 00 fe 26 ff 01 75 0a 95 02 81 02 c0 09 36 15 00 26 ff 00 75 08 95 01 81 02 "
     "09 39 15 00 25 07 35 00 46 3b 01 65 14 75 04 95 01 81 42 05 09 19 01 29 06 15 00 25 01 75 01 95 06 81 02 95 02 81 03 "
     "85 04 06 00 ff 09 20 15 00 26 ff 00 75 08 95 02 91 02 85 05 09 21 95 04 b1 02 c0";
+// Another process opens the device while the first one has it.
+static bool opens(const WCHAR *path) {
+    GUID g;
+    HidD_GetHidGuid(&g);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+    HIDD_ATTRIBUTES a = { sizeof a };
+    if (h == INVALID_HANDLE_VALUE) printf("hid: the second process has error %lu\n", GetLastError());
+    return h != INVALID_HANDLE_VALUE && HidD_GetAttributes(h, &a) && a.VendorID == 0x1234;
+}
 static void hid_device() {
     // X -512, Y 511, throttle 200, hat 2, buttons 1 and 6.
     auto text = [](int x, int y, int t, int hat, int buttons) {
@@ -337,6 +384,16 @@ static void hid_device() {
     pump(100);
     CHECK(raw_hid >= 1 && raw_report[0] == 3 && raw_report[5] == 2);
     HidD_FreePreparsedData(p);
+    WCHAR me[MAX_PATH];
+    GetModuleFileNameW(NULL, me, MAX_PATH);
+    std::wstring line = L"\"" + std::wstring(me) + L"\" opens \"" + path + L"\"";
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    CHECK(CreateProcessW(me, &line[0], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    DWORD code = 9;
+    WaitForSingleObject(pi.hProcess, 20000);
+    GetExitCodeProcess(pi.hProcess, &code); IS(code, 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     CloseHandle(h);
     put(hid, "");
     // Unplugged.
@@ -441,18 +498,272 @@ static void olddinput() {
     OK(j7->SetCooperativeLevel(NULL, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
     OK(j7->Acquire());
     put(pads, "0 2000 0 0 0 0 0 0\n");
-    DIDEVICEOBJECTDATA data[8]; DWORD n = 8;
-    OK(j7->GetDeviceData(sizeof data[0], data, &n, 0));
+    // On a busy Mac the pad's file is read later than put waits.
     bool found = false;
-    for (DWORD i = 0; i < n; i++) if (data[i].dwOfs == DIJOFS_BUTTON1) found = data[i].dwData == 0x80 && data[i].uAppData == 0x12345678;
+    for (DWORD since = GetTickCount(); !found && GetTickCount() - since < 2000; Sleep(10)) {
+        DIDEVICEOBJECTDATA data[8]; DWORD n = 8;
+        OK(j7->GetDeviceData(sizeof data[0], data, &n, 0));
+        for (DWORD i = 0; i < n; i++) if (data[i].dwOfs == DIJOFS_BUTTON1) found = data[i].dwData == 0x80 && data[i].uAppData == 0x12345678;
+    }
     CHECK(found);
     j->Release(); j7->Release(); d7->Release(); IS(d->Release(), 0);
     put(pads, "");
 }
 
+// Force feedback on a pad's motors, whose strengths the bridge writes to a file. The window is never shown.
+static BOOL CALLBACK effect_kind(const DIEFFECTINFOW *e, void *p) { if (e->dwSize == sizeof *e && e->tszName[0]) ((std::vector<GUID> *)p)->push_back(e->guid); return DIENUM_CONTINUE; }
+static BOOL CALLBACK made_effect(IDirectInputEffect *e, void *p) { ((std::vector<IDirectInputEffect *> *)p)->push_back(e); return DIENUM_CONTINUE; }
+struct Motors { int low, high; };
+static std::vector<Motors> motors() {       // since the last look
+    static size_t seen;
+    std::string t = get(pads + ".motors");
+    std::vector<Motors> v;
+    for (size_t i = seen; i < t.size(); i = t.find('\n', i) + 1) { int n; Motors m; if (sscanf(t.c_str() + i, "%d %d %d", &n, &m.low, &m.high) == 3) v.push_back(m); }
+    seen = t.size();
+    return v;
+}
+static bool near_to(int a, double part) { return abs(a - (int)(65535 * part)) < 700; }
+static void forces() {
+    put(pads, "0 0 0 0 0 0 0 0\n");
+    IDirectInput8W *d; IDirectInputDevice8W *j; IDirectInputEffect *e, *w, *u;
+    OK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void **)&d, NULL));
+    Seen seen;
+    OK(d->EnumDevices(DI8DEVCLASS_ALL, device, &seen, DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK));
+    IS(seen.all.size(), 1); if (seen.all.size() != 1) return;
+    CHECK(seen.all[0].guidFFDriver != GUID_NULL);
+    OK(d->CreateDevice(seen.all[0].guidInstance, &j, NULL));
+    std::vector<DIDEVICEOBJECTINSTANCEW> objects;
+    OK(j->EnumObjects(object, &objects, DIDFT_FFACTUATOR)); IS(objects.size(), 2);
+    for (auto &o : objects) CHECK(o.dwType & DIDFT_FFACTUATOR && o.dwFlags & DIDOI_FFACTUATOR);
+    DIDEVCAPS caps = { sizeof caps };
+    OK(j->GetCapabilities(&caps)); CHECK(caps.dwFlags & DIDC_FORCEFEEDBACK && caps.dwFlags & DIDC_FFATTACK && caps.dwFFMinTimeResolution);
+    std::vector<GUID> kinds;
+    OK(j->EnumEffects(effect_kind, &kinds, DIEFT_ALL)); IS(kinds.size(), 8);
+    kinds.clear(); OK(j->EnumEffects(effect_kind, &kinds, DIEFT_PERIODIC)); IS(kinds.size(), 5);
+    DIEFFECTINFOW info = { sizeof info };
+    OK(j->GetEffectInfo(&info, GUID_Sine)); CHECK(DIEFT_GETTYPE(info.dwEffType) == DIEFT_PERIODIC && info.dwDynamicParams & DIEP_GAIN);
+    IS(j->GetEffectInfo(&info, GUID_Spring), DIERR_DEVICENOTREG);
+    OK(j->SetDataFormat(&c_dfDIJoystick2));
+    HWND h = window(plain, false);
+    OK(j->SetCooperativeLevel(h, DISCL_BACKGROUND | DISCL_EXCLUSIVE));
+    DIPROPDWORD v = { { sizeof v, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, DIPROPAUTOCENTER_OFF };
+    OK(j->SetProperty(DIPROP_AUTOCENTER, &v.diph));
+
+    // A constant force, made before the device is acquired.
+    DWORD axes[2] = { DIJOFS_X, DIJOFS_Y }; LONG direction[2] = { 1, 0 };
+    DICONSTANTFORCE constant = { 5000 };
+    DIEFFECT f = { sizeof f, DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS, 300000, 0, DI_FFNOMINALMAX, DIEB_NOTRIGGER, 0, 2, axes, direction, NULL, sizeof constant, &constant, 0 };
+    OK(j->CreateEffect(GUID_ConstantForce, &f, &e, NULL)); if (!e) return;
+    IS(j->CreateEffect(GUID_Spring, &f, &w, NULL), DIERR_DEVICENOTREG);
+    IS(e->Start(1, 0), DIERR_NOTEXCLUSIVEACQUIRED);
+    DWORD state = 0;
+    IS(j->GetForceFeedbackState(&state), DIERR_NOTEXCLUSIVEACQUIRED);
+    OK(j->Acquire());
+    OK(j->GetForceFeedbackState(&state)); CHECK(state & DIGFFS_EMPTY && state & DIGFFS_STOPPED && state & DIGFFS_ACTUATORSON);
+    IS(e->Start(1, DIES_NODOWNLOAD), DIERR_NOTDOWNLOADED);
+    OK(e->Start(1, 0));
+    OK(e->GetEffectStatus(&state)); CHECK(state & DIEGES_PLAYING);
+    Sleep(100);
+    auto m = motors(); CHECK(m.size() == 1 && near_to(m[0].low, 0.5) && near_to(m[0].high, 0.5));
+    // Stronger as it plays, then half of all by the device's gain, then its end by itself.
+    constant.lMagnitude = -10000; OK(e->SetParameters(&f, DIEP_TYPESPECIFICPARAMS)); Sleep(40);
+    m = motors(); CHECK(m.size() == 1 && m[0].low == 65535);
+    v.dwData = 5000; OK(j->SetProperty(DIPROP_FFGAIN, &v.diph)); v.dwData = 0; OK(j->GetProperty(DIPROP_FFGAIN, &v.diph)); IS(v.dwData, 5000); Sleep(40);
+    m = motors(); CHECK(m.size() == 1 && near_to(m[0].low, 0.5));
+    Sleep(300);
+    m = motors(); CHECK(m.size() == 1 && m[0].low == 0 && m[0].high == 0);
+    OK(e->GetEffectStatus(&state)); IS(state, 0);
+    v.dwData = 10000; OK(j->SetProperty(DIPROP_FFGAIN, &v.diph));
+
+    // Its parameters, in other terms than they were set in.
+    DWORD ids[2]; LONG polar[2]; DICONSTANTFORCE c2;
+    DIEFFECT q = { sizeof q }; q.dwFlags = DIEFF_POLAR | DIEFF_OBJECTIDS; q.cAxes = 1; q.rgdwAxes = ids; q.rglDirection = polar; q.cbTypeSpecificParams = sizeof c2; q.lpvTypeSpecificParams = &c2;
+    IS(e->GetParameters(&q, DIEP_AXES), DIERR_MOREDATA); IS(q.cAxes, 2);
+    OK(e->GetParameters(&q, DIEP_AXES | DIEP_DIRECTION | DIEP_DURATION | DIEP_TYPESPECIFICPARAMS));
+    CHECK(DIDFT_GETINSTANCE(ids[0]) == 0 && DIDFT_GETINSTANCE(ids[1]) == 1 && ids[0] & DIDFT_ABSAXIS && polar[0] == 9000 && q.dwFlags & DIEFF_POLAR && q.dwDuration == 300000 && c2.lMagnitude == -10000);
+
+    // An envelope: from nothing up to all in 200 ms.
+    DIENVELOPE rise = { sizeof rise, 0, 200000, 0, 0 };
+    f.lpEnvelope = &rise; f.dwDuration = INFINITE; IS(e->SetParameters(&f, DIEP_ENVELOPE | DIEP_DURATION | DIEP_START), DI_OK);
+    Sleep(300);
+    m = motors(); CHECK(m.size() > 10 && m[0].low < 10000 && m.back().low == 65535);
+    for (size_t i = 1; i < m.size(); i++) CHECK(m[i].low >= m[i - 1].low);
+    // Pause, and the actuators off.
+    OK(j->SendForceFeedbackCommand(DISFFC_PAUSE)); OK(j->GetForceFeedbackState(&state)); CHECK(state & DIGFFS_PAUSED); Sleep(30); m = motors(); CHECK(!m.empty() && m.back().low == 0);
+    OK(j->SendForceFeedbackCommand(DISFFC_CONTINUE)); OK(j->SendForceFeedbackCommand(DISFFC_SETACTUATORSOFF)); Sleep(30); m = motors(); CHECK(m.empty() || m.back().low == 0);
+    OK(j->SendForceFeedbackCommand(DISFFC_SETACTUATORSON)); Sleep(30); m = motors(); CHECK(!m.empty() && m.back().low == 65535);
+
+    // Waves: a slow one is for the heavy motor and a quick one for the light one. The first is alone.
+    DIPERIODIC wave = { 8000, 0, 0, 100000 };
+    f.lpEnvelope = NULL; f.cbTypeSpecificParams = sizeof wave; f.lpvTypeSpecificParams = &wave;
+    OK(j->CreateEffect(GUID_Sine, &f, &w, NULL)); if (!w) return;
+    OK(w->Start(1, DIES_SOLO)); Sleep(30); OK(e->GetEffectStatus(&state)); IS(state, 0);
+    m = motors(); CHECK(!m.empty() && near_to(m.back().low, 0.8) && m.back().high == 0);
+    wave.dwPeriod = 10000; OK(w->SetParameters(&f, DIEP_TYPESPECIFICPARAMS)); Sleep(30);
+    m = motors(); CHECK(!m.empty() && m.back().low == 0 && near_to(m.back().high, 0.8));
+    // Two at once are added, up to all there is.
+    constant.lMagnitude = 5000; f.cbTypeSpecificParams = sizeof constant; f.lpvTypeSpecificParams = &constant; OK(e->SetParameters(&f, DIEP_TYPESPECIFICPARAMS | DIEP_ENVELOPE | DIEP_START)); Sleep(30);
+    m = motors(); CHECK(!m.empty() && near_to(m.back().low, 0.5) && m.back().high == 65535);
+    std::vector<IDirectInputEffect *> made; OK(j->EnumCreatedEffectObjects(made_effect, &made, 0)); IS(made.size(), 2);
+    OK(j->SendForceFeedbackCommand(DISFFC_STOPALL)); Sleep(30); m = motors(); CHECK(!m.empty() && m.back().low == 0 && m.back().high == 0);
+    // Refused.
+    wave.dwPeriod = 0; f.cbTypeSpecificParams = sizeof wave; f.lpvTypeSpecificParams = &wave; IS(w->SetParameters(&f, DIEP_TYPESPECIFICPARAMS), DIERR_INVALIDPARAM);
+    f.dwGain = 10001; IS(w->SetParameters(&f, DIEP_GAIN), DIERR_INVALIDPARAM); f.dwGain = 10000;
+    OK(j->CreateEffect(GUID_ConstantForce, NULL, &u, NULL)); IS(u->Start(1, 0), DIERR_INCOMPLETEEFFECT); u->Release();
+
+    // By a button: for as long as it is held.
+    constant.lMagnitude = 10000; f.cbTypeSpecificParams = sizeof constant; f.lpvTypeSpecificParams = &constant; f.dwTriggerButton = DIJOFS_BUTTON(0); f.dwTriggerRepeatInterval = INFINITE;
+    OK(j->CreateEffect(GUID_ConstantForce, &f, &u, NULL)); Sleep(30); motors();
+    put(pads, "0 1000 0 0 0 0 0 0\n"); Sleep(60); m = motors(); CHECK(m.size() == 1 && m[0].low == 65535);
+    put(pads, "0 0 0 0 0 0 0 0\n"); Sleep(60); m = motors(); CHECK(m.size() == 1 && m[0].low == 0);
+    IS(u->Release(), 0);
+    // Letting go of the device stops all.
+    OK(e->Start(INFINITE, 0)); Sleep(30); motors(); OK(j->Unacquire()); Sleep(30); m = motors(); CHECK(m.size() == 1 && m[0].low == 0);
+    IS(e->Release(), 0); IS(w->Release(), 0); IS(j->Release(), 0); IS(d->Release(), 0);
+    DestroyWindow(h);
+    put(pads, "");
+}
+
+// Action maps, with the semantics of a racing game, of any device, and of the keyboard and the mouse.
+struct Mapped { DIACTIONFORMATW *f; IDirectInputDevice8W *pad; std::vector<DWORD> kinds, flags, left; };
+static BOOL CALLBACK by_semantics(const DIDEVICEINSTANCEW *i, IDirectInputDevice8W *j, DWORD flags, DWORD left, void *p) {
+    auto *m = (Mapped *)p;
+    m->kinds.push_back(GET_DIDEVICE_TYPE(i->dwDevType)); m->flags.push_back(flags); m->left.push_back(left);
+    if (GET_DIDEVICE_TYPE(i->dwDevType) == DI8DEVTYPE_GAMEPAD) { m->pad = j; j->AddRef(); }
+    return DIENUM_CONTINUE;
+}
+static void actions() {
+    put(pads, "0 0 0 0 0 0 0 0\n");
+    IDirectInput8W *d;
+    OK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void **)&d, NULL));
+    DIACTIONW a[10] = {};
+    CHECK((DIBUTTON_FLYINGH_MENU & 0x7FF) == 0x4FD);         // each genre's menu
+    // DIAXIS_DRIVINGR_STEER, DIBUTTON_DRIVINGR_SHIFTUP, …SHIFTDOWN and …MENU, which mingw doesn't have.
+    const DWORD wanted[10] = { 0x01008A01, 0x01000C01, 0x01000C02, 0x010004FD, DIAXIS_ANY_Y_1, DIPOV_ANY_1, DIKEYBOARD_SPACE, DIMOUSE_BUTTON0, DIAXIS_ANY_R_1, DIBUTTON_ANY(3) };
+    for (int i = 0; i < 10; i++) { a[i].uAppData = 100 + i; a[i].dwSemantic = wanted[i]; a[i].lptszActionName = L"Action"; }
+    a[9].dwFlags = DIA_APPNOMAP;
+    DIACTIONFORMATW f = {};
+    f.dwSize = sizeof f; f.dwActionSize = sizeof(DIACTIONW); f.dwDataSize = sizeof a / sizeof *a * 4; f.dwNumActions = 10; f.rgoAction = a; f.guidActionMap = { 0x4D617374, 1, 2, { 3 } }; f.dwGenre = 0x01000000; f.dwBufferSize = 16; f.lAxisMin = -100; f.lAxisMax = 100;
+    Mapped m = { &f };
+    OK(d->EnumDevicesBySemantics(NULL, &f, by_semantics, &m, DIEDBSFL_ATTACHEDONLY));
+    IS(m.kinds.size(), 3); if (m.kinds.size() != 3 || !m.pad) return;
+    CHECK(m.kinds[0] == DI8DEVTYPE_GAMEPAD && m.left[0] == 2 && m.left[2] == 0 && m.flags[0] & DIEDBS_MAPPEDPRI1);
+    auto *j = m.pad;
+    OK(j->BuildActionMap(&f, NULL, DIDBAM_DEFAULT));
+    static const DWORD kinds[10] = { DIDFT_ABSAXIS, DIDFT_PSHBUTTON, DIDFT_PSHBUTTON, DIDFT_PSHBUTTON, DIDFT_ABSAXIS, DIDFT_POV, 0, 0, DIDFT_ABSAXIS, 0 }, numbers[10] = { 0, 0, 1, 7, 1, 0, 0, 0, 3, 0 };
+    for (int i = 0; i < 10; i++) if (kinds[i] ? a[i].dwHow != DIAH_DEFAULT || DIDFT_GETTYPE(a[i].dwObjID) != kinds[i] || DIDFT_GETINSTANCE(a[i].dwObjID) != numbers[i] : a[i].dwHow != DIAH_UNMAPPED) printf("  action %d: how %lx, object %lx\n", i, a[i].dwHow, a[i].dwObjID), failures++;
+    OK(j->SetActionMap(&f, L"Player", DIDSAM_DEFAULT));
+    DIPROPSTRING name = { { sizeof name, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, L"" };
+    OK(j->GetProperty(DIPROP_USERNAME, &name.diph)); CHECK(!wcscmp(name.wsz, L"Player"));
+    HWND h = window(plain, false);
+    OK(j->SetCooperativeLevel(h, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
+    OK(j->Acquire());
+    IS(j->SetActionMap(&f, NULL, DIDSAM_DEFAULT), DIERR_ACQUIRED);
+    put(pads, "0 1011 0 0 32767 0 0 0\n"); Sleep(50);
+    LONG s[10];
+    OK(j->GetDeviceState(sizeof s, s)); CHECK(s[0] == 100 && s[1] == 0x80 && s[2] == 0 && s[3] == 0x80 && s[5] == 0 && s[6] == 0);
+    DIDEVICEOBJECTDATA data[16]; DWORD n = 16;
+    OK(j->GetDeviceData(sizeof data[0], data, &n, 0));
+    int right = 0;
+    for (DWORD i = 0; i < n; i++) right += (data[i].uAppData == 100 && data[i].dwOfs == 0 && data[i].dwData == 100) || (data[i].uAppData == 101 && data[i].dwOfs == 4 && data[i].dwData == 0x80) || (data[i].uAppData == 105 && data[i].dwData == 0);
+    IS(right, 3);
+    OK(j->Unacquire());
+    // What the program mapped itself stays, and taking away is asked for by itself.
+    a[1].dwFlags = DIA_APPMAPPED; a[1].dwObjID = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(4);
+    OK(j->BuildActionMap(&f, NULL, DIDBAM_DEFAULT)); CHECK(a[1].dwHow == DIAH_APPREQUESTED && DIDFT_GETINSTANCE(a[1].dwObjID) == 4);
+    a[1].dwFlags = 0; OK(j->BuildActionMap(&f, NULL, DIDBAM_INITIALIZE)); CHECK(a[0].dwHow == DIAH_UNMAPPED && a[1].dwHow == DIAH_UNMAPPED);
+    IS(j->SetActionMap(&f, NULL, DIDSAM_DEFAULT), DI_NOEFFECT);
+    f.dwDataSize = 12; IS(j->BuildActionMap(&f, NULL, DIDBAM_DEFAULT), DIERR_INVALIDPARAM);
+    IS(j->Release(), 0); d->Release(); DestroyWindow(h);
+    // The A form, whose structure has another size.
+    IDirectInput8A *da; DIACTIONA one = {}; DIACTIONFORMATA fa = {}; IDirectInputDevice8A *ja;
+    OK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8A, (void **)&da, NULL));
+    one.dwSemantic = DIKEYBOARD_SPACE; fa.dwSize = sizeof fa; fa.dwActionSize = sizeof one; fa.dwDataSize = 4; fa.dwNumActions = 1; fa.rgoAction = &one;
+    OK(da->CreateDevice(GUID_SysKeyboard, &ja, NULL)); OK(ja->BuildActionMap(&fa, NULL, DIDBAM_DEFAULT)); CHECK(one.guidInstance == GUID_SysKeyboard && DIDFT_GETINSTANCE(one.dwObjID) == DIK_SPACE);
+    ja->Release(); da->Release();
+    put(pads, "");
+}
+
+// The mouse as a pointer, as Unity's games read it: its messages take the place of the mouse's own.
+static int point_in, point_down, point_up, point_moves, point_mouse; static bool point_default; static POINT point_at; static UINT32 point_flags, point_id;
+static LRESULT CALLBACK pointer_proc(HWND w, UINT m, WPARAM a, LPARAM l) {
+    if (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP) point_mouse++;
+    if (m >= 0x245 && m <= 0x24A) {
+        if (m == 0x249) point_in++;
+        if (m == 0x245) point_moves++;
+        if (m == 0x247) point_up++;
+        if (m == 0x246) { point_down++; point_id = LOWORD(a); point_flags = HIWORD(a); point_at = { (short)LOWORD(l), (short)HIWORD(l) }; }
+        if (!point_default) return 0;
+    }
+    return DefWindowProcW(w, m, a, l);
+}
+struct Pointer { DWORD type; UINT32 id, frame, flags; HANDLE device; HWND target; POINT pixel, himetric, raw_pixel, raw_himetric; DWORD time; UINT32 history; INT32 data; DWORD keys; UINT64 counter; DWORD change; };
+static void pointer() {
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    auto enable = (BOOL (WINAPI *)(BOOL))GetProcAddress(u, "EnableMouseInPointer"); auto enabled = (BOOL (WINAPI *)())GetProcAddress(u, "IsMouseInPointerEnabled");
+    auto type = (BOOL (WINAPI *)(UINT32, DWORD *))GetProcAddress(u, "GetPointerType"); auto info = (BOOL (WINAPI *)(UINT32, Pointer *))GetProcAddress(u, "GetPointerInfo");
+    CHECK(enable && enabled && type && info); if (!enable || !enabled || !type || !info) return;
+    IS(sizeof(Pointer), sizeof(void *) == 8 ? 96 : 88);
+    CHECK(!enabled()); CHECK(enable(TRUE)); CHECK(enabled()); CHECK(enable(TRUE));
+    CHECK(!enable(FALSE)); IS(GetLastError(), ERROR_ACCESS_DENIED);      // once in a process
+    HWND w = window(pointer_proc);
+    pump(200);
+    puts("pointer: ready"); fflush(stdout);
+    SetWindowTextW(w, L"Input ready");
+    DWORD end = GetTickCount() + 5000;
+    bool asked = false;
+    while ((int)(end - GetTickCount()) > 0 && !point_up) {
+        pump(5);
+        if (point_down && !asked) {
+            asked = true;
+            DWORD kind = 0; Pointer p = {};
+            CHECK(type(point_id, &kind)); IS(kind, 4);                    // PT_MOUSE
+            CHECK(info(point_id, &p)); IS(p.type, 4); IS(p.id, point_id); CHECK(p.target == w);
+            POINT c; GetCursorPos(&c); CHECK(p.pixel.x == c.x && p.pixel.y == c.y);
+        }
+    }
+    printf("pointer: %d in, %d moves, %d down, %d up, flags %x, %d of the mouse's own\n", point_in, point_moves, point_down, point_up, point_flags, point_mouse);
+    CHECK(point_in >= 1 && point_down == 1 && point_up == 1 && point_mouse == 0);
+    // In range, in contact, the first button, primary.
+    CHECK((point_flags & 0x16) == 0x16);
+    // A window that leaves them to DefWindowProc gets the mouse's.
+    point_default = true;
+    SetWindowTextW(w, L"Input again");
+    end = GetTickCount() + 5000;
+    while ((int)(end - GetTickCount()) > 0 && point_mouse < 2) pump(5);
+    IS(point_mouse, 2);
+    DestroyWindow(w);
+}
+
+// The Mac's Quit, for a program that hides its window when it is closed, as one with an icon in the tray does. With `stuck`
+// it doesn't end when it is told either.
+static bool quit_stuck; static int quit_asked, quit_told;
+static LRESULT CALLBACK quit_proc(HWND w, UINT m, WPARAM a, LPARAM l) {
+    if (m == WM_CLOSE) { puts("quit: closed"); fflush(stdout); ShowWindow(w, SW_HIDE); return 0; }
+    if (m == WM_QUERYENDSESSION) { quit_asked++; CHECK(l & 1); return TRUE; }
+    if (m == WM_ENDSESSION) { quit_told++; CHECK(a && l & 1); if (!quit_stuck) PostQuitMessage(0); return 0; }
+    return DefWindowProcW(w, m, a, l);
+}
+static void quit_it(bool stuck) {
+    quit_stuck = stuck;
+    HWND w = window(quit_proc);
+    pump(200);
+    SetWindowTextW(w, L"Input ready");
+    DWORD end = GetTickCount() + (stuck ? 40000 : 10000);
+    MSG m;
+    bool over = false;
+    while (!over && (int)(end - GetTickCount()) > 0) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { if (m.message == WM_QUIT) over = true; DispatchMessageW(&m); } Sleep(10); }
+    printf("quit: asked %d, told %d\n", quit_asked, quit_told);
+    CHECK(over && quit_asked == 1 && quit_told == 1);
+}
+static void quit() { quit_it(false); }
+static void stuck() { quit_it(true); }
+
 int main(int count, char **a) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device }, { "devices", devices }, { "olddinput", olddinput } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "controllers", controllers }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device }, { "devices", devices }, { "olddinput", olddinput },
+        { "forces", forces }, { "actions", actions }, { "pointer", pointer }, { "quit", quit }, { "stuck", stuck } };
     if (count < 3) return 2;
+    if (!strcmp(a[1], "opens")) return !opens(std::wstring(a[2], a[2] + strlen(a[2])).c_str());
     pads = std::string(a[2]) + "\\pads";
     hid = std::string(a[2]) + "\\hid";
     for (auto &t : all) if (!strcmp(a[1], t.name)) { t.run(); printf("%s: done, %d failed\n", t.name, failures); }

@@ -77,5 +77,31 @@ uint64_t certificate_context(const std::string &der) {
     uint64_t v[] = { 1, reinterpret_cast<uint64_t>(der.data()), der.size() };   // X509_ASN_ENCODING
     return f && !der.empty() ? host->call_program(f, "pI{in:u8*2}I", v) : 0;
 }
+// The private key is one of ncrypt.dll's, which gives the Mac's by a property that only Mast has.
+ClientCertificate client_certificate(const void *context) {
+    static const mbi_addr key_of = program_function("crypt32.dll", "CryptAcquireCertificatePrivateKey"), property = program_function("ncrypt.dll", "NCryptGetProperty"),
+        above = program_function("crypt32.dll", "CertGetIssuerCertificateFromStore"), let_go = program_function("crypt32.dll", "CertFreeCertificateContext");
+    // CERT_CONTEXT: the encoding, the bytes, their size, the facts and the store.
+    auto der = [](const void *c) { DWORD n; memcpy(&n, static_cast<const char *>(c) + 2 * pointer_size(), 4); return std::string(reinterpret_cast<const char *>(get_pointer(c, 1)), n); };
+    std::vector<std::string> chain{ der(context) };
+    auto *room = static_cast<uint8_t *>(program_memory(32));
+    if (!room || !key_of || !property || !above || !let_go) return { nullptr, "", false, true };
+    uint64_t r = reinterpret_cast<uint64_t>(room), mac = 0, c = reinterpret_cast<uint64_t>(context);
+    uint64_t v[] = { c, 0x40000, 0, r, r + 8, r + 12 };         // CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG
+    if (host->call_program(key_of, "ipIpppp", v)) {
+        uint64_t w[] = { get_pointer(room), reinterpret_cast<uint64_t>(u"Mast SecKey"), r + 16, 8, r + 24, 0 };
+        if (!static_cast<DWORD>(host->call_program(property, "izWpIpI", w))) memcpy(&mac, room + 16, 8);
+    }
+    for (uint64_t now = c; chain.size() < 8;) {
+        memset(room, 0, 4);
+        uint64_t w[] = { get_pointer(reinterpret_cast<const void *>(now), 4), now, 0, r };
+        uint64_t next = w[0] ? host->call_program(above, "pzppp", w) : 0;
+        if (now != c) host->call_program(let_go, "ip", &now);
+        if (!(now = next)) break;
+        chain.push_back(der(reinterpret_cast<const void *>(now)));
+    }
+    free_program_memory(room);
+    return client_certificate(chain, reinterpret_cast<void *>(mac));
+}
 
 } // namespace net

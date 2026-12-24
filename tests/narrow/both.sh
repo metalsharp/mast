@@ -10,7 +10,7 @@ cd "$(dirname "$0")/../.."
 here=$PWD/tests/narrow out=${MAST_OUT:-$PWD/build/tests/narrow-both}
 rm -rf "$out" && mkdir -p "$out"
 mast=${MAST_FRAMEWORK:-$PWD/build/mast.framework}/Helpers/mast
-export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null
+export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_LOGS=none
 names=("$@")
 [ $# != 0 ] || names=(shared threads changes version secret encode certs certs2 dump loader firewall desktops sections lookup fonts tables displays memory helpers own controls sheets windows rows gate fibers patched rich rest urls admin desk items addresses small odds)
 failed=0

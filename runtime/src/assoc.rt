@@ -1,0 +1,187 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Which program opens what: the classes that programs register under HKEY_CLASSES_ROOT for their files' extensions and for
+//! the schemes of their links, with a command for each verb. ShellExecute asks here before it gives something to the Mac.
+
+use crate::effects::*;
+use crate::k_base::{maybe_narrow, maybe_wide, put_narrow, put_wide};
+use crate::k_reg::node;
+use crate::own::{Buffer, Wide, ascii};
+use crate::state::*;
+use crate::text;
+
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+const CLASSES: u64 = 0x80000000;
+const USER: u64 = 0x80000001;
+/// HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION).
+const NO_ASSOCIATION: u64 = 0x80070483;
+
+/// A text of the registry's, with its %VARIABLES% in place, or nothing.
+fn value<S: Sys>(s: &S, root: u64, path: Wide, name: &[u8]) -> Wide {
+    let Ok(base) = node(s, root, path, 0) else { return NOTHING; };
+    let Ok(k) = crate::registry::open(s, base, path) else { return NOTHING; };
+    let name = ascii(s, name);
+    let Ok(v) = crate::registry::get(k, name) else { return NOTHING; };
+    let kind = peek(v + crate::registry::KIND);
+    if kind != 1 && kind != 2 { return NOTHING; }
+    let mut w = Wide { at: peek(v + crate::registry::DATA), count: peek(v + crate::registry::SIZE) / 2 };
+    while w.count != 0 && w.get(w.count - 1) == 0 { w = w.first(w.count - 1); }
+    if kind == 2 { crate::k_base::expand(s, w) } else { w }
+}
+fn has<S: Sys>(s: &S, path: Wide) -> bool { match node(s, CLASSES, path, 0) { Ok(base) => crate::registry::open(s, base, path).is_ok(), Err(_) => false } }
+fn joined<S: Sys>(s: &S, parts: &[Wide]) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0usize;
+    while i < parts.len() { if i != 0 { b.unit(92); } b.wide(parts[i]); i += 1; }
+    b.done()
+}
+/// The class of an extension with its dot: what the user chose, the extension's default, one of its OpenWithProgids, or the
+/// extension itself. Of anything else, itself.
+pub fn class_of<S: Sys>(s: &S, what: Wide) -> Wide {
+    if what.count == 0 || what.get(0) != 46 { return what; }
+    let mut b = Buffer::new(s);
+    b.ascii(b"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\");
+    b.wide(what);
+    b.ascii(b"\\UserChoice");
+    let chosen = value(s, USER, b.done(), b"ProgId");
+    if chosen.count != 0 && has(s, chosen) { return chosen; }
+    let class = value(s, CLASSES, what, b"");
+    if class.count != 0 && has(s, class) { return class; }
+    let list = joined(s, &[what, ascii(s, b"OpenWithProgids")]);
+    if let Ok(base) = node(s, CLASSES, list, 0) { if let Ok(k) = crate::registry::open(s, base, list) {
+        let mut i = 0u64;
+        while let Ok(v) = crate::registry::nth_value(k, i) { let n = crate::registry::name_of(v); if n.count != 0 && has(s, n) { return n; } i += 1; }
+    } }
+    what
+}
+/// The key of a verb of a class's. Without a verb it is the one that the class's `shell` names, `open`, or the first there is.
+fn verb_of<S: Sys>(s: &S, class: Wide, verb: Wide) -> Option<Wide> {
+    let shell = joined(s, &[class, ascii(s, b"shell")]);
+    if verb.count != 0 { let k = joined(s, &[shell, verb]); return if has(s, k) { Some(k) } else { None }; }
+    let named = value(s, CLASSES, shell, b"");
+    let named = named.first(named.find(44)).trim();
+    if named.count != 0 { let k = joined(s, &[shell, named]); if has(s, k) { return Some(k); } }
+    let k = joined(s, &[shell, ascii(s, b"open")]);
+    if has(s, k) { return Some(k); }
+    let base = node(s, CLASSES, shell, 0).ok()?;
+    let first = crate::registry::nth_key(crate::registry::open(s, base, shell).ok()?, 0).ok()?;
+    Some(joined(s, &[shell, crate::registry::name_of(first)]))
+}
+/// The command of a verb for an extension, a class or a scheme.
+pub fn command<S: Sys>(s: &S, what: Wide, verb: Wide) -> Option<Wide> {
+    let class = class_of(s, what);
+    let mut k = verb_of(s, class, verb);
+    // What is said for all files of a kind, and then for the extension itself.
+    if k == None && what.count != 0 && what.get(0) == 46 { k = verb_of(s, what, verb); }
+    let c = value(s, CLASSES, joined(s, &[k?, ascii(s, b"command")]), b"");
+    if c.count == 0 { None } else { Some(c) }
+}
+/// The command of a link's scheme, which has to say `URL Protocol`. The Mac's own programs keep the web and mail.
+pub fn link_command<S: Sys>(s: &S, link: Wide) -> Option<Wide> {
+    let scheme = link.first(link.find(58));
+    if scheme.count < 2 || scheme.count == link.count { return None; }
+    for own in [&b"http"[..], &b"https"[..], &b"mailto"[..], &b"file"[..], &b"ftp"[..]].iter() { if text::same(scheme, ascii(s, own)) { return None; } }
+    let base = node(s, CLASSES, scheme, 0).ok()?;
+    let k = crate::registry::open(s, base, scheme).ok()?;
+    if crate::registry::get(k, ascii(s, b"URL Protocol")).is_err() { return None; }
+    command(s, scheme, NOTHING)
+}
+/// A command with the file or link in it: %1, %L, %V and %W are it, %* the other arguments, %2 to %9 one of them each,
+/// which is nothing here. A command that has no place for it gets it at the end.
+pub fn filled<S: Sys>(s: &S, command: Wide, file: Wide, parameters: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    let mut used = false;
+    while i < command.count {
+        let c = command.get(i);
+        let next = if i + 1 < command.count { command.get(i + 1) } else { 0 };
+        if c != 37 || next == 0 { b.unit(c); i += 1; continue; }
+        match next {
+            49 | 76 | 108 | 86 | 118 | 87 | 119 | 68 | 100 => { b.wide(file); used = true; }
+            42 => b.wide(parameters),
+            50..=57 => {}
+            37 => b.unit(37),
+            _ => { b.unit(c); b.unit(next); }
+        }
+        i += 2;
+    }
+    if !used { b.ascii(b" \""); b.wide(file); b.unit(34); }
+    b.done()
+}
+/// The program of a command: what is in quotes, or up to the first space after which there is a file of that name.
+pub fn program_of<S: Sys>(s: &S, command: Wide) -> Wide {
+    let c = command.trim();
+    if c.count != 0 && c.get(0) == 34 { let rest = c.from(1); return rest.first(rest.find(34)); }
+    let mut end = c.find(32);
+    let first = end;
+    loop {
+        let w = c.first(end);
+        if crate::k_files::get_attributes(s, w).unwrap_or(0xFFFFFFFF) != 0xFFFFFFFF { return w; }
+        if end >= c.count { return c.first(first); }
+        end += 1 + c.from(end + 1).find(32);
+    }
+}
+
+/// The MIME type that a name\'s extension is registered with, or nothing.
+pub fn content<S: Sys>(s: &S, name: Wide) -> Wide {
+    let mut i = name.count;
+    while i != 0 && name.get(i - 1) != 46 && name.get(i - 1) != 47 && name.get(i - 1) != 92 { i -= 1; }
+    if i == 0 || name.get(i - 1) != 46 { NOTHING } else { value(s, CLASSES, name.from(i - 1), b"Content Type") }
+}
+/// What a class is called.
+pub fn kind<S: Sys>(s: &S, extension: Wide) -> Wide { let c = class_of(s, extension); if c.count != 0 && c.get(0) == 46 { NOTHING } else { value(s, CLASSES, c, b"") } }
+
+/// AssocQueryString's answer for an extension, a class, or with ASSOCF_INIT_BYEXENAME (2) a program's file name.
+fn answer<S: Sys>(s: &S, flags: u64, what: u64, assoc: Wide, extra: Wide) -> Wide {
+    let class = if flags & 2 != 0 { joined(s, &[ascii(s, b"Applications"), assoc]) } else { class_of(s, assoc) };
+    // ASSOCSTR_: 1 the command, 2 the program, 3 the kind of document, 4 the program's name, 14 the MIME type, 15 the icon, 20 the class.
+    match what {
+        1 => command(s, if flags & 2 != 0 { class } else { assoc }, extra).unwrap_or(NOTHING),
+        2 | 4 => {
+            let Some(c) = command(s, if flags & 2 != 0 { class } else { assoc }, extra) else { return NOTHING; };
+            let p = program_of(s, c);
+            if what == 2 { return p; }
+            let name = p.from(p.after_last(92));
+            let friendly = value(s, CLASSES, joined(s, &[ascii(s, b"Applications"), name]), b"FriendlyAppName");
+            if friendly.count != 0 { return friendly; }
+            let dot = name.after_last(46);
+            if dot == 0 { name } else { name.first(dot - 1) }
+        }
+        3 => value(s, CLASSES, class, b""),
+        14 => value(s, CLASSES, assoc, b"Content Type"),
+        15 => value(s, CLASSES, joined(s, &[class, ascii(s, b"DefaultIcon")]), b""),
+        20 => if has(s, class) { class } else { NOTHING },
+        _ => NOTHING,
+    }
+}
+/// The text goes out with its zero, and its size in characters with it: S_FALSE if only that is asked for.
+fn query<S: Sys>(s: &S, flags: u64, what: u64, assoc: Wide, extra: Wide, out: u64, size: u64, narrow: bool) -> Answer {
+    if size == 0 { return Ok(0x80070057); }
+    let w = answer(s, flags, what & 0xFFFFFFFF, assoc, extra);
+    if w.count == 0 { return Ok(NO_ASSOCIATION); }
+    let n = if narrow { text::narrow(s, text::ANSI, w, 63).1 } else { w.count } + 1;
+    let room = s.r32(size)?;
+    s.w32(size, n)?;
+    if out == 0 { return Ok(1); }
+    // E_POINTER; with ASSOCF_NOTRUNCATE (0x20) nothing is written then, and else what fits.
+    if room < n { if flags & 0x20 == 0 && room != 0 { let part = w.first(room - 1); if narrow { put_narrow(s, out, room, part)?; } else { put_wide(s, out, room, part)?; } } return Ok(0x80004003); }
+    if narrow { put_narrow(s, out, room, w)?; } else { put_wide(s, out, room, w)?; }
+    Ok(0)
+}
+pub fn AssocQueryStringW<S: Sys>(s: &S, flags: u64, what: u64, assoc: u64, extra: u64, out: u64, size: u64) -> Answer { let (a, x) = (maybe_wide(s, assoc)?, maybe_wide(s, extra)?); query(s, flags, what, a, x, out, size, false) }
+pub fn AssocQueryStringA<S: Sys>(s: &S, flags: u64, what: u64, assoc: u64, extra: u64, out: u64, size: u64) -> Answer { let (a, x) = (maybe_narrow(s, assoc)?, maybe_narrow(s, extra)?); query(s, flags, what, a, x, out, size, true) }
+/// AssocQueryKey: ASSOCKEY_SHELLEXECCLASS 1 and ASSOCKEY_CLASS 3, the class's key; ASSOCKEY_APP 2, the program's.
+fn query_key<S: Sys>(s: &S, flags: u64, what: u64, assoc: Wide, extra: Wide, to: u64) -> Answer {
+    if to == 0 { return Ok(0x80070057); }
+    let apps = ascii(s, b"Applications");
+    let path = match what & 0xFFFFFFFF {
+        1 | 3 => if flags & 2 != 0 { joined(s, &[apps, assoc]) } else { class_of(s, assoc) },
+        2 => match command(s, assoc, extra) { Some(c) => { let p = program_of(s, c); joined(s, &[apps, p.from(p.after_last(92))]) } None => return Ok(NO_ASSOCIATION) },
+        _ => return Ok(0x80070057),
+    };
+    let found = match node(s, CLASSES, path, 0) { Ok(base) => crate::registry::open(s, base, path), Err(e) => Err(e) };
+    match found { Ok(k) => { let h = crate::registry::handle(s, k, 0x20019)?; s.w64(to, h)?; Ok(0) } Err(_) => Ok(NO_ASSOCIATION) }
+}
+pub fn AssocQueryKeyW<S: Sys>(s: &S, flags: u64, what: u64, assoc: u64, extra: u64, to: u64) -> Answer { let (a, x) = (maybe_wide(s, assoc)?, maybe_wide(s, extra)?); query_key(s, flags, what, a, x, to) }
+pub fn AssocQueryKeyA<S: Sys>(s: &S, flags: u64, what: u64, assoc: u64, extra: u64, to: u64) -> Answer { let (a, x) = (maybe_narrow(s, assoc)?, maybe_narrow(s, extra)?); query_key(s, flags, what, a, x, to) }

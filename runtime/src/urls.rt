@@ -1,0 +1,284 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! urlmon's functions around URLs: what is behind one as a file or a stream, which WinINet fetches, the MIME type of data, and
+//! the links that a program opens.
+
+use crate::assoc;
+use crate::comobj::invoke;
+use crate::effects::*;
+use crate::k_base::narrow_in;
+use crate::own::{Buffer, Wide, copy, give_back, keep, scratch};
+use crate::shellapi::{guest_alloc, guest_free, guest_text};
+use crate::state::*;
+use crate::text;
+
+const E_NOTIMPL: u64 = 0x80004001;
+const E_ABORT: u64 = 0x80004004;
+const E_INVALIDARG: u64 = 0x80070057;
+const E_OUTOFMEMORY: u64 = 0x8007000E;
+const INVALID_URL: u64 = 0x800C0002;
+const RESOURCE_NOT_FOUND: u64 = 0x800C0005;
+const OBJECT_NOT_FOUND: u64 = 0x800C0006;
+const DOWNLOAD_FAILURE: u64 = 0x800C0008;
+
+// BINDSTATUS_CONNECTING, _BEGINDOWNLOADDATA, _DOWNLOADINGDATA and _ENDDOWNLOADDATA.
+const CONNECTING: u64 = 2;
+const BEGINS: u64 = 4;
+const GOES_ON: u64 = 5;
+const ENDS: u64 = 6;
+const ON_PROGRESS: u64 = 6;
+const PIECE: u64 = 0x10000;
+
+fn wininet<S: Sys>(s: &S, name: &[u8]) -> u64 { crate::bridge::export(s, b"wininet.dll", name) }
+
+/// Fetches a URL and hands its bytes to a file, whose handle it is given, or keeps them: the HRESULT, where they are kept, for
+/// the caller to give back, and how many. A callback hears of each piece, and may end it with E_ABORT.
+fn fetch<S: Sys>(s: &S, url: u64, callback: u64, file: u64) -> Result<(u64, u64, u64), Fault> {
+    let (open, open_url, read, query, close) = (wininet(s, b"InternetOpenW"), wininet(s, b"InternetOpenUrlW"), wininet(s, b"InternetReadFile"), wininet(s, b"HttpQueryInfoW"), wininet(s, b"InternetCloseHandle"));
+    if open == 0 || open_url == 0 || read == 0 || query == 0 || close == 0 { return Ok((DOWNLOAD_FAILURE, 0, 0)); }
+    let tell = |done: u64, all: u64, what: u64| -> Result<bool, Fault> {
+        if callback == 0 { return Ok(true); }
+        Ok(invoke(s, callback, ON_PROGRESS, &[done, all, what, url])? != E_ABORT)
+    };
+    if !tell(0, 0, CONNECTING)? { return Ok((E_ABORT, 0, 0)); }
+    let mut b = Buffer::new(s);
+    b.ascii(b"Mozilla/5.0 (Windows NT 10.0; Win64; x64; Trident/7.0; rv:11.0) like Gecko");
+    let agent = guest_text(s, b.done());
+    let room = guest_alloc(s, PIECE + 16);
+    let session = s.call(open, &[agent, 0, 0, 0, 0])?;
+    // INTERNET_FLAG_NO_UI and _KEEP_CONNECTION.
+    let h = if session == 0 { 0 } else { s.call(open_url, &[session, url, 0, 0, 0x00400200, 0])? };
+    let (number, size) = (room + PIECE, room + PIECE + 4);
+    let mut result = if h == 0 { RESOURCE_NOT_FOUND } else { 0 };
+    let (mut at, mut have, mut most) = (0u64, 0u64, 0u64);
+    if h != 0 {
+        // HTTP_QUERY_STATUS_CODE 19 and _CONTENT_LENGTH 5, as numbers. What isn't HTTP has neither.
+        let ask = |what: u64| -> Answer { s.w32(size, 4)?; s.w32(number, 0)?; if s.call(query, &[h, 0x20000000 | what, number, size, 0])? & 0xFFFFFFFF == 0 { Ok(0) } else { s.r32(number) } };
+        let status = ask(19)?;
+        let all = ask(5)?;
+        if status == 404 || status == 410 { result = OBJECT_NOT_FOUND; } else if status >= 400 { result = DOWNLOAD_FAILURE; }
+        let mut first = true;
+        while result == 0 {
+            s.w32(number, 0)?;
+            if s.call(read, &[h, room, PIECE, number])? & 0xFFFFFFFF == 0 { result = DOWNLOAD_FAILURE; break; }
+            let n = s.r32(number)?;
+            if n == 0 { break; }
+            if file != 0 {
+                if crate::k_files::WriteFile(s, file, room, n, size, 0)? == 0 { result = 0x80070000 | crate::k_base::GetLastError(s)? & 0xFFFF; break; }
+            } else {
+                if have + n > most {
+                    let more = crate::state::most(2 * most, have + n);
+                    let to = keep(more);
+                    copy(to, at, have);
+                    if at != 0 { give_back(at); }
+                    at = to;
+                    most = more;
+                }
+                copy(at + have, s.span(room, n, READ)?, n);
+            }
+            have += n;
+            if !tell(have, crate::state::most(all, have), if first { BEGINS } else { GOES_ON })? { result = E_ABORT; }
+            first = false;
+        }
+        if result == 0 { tell(have, crate::state::most(all, have), ENDS)?; }
+        s.call(close, &[h])?;
+    }
+    if session != 0 { s.call(close, &[session])?; }
+    guest_free(s, room);
+    guest_free(s, agent);
+    if result != 0 && at != 0 { give_back(at); at = 0; }
+    Ok((result, at, have))
+}
+/// Whether a text begins with a scheme.
+fn has_scheme(w: Wide) -> bool { let n = w.find(58); n > 1 && n < w.count && letter(w.get(0)) }
+fn letter(c: u64) -> bool { (c | 32) >= 97 && (c | 32) <= 122 }
+
+fn to_file<S: Sys>(s: &S, url: Wide, name: Wide, callback: u64) -> Answer {
+    if !has_scheme(url) { return Ok(INVALID_URL); }
+    let (u, n) = (guest_text(s, url), guest_text(s, name));
+    // GENERIC_WRITE, CREATE_ALWAYS.
+    let file = crate::k_files::CreateFileW(s, n, 0x40000000, 0, 0, 2, 0x80, 0)?;
+    let r = if file == 0xFFFFFFFFFFFFFFFF { 0x80070000 | crate::k_base::GetLastError(s)? & 0xFFFF } else {
+        let r = fetch(s, u, callback, file)?.0;
+        crate::k_files::CloseHandle(s, file)?;
+        if r != 0 { crate::k_files::DeleteFileW(s, n)?; }
+        r
+    };
+    guest_free(s, u);
+    guest_free(s, n);
+    Ok(r)
+}
+pub fn URLDownloadToFileW<S: Sys>(s: &S, _caller: u64, url: u64, name: u64, _zero: u64, callback: u64) -> Answer {
+    if url == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let (u, n) = (s.wide(url)?, s.wide(name)?);
+    to_file(s, u, n, callback)
+}
+pub fn URLDownloadToFileA<S: Sys>(s: &S, _caller: u64, url: u64, name: u64, _zero: u64, callback: u64) -> Answer {
+    if url == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let (u, n) = (narrow_in(s, url)?, narrow_in(s, name)?);
+    to_file(s, u, n, callback)
+}
+/// The cache of these functions is the folder of temporary files, with a name for each fetch.
+fn to_cache<S: Sys>(s: &S, url: Wide, callback: u64) -> Result<(u64, Wide), Fault> {
+    if !has_scheme(url) { return Ok((INVALID_URL, url)); }
+    let room = guest_alloc(s, 4 * 520);
+    let prefix = guest_text(s, crate::own::ascii(s, b"url"));
+    crate::k_files::GetTempPathW(s, 260, room)?;
+    let made = crate::k_files::GetTempFileNameW(s, room, prefix, 0, room + 1040)?;
+    let name = s.wide(room + 1040)?;
+    guest_free(s, prefix);
+    guest_free(s, room);
+    if made == 0 { return Ok((DOWNLOAD_FAILURE, name)); }
+    Ok((to_file(s, url, name, callback)?, name))
+}
+pub fn URLDownloadToCacheFileW<S: Sys>(s: &S, _caller: u64, url: u64, to: u64, room: u64, _zero: u64, callback: u64) -> Answer {
+    if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let u = s.wide(url)?;
+    let (r, name) = to_cache(s, u, callback)?;
+    if r == 0 { if room & 0xFFFFFFFF <= name.count { return Ok(E_OUTOFMEMORY); } s.give_wide(to, name)?; }
+    Ok(r)
+}
+pub fn URLDownloadToCacheFileA<S: Sys>(s: &S, _caller: u64, url: u64, to: u64, room: u64, _zero: u64, callback: u64) -> Answer {
+    if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
+    let u = narrow_in(s, url)?;
+    let (r, name) = to_cache(s, u, callback)?;
+    if r == 0 {
+        let (at, n, _) = text::narrow(s, text::ANSI, name, 63);
+        if room & 0xFFFFFFFF <= n { return Ok(E_OUTOFMEMORY); }
+        s.give(to, at, n)?;
+        s.w8(to + n, 0)?;
+    }
+    Ok(r)
+}
+fn stream<S: Sys>(s: &S, url: Wide, to: u64, callback: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    if !has_scheme(url) { return Ok(INVALID_URL); }
+    let u = guest_text(s, url);
+    let (r, at, size) = fetch(s, u, callback, 0)?;
+    guest_free(s, u);
+    if r != 0 { return Ok(r); }
+    let o = crate::stream::with_bytes(s, at, size)?;
+    if at != 0 { give_back(at); }
+    s.wp(to, o)?;
+    Ok(if o == 0 { E_OUTOFMEMORY } else { 0 })
+}
+pub fn URLOpenBlockingStreamW<S: Sys>(s: &S, _caller: u64, url: u64, to: u64, _zero: u64, callback: u64) -> Answer { if url == 0 { return Ok(E_INVALIDARG); } let u = s.wide(url)?; stream(s, u, to, callback) }
+pub fn URLOpenBlockingStreamA<S: Sys>(s: &S, _caller: u64, url: u64, to: u64, _zero: u64, callback: u64) -> Answer { if url == 0 { return Ok(E_INVALIDARG); } let u = narrow_in(s, url)?; stream(s, u, to, callback) }
+
+pub fn IsValidURL<S: Sys>(s: &S, _context: u64, url: u64, _zero: u64) -> Answer { if url == 0 { return Ok(E_INVALIDARG); } let u = s.wide(url)?; Ok(if has_scheme(u) { 0 } else { 1 }) }
+/// CoInternetIsFeatureEnabled: S_FALSE, no feature restricts this process.
+pub fn CoInternetIsFeatureEnabled<S: Sys>(_s: &S, _feature: u64, _flags: u64) -> Answer { Ok(1) }
+pub fn CoInternetIsFeatureEnabledForUrl<S: Sys>(_s: &S, _feature: u64, _flags: u64, _url: u64, _manager: u64) -> Answer { Ok(1) }
+pub fn CoInternetIsFeatureZoneElevationEnabled<S: Sys>(_s: &S, _from: u64, _to: u64, _manager: u64, _flags: u64) -> Answer { Ok(1) }
+pub fn CoInternetCombineUrl<S: Sys>(s: &S, base: u64, relative: u64, flags: u64, to: u64, room: u64, size: u64, _zero: u64) -> Answer {
+    let own = if size == 0 { guest_alloc(s, 8) } else { size };
+    s.w32(own, room)?;
+    let r = crate::shl_urls::UrlCombineW(s, base, relative, to, own, flags)?;
+    if size == 0 { guest_free(s, own); }
+    Ok(r)
+}
+/// UrlMkSetSessionOption. Partial: the name of the browser that a program sets isn't kept.
+pub fn UrlMkSetSessionOption<S: Sys>(_s: &S, _option: u64, _at: u64, _size: u64, _zero: u64) -> Answer { Ok(0) }
+/// UrlMkGetSessionOption: URLMON_OPTION_USERAGENT.
+pub fn UrlMkGetSessionOption<S: Sys>(s: &S, option: u64, to: u64, room: u64, size: u64, _zero: u64) -> Answer {
+    if option & 0xFFFFFFFF != 0x10000001 || size == 0 { return Ok(E_INVALIDARG); }
+    s.w32(size, room)?;
+    crate::small::ObtainUserAgentString(s, 0, to, size)
+}
+/// IsAsyncMoniker: S_FALSE, as no moniker here binds later.
+pub fn IsAsyncMoniker<S: Sys>(_s: &S, moniker: u64) -> Answer { Ok(if moniker == 0 { E_INVALIDARG } else { 1 }) }
+/// The links that a program opens go to the Mac's browser, or to the program that registered their scheme.
+pub fn HlinkNavigateString<S: Sys>(s: &S, _caller: u64, target: u64) -> Answer { let r = crate::shellapi::ShellExecuteW(s, 0, 0, target, 0, 0, 1)?; Ok(if r > 32 { 0 } else { 0x80070000 | crate::k_base::GetLastError(s)? & 0xFFFF }) }
+pub fn HlinkSimpleNavigateToString<S: Sys>(s: &S, target: u64, _place: u64, _frame: u64, caller: u64, _context: u64, _callback: u64, _flags: u64, _zero: u64) -> Answer { HlinkNavigateString(s, caller, target) }
+
+// The MIME type of data.
+
+fn begins(at: u64, size: u64, what: &[u8]) -> bool {
+    if size < what.len() as u64 { return false; }
+    let mut i = 0u64;
+    while i < what.len() as u64 { if peek8(at + i) != what[i as usize] as u64 { return false; } i += 1; }
+    true
+}
+/// Whether a text has this, in small letters, at a place, in letters of either case.
+fn tag_at(at: u64, size: u64, what: &[u8]) -> bool {
+    if size < what.len() as u64 { return false; }
+    let mut i = 0u64;
+    while i < what.len() as u64 { let c = peek8(at + i); if (if c >= 65 && c <= 90 { c + 32 } else { c }) != what[i as usize] as u64 { return false; } i += 1; }
+    true
+}
+fn one_of(first: bool, a: &'static [u8], b: &'static [u8]) -> &'static [u8] { if first { a } else { b } }
+/// What the first 256 bytes say: a type that is certain, or nothing, and whether they are a text. `new` names pictures as
+/// FMFD_RETURNUPDATEDIMGMIMES does.
+fn sniff(at: u64, size: u64, new: bool) -> (&'static [u8], bool) {
+    if begins(at, size, b"GIF87") || begins(at, size, b"GIF89") { return (b"image/gif", false); }
+    if begins(at, size, &[0xFF, 0xD8]) { return (one_of(new, b"image/jpeg", b"image/pjpeg"), false); }
+    if begins(at, size, &[0x89, 80, 78, 71, 13, 10, 26, 10]) { return (one_of(new, b"image/png", b"image/x-png"), false); }
+    if begins(at, size, b"BM") && size > 14 { return (b"image/bmp", false); }
+    if begins(at, size, &[77, 77, 0, 42]) || begins(at, size, &[73, 73, 42, 0]) { return (b"image/tiff", false); }
+    if begins(at, size, b"%PDF") { return (b"application/pdf", false); }
+    if begins(at, size, b"%!") { return (b"application/postscript", false); }
+    if begins(at, size, b"{\\rtf") { return (b"text/richtext", false); }
+    if begins(at, size, b"FORM") && size >= 12 && (begins(at + 8, size - 8, b"AIFF") || begins(at + 8, size - 8, b"AIFC")) { return (b"audio/x-aiff", false); }
+    if begins(at, size, b".snd") { return (b"audio/basic", false); }
+    if begins(at, size, b"RIFF") && size >= 12 { if begins(at + 8, size - 8, b"WAVE") { return (b"audio/wav", false); } if begins(at + 8, size - 8, b"AVI ") { return (b"video/avi", false); } }
+    if begins(at, size, &[0, 0, 1, 0xB3]) || begins(at, size, &[0, 0, 1, 0xBA]) { return (b"video/mpeg", false); }
+    if begins(at, size, b"PK\x03\x04") { return (b"application/x-zip-compressed", false); }
+    if begins(at, size, &[0x1F, 0x8B]) { return (b"application/x-gzip-compressed", false); }
+    if begins(at, size, &[0xCA, 0xFE, 0xBA, 0xBE]) { return (b"application/java", false); }
+    if begins(at, size, b"MZ") { return (b"application/x-msdownload", false); }
+    let (mut i, mut plain) = (0u64, true);
+    while i < size { let c = peek8(at + i); if c < 32 && c != 9 && c != 10 && c != 12 && c != 13 && c != 27 { plain = false; } i += 1; }
+    if !plain { return (b"", false); }
+    let mut i = 0u64;
+    while i < size && (peek8(at + i) <= 32 || peek8(at + i) == 0xEF || peek8(at + i) == 0xBB || peek8(at + i) == 0xBF) { i += 1; }
+    if tag_at(at + i, size - i, b"<?xml") { return (b"text/xml", true); }
+    while i < size {
+        if peek8(at + i) == 60 {
+            let (p, n) = (at + i, size - i);
+            if tag_at(p, n, b"<html") || tag_at(p, n, b"<!doctype html") || tag_at(p, n, b"<head") || tag_at(p, n, b"<title") || tag_at(p, n, b"<body") || tag_at(p, n, b"<script") || tag_at(p, n, b"<a href") || tag_at(p, n, b"<table") || tag_at(p, n, b"<img") || tag_at(p, n, b"<pre") || tag_at(p, n, b"<plaintext") { return (b"text/html", true); }
+        }
+        i += 1;
+    }
+    (b"", true)
+}
+/// FindMimeFromData: what the data are for certain, then what the server said, then what the name's extension is registered as.
+pub fn FindMimeFromData<S: Sys>(s: &S, _context: u64, url: u64, at: u64, size: u64, proposed: u64, flags: u64, to: u64, _zero: u64) -> Answer {
+    if to == 0 || (url == 0 && at == 0) { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    let size = if at == 0 { 0 } else { least(size & 0xFFFFFFFF, 256) };
+    let (known, plain) = if size == 0 { (&b""[..], false) } else { sniff(s.span(at, size, READ)?, size, flags & 0x20 != 0) };
+    let mut b = Buffer::new(s);
+    let given = if proposed == 0 { Wide { at: 0, count: 0 } } else { s.wide(proposed)? };
+    let vague = given.count == 0 || given.is(b"application/octet-stream") || given.is(b"text/plain");
+    if known.len() != 0 && (vague || !plain) { b.ascii(known); }
+    else if !vague { b.wide(given); }
+    else {
+        let mut found = Wide { at: 0, count: 0 };
+        if url != 0 {
+            let u = s.wide(url)?;
+            let end = least(u.find(63), u.find(35));
+            found = assoc::content(s, u.first(end));
+        }
+        if found.count != 0 { b.wide(found); } else if given.count != 0 { b.wide(given); }
+        else if size == 0 { return Ok(0x80070002); }
+        else { b.ascii(if plain { b"text/plain" } else { b"application/octet-stream" }); }
+    }
+    let w = b.done();
+    let p = crate::ole::CoTaskMemAlloc(s, 2 * w.count + 2)?;
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    s.give_wide(p, w)?;
+    s.wp(to, p)?;
+    Ok(0)
+}
+
+// What a computer without the thing says.
+
+/// The last error of LDAP: no directory can be reached, LDAP_SERVER_DOWN.
+pub fn LdapGetLastError<S: Sys>(_s: &S) -> Answer { Ok(0x51) }
+/// LdapMapErrorToWin32: LDAP_SUCCESS, _INVALID_CREDENTIALS, _INSUFFICIENT_RIGHTS, _NO_SUCH_OBJECT, _TIMEOUT, _PARAM_ERROR, _NO_MEMORY and
+/// _SERVER_DOWN have a code of Windows' own; the rest are ERROR_DS_GENERIC_ERROR.
+pub fn LdapMapErrorToWin32<S: Sys>(_s: &S, e: u64) -> Answer {
+    Ok(match e & 0xFFFFFFFF { 0 => 0, 0x31 => 1326, 0x32 => 5, 0x20 => 8240, 0x55 => 1460, 0x59 => 87, 0x5A => 8, 0x51 => 8250, _ => 8341 })
+}

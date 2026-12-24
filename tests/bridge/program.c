@@ -42,12 +42,14 @@ IMPORT int8_t Small(int32_t);
 IMPORT void Nothing(void);
 IMPORT int32_t MakeThing(int32_t, const GUID *, void **);
 IMPORT Thing *GiveThing(int32_t);
+IMPORT int32_t MakeNewer(int32_t, Thing **);
 IMPORT double CallTyped(Typed, int32_t);
 IMPORT int64_t CallPlain(Plain, void *, int64_t);
 IMPORT int64_t CallOnThread(Plain, void *);
 IMPORT uint64_t CallLater(Plain, void *, HANDLE);
 IMPORT HANDLE MakeEvent(void);
 IMPORT int32_t WaitFor(HANDLE, uint32_t);
+IMPORT int32_t SignalAny(HANDLE);
 IMPORT uint32_t *MetalMemory(uint32_t);
 IMPORT uint32_t *OwnMemory(int);
 IMPORT const char *Text(void);
@@ -56,6 +58,7 @@ IMPORT int32_t Facts(char *, uint32_t);
 IMPORT uint64_t CallBackThrough(Typed, uint32_t *);
 
 static const GUID IID_IThing = { 1, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
+static const GUID IID_Hidden = { 8, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_IOther = { 2, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_IGuest = { 3, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
 static const GUID IID_None = { 9, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0x71 } };
@@ -137,6 +140,13 @@ int main(void) {
     CHECK(o->v->Twice(o, 1.5) == 75);
     CHECK(o->v->QueryInterface(o, &IID_IThing, (void **)&same) == 0 && same == t);
     CHECK(t->v->QueryInterface(t, &IID_None, (void **)&same) == E_NOINTERFACE && !same);
+    // One that the bridge doesn't describe has IUnknown's methods.
+    Other *hidden = 0;
+    CHECK(t->v->QueryInterface(t, &IID_Hidden, (void **)&hidden) == 0 && hidden && (void *)hidden != (void *)t);
+    CHECK(hidden->v->AddRef(hidden) == 5 && hidden->v->Release(hidden) == 4);
+    same = 0;
+    CHECK(hidden->v->QueryInterface(hidden, &IID_IThing, (void **)&same) == 0 && same == t && t->v->Release(t) == 4);
+    CHECK(hidden->v->Release(hidden) == 3);
     CHECK(t->v->Release(t) == 2 && o->v->Release(o) == 1);
     CHECK(t->v->Clone(t, &clone) == 0 && clone->v->Get(clone) == 26);
     CHECK(clone->v->Release(clone) == 0);
@@ -147,6 +157,9 @@ int main(void) {
     int used = t->v->Use(t, &guest);
     CHECK(used == 302 && guest.count == 1, "%d %d", used, guest.count);
     CHECK(t->v->Release(t) == 0);
+    // A newer interface's method on an object that came as the older one, without asking: on Windows both are one object.
+    t = 0;
+    CHECK(MakeNewer(6, &t) == 0 && t && ((int32_t (**)(Thing *, int32_t))t->v)[8](t, 7) == 42 && t->v->Release(t) == 0);
     t = GiveThing(5);
     CHECK(t && t->v->Get(t) == 5 && t->v->Release(t) == 0);
 
@@ -181,6 +194,19 @@ int main(void) {
     SetEvent(done);
     int32_t first = WaitFor(done, 1000), second = WaitFor(done, 20);
     CHECK(first == 0 && second != 0, "%d %d", first, second);
+    // An engine that signals a handle which is another object's by now does nothing to it.
+    {
+    char path[MAX_PATH], got[8] = "";
+    DWORD n = 0;
+    GetTempPathA(sizeof path - 16, path); lstrcatA(path, "mbi-signal.txt");
+    HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE && WriteFile(file, "signal", 6, &n, NULL) && n == 6);
+    CHECK(SignalAny(file) == 0 && SetFilePointer(file, 0, NULL, FILE_BEGIN) == 0 && ReadFile(file, got, 6, &n, NULL) && n == 6 && !memcmp(got, "signal", 6));
+    HANDLE semaphore = CreateSemaphoreA(NULL, 0, 2, NULL), event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(SignalAny(semaphore) == 1 && WaitForSingleObject(semaphore, 0) == 0 && WaitForSingleObject(semaphore, 0) == WAIT_TIMEOUT);
+    CHECK(SignalAny(event) == 0 && WaitForSingleObject(event, 0) == WAIT_TIMEOUT && SignalAny(GetCurrentThread()) <= 0);
+    CloseHandle(file); CloseHandle(semaphore); CloseHandle(event);
+    }
 
     // Memory: Metal's, the bridge's own, and constants.
     uint32_t *metal = MetalMemory(100000);

@@ -1,0 +1,1046 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! msxml3.dll and msxml6.dll: the XML documents of MSXML as COM objects, over the tree in `xml` and the searches in `xpath`. A
+//! node has one object as long as the program holds it, and each object keeps its document.
+//! Partial: scripts can't call these by name, as with `firewall`; a document is loaded before `load` returns also when it is
+//! async; nothing from a network, no XSL transformations, schemas, data types or validation; an attribute's text is its value and
+//! no child; getElementsByTagName's list doesn't change with the document. SAX, templates and XMLHTTP aren't there.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep};
+use crate::state::*;
+use crate::variant::{bstr_text, inside, new_bstr, put_value, simple};
+use crate::xml::*;
+
+const CLASS_NOT_AVAILABLE: u64 = 0x80040111;
+const NO_AGGREGATION: u64 = 0x80040110;
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+/// xxxxxxxx-7B36-11D2-B20E-00C04F983E60, whose first part is one of these from 0x2933BF80 on.
+const DOM: u64 = 0x603E984FC0000EB2;
+const DOM_FIRST: u64 = 0x11D27B362933BF80;
+const FRAGMENT_ID: (u64, u64) = (0x11D2272F3EFAA413, 0x82777AF800006F83);
+const ERROR_ID: (u64, u64) = (0x11D2272F3EFAA426, 0x82777AF800006F83);
+const IDISPATCH: (u64, u64) = (0x20400, C0);
+const IENUM: (u64, u64) = (0x20404, C0);
+const ISTREAM: (u64, u64) = (0xC, C0);
+const ISEQUENTIAL: (u64, u64) = (0x11CE2A1C0C733A30, 0x3D774400AA00E5AD);
+
+/// Which class an object of one gives for an IID.
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    // The number of a DOM interface: 0 IXMLDOMNode, 1 Document, 2 NodeList, 3 NamedNodeMap, 4 CharacterData, 5 Attribute, 6 Element, 7
+    // Text, 8 Comment, 9 ProcessingInstruction, 10 CDATASection, 11 DocumentType, 15 Implementation, 21 and 22 Document2 and 3.
+    let i = if iid.1 == DOM && iid.0 >= DOM_FIRST && iid.0 < DOM_FIRST + 32 { iid.0 - DOM_FIRST } else { 99 };
+    let good = match class {
+        XML_DOC => i < 2 || i == 21 || i == 22,
+        XML_ELEMENT => i == 0 || i == 6,
+        XML_ATTR => i == 0 || i == 5,
+        XML_TEXT => i == 0 || i == 4 || i == 7,
+        XML_COMMENT => i == 0 || i == 4 || i == 8,
+        XML_CDATA => i == 0 || i == 4 || i == 7 || i == 10,
+        XML_PI => i == 0 || i == 9,
+        XML_DOCTYPE => i == 0 || i == 11,
+        XML_FRAGMENT => i == 0 || iid == FRAGMENT_ID,
+        XML_LIST => i == 2,
+        XML_MAP => i == 3,
+        XML_IMPL => i == 15,
+        XML_ERROR => iid == ERROR_ID,
+        XML_ENUM => return if iid == IENUM { class } else { NO_CLASS },
+        _ => return if iid == (1, C0) { class } else { NO_CLASS },
+    };
+    if good || iid == IDISPATCH { class } else { NO_CLASS }
+}
+
+// The class objects: which version a class is of, 3 or 6.
+
+pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastXml_CreateInstance", b"MastXml_LockServer"];
+fn version_of(c: (u64, u64)) -> u64 {
+    // DOMDocument and FreeThreadedDOMDocument, one after the other, of each version.
+    if c.1 == DOM && (c.0 == DOM_FIRST + 16 || c.0 == DOM_FIRST + 17) { return 3; }
+    if c.1 == 0xB40B994FC0002EB3 && (c.0 == 0x11D39C73F6D90F11 || c.0 == 0x11D39C73F6D90F12) { return 3; }
+    if c.1 == 0x21E21FF80000B989 && (c.0 == 0x11D3C551F5078F1B || c.0 == 0x11D3C551F5078F1C || c.0 == 0x11D3C551F5078F32 || c.0 == 0x11D3C551F5078F33) { return 3; }
+    if c.1 == 0xE551329640005FA6 && (c.0 == 0x11D4F19288D96A05 || c.0 == 0x11D4F19288D96A06) { return 6; }
+    0
+}
+pub fn DllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let version = version_of(guid(s, class)?);
+    if version == 0 { return Ok(CLASS_NOT_AVAILABLE); }
+    let o = new(s, XML_FACTORY, 24);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    poke(o + DATA, version);
+    given(s, o, iid, to)
+}
+/// DllCanUnloadNow: S_FALSE, it stays.
+pub fn DllCanUnloadNow<S: Sys>(_s: &S) -> Answer { Ok(S_FALSE) }
+fn given<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    let r = MastObject_QueryInterface(s, o, iid, to)?;
+    MastObject_Release(s, o)?;
+    Ok(r)
+}
+pub fn MastXml_CreateInstance<S: Sys>(s: &S, o: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    put_word(s, to, 0)?;
+    if outer != 0 { return Ok(NO_AGGREGATION); }
+    let t = new_tree();
+    if s.r64(o + DATA)? == 6 { poke(t + PROHIBIT, 1); poke(t + XPATH, 1); }
+    let made = object_for(s, peek(t + TOP));
+    if made == 0 { drop_tree(t); return Ok(E_OUTOFMEMORY); }
+    given(s, made, iid, to)
+}
+pub fn MastXml_LockServer<S: Sys>(_s: &S, _o: u64, _lock: u64) -> Answer { Ok(S_OK) }
+
+// The objects. A node's has its node at 16.
+
+fn class_for(kind: u64) -> u64 {
+    match kind {
+        ELEMENT => XML_ELEMENT, ATTR => XML_ATTR, TEXT => XML_TEXT, CDATA => XML_CDATA, PROCESSING => XML_PI, COMMENT => XML_COMMENT,
+        DOCUMENT => XML_DOC, DOCTYPE => XML_DOCTYPE, _ => XML_FRAGMENT,
+    }
+}
+fn hold(t: u64) { poke(t + HOLDERS, peek(t + HOLDERS) + 1); }
+/// One object less that leads to a document, which goes with the last.
+fn let_go<S: Sys>(s: &S, t: u64) -> Result<(), Fault> {
+    let n = peek(t + HOLDERS) - 1;
+    poke(t + HOLDERS, n);
+    if n != 0 { return Ok(()); }
+    let ready = peek(t + WHEN_READY);
+    // Those that nodes went to.
+    while peek(t + ALSO) != 0 {
+        let also = peek(t + ALSO);
+        poke(t + ALSO, peek(also));
+        let other = peek(also + 8);
+        give_back(also);
+        let_go(s, other)?;
+    }
+    drop_tree(t);
+    release(s, ready)?;
+    Ok(())
+}
+/// The object of a node with a reference for the caller, or 0.
+fn object_for<S: Sys>(s: &S, n: u64) -> u64 {
+    if n == 0 { return 0; }
+    let o = peek(n + OBJECT);
+    if o != 0 { poke(o + 8, peek(o + 8) + 1); return o; }
+    let o = new(s, class_for(peek(n + KIND)), 24);
+    if o == 0 { return 0; }
+    poke(o + DATA, n);
+    poke(n + OBJECT, o);
+    hold(peek(n + TREE));
+    o
+}
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class < XML_LIST {
+        let n = peek(o + DATA);
+        poke(n + OBJECT, 0);
+        return let_go(s, peek(n + TREE));
+    }
+    if class == XML_ENUM { release(s, peek(o + DATA))?; return Ok(()); }
+    if class == XML_FACTORY || class == XML_IMPL { return Ok(()); }
+    if class == XML_LIST && peek(o + L_NODES) != 0 { give_back(peek(o + L_NODES)); }
+    let_go(s, peek(o + DATA))
+}
+fn node<S: Sys>(s: &S, o: u64) -> Answer { s.r64(o + DATA) }
+/// The node of an object that the program gives, or 0 for one that isn't Mast's.
+fn node_of<S: Sys>(s: &S, o: u64) -> Answer {
+    if o == 0 { return Ok(0); }
+    let class = class_of(s, o)?;
+    if class < XML_DOC || class >= XML_LIST { return Ok(0); }
+    s.r64(o + DATA)
+}
+/// Gives the program a node's object: S_FALSE and a null pointer where there is none.
+fn give<S: Sys>(s: &S, to: u64, n: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    if n == 0 { return Ok(S_FALSE); }
+    let o = object_for(s, n);
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    put_word(s, to, o)?;
+    Ok(S_OK)
+}
+fn give_words<S: Sys>(s: &S, to: u64, w: Wide) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let b = new_bstr(s, w)?;
+    if b == 0 { return Ok(E_OUTOFMEMORY); }
+    put_word(s, to, b)?;
+    Ok(S_OK)
+}
+/// The same where an empty text is none.
+fn give_some<S: Sys>(s: &S, to: u64, w: Wide) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    if w.count != 0 { return give_words(s, to, w); }
+    put_word(s, to, 0)?;
+    Ok(S_FALSE)
+}
+fn give_none<S: Sys>(s: &S, to: u64) -> Answer { give_some(s, to, NOTHING) }
+fn give_yes<S: Sys>(s: &S, to: u64, yes: bool) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.w16(to, if yes { 0xFFFF } else { 0 })?;
+    Ok(S_OK)
+}
+fn give_count<S: Sys>(s: &S, to: u64, n: u64) -> Answer { if to == 0 { return Ok(E_INVALIDARG); } s.w32(to, n)?; Ok(S_OK) }
+/// A VARIANT with a text, or with VT_NULL and S_FALSE.
+fn give_variant<S: Sys>(s: &S, to: u64, w: Option<Wide>) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.clear(to, variant_size(s))?;
+    let Some(w) = w else { s.w16(to, 1)?; return Ok(S_FALSE); };
+    let b = new_bstr(s, w)?;
+    if b == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w16(to, 8)?;
+    put_word(s, to + 8, b)?;
+    Ok(S_OK)
+}
+/// The text of a VARIANT, or None for one that has none.
+fn variant_text<S: Sys>(s: &S, v: u64) -> Result<Option<Wide>, Fault> {
+    let (kind, at) = inside(s, v)?;
+    if kind == 8 { let b = word(s, at)?; return Ok(Some(bstr_text(s, b)?)); }
+    if kind == 0 { return Ok(Some(NOTHING)); }
+    let Ok(v) = simple(s, v)? else { return Ok(None); };
+    let mut b = Buffer::new(s);
+    if put_value(s, &mut b, v, false, 0).is_err() { return Ok(None); }
+    Ok(Some(b.done()))
+}
+/// The object of a VARIANT, or 0.
+fn variant_object<S: Sys>(s: &S, v: u64) -> Answer {
+    let (kind, at) = inside(s, v)?;
+    if kind == 9 || kind == 13 { word(s, at) } else { Ok(0) }
+}
+
+// IXMLDOMNode.
+
+pub const NODE_METHODS: [&[u8]; 36] = [
+    b"MastXmlNode_get_nodeName", b"MastXmlNode_get_nodeValue", b"MastXmlNode_put_nodeValue", b"MastXmlNode_get_nodeType",
+    b"MastXmlNode_get_parentNode", b"MastXmlNode_get_childNodes", b"MastXmlNode_get_firstChild", b"MastXmlNode_get_lastChild",
+    b"MastXmlNode_get_previousSibling", b"MastXmlNode_get_nextSibling", b"MastXmlNode_get_attributes", b"MastXmlNode_insertBefore",
+    b"MastXmlNode_replaceChild", b"MastXmlNode_removeChild", b"MastXmlNode_appendChild", b"MastXmlNode_hasChildNodes",
+    b"MastXmlNode_get_ownerDocument", b"MastXmlNode_cloneNode", b"MastXmlNode_get_nodeTypeString", b"MastXmlNode_get_text",
+    b"MastXmlNode_put_text", b"MastXmlNode_get_specified", b"MastXmlNode_get_definition", b"MastXmlNode_get_nodeTypedValue",
+    b"MastXmlNode_put_nodeTypedValue", b"MastXmlNode_get_dataType", b"MastXmlNode_put_dataType", b"MastXmlNode_get_xml",
+    b"MastXmlNode_transformNode", b"MastXmlNode_selectNodes", b"MastXmlNode_selectSingleNode", b"MastXmlNode_get_parsed",
+    b"MastXmlNode_get_namespaceURI", b"MastXmlNode_get_prefix", b"MastXmlNode_get_baseName", b"MastXmlNode_transformNodeToObject",
+];
+fn has_value(kind: u64) -> bool { kind == ATTR || kind == TEXT || kind == CDATA || kind == COMMENT || kind == PROCESSING }
+
+pub fn MastXmlNode_get_nodeName<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let w = match peek(n + KIND) {
+        TEXT => ascii(s, b"#text"), CDATA => ascii(s, b"#cdata-section"), COMMENT => ascii(s, b"#comment"),
+        DOCUMENT => ascii(s, b"#document"), FRAGMENT => ascii(s, b"#document-fragment"), _ => wide_at(n + NAME),
+    };
+    give_words(s, to, w)
+}
+pub fn MastXmlNode_get_nodeValue<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    give_variant(s, to, if has_value(peek(n + KIND)) { Some(wide_at(n + VALUE)) } else { None })
+}
+pub fn MastXmlNode_put_nodeValue<S: Sys>(s: &S, o: u64, v: u64) -> Answer {
+    let n = node(s, o)?;
+    if !has_value(peek(n + KIND)) { return Ok(E_FAIL); }
+    let Some(w) = variant_text(s, v)? else { return Ok(E_INVALIDARG); };
+    set_wide(n + VALUE, w);
+    Ok(S_OK)
+}
+pub fn MastXmlNode_get_nodeType<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give_count(s, to, peek(n + KIND)) }
+pub fn MastXmlNode_get_parentNode<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give(s, to, if peek(n + KIND) == ATTR { 0 } else { peek(n + PARENT) }) }
+pub fn MastXmlNode_get_childNodes<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give_list(s, to, peek(n + TREE), n, NOTHING) }
+pub fn MastXmlNode_get_firstChild<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give(s, to, peek(n + CHILD)) }
+pub fn MastXmlNode_get_lastChild<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give(s, to, peek(n + LAST_CHILD)) }
+pub fn MastXmlNode_get_previousSibling<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give(s, to, if peek(n + KIND) == ATTR { 0 } else { peek(n + BEFORE) }) }
+pub fn MastXmlNode_get_nextSibling<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give(s, to, if peek(n + KIND) == ATTR { 0 } else { peek(n + AFTER) }) }
+pub fn MastXmlNode_get_attributes<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let n = node(s, o)?;
+    if peek(n + KIND) != ELEMENT { return give_none(s, to); }
+    let m = part_of(s, XML_MAP, peek(n + TREE), n);
+    put_word(s, to, m)?;
+    Ok(if m == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+/// An object that is about a node of a document and leads to that.
+fn part_of<S: Sys>(s: &S, class: u64, t: u64, n: u64) -> u64 {
+    let o = new(s, class, L_SIZE);
+    if o != 0 { poke(o + DATA, t); poke(o + L_PARENT, n); hold(t); }
+    o
+}
+/// Whether a node may be among the children of another.
+fn may_be_in(p: u64, n: u64) -> bool {
+    let (of, kind) = (peek(p + KIND), peek(n + KIND));
+    if of != ELEMENT && of != DOCUMENT && of != FRAGMENT || kind == ATTR || kind == DOCUMENT || n == p || crate::xpath::is_above(n, p) { return false; }
+    if kind == DOCTYPE { return of == DOCUMENT; }
+    if of != DOCUMENT { return true; }
+    if kind == TEXT || kind == CDATA { return false; }
+    // One element at the top.
+    let mut c = peek(p + CHILD);
+    while kind == ELEMENT && c != 0 { if c != n && peek(c + KIND) == ELEMENT { return false; } c = peek(c + AFTER); }
+    true
+}
+/// Puts a node, or a fragment's children, among those of another, from whichever document it is.
+fn put_among(p: u64, n: u64, before: u64) -> bool {
+    let whole = peek(n + KIND) == FRAGMENT;
+    let mut c = if whole { peek(n + CHILD) } else { n };
+    while c != 0 {
+        let next = if whole { peek(c + AFTER) } else { 0 };
+        if !may_be_in(p, c) { return false; }
+        c = next;
+    }
+    let mut c = if whole { peek(n + CHILD) } else { n };
+    while c != 0 {
+        let next = if whole { peek(c + AFTER) } else { 0 };
+        take_out(c);
+        moved(c, peek(p + TREE));
+        put_in(p, c, before);
+        c = next;
+    }
+    true
+}
+/// Makes a node that is in no tree another document's, and the objects that lead to it.
+fn moved(n: u64, to: u64) {
+    let from = peek(n + TREE);
+    if from == to { return; }
+    let objects = adopt(n, to);
+    // The program has at least the object of the node or of the fragment that it was in, so `from` stays for now: one that nothing
+    // leads to any more goes with those of `to`.
+    poke(to + HOLDERS, peek(to + HOLDERS) + objects);
+    poke(from + HOLDERS, peek(from + HOLDERS) - objects);
+    if peek(from + HOLDERS) == 0 {
+        // It keeps `to`, and nothing would let go of it: it goes at once, with its hold.
+        poke(to + HOLDERS, peek(to + HOLDERS) - 1);
+        let mut also = peek(from + ALSO);
+        while also != 0 { let other = peek(also + 8); if other != to { poke(other + HOLDERS, peek(other + HOLDERS) - 1); } also = peek(also); }
+        drop_tree(from);
+    }
+}
+pub fn MastXmlNode_insertBefore<S: Sys>(s: &S, o: u64, child: u64, before: u64, to: u64) -> Answer {
+    let p = node(s, o)?;
+    let n = node_of(s, child)?;
+    s.wantp(to, 0)?;
+    let other = variant_object(s, before)?;
+    let b = node_of(s, other)?;
+    if n == 0 || (other != 0 && (b == 0 || peek(b + PARENT) != p || peek(b + KIND) == ATTR)) { return Ok(E_INVALIDARG); }
+    if n == b { return if to == 0 { Ok(S_OK) } else { give(s, to, n) }; }
+    if !put_among(p, n, b) { return Ok(E_FAIL); }
+    if to == 0 { Ok(S_OK) } else { give(s, to, n) }
+}
+pub fn MastXmlNode_replaceChild<S: Sys>(s: &S, o: u64, child: u64, old: u64, to: u64) -> Answer {
+    let p = node(s, o)?;
+    let (n, was) = (node_of(s, child)?, node_of(s, old)?);
+    s.wantp(to, 0)?;
+    if was == 0 || peek(was + PARENT) != p || peek(was + KIND) == ATTR { return Ok(E_INVALIDARG); }
+    let next = peek(was + AFTER);
+    if n != was {
+        take_out(was);
+        // Without a new one, or with one that may not be there, the old one goes back.
+        if n != 0 && !put_among(p, n, if next == n { peek(n + AFTER) } else { next }) { put_in(p, was, next); return Ok(E_FAIL); }
+    }
+    if to == 0 { Ok(S_OK) } else { give(s, to, was) }
+}
+pub fn MastXmlNode_removeChild<S: Sys>(s: &S, o: u64, child: u64, to: u64) -> Answer {
+    let p = node(s, o)?;
+    let n = node_of(s, child)?;
+    s.wantp(to, 0)?;
+    if n == 0 || peek(n + PARENT) != p || peek(n + KIND) == ATTR { return Ok(E_INVALIDARG); }
+    take_out(n);
+    if to == 0 { Ok(S_OK) } else { give(s, to, n) }
+}
+pub fn MastXmlNode_appendChild<S: Sys>(s: &S, o: u64, child: u64, to: u64) -> Answer {
+    let p = node(s, o)?;
+    let n = node_of(s, child)?;
+    s.wantp(to, 0)?;
+    if n == 0 { return Ok(E_INVALIDARG); }
+    if !put_among(p, n, 0) { return Ok(E_FAIL); }
+    if to == 0 { Ok(S_OK) } else { give(s, to, n) }
+}
+pub fn MastXmlNode_hasChildNodes<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let has = peek(n + CHILD) != 0;
+    let r = give_yes(s, to, has)?;
+    Ok(if r == S_OK && !has { S_FALSE } else { r })
+}
+pub fn MastXmlNode_get_ownerDocument<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    give(s, to, if peek(n + KIND) == DOCUMENT { 0 } else { peek(peek(n + TREE) + TOP) })
+}
+pub fn MastXmlNode_cloneNode<S: Sys>(s: &S, o: u64, deep: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let n = node(s, o)?;
+    let t = peek(n + TREE);
+    if peek(n + KIND) != DOCUMENT { return give(s, to, copied(t, n, deep & 0xFFFF != 0)); }
+    let other = new_tree();
+    for field in [ASYNC, PRESERVE, VALIDATE, RESOLVE, PROHIBIT, XPATH].iter() { poke(other + *field, peek(t + *field)); }
+    set_wide(other + SPACES, wide_at(t + SPACES));
+    if deep & 0xFFFF != 0 { copy_children(other, t); }
+    give(s, to, peek(other + TOP))
+}
+/// Copies what is in a document to the end of another.
+fn copy_children(to: u64, from: u64) {
+    let mut c = peek(peek(from + TOP) + CHILD);
+    while c != 0 { put_in(peek(to + TOP), copied(to, c, true), 0); c = peek(c + AFTER); }
+}
+fn kind_name(kind: u64) -> &'static [u8] {
+    match kind {
+        ELEMENT => b"element", ATTR => b"attribute", TEXT => b"text", CDATA => b"cdatasection", PROCESSING => b"processinginstruction",
+        COMMENT => b"comment", DOCUMENT => b"document", DOCTYPE => b"documenttype", FRAGMENT => b"documentfragment", _ => b"",
+    }
+}
+pub fn MastXmlNode_get_nodeTypeString<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give_words(s, to, ascii(s, kind_name(peek(n + KIND)))) }
+pub fn MastXmlNode_get_text<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give_words(s, to, text_of(s, peek(n + TREE), n)) }
+/// Makes a text all that a node has.
+fn put_all(n: u64, w: Wide) -> u64 {
+    let kind = peek(n + KIND);
+    if has_value(kind) { set_wide(n + VALUE, w); return S_OK; }
+    if kind != ELEMENT && kind != FRAGMENT { return E_FAIL; }
+    while peek(n + CHILD) != 0 { take_out(peek(n + CHILD)); }
+    if w.count != 0 { put_in(n, named(peek(n + TREE), TEXT, NOTHING, w), 0); }
+    S_OK
+}
+pub fn MastXmlNode_put_text<S: Sys>(s: &S, o: u64, text: u64) -> Answer { let n = node(s, o)?; let w = bstr_text(s, text)?; Ok(put_all(n, w)) }
+pub fn MastXmlNode_get_specified<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { give_yes(s, to, true) }
+pub fn MastXmlNode_get_definition<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { give_none(s, to) }
+pub fn MastXmlNode_get_nodeTypedValue<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    if peek(n + KIND) == ELEMENT { return give_variant(s, to, Some(text_of(s, peek(n + TREE), n))); }
+    MastXmlNode_get_nodeValue(s, o, to)
+}
+pub fn MastXmlNode_put_nodeTypedValue<S: Sys>(s: &S, o: u64, v: u64) -> Answer {
+    let n = node(s, o)?;
+    let Some(w) = variant_text(s, v)? else { return Ok(E_INVALIDARG); };
+    Ok(put_all(n, w))
+}
+pub fn MastXmlNode_get_dataType<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { give_variant(s, to, None) }
+pub fn MastXmlNode_put_dataType<S: Sys>(_s: &S, _o: u64, _type: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastXmlNode_get_xml<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let mut b = Buffer::new(s);
+    write(&mut b, n, false);
+    give_words(s, to, b.done())
+}
+pub fn MastXmlNode_transformNode<S: Sys>(s: &S, _o: u64, _sheet: u64, to: u64) -> Answer { s.wantp(to, 0)?; Ok(E_NOTIMPL) }
+pub fn MastXmlNode_transformNodeToObject<S: Sys>(_s: &S, _o: u64, _sheet: u64, _to: u64) -> Answer { Ok(E_NOTIMPL) }
+pub fn MastXmlNode_selectNodes<S: Sys>(s: &S, o: u64, query: u64, to: u64) -> Answer {
+    if to == 0 || query == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let n = node(s, o)?;
+    let t = peek(n + TREE);
+    let Some(found) = crate::xpath::select(s, t, n, bstr_text(s, query)?) else { return Ok(E_FAIL); };
+    give_list(s, to, t, 0, found)
+}
+pub fn MastXmlNode_selectSingleNode<S: Sys>(s: &S, o: u64, query: u64, to: u64) -> Answer {
+    if to == 0 || query == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let n = node(s, o)?;
+    let Some(found) = crate::xpath::select(s, peek(n + TREE), n, bstr_text(s, query)?) else { return Ok(E_FAIL); };
+    give(s, to, if found.count == 0 { 0 } else { peek(found.at) })
+}
+pub fn MastXmlNode_get_parsed<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { give_yes(s, to, true) }
+pub fn MastXmlNode_get_namespaceURI<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give_some(s, to, space_of(s, n)) }
+pub fn MastXmlNode_get_prefix<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let kind = peek(n + KIND);
+    give_some(s, to, if kind == ELEMENT || kind == ATTR { prefix(wide_at(n + NAME)) } else { NOTHING })
+}
+pub fn MastXmlNode_get_baseName<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let kind = peek(n + KIND);
+    let name = wide_at(n + NAME);
+    give_some(s, to, if kind == ELEMENT || kind == ATTR { name.from(own_part(name)) } else if kind == PROCESSING { name } else { NOTHING })
+}
+
+// IXMLDOMNodeList: the children of a node as they are now, or nodes that were found. After the document at 16 come the parent, the
+// nodes found and how many, where nextNode is, and the last child that was asked for: its place, itself, and the changes then.
+
+const L_PARENT: u64 = 24;
+const L_NODES: u64 = 32;
+const L_COUNT: u64 = 40;
+const L_NEXT: u64 = 48;
+const L_AT: u64 = 56;
+const L_NODE: u64 = 64;
+const L_CHANGES: u64 = 72;
+const L_SIZE: u64 = 80;
+pub const LIST_METHODS: [&[u8]; 5] = [b"MastXmlList_get_item", b"MastXmlList_get_length", b"MastXmlList_nextNode", b"MastXmlList_reset", b"MastXmlList_get__newEnum"];
+fn give_list<S: Sys>(s: &S, to: u64, t: u64, parent: u64, found: Wide) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let o = part_of(s, XML_LIST, t, parent);
+    put_word(s, to, o)?;
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    if found.count != 0 {
+        let at = keep(8 * found.count);
+        copy(at, found.at, 8 * found.count);
+        poke(o + L_NODES, at);
+        poke(o + L_COUNT, found.count);
+    }
+    Ok(S_OK)
+}
+fn listed<S: Sys>(s: &S, o: u64, i: u64) -> Answer {
+    let p = s.r64(o + L_PARENT)?;
+    if p == 0 { return Ok(if i < peek(o + L_COUNT) { peek(peek(o + L_NODES) + 8 * i) } else { 0 }); }
+    let changes = peek(peek(p + TREE) + CHANGES);
+    let (mut k, mut n) = (0u64, peek(p + CHILD));
+    if peek(o + L_NODE) != 0 && peek(o + L_CHANGES) == changes && peek(o + L_AT) <= i { k = peek(o + L_AT); n = peek(o + L_NODE); }
+    while n != 0 && k < i { n = peek(n + AFTER); k += 1; }
+    poke(o + L_AT, k);
+    poke(o + L_NODE, n);
+    poke(o + L_CHANGES, changes);
+    Ok(n)
+}
+fn length<S: Sys>(s: &S, o: u64) -> Answer {
+    let p = s.r64(o + L_PARENT)?;
+    if p == 0 { return s.r64(o + L_COUNT); }
+    let (mut k, mut n) = (0u64, peek(p + CHILD));
+    while n != 0 { n = peek(n + AFTER); k += 1; }
+    Ok(k)
+}
+pub fn MastXmlList_get_item<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer { let n = if i & 0x80000000 != 0 { 0 } else { listed(s, o, i & 0xFFFFFFFF)? }; give(s, to, n) }
+pub fn MastXmlList_get_length<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = length(s, o)?; give_count(s, to, n) }
+pub fn MastXmlList_nextNode<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let i = s.r64(o + L_NEXT)?;
+    let n = listed(s, o, i)?;
+    if n != 0 { poke(o + L_NEXT, i + 1); }
+    give(s, to, n)
+}
+pub fn MastXmlList_reset<S: Sys>(s: &S, o: u64) -> Answer { s.w64(o + L_NEXT, 0)?; Ok(S_OK) }
+pub fn MastXmlList_get__newEnum<S: Sys>(s: &S, o: u64, to: u64) -> Answer { enumerate(s, o, 0, to) }
+
+// IEnumVARIANT over a list or a map, at 16, from a place, at 24.
+
+pub const ENUM_METHODS: [&[u8]; 4] = [b"MastXmlEnum_Next", b"MastXmlEnum_Skip", b"MastXmlEnum_Reset", b"MastXmlEnum_Clone"];
+fn enumerate<S: Sys>(s: &S, list: u64, place: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let e = new(s, XML_ENUM, 32);
+    put_word(s, to, e)?;
+    if e == 0 { return Ok(E_OUTOFMEMORY); }
+    MastObject_AddRef(s, list)?;
+    poke(e + DATA, list);
+    poke(e + 24, place);
+    Ok(S_OK)
+}
+fn at_place<S: Sys>(s: &S, e: u64) -> Answer {
+    let (list, i) = (s.r64(e + DATA)?, peek(e + 24));
+    if class_of(s, list)? == XML_MAP { Ok(attribute_at(peek(list + L_PARENT), i)) } else { listed(s, list, i) }
+}
+pub fn MastXmlEnum_Next<S: Sys>(s: &S, e: u64, count: u64, to: u64, got: u64) -> Answer {
+    s.want32(got, 0)?;
+    let count = count & 0xFFFFFFFF;
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let mut k = 0u64;
+    while k < count {
+        let n = at_place(s, e)?;
+        if n == 0 { break; }
+        let o = object_for(s, n);
+        if o == 0 { return Ok(E_OUTOFMEMORY); }
+        let v = to + variant_size(s) * k;
+        s.clear(v, variant_size(s))?;
+        s.w16(v, 9)?;
+        put_word(s, v + 8, o)?;
+        poke(e + 24, peek(e + 24) + 1);
+        k += 1;
+    }
+    s.want32(got, k)?;
+    Ok(if k == count { S_OK } else { S_FALSE })
+}
+pub fn MastXmlEnum_Skip<S: Sys>(s: &S, e: u64, count: u64) -> Answer {
+    for _ in 0..count & 0xFFFFFFFF { if at_place(s, e)? == 0 { return Ok(S_FALSE); } poke(e + 24, peek(e + 24) + 1); }
+    Ok(S_OK)
+}
+pub fn MastXmlEnum_Reset<S: Sys>(s: &S, e: u64) -> Answer { s.w64(e + 24, 0)?; Ok(S_OK) }
+pub fn MastXmlEnum_Clone<S: Sys>(s: &S, e: u64, to: u64) -> Answer { let list = s.r64(e + DATA)?; enumerate(s, list, peek(e + 24), to) }
+
+// IXMLDOMNamedNodeMap: an element's attributes.
+
+pub const MAP_METHODS: [&[u8]; 10] = [
+    b"MastXmlMap_getNamedItem", b"MastXmlMap_setNamedItem", b"MastXmlMap_removeNamedItem", b"MastXmlMap_get_item", b"MastXmlMap_get_length",
+    b"MastXmlMap_getQualifiedItem", b"MastXmlMap_removeQualifiedItem", b"MastXmlMap_nextNode", b"MastXmlMap_reset", b"MastXmlMap_get__newEnum",
+];
+fn attribute_at(e: u64, i: u64) -> u64 { let (mut a, mut k) = (peek(e + ATTRIBUTE), 0u64); while a != 0 && k < i { a = peek(a + AFTER); k += 1; } a }
+fn qualified<S: Sys>(s: &S, e: u64, own: Wide, space: Wide) -> u64 {
+    let mut a = peek(e + ATTRIBUTE);
+    while a != 0 {
+        let name = wide_at(a + NAME);
+        if equal(name.from(own_part(name)), own) && equal(space_of(s, a), space) { return a; }
+        a = peek(a + AFTER);
+    }
+    0
+}
+/// Gives an element an attribute in place of the one of its name, which it gives, or None if it is another element's.
+fn set_attribute(e: u64, a: u64) -> Option<u64> {
+    if peek(a + KIND) != ATTR { return None; }
+    if peek(a + PARENT) == e { return Some(0); }
+    if peek(a + PARENT) != 0 { return None; }
+    let was = attribute(e, wide_at(a + NAME));
+    if was != 0 { take_out(was); }
+    moved(a, peek(e + TREE));
+    put_attribute(e, a);
+    Some(was)
+}
+pub fn MastXmlMap_getNamedItem<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer { let e = s.r64(o + L_PARENT)?; let w = bstr_text(s, name)?; give(s, to, attribute(e, w)) }
+pub fn MastXmlMap_setNamedItem<S: Sys>(s: &S, o: u64, item: u64, to: u64) -> Answer {
+    let e = s.r64(o + L_PARENT)?;
+    let a = node_of(s, item)?;
+    s.wantp(to, 0)?;
+    if a == 0 { return Ok(E_INVALIDARG); }
+    if set_attribute(e, a).is_none() { return Ok(E_FAIL); }
+    if to == 0 { Ok(S_OK) } else { give(s, to, a) }
+}
+fn removed<S: Sys>(s: &S, a: u64, to: u64) -> Answer {
+    if a != 0 { take_out(a); }
+    if to != 0 { return give(s, to, a); }
+    Ok(if a == 0 { S_FALSE } else { S_OK })
+}
+pub fn MastXmlMap_removeNamedItem<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer { let e = s.r64(o + L_PARENT)?; let w = bstr_text(s, name)?; removed(s, attribute(e, w), to) }
+pub fn MastXmlMap_get_item<S: Sys>(s: &S, o: u64, i: u64, to: u64) -> Answer { let e = s.r64(o + L_PARENT)?; give(s, to, attribute_at(e, i & 0xFFFFFFFF)) }
+pub fn MastXmlMap_get_length<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let e = s.r64(o + L_PARENT)?;
+    let (mut a, mut k) = (peek(e + ATTRIBUTE), 0u64);
+    while a != 0 { a = peek(a + AFTER); k += 1; }
+    give_count(s, to, k)
+}
+pub fn MastXmlMap_getQualifiedItem<S: Sys>(s: &S, o: u64, name: u64, space: u64, to: u64) -> Answer { let e = s.r64(o + L_PARENT)?; let (n, u) = (bstr_text(s, name)?, bstr_text(s, space)?); give(s, to, qualified(s, e, n, u)) }
+pub fn MastXmlMap_removeQualifiedItem<S: Sys>(s: &S, o: u64, name: u64, space: u64, to: u64) -> Answer { let e = s.r64(o + L_PARENT)?; let (n, u) = (bstr_text(s, name)?, bstr_text(s, space)?); removed(s, qualified(s, e, n, u), to) }
+pub fn MastXmlMap_nextNode<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let i = s.r64(o + L_NEXT)?;
+    let a = attribute_at(peek(o + L_PARENT), i);
+    if a != 0 { poke(o + L_NEXT, i + 1); }
+    give(s, to, a)
+}
+pub fn MastXmlMap_reset<S: Sys>(s: &S, o: u64) -> Answer { s.w64(o + L_NEXT, 0)?; Ok(S_OK) }
+pub fn MastXmlMap_get__newEnum<S: Sys>(s: &S, o: u64, to: u64) -> Answer { enumerate(s, o, 0, to) }
+
+// IXMLDOMElement and IXMLDOMAttribute.
+
+pub const ELEMENT_METHODS: [&[u8]; 9] = [
+    b"MastXmlNode_get_nodeName", b"MastXmlElement_getAttribute", b"MastXmlElement_setAttribute", b"MastXmlElement_removeAttribute",
+    b"MastXmlElement_getAttributeNode", b"MastXmlElement_setAttributeNode", b"MastXmlElement_removeAttributeNode",
+    b"MastXmlNode_getElementsByTagName", b"MastXmlElement_normalize",
+];
+pub const ATTRIBUTE_METHODS: [&[u8]; 3] = [b"MastXmlNode_get_nodeName", b"MastXmlNode_get_nodeValue", b"MastXmlNode_put_nodeValue"];
+pub fn MastXmlElement_getAttribute<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let a = attribute(n, bstr_text(s, name)?);
+    give_variant(s, to, if a == 0 { None } else { Some(wide_at(a + VALUE)) })
+}
+fn good_name(w: Wide) -> bool {
+    if w.count == 0 || !letter(w.get(0)) { return false; }
+    let mut i = 1u64;
+    while i < w.count && in_name(w.get(i)) { i += 1; }
+    i == w.count
+}
+pub fn MastXmlElement_setAttribute<S: Sys>(s: &S, o: u64, name: u64, v: u64) -> Answer {
+    let n = node(s, o)?;
+    let name = bstr_text(s, name)?;
+    let Some(w) = variant_text(s, v)? else { return Ok(E_INVALIDARG); };
+    if !good_name(name) { return Ok(E_FAIL); }
+    let a = attribute(n, name);
+    if a != 0 { set_wide(a + VALUE, w); } else { put_attribute(n, named(peek(n + TREE), ATTR, name, w)); }
+    Ok(S_OK)
+}
+pub fn MastXmlElement_removeAttribute<S: Sys>(s: &S, o: u64, name: u64) -> Answer { let n = node(s, o)?; let w = bstr_text(s, name)?; removed(s, attribute(n, w), 0) }
+pub fn MastXmlElement_getAttributeNode<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer { let n = node(s, o)?; let w = bstr_text(s, name)?; give(s, to, attribute(n, w)) }
+/// It gives the attribute that was there before.
+pub fn MastXmlElement_setAttributeNode<S: Sys>(s: &S, o: u64, item: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let a = node_of(s, item)?;
+    s.wantp(to, 0)?;
+    if a == 0 { return Ok(E_INVALIDARG); }
+    let Some(was) = set_attribute(n, a) else { return Ok(E_FAIL); };
+    if to != 0 && was != 0 { give(s, to, was) } else { Ok(S_OK) }
+}
+pub fn MastXmlElement_removeAttributeNode<S: Sys>(s: &S, o: u64, item: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let a = node_of(s, item)?;
+    s.wantp(to, 0)?;
+    if a == 0 || peek(a + KIND) != ATTR || peek(a + PARENT) != n { return Ok(E_INVALIDARG); }
+    removed(s, a, to)
+}
+pub fn MastXmlNode_getElementsByTagName<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer {
+    if to == 0 || name == 0 { return Ok(E_INVALIDARG); }
+    let n = node(s, o)?;
+    let name = bstr_text(s, name)?;
+    let every = is_text(name, b"*");
+    let mut b = Buffer::new(s);
+    let mut c = following(n, n);
+    while c != 0 { if peek(c + KIND) == ELEMENT && (every || equal(wide_at(c + NAME), name)) { b.u64(c); } c = following(c, n); }
+    give_list(s, to, peek(n + TREE), 0, Wide { at: b.at, count: b.size / 8 })
+}
+pub fn MastXmlElement_normalize<S: Sys>(s: &S, o: u64) -> Answer {
+    let n = node(s, o)?;
+    let mut c = following(n, n);
+    while c != 0 {
+        let next = peek(c + AFTER);
+        if peek(c + KIND) == TEXT && next != 0 && peek(next + KIND) == TEXT {
+            let mut b = Buffer::new(s);
+            b.wide(wide_at(c + VALUE));
+            b.wide(wide_at(next + VALUE));
+            set_wide(c + VALUE, b.done());
+            take_out(next);
+            continue;
+        }
+        c = following(c, n);
+    }
+    Ok(S_OK)
+}
+
+// IXMLDOMCharacterData, IXMLDOMText, IXMLDOMProcessingInstruction, IXMLDOMDocumentType and IXMLDOMImplementation.
+
+pub const CHARACTER_METHODS: [&[u8]; 8] = [
+    b"MastXmlText_get_data", b"MastXmlText_put_data", b"MastXmlText_get_length", b"MastXmlText_substringData", b"MastXmlText_appendData",
+    b"MastXmlText_insertData", b"MastXmlText_deleteData", b"MastXmlText_replaceData",
+];
+pub const TEXT_METHODS: [&[u8]; 1] = [b"MastXmlText_splitText"];
+pub const PI_METHODS: [&[u8]; 3] = [b"MastXmlNode_get_nodeName", b"MastXmlText_get_data", b"MastXmlText_put_data"];
+pub const DOCTYPE_METHODS: [&[u8]; 3] = [b"MastXmlNode_get_nodeName", b"MastXmlNode_get_definition", b"MastXmlNode_get_definition"];
+pub const IMPL_METHODS: [&[u8]; 1] = [b"MastXmlImpl_hasFeature"];
+pub fn MastXmlText_get_data<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give_words(s, to, wide_at(n + VALUE)) }
+pub fn MastXmlText_put_data<S: Sys>(s: &S, o: u64, text: u64) -> Answer { let n = node(s, o)?; set_wide(n + VALUE, bstr_text(s, text)?); Ok(S_OK) }
+pub fn MastXmlText_get_length<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let n = node(s, o)?; give_count(s, to, peek(n + VALUE + 8)) }
+pub fn MastXmlText_substringData<S: Sys>(s: &S, o: u64, from: u64, count: u64, to: u64) -> Answer {
+    let n = node(s, o)?;
+    let w = wide_at(n + VALUE);
+    if signed32(from) >> 63 != 0 || signed32(count) >> 63 != 0 { return Ok(E_INVALIDARG); }
+    if from >= w.count { return give_none(s, to); }
+    give_some(s, to, w.from(from).first(count))
+}
+/// Puts a text in place of `count` units from a place on.
+fn put_part<S: Sys>(s: &S, o: u64, from: u64, count: u64, w: Wide) -> Answer {
+    let n = node(s, o)?;
+    let has = wide_at(n + VALUE);
+    if signed32(from) >> 63 != 0 || signed32(count) >> 63 != 0 || from > has.count { return Ok(E_INVALIDARG); }
+    let mut b = Buffer::new(s);
+    b.wide(has.first(from));
+    b.wide(w);
+    b.wide(has.from(from + count));
+    set_wide(n + VALUE, b.done());
+    Ok(S_OK)
+}
+pub fn MastXmlText_appendData<S: Sys>(s: &S, o: u64, text: u64) -> Answer { let n = node(s, o)?; let w = bstr_text(s, text)?; put_part(s, o, peek(n + VALUE + 8), 0, w) }
+pub fn MastXmlText_insertData<S: Sys>(s: &S, o: u64, from: u64, text: u64) -> Answer { let w = bstr_text(s, text)?; put_part(s, o, from & 0xFFFFFFFF, 0, w) }
+pub fn MastXmlText_deleteData<S: Sys>(s: &S, o: u64, from: u64, count: u64) -> Answer { put_part(s, o, from & 0xFFFFFFFF, count & 0xFFFFFFFF, NOTHING) }
+pub fn MastXmlText_replaceData<S: Sys>(s: &S, o: u64, from: u64, count: u64, text: u64) -> Answer { let w = bstr_text(s, text)?; put_part(s, o, from & 0xFFFFFFFF, count & 0xFFFFFFFF, w) }
+pub fn MastXmlText_splitText<S: Sys>(s: &S, o: u64, from: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let n = node(s, o)?;
+    let w = wide_at(n + VALUE);
+    let from = from & 0xFFFFFFFF;
+    if from > w.count { return Ok(E_INVALIDARG); }
+    if from == w.count { return Ok(S_FALSE); }
+    let rest = named(peek(n + TREE), peek(n + KIND), NOTHING, w.from(from));
+    let mut b = Buffer::new(s);
+    b.wide(w.first(from));
+    set_wide(n + VALUE, b.done());
+    if peek(n + PARENT) != 0 { put_in(peek(n + PARENT), rest, peek(n + AFTER)); }
+    give(s, to, rest)
+}
+pub fn MastXmlImpl_hasFeature<S: Sys>(s: &S, _o: u64, feature: u64, version: u64, to: u64) -> Answer {
+    let (f, v) = (bstr_text(s, feature)?, bstr_text(s, version)?);
+    give_yes(s, to, (f.is(b"XML") || f.is(b"DOM") || f.is(b"MS-DOM")) && (v.count == 0 || v.is(b"1.0")))
+}
+
+// IXMLDOMDocument, and what IXMLDOMDocument2 and 3 have after it.
+
+pub const DOC_METHODS: [&[u8]; 41] = [
+    b"MastXmlDoc_get_doctype", b"MastXmlDoc_get_implementation", b"MastXmlDoc_get_documentElement", b"MastXmlDoc_putref_documentElement",
+    b"MastXmlDoc_createElement", b"MastXmlDoc_createDocumentFragment", b"MastXmlDoc_createTextNode", b"MastXmlDoc_createComment",
+    b"MastXmlDoc_createCDATASection", b"MastXmlDoc_createProcessingInstruction", b"MastXmlDoc_createAttribute", b"MastXmlDoc_createEntityReference",
+    b"MastXmlNode_getElementsByTagName", b"MastXmlDoc_createNode", b"MastXmlDoc_nodeFromID", b"MastXmlDoc_load", b"MastXmlDoc_get_readyState",
+    b"MastXmlDoc_get_parseError", b"MastXmlDoc_get_url", b"MastXmlDoc_get_async", b"MastXmlDoc_put_async", b"MastXmlDoc_abort",
+    b"MastXmlDoc_loadXML", b"MastXmlDoc_save", b"MastXmlDoc_get_validateOnParse", b"MastXmlDoc_put_validateOnParse",
+    b"MastXmlDoc_get_resolveExternals", b"MastXmlDoc_put_resolveExternals", b"MastXmlDoc_get_preserveWhiteSpace",
+    b"MastXmlDoc_put_preserveWhiteSpace", b"MastXmlDoc_put_onreadystatechange", b"MastXmlDoc_put_ondataavailable",
+    b"MastXmlDoc_put_ontransformnode", b"MastXmlDoc_get_namespaces", b"MastXmlDoc_get_schemas", b"MastXmlDoc_putref_schemas",
+    b"MastXmlDoc_validate", b"MastXmlDoc_setProperty", b"MastXmlDoc_getProperty", b"MastXmlDoc_validateNode", b"MastXmlDoc_importNode",
+];
+fn tree<S: Sys>(s: &S, o: u64) -> Answer { let n = node(s, o)?; Ok(peek(n + TREE)) }
+fn child_of_kind(t: u64, kind: u64) -> u64 { let mut c = peek(peek(t + TOP) + CHILD); while c != 0 && peek(c + KIND) != kind { c = peek(c + AFTER); } c }
+pub fn MastXmlDoc_get_doctype<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let t = tree(s, o)?; give(s, to, child_of_kind(t, DOCTYPE)) }
+pub fn MastXmlDoc_get_implementation<S: Sys>(s: &S, _o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let i = new(s, XML_IMPL, 24);
+    put_word(s, to, i)?;
+    Ok(if i == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastXmlDoc_get_documentElement<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let t = tree(s, o)?; give(s, to, child_of_kind(t, ELEMENT)) }
+pub fn MastXmlDoc_putref_documentElement<S: Sys>(s: &S, o: u64, e: u64) -> Answer {
+    let t = tree(s, o)?;
+    let n = node_of(s, e)?;
+    if n == 0 || peek(n + KIND) != ELEMENT { return Ok(E_INVALIDARG); }
+    let was = child_of_kind(t, ELEMENT);
+    if was == n { return Ok(S_OK); }
+    let next = if was == 0 { 0 } else { peek(was + AFTER) };
+    if was != 0 { take_out(was); }
+    Ok(if put_among(peek(t + TOP), n, next) { S_OK } else { E_FAIL })
+}
+fn made<S: Sys>(s: &S, o: u64, kind: u64, name: Wide, value: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let t = tree(s, o)?;
+    if (kind == ELEMENT || kind == ATTR || kind == PROCESSING) && !good_name(name) { return Ok(E_FAIL); }
+    let w = bstr_text(s, value)?;
+    give(s, to, named(t, kind, name, w))
+}
+pub fn MastXmlDoc_createElement<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer { let w = bstr_text(s, name)?; made(s, o, ELEMENT, w, 0, to) }
+pub fn MastXmlDoc_createDocumentFragment<S: Sys>(s: &S, o: u64, to: u64) -> Answer { made(s, o, FRAGMENT, NOTHING, 0, to) }
+pub fn MastXmlDoc_createTextNode<S: Sys>(s: &S, o: u64, text: u64, to: u64) -> Answer { made(s, o, TEXT, NOTHING, text, to) }
+pub fn MastXmlDoc_createComment<S: Sys>(s: &S, o: u64, text: u64, to: u64) -> Answer { made(s, o, COMMENT, NOTHING, text, to) }
+pub fn MastXmlDoc_createCDATASection<S: Sys>(s: &S, o: u64, text: u64, to: u64) -> Answer { made(s, o, CDATA, NOTHING, text, to) }
+pub fn MastXmlDoc_createProcessingInstruction<S: Sys>(s: &S, o: u64, target: u64, text: u64, to: u64) -> Answer { let w = bstr_text(s, target)?; made(s, o, PROCESSING, w, text, to) }
+pub fn MastXmlDoc_createAttribute<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer { let w = bstr_text(s, name)?; made(s, o, ATTR, w, 0, to) }
+pub fn MastXmlDoc_createEntityReference<S: Sys>(s: &S, _o: u64, _name: u64, to: u64) -> Answer { s.wantp(to, 0)?; Ok(E_NOTIMPL) }
+/// The kind by its number or its name.
+pub fn MastXmlDoc_createNode<S: Sys>(s: &S, o: u64, kind: u64, name: u64, space: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let Some(w) = variant_text(s, kind)? else { return Ok(E_INVALIDARG); };
+    let mut k = 0u64;
+    for i in 1..12u64 {
+        let n = if i < 10 { w.count == 1 && w.get(0) == 48 + i } else { w.count == 2 && w.get(0) == 49 && w.get(1) == 38 + i };
+        if n || w.count != 0 && w.is(kind_name(i)) { k = i; }
+    }
+    if k == 0 || k == DOCTYPE || k == 5 || k == 6 || k == DOCUMENT { return Ok(E_INVALIDARG); }
+    let w = bstr_text(s, name)?;
+    let named_kind = k == ELEMENT || k == ATTR || k == PROCESSING;
+    let r = made(s, o, k, if named_kind { w } else { NOTHING }, 0, to)?;
+    let uri = bstr_text(s, space)?;
+    if r == S_OK && uri.count != 0 && (k == ELEMENT || k == ATTR) { let n = node(s, word(s, to)?)?; set_wide(n + SPACE, uri); }
+    Ok(r)
+}
+pub fn MastXmlDoc_nodeFromID<S: Sys>(s: &S, _o: u64, _id: u64, to: u64) -> Answer { give_none(s, to) }
+/// Makes a text the document and tells how that went, and the program that waits for it.
+fn load_text<S: Sys>(s: &S, o: u64, w: Wide, to: u64) -> Answer {
+    let t = tree(s, o)?;
+    if peek(t + HOLDERS) == 1 { purge(t); }
+    let good = read(s, t, w);
+    loaded(s, t, good, to)
+}
+fn loaded<S: Sys>(s: &S, t: u64, good: bool, to: u64) -> Answer {
+    if to != 0 { s.w16(to, if good { 0xFFFF } else { 0 })?; }
+    let ready = peek(t + WHEN_READY);
+    if ready != 0 && peek(t + ASYNC) != 0 {
+        // GUID_NULL, and DISPPARAMS with nothing. DISPATCH_METHOD of its default.
+        let r = room(s, 48);
+        if r == 0 { return Ok(E_OUTOFMEMORY); }
+        s.clear(r, 48)?;
+        add_ref(s, ready)?;
+        invoke(s, ready, 6, &[0, r, 0x409, 1, r + 16, 0, 0, 0])?;
+        release(s, ready)?;
+        free(s, r);
+    }
+    Ok(if good { S_OK } else { S_FALSE })
+}
+fn load_bytes<S: Sys>(s: &S, o: u64, at: u64, size: u64, to: u64) -> Answer { let w = text_of_bytes(s, at, size); load_text(s, o, w, to) }
+fn load_missing<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let t = tree(s, o)?;
+    emptied(t);
+    set_error(t, NOT_FOUND, NOTHING, 0);
+    loaded(s, t, false, to)
+}
+/// A path as it stands, or that of a `file:` URL.
+fn as_path<S: Sys>(s: &S, w: Wide) -> Wide {
+    if !w.starts(b"file://") { return w; }
+    let mut b = Buffer::new(s);
+    let mut i = if w.get(7) == 47 { 8u64 } else { 5 };
+    while i < w.count {
+        let c = w.get(i);
+        if c == 37 && w.get(i + 1) == 50 && w.get(i + 2) == 48 { b.unit(32); i += 3; continue; }
+        b.unit(if c == 47 { 92 } else { c });
+        i += 1;
+    }
+    b.done()
+}
+/// From a file, another document, a stream or an array of bytes.
+pub fn MastXmlDoc_load<S: Sys>(s: &S, o: u64, from: u64, to: u64) -> Answer {
+    if to != 0 { s.w16(to, 0)?; }
+    let (kind, at) = inside(s, from)?;
+    if kind == 8 {
+        let w = bstr_text(s, word(s, at)?)?;
+        let t = tree(s, o)?;
+        if w.count == 0 { return Ok(E_INVALIDARG); }
+        if w.starts(b"http:") || w.starts(b"https:") { return load_missing(s, o, to); }
+        let Some((at, size)) = crate::msi_db::read_file(s, as_path(s, w)) else { return load_missing(s, o, to); };
+        set_wide(t + URL, w);
+        let r = load_bytes(s, o, at, size, to);
+        give_back(at);
+        return r;
+    }
+    if kind == 0x2011 {
+        let a = word(s, at)?;
+        let r = room(s, 16);
+        if r == 0 { return Ok(E_OUTOFMEMORY); }
+        s.clear(r, 16)?;
+        crate::safearray::SafeArrayGetUBound(s, a, 1, r)?;
+        crate::safearray::SafeArrayGetLBound(s, a, 1, r + 4)?;
+        let size = s.r32(r)?.wrapping_sub(s.r32(r + 4)?).wrapping_add(1) & 0xFFFFFFFF;
+        let e = crate::safearray::SafeArrayAccessData(s, a, r + 8)?;
+        if failed(e) { free(s, r); return Ok(e); }
+        let data = word(s, r + 8)?;
+        free(s, r);
+        let copied = if size == 0 { 0 } else { bytes(s, data, size)? };
+        crate::safearray::SafeArrayUnaccessData(s, a)?;
+        return load_bytes(s, o, copied, size, to);
+    }
+    let p = variant_object(s, from)?;
+    if p == 0 { return Ok(E_INVALIDARG); }
+    let other = node_of(s, p)?;
+    if other != 0 {
+        let (t, u) = (tree(s, o)?, peek(other + TREE));
+        if peek(other + KIND) != DOCUMENT { return Ok(E_INVALIDARG); }
+        if t != u { emptied(t); copy_children(t, u); set_error(t, 0, NOTHING, 0); }
+        return loaded(s, t, true, to);
+    }
+    let mut stream = query(s, p, ISTREAM)?;
+    if stream == 0 { stream = query(s, p, ISEQUENTIAL)?; }
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let (at, size) = crate::picture::slurp(s, stream, 0)?;
+    release(s, stream)?;
+    let r = load_bytes(s, o, at, size, to);
+    give_back(at);
+    r
+}
+pub fn MastXmlDoc_loadXML<S: Sys>(s: &S, o: u64, text: u64, to: u64) -> Answer {
+    let w = bstr_text(s, text)?;
+    let t = tree(s, o)?;
+    set_wide(t + URL, NOTHING);
+    load_text(s, o, w, to)
+}
+/// To a file, another document or a stream.
+pub fn MastXmlDoc_save<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    let t = tree(s, o)?;
+    let (kind, at) = inside(s, to)?;
+    if kind == 8 {
+        let w = bstr_text(s, word(s, at)?)?;
+        if w.count == 0 { return Ok(E_INVALIDARG); }
+        let (from, size) = stored(s, t);
+        if crate::msi_db::write_file(s, as_path(s, w), from, size) { return Ok(S_OK); }
+        let e = crate::k_base::GetLastError(s)? & 0xFFFF;
+        return Ok(if e == 0 { E_FAIL } else { 0x80070000 | e });
+    }
+    let p = variant_object(s, to)?;
+    if p == 0 { return Ok(E_INVALIDARG); }
+    let other = node_of(s, p)?;
+    if other != 0 {
+        let u = peek(other + TREE);
+        if peek(other + KIND) != DOCUMENT { return Ok(E_INVALIDARG); }
+        if t != u { emptied(u); copy_children(u, t); }
+        return Ok(S_OK);
+    }
+    let mut stream = query(s, p, ISTREAM)?;
+    if stream == 0 { stream = query(s, p, ISEQUENTIAL)?; }
+    if stream == 0 { return Ok(E_INVALIDARG); }
+    let (from, size) = stored(s, t);
+    let r = room(s, size + 16);
+    if r == 0 { release(s, stream)?; return Ok(E_OUTOFMEMORY); }
+    s.give(r + 16, from, size)?;
+    s.w64(r, 0)?;
+    let e = invoke(s, stream, 4, &[r + 16, size, r])?;
+    free(s, r);
+    release(s, stream)?;
+    Ok(if failed(e) { e } else { S_OK })
+}
+/// READYSTATE_COMPLETE, always.
+pub fn MastXmlDoc_get_readyState<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { give_count(s, to, 4) }
+pub fn MastXmlDoc_get_parseError<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let e = part_of(s, XML_ERROR, tree(s, o)?, 0);
+    put_word(s, to, e)?;
+    Ok(if e == 0 { E_OUTOFMEMORY } else { S_OK })
+}
+pub fn MastXmlDoc_get_url<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let t = tree(s, o)?; give_some(s, to, wide_at(t + URL)) }
+pub fn MastXmlDoc_abort<S: Sys>(_s: &S, _o: u64) -> Answer { Ok(S_OK) }
+fn get<S: Sys>(s: &S, o: u64, field: u64, to: u64) -> Answer { let t = tree(s, o)?; give_yes(s, to, peek(t + field) != 0) }
+fn put<S: Sys>(s: &S, o: u64, field: u64, v: u64) -> Answer { let t = tree(s, o)?; poke(t + field, if v & 0xFFFF != 0 { 1 } else { 0 }); Ok(S_OK) }
+pub fn MastXmlDoc_get_async<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, ASYNC, to) }
+pub fn MastXmlDoc_put_async<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, ASYNC, v) }
+pub fn MastXmlDoc_get_validateOnParse<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, VALIDATE, to) }
+pub fn MastXmlDoc_put_validateOnParse<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, VALIDATE, v) }
+pub fn MastXmlDoc_get_resolveExternals<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, RESOLVE, to) }
+pub fn MastXmlDoc_put_resolveExternals<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, RESOLVE, v) }
+pub fn MastXmlDoc_get_preserveWhiteSpace<S: Sys>(s: &S, o: u64, to: u64) -> Answer { get(s, o, PRESERVE, to) }
+pub fn MastXmlDoc_put_preserveWhiteSpace<S: Sys>(s: &S, o: u64, v: u64) -> Answer { put(s, o, PRESERVE, v) }
+pub fn MastXmlDoc_put_onreadystatechange<S: Sys>(s: &S, o: u64, v: u64) -> Answer {
+    let t = tree(s, o)?;
+    let p = variant_object(s, v)?;
+    let was = peek(t + WHEN_READY);
+    let d = query(s, p, IDISPATCH)?;
+    if p != 0 && d == 0 { return Ok(E_INVALIDARG); }
+    poke(t + WHEN_READY, d);
+    release(s, was)?;
+    Ok(S_OK)
+}
+pub fn MastXmlDoc_put_ondataavailable<S: Sys>(_s: &S, _o: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastXmlDoc_put_ontransformnode<S: Sys>(_s: &S, _o: u64, _v: u64) -> Answer { Ok(S_OK) }
+pub fn MastXmlDoc_get_namespaces<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { s.wantp(to, 0)?; Ok(E_NOTIMPL) }
+pub fn MastXmlDoc_get_schemas<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { give_variant(s, to, None) }
+/// None is what a document has.
+pub fn MastXmlDoc_putref_schemas<S: Sys>(s: &S, _o: u64, v: u64) -> Answer { Ok(if variant_object(s, v)? == 0 { S_OK } else { E_NOTIMPL }) }
+pub fn MastXmlDoc_validate<S: Sys>(s: &S, _o: u64, to: u64) -> Answer { s.wantp(to, 0)?; Ok(E_NOTIMPL) }
+pub fn MastXmlDoc_validateNode<S: Sys>(s: &S, _o: u64, _n: u64, to: u64) -> Answer { s.wantp(to, 0)?; Ok(E_NOTIMPL) }
+/// Whether a VARIANT says yes, by its number or its text.
+fn says_yes<S: Sys>(s: &S, v: u64) -> Result<bool, Fault> { Ok(match variant_text(s, v)? { None => false, Some(w) => w.count != 0 && !w.is(b"0") && !w.is(b"false") }) }
+/// The properties that change nothing here, as what they are about isn't there.
+fn is_known(w: Wide) -> bool {
+    w.is(b"AllowDocumentFunction") || w.is(b"AllowXsltScript") || w.is(b"ForcedResync") || w.is(b"MaxElementDepth") || w.is(b"MaxXMLSize")
+        || w.is(b"MultipleErrorMessages") || w.is(b"NewParser") || w.is(b"NormalizeAttributeValues") || w.is(b"PopulateElementDefaultValues")
+        || w.is(b"ResolveExternals") || w.is(b"ServerHTTPRequest") || w.is(b"UseInlineSchema") || w.is(b"ValidateOnParse")
+}
+pub fn MastXmlDoc_setProperty<S: Sys>(s: &S, o: u64, name: u64, v: u64) -> Answer {
+    let t = tree(s, o)?;
+    let name = bstr_text(s, name)?;
+    if name.is(b"SelectionLanguage") {
+        let Some(w) = variant_text(s, v)? else { return Ok(E_FAIL); };
+        if !w.is(b"XPath") && !w.is(b"XSLPattern") { return Ok(E_FAIL); }
+        poke(t + XPATH, if w.is(b"XPath") { 1 } else { 0 });
+        return Ok(S_OK);
+    }
+    if name.is(b"SelectionNamespaces") {
+        let Some(w) = variant_text(s, v)? else { return Ok(E_FAIL); };
+        set_wide(t + SPACES, w);
+        return Ok(S_OK);
+    }
+    if name.is(b"ProhibitDTD") { poke(t + PROHIBIT, if says_yes(s, v)? { 1 } else { 0 }); return Ok(S_OK); }
+    Ok(if is_known(name) { S_OK } else { E_FAIL })
+}
+pub fn MastXmlDoc_getProperty<S: Sys>(s: &S, o: u64, name: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let t = tree(s, o)?;
+    let name = bstr_text(s, name)?;
+    if name.is(b"SelectionLanguage") { let w = if peek(t + XPATH) != 0 { ascii(s, b"XPath") } else { ascii(s, b"XSLPattern") }; return give_variant(s, to, Some(w)); }
+    if name.is(b"SelectionNamespaces") { return give_variant(s, to, Some(wide_at(t + SPACES))); }
+    if !name.is(b"ProhibitDTD") && !is_known(name) { return Ok(E_FAIL); }
+    s.clear(to, variant_size(s))?;
+    s.w16(to, 11)?;
+    let yes = if name.is(b"ProhibitDTD") { peek(t + PROHIBIT) } else if name.is(b"ValidateOnParse") { peek(t + VALIDATE) } else if name.is(b"ResolveExternals") { peek(t + RESOLVE) } else { 0 };
+    s.w16(to + 8, if yes != 0 { 0xFFFF } else { 0 })?;
+    Ok(S_OK)
+}
+pub fn MastXmlDoc_importNode<S: Sys>(s: &S, o: u64, item: u64, deep: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    put_word(s, to, 0)?;
+    let n = node_of(s, item)?;
+    if n == 0 || peek(n + KIND) == DOCUMENT || peek(n + KIND) == DOCTYPE { return Ok(E_INVALIDARG); }
+    let t = tree(s, o)?;
+    give(s, to, copied(t, n, deep & 0xFFFF != 0))
+}
+
+// IXMLDOMParseError: what the document's last text had wrong, in its order's first place.
+
+pub const ERROR_METHODS: [&[u8]; 7] = [
+    b"MastXmlError_get_errorCode", b"MastXmlError_get_url", b"MastXmlError_get_reason", b"MastXmlError_get_srcText", b"MastXmlError_get_line",
+    b"MastXmlError_get_linepos", b"MastXmlError_get_filepos",
+];
+fn about<S: Sys>(s: &S, o: u64, field: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    let v = peek(s.r64(o + DATA)? + field);
+    s.w32(to, v)?;
+    // No error is S_FALSE.
+    Ok(if field == ERROR && v == 0 { S_FALSE } else { S_OK })
+}
+pub fn MastXmlError_get_errorCode<S: Sys>(s: &S, o: u64, to: u64) -> Answer { about(s, o, ERROR, to) }
+pub fn MastXmlError_get_url<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let t = s.r64(o + DATA)?; give_some(s, to, if peek(t + ERROR) == 0 { NOTHING } else { wide_at(t + URL) }) }
+pub fn MastXmlError_get_reason<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let t = s.r64(o + DATA)?; give_some(s, to, ascii(s, reason(peek(t + ERROR)))) }
+pub fn MastXmlError_get_srcText<S: Sys>(s: &S, o: u64, to: u64) -> Answer { let t = s.r64(o + DATA)?; give_some(s, to, wide_at(t + ERROR_TEXT)) }
+pub fn MastXmlError_get_line<S: Sys>(s: &S, o: u64, to: u64) -> Answer { about(s, o, ERROR_LINE, to) }
+pub fn MastXmlError_get_linepos<S: Sys>(s: &S, o: u64, to: u64) -> Answer { about(s, o, ERROR_PLACE, to) }
+pub fn MastXmlError_get_filepos<S: Sys>(s: &S, o: u64, to: u64) -> Answer { about(s, o, ERROR_AT, to) }

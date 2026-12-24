@@ -6,10 +6,12 @@
 // its write cursor what has been mixed.
 //
 // 3D sound is by the speakers' places, as X3DAudio does it, with DirectSound's own rules for distance and cones.
-// Not there: DirectSound's effects (SetFX), which few machines have had in use since Windows Vista.
+// A buffer's effects (dseffects.cpp) work on its sound before its rate and its levels are changed. Not there: the effects
+// for capturing, echo cancellation and noise suppression: a buffer that asks for them records without.
 
 #include "../common/realtime.hpp"
 #include "audio.hpp"
+#include "dseffects.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -21,7 +23,7 @@
 using audio::Sample;
 
 MBI_FORWARD(IDirectSound) MBI_FORWARD(IDirectSound8) MBI_FORWARD(IDirectSoundBuffer) MBI_FORWARD(IDirectSoundBuffer8) MBI_FORWARD(IDirectSound3DListener) MBI_FORWARD(IDirectSound3DBuffer)
-MBI_FORWARD(IDirectSoundNotify) MBI_FORWARD(IDirectSoundCapture) MBI_FORWARD(IDirectSoundCaptureBuffer) MBI_FORWARD(IDirectSoundCaptureBuffer8) MBI_FORWARD(IKsPropertySet)
+MBI_FORWARD(IDirectSoundNotify) MBI_FORWARD(IDirectSoundCapture) MBI_FORWARD(IDirectSoundCaptureBuffer) MBI_FORWARD(IDirectSoundCaptureBuffer8) MBI_FORWARD(IKsPropertySet) MBI_FORWARD(IDirectSoundFullDuplex)
 
 struct D3DVECTOR { float x, y, z; };
 struct DSBUFFERDESC { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; const WAVEFORMATEX *lpwfxFormat; GUID guid3DAlgorithm; };
@@ -30,11 +32,13 @@ struct DSBCAPS { DWORD dwSize, dwFlags, dwBufferBytes, dwUnlockTransferRate, dwP
 struct DS3DLISTENER { DWORD dwSize; D3DVECTOR vPosition, vVelocity, vOrientFront, vOrientTop; float flDistanceFactor, flRolloffFactor, flDopplerFactor; };
 struct DS3DBUFFER { DWORD dwSize; D3DVECTOR vPosition, vVelocity; DWORD dwInsideConeAngle, dwOutsideConeAngle; D3DVECTOR vConeOrientation; LONG lConeOutsideVolume; float flMinDistance, flMaxDistance; DWORD dwMode; };
 struct DSBPOSITIONNOTIFY { DWORD dwOffset; HANDLE hEventNotify; };
+struct DSEFFECTDESC { DWORD dwSize, dwFlags; GUID guidDSFXClass; uintptr_t dwReserved1, dwReserved2; };
 struct DSCCAPS { DWORD dwSize, dwFlags, dwFormats, dwChannels; };
 struct DSCBUFFERDESC { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; const WAVEFORMATEX *lpwfxFormat; DWORD dwFXCount; void *lpDSCFXDesc; };
 struct DSCBCAPS { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; };
 MBI_STRUCTURE(DSBUFFERDESC, "dwSize:self dwFlags:u32 dwBufferBytes:u32 dwReserved:u32 lpwfxFormat:ptr guid3DAlgorithm:bytes*16")
 MBI_STRUCTURE(DSBPOSITIONNOTIFY, "dwOffset:u32 hEventNotify:handle")
+MBI_STRUCTURE(DSEFFECTDESC, "dwSize:self dwFlags:u32 guidDSFXClass:bytes*16 dwReserved1:size dwReserved2:size")
 MBI_STRUCTURE(DSCBUFFERDESC, "dwSize:self dwFlags:u32 dwBufferBytes:u32 dwReserved:u32 lpwfxFormat:ptr dwFXCount:u32 lpDSCFXDesc:ptr")
 static_assert(sizeof(DSBUFFERDESC) == 40 && sizeof(DS3DLISTENER) == 64 && sizeof(DS3DBUFFER) == 64 && sizeof(DSBPOSITIONNOTIFY) == 16);
 
@@ -70,7 +74,7 @@ struct IDirectSoundBuffer : IUnknown {
     virtual HRESULT Restore() = 0;
 };
 struct IDirectSoundBuffer8 : IDirectSoundBuffer {
-    virtual HRESULT SetFX(DWORD count, void *desc, DWORD *results) = 0;
+    virtual HRESULT SetFX(DWORD count, mbi::in<DSEFFECTDESC, mbi::times(1)> desc, DWORD *results) = 0;
     virtual HRESULT AcquireResources(DWORD flags, DWORD count, DWORD *results) = 0;
     virtual HRESULT GetObjectInPath(const GUID &object, DWORD index, const GUID &iid, mbi::any out) = 0;
 };
@@ -132,6 +136,9 @@ struct IDirectSoundCaptureBuffer8 : IDirectSoundCaptureBuffer {
     virtual HRESULT GetObjectInPath(const GUID &object, DWORD index, const GUID &iid, mbi::any out) = 0;
     virtual HRESULT GetFXStatus(DWORD count, DWORD *status) = 0;
 };
+struct IDirectSoundFullDuplex : IUnknown {
+    virtual HRESULT Initialize(const GUID *capture, const GUID *render, const DSCBUFFERDESC *in, const DSBUFFERDESC *out, HWND window, DWORD level, IDirectSoundCaptureBuffer8 **recorder, IDirectSoundBuffer8 **player) = 0;
+};
 struct IKsPropertySet : IUnknown {
     virtual HRESULT Get(const GUID &set, ULONG id, void *instance, ULONG instance_size, void *data, ULONG size, ULONG *got) = 0;
     virtual HRESULT Set(const GUID &set, ULONG id, void *instance, ULONG instance_size, void *data, ULONG size) = 0;
@@ -147,13 +154,16 @@ MBI_INTERFACE(IDirectSoundNotify, IUnknown, "B0210783-89CD-11D0-AF08-00A0C925CD1
 MBI_INTERFACE(IDirectSoundCapture, IUnknown, "B0210781-89CD-11D0-AF08-00A0C925CD16", CreateCaptureBuffer, GetCaps, Initialize)
 MBI_INTERFACE(IDirectSoundCaptureBuffer, IUnknown, "B0210782-89CD-11D0-AF08-00A0C925CD16", GetCaps, GetCurrentPosition, GetFormat, GetStatus, Initialize, Lock, Start, Stop, Unlock)
 MBI_INTERFACE(IDirectSoundCaptureBuffer8, IDirectSoundCaptureBuffer, "00990DF4-0DBB-4872-833E-6D303E80AEB6", GetObjectInPath, GetFXStatus)
+MBI_INTERFACE(IDirectSoundFullDuplex, IUnknown, "EDCB4C7A-DAAB-4216-A42E-6C50596DDC1D", Initialize)
 MBI_INTERFACE(IKsPropertySet, IUnknown, "31EFAC30-515C-11D0-A9AA-00AA0061BE93", Get, Set, QuerySupport)
 
 namespace {
 
 constexpr HRESULT DSERR_ALLOCATED = hr(0x8878000A), DSERR_CONTROLUNAVAIL = hr(0x8878001E), DSERR_INVALIDCALL = hr(0x88780032), DSERR_PRIOLEVELNEEDED = hr(0x88780046),
-    DSERR_BADFORMAT = hr(0x88780064), DSERR_NODRIVER = hr(0x88780078), DSERR_ALREADYINITIALIZED = hr(0x88780082), DSERR_UNINITIALIZED = hr(0x887800AA), DSERR_OBJECTNOTFOUND = hr(0x88781161);
-constexpr DWORD PRIMARY = 1, CTRL3D = 0x10, CTRLFREQUENCY = 0x20, CTRLPAN = 0x40, CTRLVOLUME = 0x80, CTRLNOTIFY = 0x100, CTRLFX = 0x200, STICKYFOCUS = 0x4000, GLOBALFOCUS = 0x8000, MUTE_FAR = 0x20000;
+    DSERR_BADFORMAT = hr(0x88780064), DSERR_NODRIVER = hr(0x88780078), DSERR_ALREADYINITIALIZED = hr(0x88780082), DSERR_UNINITIALIZED = hr(0x887800AA), DSERR_OBJECTNOTFOUND = hr(0x88781161), DSERR_BUFFERTOOSMALL = hr(0x887800B4);
+constexpr DWORD DSFXR_PRESENT = 0, DSFXR_LOCSOFTWARE = 2, DSFXR_UNALLOCATED = 3, DSFXR_UNKNOWN = 5;
+constexpr GUID ALL_OBJECTS = mbi::guid_of("AA114DE5-C262-4169-A1C8-23D698CC73B5");
+constexpr DWORD PRIMARY = 1, CTRL3D = 0x10, CTRLFREQUENCY = 0x20, CTRLPAN = 0x40, CTRLVOLUME = 0x80, CTRLNOTIFY = 0x100, CTRLFX = 0x200, STICKYFOCUS = 0x4000, GLOBALFOCUS = 0x8000, MUTE_FAR = 0x20000, LOCDEFER = 0x40000;
 constexpr DWORD DEFERRED = 1, AT_STOP = 0xFFFFFFFF, MODE_HEADRELATIVE = 1, MODE_DISABLE = 2;
 constexpr GUID DEFAULT_PLAYBACK = mbi::guid_of("DEF00000-9C6D-47ED-AAF1-4DDA8F2B5C03"), DEFAULT_CAPTURE = mbi::guid_of("DEF00001-9C6D-47ED-AAF1-4DDA8F2B5C03"),
     DEFAULT_VOICE_PLAYBACK = mbi::guid_of("DEF00002-9C6D-47ED-AAF1-4DDA8F2B5C03"), DEFAULT_VOICE_CAPTURE = mbi::guid_of("DEF00003-9C6D-47ED-AAF1-4DDA8F2B5C03");
@@ -255,6 +265,7 @@ public:
     void open() {
         format = device.mix();
         stream = audio::open(device, format, format.rate / 100 * 4, 0);
+        if (stream) stream->lenient();
         written = 0;
         if (stream) { stream->on_turn([this] { dispatch_semaphore_signal(bell); }); stream->start(); }
     }
@@ -300,6 +311,10 @@ public:
     std::vector<Mark> marks;
     std::vector<float> last;            // the levels at the end of the turn before
     DS3DBUFFER now = { 64, {}, {}, 360, 360, { 0, 0, 1 }, 0, 1, 1e9f, 0 }, later = now;
+    std::vector<SoundEffect *> effects; // each with a reference
+    std::vector<float> wet;             // what came out of them and isn't all mixed yet
+    int64_t wet_from = 0;               // the frame that it begins with, counted as `mixed`
+    std::atomic<int> locks{0};
 
     Buffer(std::shared_ptr<Mixer> m, std::shared_ptr<Shared> s, const DSBUFFERDESC &d, const audio::Format &f, std::vector<uint8_t> w)
         : mixer(std::move(m)), sound(std::move(s)), format_bytes(std::move(w)), format(f), flags(d.dwFlags), hz(f.rate) {
@@ -309,6 +324,7 @@ public:
     ~Buffer() override {
         Hold h(mixer->lock);
         if (flags & PRIMARY) mixer->primary = false; else mixer->buffers.remove(this);
+        for (auto *e : effects) e->object()->Release();
     }
     HRESULT QueryInterface(const GUID &iid, mbi::any out) override {
         if (!out) return E_POINTER;
@@ -331,7 +347,7 @@ public:
     }
     // Where the playing begins isn't a place that the cursor has reached: with a mark there, a program would fill the
     // half that hasn't been heard yet.
-    void rewind(uint64_t at) { mixed = told = at; signalled = at + 1; phase = 0; pieces.clear(); done = false; }
+    void rewind(uint64_t at) { mixed = told = at; signalled = at + 1; phase = 0; pieces.clear(); done = false; wet.clear(); }
     void signal() {
         uint64_t at = cursor(), n = frames();
         if (at > signalled) for (auto &m : marks) if (m.at != AT_STOP && passed(signalled, at, m.at / format.frame(), n)) m.event.set();
@@ -376,6 +392,17 @@ public:
         for (auto &v : m) v *= g;
         return m;
     }
+    // n of its frames as floats, from one that is counted as `mixed`. Beyond its ends there is silence.
+    void read(int64_t from, uint32_t n, float *to) const {
+        auto size = static_cast<int64_t>(frames());
+        for (uint32_t i = 0; i < n;) {
+            int64_t at = from + i;
+            if (at < 0 || (!looping && at >= size)) { std::fill_n(to + static_cast<size_t>(i++) * format.channels, format.channels, 0.0f); continue; }
+            auto run = static_cast<uint32_t>(std::min<int64_t>(n - i, size - at % size));
+            audio::to_float(format.sample, sound->bytes.data() + static_cast<size_t>(at % size) * format.frame(), to + static_cast<size_t>(i) * format.channels, static_cast<size_t>(run) * format.channels);
+            i += run;
+        }
+    }
     void mix(float *to, uint32_t n) {
         if (!playing || done) return;
         uint32_t c = format.channels, out = mixer->format.channels;
@@ -389,13 +416,20 @@ public:
         // The frames that this turn needs, with one before and two after, as floats.
         auto need = static_cast<uint32_t>(phase + step * n) + 4;
         std::vector<float> in(static_cast<size_t>(need) * c);
-        for (uint32_t i = 0; i < need;) {
-            int64_t at = static_cast<int64_t>(mixed) + i - 1;
-            if (at < 0 || (!looping && at >= static_cast<int64_t>(size))) { i++; continue; }
-            uint64_t k = static_cast<uint64_t>(at) % size;
-            auto run = static_cast<uint32_t>(std::min<uint64_t>(need - i, size - k));
-            audio::to_float(format.sample, sound->bytes.data() + k * format.frame(), &in[static_cast<size_t>(i) * c], static_cast<size_t>(run) * c);
-            i += run;
+        auto first = static_cast<int64_t>(mixed) - 1;
+        if (effects.empty()) read(first, need, in.data());
+        else {
+            // The effects get each frame once, in order.
+            if (wet.empty()) wet_from = first + 1;
+            auto have = static_cast<int64_t>(wet.size() / c), more = first + need - wet_from - have;
+            if (more > 0) {
+                wet.resize(static_cast<size_t>(have + more) * c);
+                float *fresh = &wet[static_cast<size_t>(have) * c];
+                read(wet_from + have, static_cast<uint32_t>(more), fresh);
+                for (auto *e : effects) e->run(fresh, static_cast<uint32_t>(more));
+            }
+            for (int64_t at = std::max(first, wet_from); at < first + need; at++) std::copy_n(&wet[static_cast<size_t>(at - wet_from) * c], c, &in[static_cast<size_t>(at - first) * c]);
+            if (first > wet_from) { wet.erase(wet.begin(), wet.begin() + static_cast<ptrdiff_t>((first - wet_from) * c)); wet_from = first; }
         }
         std::vector<float> by(want.size());
         for (size_t i = 0; i < by.size(); i++) by[i] = (want[i] - last[i]) / static_cast<float>(n);
@@ -454,9 +488,11 @@ public:
         if (flags & PRIMARY && mixer->level != 4) return DSERR_PRIOLEVELNEEDED;
         if (f & 1) GetCurrentPosition(nullptr, &at);        // DSBLOCK_FROMWRITECURSOR
         if (f & 2) bytes = static_cast<DWORD>(sound->bytes.size());
-        return lock_ring(sound->bytes, at, bytes, a, an, b, bn);
+        HRESULT r = lock_ring(sound->bytes, at, bytes, a, an, b, bn);
+        if (r >= 0) locks++;
+        return r;
     }
-    HRESULT Unlock(void *, DWORD, void *, DWORD) override { return S_OK; }
+    HRESULT Unlock(void *, DWORD, void *, DWORD) override { if (locks > 0) locks--; return S_OK; }
     HRESULT Play(DWORD, DWORD, DWORD f) override {
         Hold h(mixer->lock);
         if (flags & PRIMARY) { if (!(f & 1)) return E_INVALIDARG; mixer->primary_playing = true; return S_OK; }
@@ -514,14 +550,42 @@ public:
         return S_OK;
     }
     HRESULT Restore() override { return S_OK; }
-    HRESULT SetFX(DWORD n, void *, DWORD *results) override {
+    HRESULT SetFX(DWORD n, mbi::in<DSEFFECTDESC, mbi::times(1)> d, DWORD *results) override {
         if (!(flags & CTRLFX)) return DSERR_CONTROLUNAVAIL;
-        if (!n) return S_OK;
-        if (results) std::fill_n(results, n, 4u);       // DSFXR_UNKNOWN
+        if (n > 256 || (n && !d)) return E_INVALIDARG;
+        for (DWORD i = 0; i < n; i++) if (d[i].dwSize != sizeof *d.to || d[i].dwFlags & ~3u) return E_INVALIDARG;
+        std::vector<SoundEffect *> made;
+        for (DWORD i = 0; i < n; i++) {
+            SoundEffect *e = new_sound_effect(d[i].guidDSFXClass);
+            // All of them or none.
+            if (e) { made.push_back(e); e->ready(format.channels, format.rate); }
+            if (results) results[i] = !e ? DSFXR_UNKNOWN : flags & LOCDEFER ? DSFXR_UNALLOCATED : DSFXR_LOCSOFTWARE;
+        }
+        HRESULT r = S_OK;
+        if (made.size() < n) { r = E_FAIL; if (results) for (DWORD i = 0; i < n; i++) if (results[i] != DSFXR_UNKNOWN) results[i] = DSFXR_PRESENT; }
+        else {
+            Hold h(mixer->lock);
+            if (playing || locks) r = DSERR_INVALIDCALL;
+            else { made.swap(effects); wet.clear(); }
+        }
+        for (auto *e : made) e->object()->Release();
+        return r;
+    }
+    HRESULT AcquireResources(DWORD, DWORD n, DWORD *results) override {
+        if (!(flags & CTRLFX)) return n ? DSERR_CONTROLUNAVAIL : S_OK;
+        Hold h(mixer->lock);
+        if (n && (n != effects.size() || !results)) return E_INVALIDARG;
+        if (results) std::fill_n(results, n, DSFXR_LOCSOFTWARE);
+        return S_OK;
+    }
+    HRESULT GetObjectInPath(const GUID &id, DWORD index, const GUID &iid, mbi::any out) override {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!(flags & CTRLFX)) return DSERR_CONTROLUNAVAIL;
+        Hold h(mixer->lock);
+        for (auto *e : effects) if ((id == ALL_OBJECTS || id == e->id) && !index--) return e->object()->QueryInterface(iid, out);
         return DSERR_OBJECTNOTFOUND;
     }
-    HRESULT AcquireResources(DWORD, DWORD, DWORD *) override { return S_OK; }
-    HRESULT GetObjectInPath(const GUID &, DWORD, const GUID &, mbi::any out) override { if (out) *out = nullptr; return DSERR_OBJECTNOTFOUND; }
 
     HRESULT SetNotificationPositions(DWORD n, mbi::in<DSBPOSITIONNOTIFY, mbi::times(1)> p) override {
         if (n && !p) return E_INVALIDARG;
@@ -640,6 +704,11 @@ public:
         auto f = audio::read(d.lpwfxFormat);
         if (f.sample == Sample::none || f.rate < 100 || f.rate > 200000) return DSERR_BADFORMAT;
         if (eight && d.dwFlags & CTRL3D && f.channels != 1) return E_INVALIDARG;
+        if (d.dwFlags & CTRLFX) {
+            // Effects take 8 and 16 bits, one channel or two, and a buffer of 150 ms or more.
+            if ((f.sample != Sample::u8 && f.sample != Sample::s16) || f.channels > 2) return DSERR_BADFORMAT;
+            if (static_cast<uint64_t>(d.dwBufferBytes) * 1000 < static_cast<uint64_t>(f.rate) * f.frame() * 150) return DSERR_BUFFERTOOSMALL;
+        }
         auto s = std::make_shared<Shared>();
         size_t size = d.dwBufferBytes / f.frame() * f.frame();
         if (!size) return E_INVALIDARG;
@@ -766,6 +835,40 @@ public:
     }
 };
 
+// Both at once, for programs that speak and listen. What it was made of is found by its QueryInterface.
+class FullDuplex final : public Object<IDirectSoundFullDuplex> {
+    Ref<Sound> sound;
+    Ref<Capture> capture;
+public:
+    HRESULT QueryInterface(const GUID &iid, mbi::any out) override {
+        if (out && sound && (iid == mbi::iid<IDirectSound> || iid == mbi::iid<IDirectSound8>)) return sound->QueryInterface(iid, out);
+        if (out && capture && iid == mbi::iid<IDirectSoundCapture>) return capture->QueryInterface(iid, out);
+        return Object::QueryInterface(iid, out);
+    }
+    HRESULT Initialize(const GUID *from, const GUID *to, const DSCBUFFERDESC *in, const DSBUFFERDESC *out, HWND window, DWORD level, IDirectSoundCaptureBuffer8 **recorder, IDirectSoundBuffer8 **player) override {
+        if (sound) return DSERR_ALREADYINITIALIZED;
+        if (!recorder || !player) return E_INVALIDARG;
+        *recorder = nullptr;
+        *player = nullptr;
+        Ref<Sound> s(new Sound(true));
+        Ref<Capture> c(new Capture);
+        IDirectSoundCaptureBuffer *a = nullptr;
+        IDirectSoundBuffer *b = nullptr;
+        HRESULT r = s->Initialize(to);
+        if (r >= 0) r = c->Initialize(from);
+        if (r >= 0) r = s->SetCooperativeLevel(window, level);
+        if (r >= 0) r = c->CreateCaptureBuffer(in, &a, nullptr);
+        if (r >= 0 && out && out->dwSize >= 24 && out->dwFlags & PRIMARY) r = E_INVALIDARG;
+        if (r >= 0) r = s->CreateSoundBuffer(out, &b, nullptr);
+        if (r < 0) { if (a) a->Release(); return r; }
+        *recorder = static_cast<IDirectSoundCaptureBuffer8 *>(a);
+        *player = static_cast<IDirectSoundBuffer8 *>(b);
+        sound = s;
+        capture = c;
+        return S_OK;
+    }
+};
+
 // Exports.
 
 HRESULT create(const GUID *g, IDirectSound **out, IUnknown *outer, bool eight) {
@@ -788,6 +891,16 @@ HRESULT DirectSoundCaptureCreate(const GUID *g, IDirectSoundCapture **out, IUnkn
     HRESULT r = c->Initialize(g);
     if (r < 0) { c->Release(); return r; }
     *out = c;
+    return S_OK;
+}
+HRESULT DirectSoundFullDuplexCreate(const GUID *from, const GUID *to, const DSCBUFFERDESC *in, const DSBUFFERDESC *play, HWND window, DWORD level, IDirectSoundFullDuplex **out, IDirectSoundCaptureBuffer8 **recorder, IDirectSoundBuffer8 **player, IUnknown *outer) {
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (outer) return CLASS_E_NOAGGREGATION;
+    auto *d = new FullDuplex;
+    HRESULT r = d->Initialize(from, to, in, play, window, level, recorder, player);
+    if (r < 0) { d->Release(); return r; }
+    *out = d;
     return S_OK;
 }
 // The callback, whose text and GUID a 32-bit program gets on its stack.
@@ -830,6 +943,7 @@ HRESULT GetClass(const GUID &id, const GUID &iid, mbi::any out) {
     if (id == mbi::guid_of("47D4D946-62E8-11CF-93BC-444553540000")) return answer(new Factory([](const GUID &i, mbi::any o) { return answer(new Sound(false), i, o); }), iid, out);
     if (id == mbi::guid_of("3901CC3F-84B5-4FA4-BA35-AA8172B8A09B")) return answer(new Factory([](const GUID &i, mbi::any o) { return answer(new Sound(true), i, o); }), iid, out);
     if (id == mbi::guid_of("B0210780-89CD-11D0-AF08-00A0C925CD16") || id == mbi::guid_of("E4BCAC13-7F99-4908-9A8E-74E3BF24B6E1")) return answer(new Factory([](const GUID &i, mbi::any o) { return answer(new Capture, i, o); }), iid, out);
+    if (id == mbi::guid_of("FEA4300C-7959-4147-B26A-2377B9E7A91D")) return answer(new Factory([](const GUID &i, mbi::any o) { return answer(new FullDuplex, i, o); }), iid, out);
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 constexpr mbi_export at(uint32_t ordinal, mbi_export e) { e.ordinal = ordinal; return e; }
@@ -840,11 +954,13 @@ static const mbi_export exports[] = {
     at(1, MBI_EXPORT(DirectSoundCreate, DirectSoundCreate)), at(2, MBI_EXPORT(DirectSoundEnumerateA, DirectSoundEnumerateA)), at(3, MBI_EXPORT(DirectSoundEnumerateW, DirectSoundEnumerateW)),
     at(4, MBI_EXPORT(DllCanUnloadNow, CanUnload)), at(5, MBI_EXPORT(DllGetClassObject, GetClass)), at(6, MBI_EXPORT(DirectSoundCaptureCreate, DirectSoundCaptureCreate)),
     at(7, MBI_EXPORT(DirectSoundCaptureEnumerateA, DirectSoundCaptureEnumerateA)), at(8, MBI_EXPORT(DirectSoundCaptureEnumerateW, DirectSoundCaptureEnumerateW)), at(9, MBI_EXPORT(GetDeviceID, GetDeviceID)),
-    at(11, MBI_EXPORT(DirectSoundCreate8, DirectSoundCreate8)), at(12, MBI_EXPORT(DirectSoundCaptureCreate8, DirectSoundCaptureCreate)),
+    at(10, MBI_EXPORT(DirectSoundFullDuplexCreate, DirectSoundFullDuplexCreate)), at(11, MBI_EXPORT(DirectSoundCreate8, DirectSoundCreate8)), at(12, MBI_EXPORT(DirectSoundCaptureCreate8, DirectSoundCaptureCreate)),
 };
 std::vector<mbi_module> dsound_modules() { return { { "dsound.dll", exports, std::size(exports), "10.0.19041.1" } }; }
 std::vector<mbi_interface> dsound_interfaces() {
-    return { mbi::interface<IDirectSound>, mbi::interface<IDirectSound8>, mbi::interface<IDirectSoundBuffer>, mbi::interface<IDirectSoundBuffer8>, mbi::interface<IDirectSound3DListener>, mbi::interface<IDirectSound3DBuffer>,
-        mbi::interface<IDirectSoundNotify>, mbi::interface<IDirectSoundCapture>, mbi::interface<IDirectSoundCaptureBuffer>, mbi::interface<IDirectSoundCaptureBuffer8>, mbi::interface<IKsPropertySet> };
+    std::vector<mbi_interface> all = { mbi::interface<IDirectSound>, mbi::interface<IDirectSound8>, mbi::interface<IDirectSoundBuffer>, mbi::interface<IDirectSoundBuffer8>, mbi::interface<IDirectSound3DListener>, mbi::interface<IDirectSound3DBuffer>,
+        mbi::interface<IDirectSoundNotify>, mbi::interface<IDirectSoundCapture>, mbi::interface<IDirectSoundCaptureBuffer>, mbi::interface<IDirectSoundCaptureBuffer8>, mbi::interface<IDirectSoundFullDuplex>, mbi::interface<IKsPropertySet> };
+    for (auto &i : sound_effect_interfaces()) all.push_back(i);
+    return all;
 }
-std::vector<mbi_structure> dsound_structures() { return { mbi::structure<DSBUFFERDESC>, mbi::structure<DSBPOSITIONNOTIFY>, mbi::structure<DSCBUFFERDESC> }; }
+std::vector<mbi_structure> dsound_structures() { return { mbi::structure<DSBUFFERDESC>, mbi::structure<DSBPOSITIONNOTIFY>, mbi::structure<DSEFFECTDESC>, mbi::structure<DSCBUFFERDESC> }; }

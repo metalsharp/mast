@@ -111,7 +111,7 @@ pub fn sid_in<S: Sys>(s: &S, at: u64) -> Result<Option<u64>, Fault> {
 }
 
 /// A SID as text: S-1-authority-sub-sub.
-fn sid_text<S: Sys>(s: &S, at: u64) -> Wide {
+pub fn sid_text<S: Sys>(s: &S, at: u64) -> Wide {
     let mut b = Buffer::new(s);
     b.ascii(b"S-1-");
     let a = authority_of(at);
@@ -1050,10 +1050,12 @@ fn parse_acl<S: Sys>(s: &S, w: Wide, start: u64) -> Option<(u64, u64, u64)> {
     loop {
         if i >= w.count || w.get(i) == 40 { break; }
         let (a, b) = letters(w, i);
-        if a == 80 && b != 65 { control |= 0x1000; i += 1; continue; }
+        // `P` is a flag of its own, also in `PAI`.
+        if a == 80 { control |= 0x1000; i += 1; continue; }
         if a == 65 && b == 73 { control |= 0x400; i += 2; continue; }
         if a == 65 && b == 82 { control |= 0x100; i += 2; continue; }
-        if a == 78 && b == 79 && w.get(i + 2) == 95 { i += 15; continue; }
+        // NO_ACCESS_CONTROL: a list that is there and null, which lets everybody in.
+        if w.from(i).starts(b"NO_ACCESS_CONTROL") { return Some((0, control, i + 17)); }
         break;
     }
     let mut b = Buffer::new(s);
@@ -1256,7 +1258,7 @@ pub fn is_token<S: Sys>(s: &S, h: u64) -> bool { crate::token::of(s, h).is_some(
 /// AccessCheck: Mast grants what is asked for of its default descriptors, by the DACL that is given: the denials
 /// that match the user's groups are subtracted, and the grants added.
 pub fn AccessCheck<S: Sys>(s: &S, sd: u64, token: u64, desired: u64, mapping: u64, _privileges: u64, _length: u64, granted: u64, status: u64) -> Answer {
-    if !is_token(s, token) { return fail(s, ERROR_NO_TOKEN); }
+    let Some(who) = crate::token::of(s, token) else { return fail(s, ERROR_NO_TOKEN); };
     let Some(p) = parts_of(s, sd)? else { return fail(s, ERROR_INVALID_SECURITY_DESCR); };
     let mut want = desired & 0xFFFFFFFF;
     // GENERIC_ rights by the mapping: read, write, execute, all.
@@ -1274,7 +1276,7 @@ pub fn AccessCheck<S: Sys>(s: &S, sd: u64, token: u64, desired: u64, mapping: u6
         let mut i = 0u64;
         while i < count {
             let e = p.dacl + off;
-            if peek8(e + 1) & 8 == 0 && (peek8(e) == 0 || peek8(e) == 1) && applies(s, e + 8) {
+            if peek8(e + 1) & 8 == 0 && (peek8(e) == 0 || peek8(e) == 1) && applies(s, who, e + 8, peek8(e) == 1) {
                 let mut mask = peek32(e + 4);
                 if mapping != 0 {
                     let m = s.span(mapping, 16, READ)?;
@@ -1295,14 +1297,15 @@ pub fn AccessCheck<S: Sys>(s: &S, sd: u64, token: u64, desired: u64, mapping: u6
     if result == 0 { set_last_error(s, 5); }
     Ok(1)
 }
-/// Whether an ACE's SID is the user's or one of its enabled groups'.
-pub fn applies<S: Sys>(s: &S, sid: u64) -> bool {
+/// Whether an ACE's SID is the user's or one of a token's enabled groups', or of those for denying only if it denies.
+pub fn applies<S: Sys>(s: &S, who: u64, sid: u64, denies: bool) -> bool {
     if same_sid(sid, user_sid(s)) { return true; }
     // The owner's rights apply to the owner, who is the user.
     if let Some(k) = well_known(s, 3, 0) { if same_sid(sid, k) { return true; } }
-    let g = groups(s);
+    let g = crate::token::groups(s, who);
+    let wanted = if denies { 0x14 } else { 4 };
     let mut i = 0usize;
-    while i < g.len() { if g[i].1 & 4 != 0 && same_sid(sid, g[i].0) { return true; } i += 1; }
+    while i < g.len() { if g[i].1 & wanted != 0 && same_sid(sid, g[i].0) { return true; } i += 1; }
     false
 }
 /// MapGenericMask: GENERIC_ rights to the specific ones of a mapping.

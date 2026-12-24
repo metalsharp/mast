@@ -1,4 +1,4 @@
-# wsock32.dll: Windows Sockets 1.1: ws2_32's functions, with the ordinals of its specification.
+# wsock32.dll: Windows Sockets 1.1: ws2_32's functions, with the ordinals of its specification: three aren't ws2_32's.
 dll wsock32.dll 0x18A000000
 
 module small winsock
@@ -13,9 +13,9 @@ getpeername = ws2_32.getpeername @5
 getsockname = ws2_32.getsockname @6
 htonl = ws2_32.htonl @8
 htons = ws2_32.htons @9
-ioctlsocket = ws2_32.ioctlsocket @10
-inet_addr = ws2_32.inet_addr @11
-inet_ntoa = ws2_32.inet_ntoa @12
+ioctlsocket = ws2_32.ioctlsocket @12
+inet_addr = ws2_32.inet_addr @10
+inet_ntoa = ws2_32.inet_ntoa @11
 listen = ws2_32.listen @13
 ntohl = ws2_32.ntohl @14
 ntohs = ws2_32.ntohs @15
@@ -44,3 +44,4 @@ WSAAsyncGetHostByName = ws2_32.WSAAsyncGetHostByName @103
 WSACancelAsyncRequest = ws2_32.WSACancelAsyncRequest @108
 AcceptEx = ws2_32.AcceptEx @1141
 GetAcceptExSockaddrs = ws2_32.GetAcceptExSockaddrs @1142
+TransmitFile = ws2_32.TransmitFile @1140

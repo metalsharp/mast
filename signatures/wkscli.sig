@@ -1,0 +1,31 @@
+# wkscli.dll: the part of netapi32.dll about the workstation, which programs also import from here.
+dll wkscli.dll 0x18DE00000
+
+NetGetJoinInformation = netapi32.NetGetJoinInformation
+NetGetAadJoinInformation = netapi32.NetGetAadJoinInformation
+NetFreeAadJoinInformation = netapi32.NetFreeAadJoinInformation
+NetWkstaGetInfo = netapi32.NetWkstaGetInfo
+NetWkstaUserGetInfo = netapi32.NetWkstaUserGetInfo
+NetWkstaSetInfo = netapi32.NetWkstaSetInfo
+NetWkstaUserSetInfo = netapi32.NetWkstaUserSetInfo
+NetWkstaUserEnum = netapi32.NetWkstaUserEnum
+NetWkstaTransportAdd = netapi32.NetWkstaTransportAdd
+NetWkstaTransportDel = netapi32.NetWkstaTransportDel
+NetWkstaTransportEnum = netapi32.NetWkstaTransportEnum
+NetUseEnum = netapi32.NetUseEnum
+NetUseAdd = netapi32.NetUseAdd
+NetUseDel = netapi32.NetUseDel
+NetUseGetInfo = netapi32.NetUseGetInfo
+NetJoinDomain = netapi32.NetJoinDomain
+NetUnjoinDomain = netapi32.NetUnjoinDomain
+NetRenameMachineInDomain = netapi32.NetRenameMachineInDomain
+NetValidateName = netapi32.NetValidateName
+NetGetJoinableOUs = netapi32.NetGetJoinableOUs
+NetEnumerateComputerNames = netapi32.NetEnumerateComputerNames
+NetAddAlternateComputerName = netapi32.NetAddAlternateComputerName
+NetRemoveAlternateComputerName = netapi32.NetRemoveAlternateComputerName
+NetSetPrimaryComputerName = netapi32.NetSetPrimaryComputerName
+NetProvisionComputerAccount = netapi32.NetProvisionComputerAccount
+NetRequestOfflineDomainJoin = netapi32.NetRequestOfflineDomainJoin
+NetCreateProvisioningPackage = netapi32.NetCreateProvisioningPackage
+NetRequestProvisioningPackageInstall = netapi32.NetRequestProvisioningPackageInstall

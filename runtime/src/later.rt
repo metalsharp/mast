@@ -1,0 +1,87 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Writes of files that end after WriteFile has returned, as "Synchronous and Asynchronous I/O" describes them: a file opened with
+//! FILE_FLAG_OVERLAPPED, and an OVERLAPPED with an event. WriteFile fails with ERROR_IO_PENDING, a thread of the host
+//! writes without the runtime's lock, and then the OVERLAPPED says how it went, the port gets its packet and the event is
+//! set. A program whose wait on the event is another thread's may count on the write not having ended before WriteFile
+//! did: Rockstar's service does. Without an event a write ends at once, which Windows' may too.
+
+use crate::effects::*;
+use crate::file;
+use crate::k_files;
+use crate::layout;
+use crate::mac::Mac;
+use crate::object::{self, COUNT};
+use crate::own::{give_back, keep};
+use crate::state::*;
+use crate::status::*;
+
+/// The kind of these records for `child::watch`.
+pub const FILE_WORK: u64 = 8;
+/// How many of a file's writes haven't ended. A file's object has room there, where a pipe's has the same.
+const WAITING: u64 = 248;
+/// More at once than this are done in their WriteFile.
+const MOST: u64 = 16;
+
+// A record: what `child::watch` reads first, and then its own.
+const W_OBJECT: u64 = 0;
+const W_THREAD: u64 = 24;
+const W_KIND: u64 = 32;
+const W_FROM: u64 = 40;
+const W_SIZE: u64 = 48;
+const W_AT: u64 = 56;
+const W_OVERLAPPED: u64 = 64;
+const W_SIZE_OF: u64 = 72;
+
+/// Starts to write `size` bytes at `from`: whether it did. If not, they are to be written at once, also to find what is
+/// wrong with the request.
+pub fn begin<S: Sys>(s: &S, o: u64, from: u64, size: u64, overlapped: u64) -> Result<bool, Fault> {
+    if overlapped == 0 || s.t(IO_ROUTINE) != 0 || peek(o + file::DEVICE) != 0 { return Ok(false); }
+    if peek(o + file::STATE) & (file::OVERLAPPED | file::SEEKS | file::IS_FOLDER) != file::OVERLAPPED | file::SEEKS { return Ok(false); }
+    if peek(o + file::ACCESS) & file::WRITE_DATA == 0 || peek(o + WAITING) >= MOST { return Ok(false); }
+    let event = layout::event(s, overlapped)? & !1;
+    let at = layout::place(s, overlapped)?;
+    // The places with the highest bit are the file's end, which only one write at a time finds, or an error.
+    if event == 0 || at >> 63 != 0 { return Ok(false); }
+    let w = s.new_thread();
+    if w == 0 { return Ok(false); }
+    layout::set_result(s, overlapped, PENDING, 0)?;
+    crate::nt::set_event(s, event, 0, 0)?;
+    // It doesn't hold the runtime's lock while it writes.
+    poke(w + LOCKS, 0);
+    let record = keep(W_SIZE_OF);
+    poke(record + W_OBJECT, o);
+    poke(record + W_THREAD, w);
+    poke(record + W_KIND, FILE_WORK);
+    poke(record + W_FROM, from);
+    poke(record + W_SIZE, size);
+    poke(record + W_AT, at);
+    poke(record + W_OVERLAPPED, overlapped);
+    // The file stays open until the write has ended, also if its handle is closed before.
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    poke(o + WAITING, peek(o + WAITING) + 1);
+    if s.watch(record) { return Ok(true); }
+    poke(o + COUNT, peek(o + COUNT) - 1);
+    poke(o + WAITING, peek(o + WAITING) - 1);
+    give_back(record);
+    give_back(w);
+    Ok(false)
+}
+
+/// What a thread of the host does for a write, from `child::watch`.
+pub fn work(record: u64) -> u64 {
+    let s = Mac { thread: peek(record + W_THREAD) };
+    let (o, size) = (peek(record + W_OBJECT), peek(record + W_SIZE));
+    let r = s.write(peek(o + file::FD), peek(record + W_FROM), size, Some(peek(record + W_AT)));
+    s.take_lock();
+    let (status, n) = match r { Ok(n) => (if n < size { DISK_FULL } else { SUCCESS }, n), Err(e) => (from_host(e), 0) };
+    let _ = k_files::completed(&s, o, peek(record + W_OVERLAPPED), status, n);
+    poke(o + WAITING, peek(o + WAITING) - 1);
+    object::release(&s, o);
+    s.let_lock_go();
+    s.drop_scratch();
+    give_back(s.thread);
+    give_back(record);
+    0
+}

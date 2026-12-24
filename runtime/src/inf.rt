@@ -1,0 +1,565 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! INF files, as Microsoft's pages about their sections and directives describe them: what setupapi.dll and advpack.dll read
+//! them with. setupapi.dll is the input bridge's, for its devices, and hands these on to setupinf.dll, which is Mast's alone.
+//! An HINF is 16 bytes of the program's memory with a mark and the place of what was read. `infrun` does what a file says.
+
+use crate::effects::*;
+use crate::k_base::{fail, maybe_narrow, maybe_wide};
+use crate::k_files as files;
+use crate::k_memory::free_guest;
+use crate::own::{Buffer, Wide, ascii, copy, give_back, keep, keep_wide};
+use crate::process::guest_keep;
+use crate::state::*;
+use crate::text;
+
+pub const NOTHING: Wide = Wide { at: 0, count: 0 };
+const MARK: u64 = 0x464E495453414D;
+pub const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF;
+const ERROR_BAD_HANDLE: u64 = 6;
+const ERROR_BAD_DATA: u64 = 13;
+const ERROR_BAD_PARAMETER: u64 = 87;
+const ERROR_SMALL_BUFFER: u64 = 122;
+const EXPECTED_SECTION_NAME: u64 = 0xE0000000;
+const BAD_SECTION_LINE: u64 = 0xE0000001;
+const WRONG_STYLE: u64 = 0xE0000100;
+pub const NO_SECTION: u64 = 0xE0000101;
+pub const NO_LINE: u64 = 0xE0000102;
+
+// A file that was read: its texts, sections, lines and fields, each in memory of its own.
+const I_TEXT: u64 = 0;
+/// Each the place and the length of its name.
+const I_SECTIONS: u64 = 8;
+const I_SECTION_COUNT: u64 = 16;
+/// Each its section, the place and length of its key, of which NO_KEY says that it has none, its first field and how many.
+const I_LINES: u64 = 24;
+const I_LINE_COUNT: u64 = 32;
+/// Each the place and the length of its text.
+const I_FIELDS: u64 = 40;
+const I_PATH: u64 = 48;
+/// The next of those that were appended, and the handle.
+pub const I_MORE: u64 = 64;
+const I_HANDLE: u64 = 72;
+/// The folders that the program gave numbers to: the next, the number, and the path.
+const I_FOLDERS: u64 = 80;
+const I_SIZE: u64 = 88;
+const NO_KEY: u64 = 0xFFFFFFFFFFFFFFFF;
+
+fn blank(c: u64) -> bool { c == 32 || c == 9 || c == 0x1A }
+fn ends(c: u64) -> bool { c == 10 || c == 13 }
+
+/// Reads the text of a file: what it holds, or the error and the line that it is in.
+pub fn parse<S: Sys>(s: &S, t: Wide, path: Wide) -> Result<u64, (u64, u64)> {
+    let (mut all, mut sections, mut lines, mut fields) = (Buffer::new(s), Buffer::new(s), Buffer::new(s), Buffer::new(s));
+    let (mut i, mut row, mut now) = (0u64, 1u64, NO_KEY);
+    while i < t.count {
+        let c = t.get(i);
+        if c == 10 { row += 1; }
+        if blank(c) || ends(c) || c == 0 { i += 1; continue; }
+        if c == 59 { while i < t.count && !ends(t.get(i)) { i += 1; } continue; }
+        if c == 91 {
+            let mut e = i + 1;
+            while e < t.count && t.get(e) != 93 && !ends(t.get(e)) { e += 1; }
+            if t.get(e) != 93 { return Err((BAD_SECTION_LINE, row)); }
+            let name = trimmed(Wide { at: t.at + 2 * (i + 1), count: e - i - 1 });
+            now = 0;
+            while now < sections.size / 16 {
+                let at = sections.at + 16 * now;
+                if text::same(Wide { at: all.at + 2 * peek(at), count: peek(at + 8) }, name) { break; }
+                now += 1;
+            }
+            if now == sections.size / 16 { sections.u64(all.size / 2); sections.u64(name.count); all.wide(name); }
+            i = e + 1;
+            while i < t.count && !ends(t.get(i)) { i += 1; }
+            continue;
+        }
+        if now == NO_KEY { return Err((EXPECTED_SECTION_NAME, row)); }
+        // A line: its key, if it has one, and the fields. `solid` is where the present one ends without the blanks behind it.
+        let first = fields.size / 16;
+        let (mut key, mut key_size) = (0u64, NO_KEY);
+        let (mut start, mut solid, mut quoted) = (all.size, all.size, false);
+        let mut count = 0u64;
+        loop {
+            let c = if i < t.count { t.get(i) } else { 10 };
+            if quoted {
+                if i >= t.count || ends(c) { quoted = false; continue; }
+                if c == 34 { if t.get(i + 1) == 34 { all.unit(34); i += 2; } else { quoted = false; i += 1; } } else { all.unit(c); i += 1; }
+                solid = all.size;
+                continue;
+            }
+            if c == 92 {
+                // At the end of a line it goes on with the next one.
+                let mut e = i + 1;
+                while blank(t.get(e)) && e < t.count { e += 1; }
+                if e < t.count && t.get(e) == 59 { while e < t.count && !ends(t.get(e)) { e += 1; } }
+                if e < t.count && ends(t.get(e)) {
+                    if t.get(e) == 13 && t.get(e + 1) == 10 { e += 1; }
+                    row += 1;
+                    i = e + 1;
+                    continue;
+                }
+            }
+            if ends(c) || c == 59 || c == 44 {
+                fields.u64(start / 2);
+                fields.u64((solid - start) / 2);
+                count += 1;
+                start = all.size;
+                solid = start;
+                if c == 44 { i += 1; continue; }
+                break;
+            }
+            if c == 61 && key_size == NO_KEY && count == 0 {
+                key = start / 2;
+                key_size = (solid - start) / 2;
+                start = all.size;
+                solid = start;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if c == 34 { quoted = true; solid = all.size; continue; }
+            if blank(c) { if all.size == start { continue; } all.unit(c); continue; }
+            all.unit(c);
+            solid = all.size;
+        }
+        // A key alone has no fields.
+        if key_size != NO_KEY && count == 1 && peek(fields.at + fields.size - 8) == 0 { count = 0; }
+        for v in [now, key, key_size, first, count].iter() { lines.u64(*v); }
+        while i < t.count && !ends(t.get(i)) { i += 1; }
+    }
+    let f = keep(I_SIZE);
+    for (place, b) in [(I_TEXT, &all), (I_SECTIONS, &sections), (I_LINES, &lines), (I_FIELDS, &fields)].iter() {
+        let at = keep(b.size + 2);
+        copy(at, b.at, b.size);
+        poke(f + *place, at);
+    }
+    poke(f + I_SECTION_COUNT, sections.size / 16);
+    poke(f + I_LINE_COUNT, lines.size / 40);
+    let p = keep_wide(path);
+    poke(f + I_PATH, p.at);
+    poke(f + I_PATH + 8, p.count);
+    Ok(f)
+}
+pub fn trimmed(w: Wide) -> Wide {
+    let (mut a, mut e) = (0u64, w.count);
+    while a < e && blank(w.get(a)) { a += 1; }
+    while e > a && blank(w.get(e - 1)) { e -= 1; }
+    Wide { at: w.at + 2 * a, count: e - a }
+}
+pub fn close(f: u64) {
+    let mut f = f;
+    while f != 0 {
+        let more = peek(f + I_MORE);
+        for place in [I_TEXT, I_SECTIONS, I_LINES, I_FIELDS, I_PATH].iter() { give_back(peek(f + *place)); }
+        let mut d = peek(f + I_FOLDERS);
+        while d != 0 { let n = peek(d); give_back(peek(d + 16)); give_back(d); d = n; }
+        give_back(f);
+        f = more;
+    }
+}
+/// Reads a file from its path, or by its name alone from C:\Windows\INF or the system's folder.
+pub fn open<S: Sys>(s: &S, name: Wide) -> Result<Result<u64, (u64, u64)>, Fault> {
+    let mut path = crate::path::full(s, name);
+    if name.find(92) == name.count && name.find(47) == name.count {
+        for folder in [ascii(s, b"C:\\Windows\\INF\\"), ascii(s, b"C:\\Windows\\System32\\")].iter() {
+            let w = joined(s, *folder, name);
+            if files::found(s, w).is_ok() { path = w; break; }
+        }
+    }
+    let Some((t, _)) = crate::profile::load(s, path)? else { return Ok(Err((2, 0))); };
+    Ok(parse(s, t, path))
+}
+/// A folder and a name, with one backslash between them.
+pub fn joined<S: Sys>(s: &S, folder: Wide, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.wide(folder);
+    if folder.count != 0 && name.count != 0 && folder.get(folder.count - 1) != 92 { b.unit(92); }
+    b.wide(if folder.count != 0 && name.get(0) == 92 { name.from(1) } else { name });
+    b.done()
+}
+
+pub fn path(f: u64) -> Wide { Wide { at: peek(f + I_PATH), count: peek(f + I_PATH + 8) } }
+pub fn folder(f: u64) -> Wide { let p = path(f); p.first(p.after_last(92)) }
+fn text_at(f: u64, place: u64) -> Wide { Wide { at: peek(f + I_TEXT) + 2 * peek(place), count: peek(place + 8) } }
+fn line(f: u64, i: u64) -> u64 { peek(f + I_LINES) + 40 * i }
+pub fn section_of(f: u64, i: u64) -> u64 { peek(line(f, i)) }
+pub fn section_name(f: u64, k: u64) -> Wide { text_at(f, peek(f + I_SECTIONS) + 16 * k) }
+pub fn section_count(f: u64) -> u64 { peek(f + I_SECTION_COUNT) }
+pub fn section(f: u64, name: Wide) -> Option<u64> {
+    let mut k = 0u64;
+    while k < peek(f + I_SECTION_COUNT) { if text::same(section_name(f, k), name) { return Some(k); } k += 1; }
+    None
+}
+/// The next line of a section from line `i` on, and with a key if one is given.
+pub fn next<S: Sys>(s: &S, f: u64, k: u64, i: u64, key: Option<Wide>) -> Option<u64> {
+    let mut i = i;
+    while i < peek(f + I_LINE_COUNT) {
+        if peek(line(f, i)) == k {
+            match key { None => return Some(i), Some(w) => if text::same(key_of(s, f, i), w) { return Some(i); } }
+        }
+        i += 1;
+    }
+    None
+}
+pub fn count_fields(f: u64, i: u64) -> u64 { peek(line(f, i) + 32) }
+pub fn has_key(f: u64, i: u64) -> bool { peek(line(f, i) + 16) != NO_KEY }
+/// A line's key. That of a line with one text and no `=` is the text.
+pub fn key_of<S: Sys>(s: &S, f: u64, i: u64) -> Wide {
+    let l = line(f, i);
+    if peek(l + 16) == NO_KEY { return if peek(l + 32) == 1 { field(s, f, i, 1) } else { NOTHING }; }
+    filled(s, f, text_at(f, l + 8), 0)
+}
+/// A field, from 1 on, with what stands for its %names%; nothing if there is none.
+pub fn field<S: Sys>(s: &S, f: u64, i: u64, n: u64) -> Wide {
+    let l = line(f, i);
+    if n == 0 || n > peek(l + 32) { return NOTHING; }
+    filled(s, f, text_at(f, peek(f + I_FIELDS) + 16 * (peek(l + 24) + n - 1)), 0)
+}
+/// All fields from one on, with commas between them.
+pub fn rest<S: Sys>(s: &S, f: u64, i: u64) -> Wide {
+    let mut b = Buffer::new(s);
+    let mut n = 1u64;
+    while n <= count_fields(f, i) { if n > 1 { b.unit(44); } let w = field(s, f, i, n); b.wide(w); n += 1; }
+    b.done()
+}
+fn filled<S: Sys>(s: &S, f: u64, w: Wide, depth: u64) -> Wide {
+    if w.find(37) == w.count || depth > 8 { return w; }
+    let mut b = Buffer::new(s);
+    let mut i = 0u64;
+    while i < w.count {
+        let c = w.get(i);
+        if c != 37 { b.unit(c); i += 1; continue; }
+        let n = w.from(i + 1).find(37);
+        if i + 1 + n >= w.count { b.unit(37); i += 1; continue; }
+        let name = Wide { at: w.at + 2 * (i + 1), count: n };
+        if n == 0 { b.unit(37); }
+        else {
+            match string(s, f, name) {
+                Some(v) => { let v = filled(s, f, v, depth + 1); b.wide(v); }
+                None => { b.unit(37); b.wide(name); b.unit(37); }
+            }
+        }
+        i += n + 2;
+    }
+    b.done()
+}
+/// What a name stands for: a folder's number, or a line of [Strings.0409], for this language, or [Strings].
+fn string<S: Sys>(s: &S, f: u64, name: Wide) -> Option<Wide> {
+    let (value, used) = text::number(name, 10);
+    if used == name.count { return Some(place(s, f, value)); }
+    for section_name in [ascii(s, b"Strings.0409"), ascii(s, b"Strings")].iter() {
+        let Some(k) = section(f, *section_name) else { continue; };
+        let mut i = 0u64;
+        while i < peek(f + I_LINE_COUNT) {
+            let l = line(f, i);
+            if peek(l) == k && peek(l + 16) != NO_KEY && text::same(text_at(f, l + 8), name) {
+                return Some(if peek(l + 32) == 0 { NOTHING } else { text_at(f, peek(f + I_FIELDS) + 16 * peek(l + 24)) });
+            }
+            i += 1;
+        }
+    }
+    let more = peek(f + I_MORE);
+    if more != 0 { string(s, more, name) } else { None }
+}
+/// The folder that a number stands for, by the page "Using Dirids". From 16384 on they are those of CSIDL.
+pub fn place<S: Sys>(s: &S, f: u64, number: u64) -> Wide {
+    let mut d = peek(f + I_FOLDERS);
+    while d != 0 { if peek(d + 8) == number { return Wide { at: peek(d + 16), count: peek(d + 24) }; } d = peek(d); }
+    let known: &[u8] = match number {
+        10 => b"C:\\Windows", 11 | 60 | 65 => b"C:\\Windows\\System32", 12 => b"C:\\Windows\\System32\\drivers", 17 => b"C:\\Windows\\INF", 18 => b"C:\\Windows\\Help",
+        20 => b"C:\\Windows\\Fonts", 21 => b"C:\\Windows\\System32\\viewers", 23 => b"C:\\Windows\\System32\\spool\\drivers\\color", 24 | 30 => b"C:", 25 => b"C:\\Windows",
+        50 => b"C:\\Windows\\System", 51 => b"C:\\Windows\\System32\\spool", 52 => b"C:\\Windows\\System32\\spool\\drivers", 53 => b"C:\\Users\\User", 54 => b"C:",
+        55 => b"C:\\Windows\\System32\\spool\\prtprocs", _ => b"",
+    };
+    if known.len() != 0 { return ascii(s, known); }
+    if number == 1 { let w = folder(f); return if w.count > 3 { w.first(w.count - 1) } else { w }; }
+    if number >= 16384 && number < 16384 + 256 {
+        let g = guest_keep(s, 520);
+        let r = crate::shell::SHGetFolderPathW(s, 0, number - 16384 | 0x8000, 0, 0, g);
+        let mut b = Buffer::new(s);
+        if r == Ok(0) { if let Ok(w) = s.wide(g) { b.wide(w); } }
+        free_guest(s, g);
+        return b.done();
+    }
+    ascii(s, b"C:\\Windows\\System32\\unknown")
+}
+
+// Handles and contexts.
+
+/// What an HINF is of, or 0.
+pub fn inf_of<S: Sys>(s: &S, h: u64) -> Answer {
+    if h == 0 || h & 0xFFFFFFFF == 0xFFFFFFFF { return Ok(0); }
+    if s.r64(h)? != MARK { return Ok(0); }
+    s.r64(h + 8)
+}
+pub fn handle<S: Sys>(s: &S, f: u64) -> Answer {
+    let g = guest_keep(s, 16);
+    if g == 0 { close(f); fail(s, 8)?; return Ok(NO_HANDLE); }
+    s.w64(g, MARK)?;
+    s.w64(g + 8, f)?;
+    poke(f + I_HANDLE, g);
+    Ok(g)
+}
+/// INFCONTEXT: the handle, that of the appended file, the section and the line.
+fn give_context<S: Sys>(s: &S, to: u64, h: u64, f: u64, i: u64) -> Answer {
+    s.wp(to, h)?;
+    s.wp(s.part(to, 8, 4), f)?;
+    s.w32(s.part(to, 16, 8), section_of(f, i))?;
+    s.w32(s.part(to, 20, 12), i)?;
+    Ok(1)
+}
+/// The file and the line of an INFCONTEXT. The file is looked for among those of the handle.
+fn context<S: Sys>(s: &S, at: u64) -> Result<Option<(u64, u64)>, Fault> {
+    if at == 0 { return Ok(None); }
+    let (h, i) = (s.rp(at)?, s.r32(s.part(at, 20, 12))?);
+    let which = s.rp(s.part(at, 8, 4))?;
+    let mut f = inf_of(s, h)?;
+    while f != 0 && !is_same(s, f, which) { f = peek(f + I_MORE); }
+    Ok(if f == 0 || i >= peek(f + I_LINE_COUNT) { None } else { Some((f, i)) })
+}
+fn is_same<S: Sys>(s: &S, f: u64, which: u64) -> bool { if s.narrow() { f & 0xFFFFFFFF == which & 0xFFFFFFFF } else { f == which } }
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+/// A text for a program that asks for its size first: a buffer of 0 gives it.
+pub fn give<S: Sys>(s: &S, w: Wide, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    let (at, n) = if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); (at, n) } else { (w.at, w.count) };
+    s.want32(needed, n + 1)?;
+    if to == 0 { return Ok(1); }
+    if room & 0xFFFFFFFF < n + 1 { return fail(s, ERROR_SMALL_BUFFER); }
+    if narrow { s.give(to, at, n)?; s.w8(to + n, 0)?; } else { s.give_wide(to, w)?; s.w16(to + 2 * n, 0)?; }
+    Ok(1)
+}
+
+fn open_inf<S: Sys>(s: &S, name: u64, class: u64, style: u64, wrong: u64, narrow: bool) -> Answer {
+    if name == 0 { fail(s, ERROR_BAD_PARAMETER)?; return Ok(NO_HANDLE); }
+    s.want32(wrong, 0)?;
+    let (w, class) = (text_in(s, name, narrow)?, text_in(s, class, narrow)?);
+    let f = match open(s, w)? { Ok(f) => f, Err((e, row)) => { s.want32(wrong, row)?; fail(s, e)?; return Ok(NO_HANDLE); } };
+    // INF_STYLE_OLDNT 1 has no [Version]; INF_STYLE_WIN4 2 has one with a signature.
+    let mut good = false;
+    let mut fits = class.count == 0;
+    if let Some(k) = section(f, ascii(s, b"Version")) {
+        good = next(s, f, k, 0, Some(ascii(s, b"Signature"))).is_some();
+        if let Some(i) = next(s, f, k, 0, Some(ascii(s, b"Class"))) { if text::same(field(s, f, i, 1), class) { fits = true; } }
+    }
+    if !good && style & 1 == 0 || good && style & 2 == 0 && style & 3 != 0 { close(f); fail(s, WRONG_STYLE)?; return Ok(NO_HANDLE); }
+    if !fits { close(f); fail(s, 0xE0000201)?; return Ok(NO_HANDLE); }
+    handle(s, f)
+}
+pub fn SetupOpenInfFileW<S: Sys>(s: &S, name: u64, class: u64, style: u64, wrong: u64) -> Answer { open_inf(s, name, class, style, wrong, false) }
+pub fn SetupOpenInfFileA<S: Sys>(s: &S, name: u64, class: u64, style: u64, wrong: u64) -> Answer { open_inf(s, name, class, style, wrong, true) }
+fn append<S: Sys>(s: &S, name: Wide, h: u64, wrong: u64) -> Answer {
+    let mut f = inf_of(s, h)?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    s.want32(wrong, 0)?;
+    // Without a name it is that of LayoutFile, which Mast's system folder has none of.
+    if name.count == 0 { return fail(s, 2); }
+    let more = match open(s, name)? { Ok(more) => more, Err((e, row)) => { s.want32(wrong, row)?; return fail(s, e); } };
+    while peek(f + I_MORE) != 0 { f = peek(f + I_MORE); }
+    poke(f + I_MORE, more);
+    Ok(1)
+}
+pub fn SetupOpenAppendInfFileW<S: Sys>(s: &S, name: u64, h: u64, wrong: u64) -> Answer { let w = text_in(s, name, false)?; append(s, w, h, wrong) }
+pub fn SetupOpenAppendInfFileA<S: Sys>(s: &S, name: u64, h: u64, wrong: u64) -> Answer { let w = text_in(s, name, true)?; append(s, w, h, wrong) }
+pub fn SetupCloseInfFile<S: Sys>(s: &S, h: u64) -> Answer {
+    let f = inf_of(s, h)?;
+    if f == 0 { return Ok(0); }
+    s.w64(h, 0)?;
+    close(f);
+    free_guest(s, h);
+    Ok(0)
+}
+
+fn first<S: Sys>(s: &S, h: u64, name: Wide, key: Option<Wide>, to: u64) -> Answer {
+    let mut f = inf_of(s, h)?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let mut there = false;
+    while f != 0 {
+        if let Some(k) = section(f, name) {
+            there = true;
+            if let Some(i) = next(s, f, k, 0, key) { return give_context(s, to, h, f, i); }
+        }
+        f = peek(f + I_MORE);
+    }
+    fail(s, if there { NO_LINE } else { NO_SECTION })
+}
+fn key_in<S: Sys>(s: &S, key: u64, narrow: bool) -> Result<Option<Wide>, Fault> { if key == 0 { Ok(None) } else { Ok(Some(text_in(s, key, narrow)?)) } }
+pub fn SetupFindFirstLineW<S: Sys>(s: &S, h: u64, name: u64, key: u64, to: u64) -> Answer { let (w, k) = (text_in(s, name, false)?, key_in(s, key, false)?); first(s, h, w, k, to) }
+pub fn SetupFindFirstLineA<S: Sys>(s: &S, h: u64, name: u64, key: u64, to: u64) -> Answer { let (w, k) = (text_in(s, name, true)?, key_in(s, key, true)?); first(s, h, w, k, to) }
+fn following<S: Sys>(s: &S, from: u64, key: Option<Wide>, to: u64) -> Answer {
+    let Some((mut f, i)) = context(s, from)? else { return fail(s, ERROR_BAD_PARAMETER); };
+    let h = s.rp(from)?;
+    let k = section_of(f, i);
+    if let Some(j) = next(s, f, k, i + 1, key) { return give_context(s, to, h, f, j); }
+    let name = section_name(f, k);
+    f = peek(f + I_MORE);
+    while f != 0 {
+        if let Some(k) = section(f, name) { if let Some(i) = next(s, f, k, 0, key) { return give_context(s, to, h, f, i); } }
+        f = peek(f + I_MORE);
+    }
+    fail(s, NO_LINE)
+}
+pub fn SetupFindNextLine<S: Sys>(s: &S, from: u64, to: u64) -> Answer { following(s, from, None, to) }
+pub fn SetupFindNextMatchLineW<S: Sys>(s: &S, from: u64, key: u64, to: u64) -> Answer { let k = key_in(s, key, false)?; following(s, from, k, to) }
+pub fn SetupFindNextMatchLineA<S: Sys>(s: &S, from: u64, key: u64, to: u64) -> Answer { let k = key_in(s, key, true)?; following(s, from, k, to) }
+fn lines_of<S: Sys>(s: &S, h: u64, name: Wide, wanted: u64, to: u64) -> Result<u64, Fault> {
+    let mut f = inf_of(s, h)?;
+    let (mut n, mut there) = (0u64, false);
+    while f != 0 {
+        if let Some(k) = section(f, name) {
+            there = true;
+            let mut i = 0u64;
+            while let Some(j) = next(s, f, k, i, None) { if n == wanted { give_context(s, to, h, f, j)?; return Ok(NO_HANDLE); } n += 1; i = j + 1; }
+        }
+        f = peek(f + I_MORE);
+    }
+    Ok(if there { n } else { 0xFFFFFFFF })
+}
+fn by_index<S: Sys>(s: &S, h: u64, name: Wide, index: u64, to: u64) -> Answer { if lines_of(s, h, name, index & 0xFFFFFFFF, to)? == NO_HANDLE { Ok(1) } else { fail(s, NO_LINE) } }
+pub fn SetupGetLineByIndexW<S: Sys>(s: &S, h: u64, name: u64, index: u64, to: u64) -> Answer { let w = text_in(s, name, false)?; by_index(s, h, w, index, to) }
+pub fn SetupGetLineByIndexA<S: Sys>(s: &S, h: u64, name: u64, index: u64, to: u64) -> Answer { let w = text_in(s, name, true)?; by_index(s, h, w, index, to) }
+pub fn SetupGetLineCountW<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = text_in(s, name, false)?; lines_of(s, h, w, NO_KEY, 0) }
+pub fn SetupGetLineCountA<S: Sys>(s: &S, h: u64, name: u64) -> Answer { let w = text_in(s, name, true)?; lines_of(s, h, w, NO_KEY, 0) }
+
+fn line_text<S: Sys>(s: &S, at: u64, h: u64, name: u64, key: u64, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    if at != 0 { let Some((f, i)) = context(s, at)? else { return fail(s, ERROR_BAD_PARAMETER); }; return give(s, rest(s, f, i), to, room, needed, narrow); }
+    let (w, k) = (text_in(s, name, narrow)?, text_in(s, key, narrow)?);
+    let mut f = inf_of(s, h)?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let mut there = false;
+    while f != 0 {
+        if let Some(n) = section(f, w) { there = true; if let Some(i) = next(s, f, n, 0, Some(k)) { return give(s, rest(s, f, i), to, room, needed, narrow); } }
+        f = peek(f + I_MORE);
+    }
+    fail(s, if there { NO_LINE } else { NO_SECTION })
+}
+pub fn SetupGetLineTextW<S: Sys>(s: &S, at: u64, h: u64, name: u64, key: u64, to: u64, room: u64, needed: u64) -> Answer { line_text(s, at, h, name, key, to, room, needed, false) }
+pub fn SetupGetLineTextA<S: Sys>(s: &S, at: u64, h: u64, name: u64, key: u64, to: u64, room: u64, needed: u64) -> Answer { line_text(s, at, h, name, key, to, room, needed, true) }
+pub fn SetupGetFieldCount<S: Sys>(s: &S, at: u64) -> Answer { match context(s, at)? { Some((f, i)) => Ok(count_fields(f, i)), None => fail(s, ERROR_BAD_PARAMETER) } }
+/// A field of a context, 0 for the key.
+fn field_of<S: Sys>(s: &S, at: u64, n: u64) -> Result<Option<Wide>, Fault> {
+    let Some((f, i)) = context(s, at)? else { return Ok(None); };
+    let n = n & 0xFFFFFFFF;
+    if n == 0 { return Ok(if has_key(f, i) || count_fields(f, i) == 1 { Some(key_of(s, f, i)) } else { None }); }
+    Ok(if n > count_fields(f, i) { None } else { Some(field(s, f, i, n)) })
+}
+pub fn SetupGetStringFieldW<S: Sys>(s: &S, at: u64, n: u64, to: u64, room: u64, needed: u64) -> Answer { match field_of(s, at, n)? { Some(w) => give(s, w, to, room, needed, false), None => fail(s, ERROR_BAD_PARAMETER) } }
+pub fn SetupGetStringFieldA<S: Sys>(s: &S, at: u64, n: u64, to: u64, room: u64, needed: u64) -> Answer { match field_of(s, at, n)? { Some(w) => give(s, w, to, room, needed, true), None => fail(s, ERROR_BAD_PARAMETER) } }
+/// A whole number, with a sign or in hexadecimal after 0x.
+pub fn number(w: Wide) -> Option<u64> {
+    let less = w.get(0) == 45;
+    let w = if less || w.get(0) == 43 { w.from(1) } else { w };
+    let hex = w.get(0) == 48 && w.get(1) | 32 == 120;
+    let w = if hex { w.from(2) } else { w };
+    let (v, used) = text::number(w, if hex { 16 } else { 10 });
+    if used == 0 || used != w.count { return None; }
+    Some(if less { 0u64.wrapping_sub(v) } else { v })
+}
+pub fn SetupGetIntField<S: Sys>(s: &S, at: u64, n: u64, to: u64) -> Answer {
+    let Some(w) = field_of(s, at, n)? else { return fail(s, ERROR_BAD_PARAMETER); };
+    let Some(v) = (if w.count == 0 { Some(0) } else { number(w) }) else { return fail(s, ERROR_BAD_DATA); };
+    s.w32(to, v)?;
+    Ok(1)
+}
+fn many<S: Sys>(s: &S, at: u64, n: u64, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    let Some((f, i)) = context(s, at)? else { return fail(s, ERROR_BAD_PARAMETER); };
+    let mut b = Buffer::new(s);
+    let mut n = n & 0xFFFFFFFF;
+    if n == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    while n <= count_fields(f, i) { let w = field(s, f, i, n); if w.count == 0 { break; } b.wide(w); b.unit(0); n += 1; }
+    give(s, Wide { at: b.at, count: b.size / 2 }, to, room, needed, narrow)
+}
+pub fn SetupGetMultiSzFieldW<S: Sys>(s: &S, at: u64, n: u64, to: u64, room: u64, needed: u64) -> Answer { many(s, at, n, to, room, needed, false) }
+pub fn SetupGetMultiSzFieldA<S: Sys>(s: &S, at: u64, n: u64, to: u64, room: u64, needed: u64) -> Answer { many(s, at, n, to, room, needed, true) }
+pub fn SetupGetBinaryField<S: Sys>(s: &S, at: u64, n: u64, to: u64, room: u64, needed: u64) -> Answer {
+    let Some((f, i)) = context(s, at)? else { return fail(s, ERROR_BAD_PARAMETER); };
+    let mut b = Buffer::new(s);
+    let mut n = n & 0xFFFFFFFF;
+    if n == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    while n <= count_fields(f, i) { let (v, used) = text::number(field(s, f, i, n), 16); if used == 0 || v > 255 { return fail(s, ERROR_BAD_DATA); } b.byte(v); n += 1; }
+    s.want32(needed, b.size)?;
+    if to == 0 { return Ok(1); }
+    if room & 0xFFFFFFFF < b.size { return fail(s, ERROR_SMALL_BUFFER); }
+    s.give(to, b.at, b.size)?;
+    Ok(1)
+}
+
+// What a file says about itself. SP_INF_INFORMATION: INF_STYLE_WIN4, one file, and then Mast's own way of its [Version]: the lines' keys and texts in
+// UTF-16, each with a zero.
+
+fn information<S: Sys>(s: &S, spec: u64, how: u64, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    // INFINFO_INF_SPEC_IS_HINF 1, and four ways of a name.
+    let how = how & 0xFFFFFFFF;
+    if how == 0 || how > 5 { return fail(s, ERROR_BAD_PARAMETER); }
+    let f = if how == 1 { inf_of(s, spec)? } else { let w = text_in(s, spec, narrow)?; match open(s, w)? { Ok(f) => f, Err((e, _)) => return fail(s, e) } };
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let mut b = Buffer::new(s);
+    if let Some(k) = section(f, ascii(s, b"Version")) {
+        let mut i = 0u64;
+        while let Some(j) = next(s, f, k, i, None) { let (a, v) = (key_of(s, f, j), rest(s, f, j)); b.wide(a); b.unit(0); b.wide(v); b.unit(0); i = j + 1; }
+    }
+    b.unit(0);
+    if how != 1 { close(f); }
+    let size = 12 + b.size;
+    s.want32(needed, size)?;
+    if to == 0 { return Ok(1); }
+    if room & 0xFFFFFFFF < size { return fail(s, ERROR_SMALL_BUFFER); }
+    s.w32(to, 2)?;
+    s.w32(to + 4, 1)?;
+    s.w32(to + 8, b.size)?;
+    s.give(to + 12, b.at, b.size)?;
+    Ok(1)
+}
+pub fn SetupGetInfInformationW<S: Sys>(s: &S, spec: u64, how: u64, to: u64, room: u64, needed: u64) -> Answer { information(s, spec, how, to, room, needed, false) }
+pub fn SetupGetInfInformationA<S: Sys>(s: &S, spec: u64, how: u64, to: u64, room: u64, needed: u64) -> Answer { information(s, spec, how, to, room, needed, true) }
+fn version_line<S: Sys>(s: &S, at: u64, index: u64, key: Wide, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    if at == 0 || index & 0xFFFFFFFF != 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let n = s.r32(at + 8)?;
+    let mut w = Wide { at: s.span(at + 12, n, READ)?, count: n / 2 };
+    while w.count > 1 && w.get(0) != 0 {
+        let a = w.first(w.find(0));
+        let v = w.from(a.count + 1);
+        let v = v.first(v.find(0));
+        if text::same(a, key) { return give(s, v, to, room, needed, narrow); }
+        w = w.from(a.count + v.count + 2);
+    }
+    fail(s, ERROR_BAD_DATA)
+}
+pub fn SetupQueryInfVersionInformationW<S: Sys>(s: &S, at: u64, index: u64, key: u64, to: u64, room: u64, needed: u64) -> Answer { let k = text_in(s, key, false)?; version_line(s, at, index, k, to, room, needed, false) }
+pub fn SetupQueryInfVersionInformationA<S: Sys>(s: &S, at: u64, index: u64, key: u64, to: u64, room: u64, needed: u64) -> Answer { let k = text_in(s, key, true)?; version_line(s, at, index, k, to, room, needed, true) }
+
+/// Gives a folder a number of the program's own.
+pub fn name_folder(f: u64, number: u64, path: Wide) {
+    let d = keep(32);
+    let w = keep_wide(path);
+    poke(d, peek(f + I_FOLDERS));
+    poke(d + 8, number);
+    poke(d + 16, w.at);
+    poke(d + 24, w.count);
+    poke(f + I_FOLDERS, d);
+}
+fn set_folder<S: Sys>(s: &S, h: u64, number: u64, path: Wide) -> Answer {
+    let f = inf_of(s, h)?;
+    if f == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let number = number & 0xFFFFFFFF;
+    // Without a number all go.
+    if number == 0 { let mut d = peek(f + I_FOLDERS); while d != 0 { let n = peek(d); give_back(peek(d + 16)); give_back(d); d = n; } poke(f + I_FOLDERS, 0); return Ok(1); }
+    if number < 0x8000 { return fail(s, ERROR_BAD_PARAMETER); }
+    name_folder(f, number, path);
+    Ok(1)
+}
+pub fn SetupSetDirectoryIdW<S: Sys>(s: &S, h: u64, number: u64, path: u64) -> Answer { let w = text_in(s, path, false)?; set_folder(s, h, number, w) }
+pub fn SetupSetDirectoryIdA<S: Sys>(s: &S, h: u64, number: u64, path: u64) -> Answer { let w = text_in(s, path, true)?; set_folder(s, h, number, w) }
+
+/// The section that is for this computer: the name with .ntamd64 or .ntx86, with .nt, or as it is.
+pub fn for_this<S: Sys>(s: &S, f: u64, name: Wide) -> Wide {
+    let machine: &[u8] = if s.narrow() { b".ntx86" } else { b".ntamd64" };
+    for more in [machine, b".nt"].iter() {
+        let mut b = Buffer::new(s);
+        b.wide(name);
+        b.ascii(more);
+        let w = b.done();
+        if section(f, w).is_some() { return w; }
+    }
+    name
+}

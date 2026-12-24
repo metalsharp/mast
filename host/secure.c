@@ -1,14 +1,13 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// The Mac's Security for the runtime: TLS connections whose bytes the program carries itself, as with Schannel, the
-// trust in chains of certificates, keys of two parts, and AES-GCM. One call for all, by the numbers of runtime/src/secure.rt.
+// The Mac's Security for the runtime: the trust in chains of certificates, keys of two parts, and AES-GCM; and TLS,
+// which host/tls.c does. One call for all, by the numbers of runtime/src/secure.rt.
 // Nothing here waits for a socket or the main thread. Asking for trust can take as long as the network does, so the
 // runtime lets its lock go around it.
 
 #include <CommonCrypto/CommonCrypto.h>
 #include <Security/Security.h>
-#include <Security/SecureTransport.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,108 +22,16 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "microsoft-roots.h"
+#include "tls.h"
 
 #define P(x) ((void *)(uintptr_t)(x))
 #define N(x) ((uint64_t)(uintptr_t)(x))
 
-// TLS.
-
-typedef struct {
-    SSLContextRef ssl;
-    const uint8_t *in;       // what the peer sent and the connection hasn't read, only during a call
-    size_t in_size;
-    uint8_t *out;            // what the peer shall get
-    size_t out_size, out_room;
-    SecTrustRef trust;
-    int asked;               // whether the server wants a certificate of the client's
-} session;
-
-static OSStatus take(SSLConnectionRef c, void *to, size_t *size) {
-    session *s = (session *)c;
-    size_t n = *size < s->in_size ? *size : s->in_size;
-    memcpy(to, s->in, n);
-    s->in += n;
-    s->in_size -= n;
-    OSStatus r = n == *size ? noErr : errSSLWouldBlock;
-    *size = n;
-    return r;
-}
-static OSStatus hand(SSLConnectionRef c, const void *from, size_t *size) {
-    session *s = (session *)c;
-    if (s->out_size + *size > s->out_room) {
-        size_t room = 2 * (s->out_size + *size);
-        uint8_t *more = realloc(s->out, room);
-        if (!more) return errSecAllocate;
-        s->out = more;
-        s->out_room = room;
-    }
-    memcpy(s->out + s->out_size, from, *size);
-    s->out_size += *size;
-    return noErr;
-}
-static void end(session *s) {
-    if (s->ssl) CFRelease(s->ssl);
-    if (s->trust) CFRelease(s->trust);
-    free(s->out);
-    free(s);
-}
-// A client's connection to the host of that name, with versions from SSLProtocol's numbers.
-static session *begin(const char *host, size_t size, uint64_t least, uint64_t most) {
-    session *s = calloc(1, sizeof *s);
-    if (!s) return NULL;
-    s->ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
-    if (!s->ssl || SSLSetIOFuncs(s->ssl, take, hand) || SSLSetConnection(s->ssl, s)
-        || SSLSetProtocolVersionMin(s->ssl, (SSLProtocol)least) || SSLSetProtocolVersionMax(s->ssl, (SSLProtocol)most)
-        || SSLSetSessionOption(s->ssl, kSSLSessionOptionBreakOnServerAuth, true)
-        || SSLSetSessionOption(s->ssl, kSSLSessionOptionBreakOnCertRequested, true)
-        || (size && SSLSetPeerDomainName(s->ssl, host, size))) { end(s); return NULL; }
-    // One record for each write, as EncryptMessage makes.
-    SSLSetSessionOption(s->ssl, kSSLSessionOptionSendOneByteRecord, false);
-    return s;
-}
-// Goes on with the handshake: 0 when it is done, 1 when more must come from the server, 2 when the server's certificates
-// are there to be looked at, after which the next call goes on, or the error as 32 bits. `used` gets what was read.
-static uint64_t step(session *s, const uint8_t *in, size_t size, uint64_t *used) {
-    s->in = in;
-    s->in_size = size;
-    OSStatus r;
-    do {
-        r = SSLHandshake(s->ssl);
-        // Without a certificate the client says that it has none, and the server decides.
-        if (r == errSSLClientCertRequested) s->asked = 1;
-    } while (r == errSSLClientCertRequested);
-    *used = size - s->in_size;
-    s->in = NULL;
-    s->in_size = 0;
-    if (r == errSSLServerAuthCompleted) {
-        if (s->trust) CFRelease(s->trust);
-        s->trust = NULL;
-        SSLCopyPeerTrust(s->ssl, &s->trust);
-        return 2;
-    }
-    return r == noErr ? 0 : r == errSSLWouldBlock ? 1 : (uint32_t)r;
-}
-// The text in one record. The status: 0, 1 if it had none, 2 if the peer closed, or the error.
-static uint64_t open_record(session *s, const uint8_t *in, size_t size, uint8_t *to, size_t room, uint64_t *status) {
-    s->in = in;
-    s->in_size = size;
-    size_t whole = 0;
-    OSStatus r = noErr;
-    while (whole < room) {
-        size_t n = 0;
-        r = SSLRead(s->ssl, to + whole, room - whole, &n);
-        whole += n;
-        if (r != noErr || n == 0) break;
-    }
-    s->in = NULL;
-    s->in_size = 0;
-    *status = whole || r == noErr ? 0 : r == errSSLWouldBlock ? 1 : r == errSSLClosedGraceful ? 2 : (uint32_t)r;
-    return whole;
-}
-
 // Trust.
 
-typedef struct { SecTrustRef trust; uint64_t error; } verdict;
+// `old`: a root that the Mac takes for no root, after `below` of its chain, see `join`.
+typedef struct { SecTrustRef trust; uint64_t error; SecCertificateRef old; CFIndex below; } verdict;
 
 // Certificates one after the other in memory: 8 bytes with the size, then the DER, up to the next multiple of 8.
 static CFMutableArrayRef certificates(const uint8_t *at, uint64_t count) {
@@ -142,11 +49,32 @@ static CFMutableArrayRef certificates(const uint8_t *at, uint64_t count) {
     return list;
 }
 static void complete(SecTrustRef *trust, CFMutableArrayRef list, SecPolicyRef policy);
+static void join(verdict *v, int trusted);
 // Judges the first of the certificates with the help of the others. `how`: 1 for a TLS server, 2 for a signer of code,
 // 0 for any use; 16 if it may ask the network; 32 if only the given roots count; from bit 32 on the time in seconds since 1970, or 0 for now.
+// For host/signer.c: puts the certificates that a chain leaves out into it, from where they say they are.
+void mast_complete(SecTrustRef *trust, CFMutableArrayRef list, SecPolicyRef policy) { complete(trust, list, policy); }
+// Microsoft's own roots, for host/signer.c.
+CFArrayRef mast_roots_of_windows(void) {
+    CFMutableArrayRef list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    for (size_t i = 0; i < sizeof microsoft_roots / sizeof *microsoft_roots; i++) {
+        CFDataRef d = CFDataCreate(NULL, microsoft_roots[i].at, microsoft_roots[i].size);
+        SecCertificateRef c = SecCertificateCreateWithData(NULL, d);
+        if (c) { CFArrayAppendValue(list, c); CFRelease(c); }
+        CFRelease(d);
+    }
+    return list;
+}
 static verdict *judge(const uint8_t *at, uint64_t count, const char *host, uint64_t how, const uint8_t *roots, uint64_t root_count) {
     CFMutableArrayRef list = certificates(at, count);
     if (!list) return NULL;
+    // Signatures leave Microsoft's roots out. They only help to build the chain here; `chains.rt` says which of them to trust.
+    if ((how & 15) != 1) for (size_t i = 0; i < sizeof microsoft_roots / sizeof *microsoft_roots; i++) {
+        CFDataRef d = CFDataCreate(NULL, microsoft_roots[i].at, microsoft_roots[i].size);
+        SecCertificateRef c = SecCertificateCreateWithData(NULL, d);
+        if (c) { CFArrayAppendValue(list, c); CFRelease(c); }
+        CFRelease(d);
+    }
     SecPolicyRef policy = NULL;
     if ((how & 15) == 1) {
         CFStringRef name = host && *host ? CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8) : NULL;
@@ -160,8 +88,12 @@ static verdict *judge(const uint8_t *at, uint64_t count, const char *host, uint6
     if (how & 16) complete(&v->trust, list, policy);
     CFRelease(list);
     CFRelease(policy);
+    int oldest = 0;
     if (root_count) {
         CFMutableArrayRef anchors = certificates(roots, root_count);
+        uint64_t size;
+        memcpy(&size, roots, 8);
+        oldest = root_count == 1 && (how & 32) && size == sizeof root_3 && !memcmp(roots + 8, root_3, size);
         if (anchors) { SecTrustSetAnchorCertificates(v->trust, anchors); SecTrustSetAnchorCertificatesOnly(v->trust, (how & 32) != 0); CFRelease(anchors); }
     }
     SecTrustSetNetworkFetchAllowed(v->trust, (how & 16) != 0);
@@ -176,15 +108,17 @@ static verdict *judge(const uint8_t *at, uint64_t count, const char *host, uint6
         if (!v->error) v->error = (uint32_t)errSecNotTrusted;
     }
     if (why) CFRelease(why);
+    if (v->error && (how & 15) != 1) join(v, oldest);
     return v;
 }
-static uint64_t certificate(SecTrustRef trust, uint64_t i, void *to, uint64_t room) {
-    if (!trust) return 0;
-    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+static uint64_t certificate(const verdict *v, uint64_t i, void *to, uint64_t room) {
+    if (!v || !v->trust) return 0;
+    CFArrayRef chain = SecTrustCopyCertificateChain(v->trust);
     if (!chain) return 0;
     uint64_t size = 0;
-    if ((CFIndex)i < CFArrayGetCount(chain)) {
-        CFDataRef d = SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(chain, (CFIndex)i));
+    int last = v->old && (CFIndex)i == v->below;
+    if (last || (CFIndex)i < (v->old ? v->below : CFArrayGetCount(chain))) {
+        CFDataRef d = SecCertificateCopyData(last ? v->old : (SecCertificateRef)CFArrayGetValueAtIndex(chain, (CFIndex)i));
         size = (uint64_t)CFDataGetLength(d);
         if (to && size <= room) memcpy(to, CFDataGetBytePtr(d), size);
         CFRelease(d);
@@ -211,6 +145,57 @@ static int next(const uint8_t *p, const uint8_t *end, der *d) {
     d->at = p;
     d->end = p + n;
     return 1;
+}
+static int is(der d, const char *oid, size_t n);
+// Microsoft Root Authority of 1997 has no basic constraints, and no identifier of its key, so that the Mac makes no chain with it.
+// Whether a certificate is signed by it, sha1WithRSAEncryption or by its older number 1.3.14.3.2.29, is looked at here. If it is the one to trust, what it signed stands
+// for it with the Mac, which judges all below.
+static int signed_by(SecCertificateRef c, SecCertificateRef root) {
+    CFDataRef a = SecCertificateCopyNormalizedIssuerSequence(c), b = SecCertificateCopyNormalizedSubjectSequence(root), d = SecCertificateCopyData(c);
+    int good = a && b && CFEqual(a, b);
+    const uint8_t *p = CFDataGetBytePtr(d);
+    der all, body, kind, name, bits;
+    good = good && next(p, p + CFDataGetLength(d), &all) && next(all.at, all.end, &body) && next(body.end, all.end, &kind) && next(kind.at, kind.end, &name)
+        && (is(name, "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05", 9) || is(name, "\x2b\x0e\x03\x02\x1d", 5)) && next(kind.end, all.end, &bits) && bits.tag == 3 && bits.end - bits.at > 1;
+    if (good) {
+        SecKeyRef key = SecCertificateCopyKey(root);
+        CFDataRef text = CFDataCreate(NULL, body.start, body.end - body.start), mark = CFDataCreate(NULL, bits.at + 1, bits.end - bits.at - 1);
+        good = key && SecKeyVerifySignature(key, kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1, text, mark, NULL);
+        CFRelease(text);
+        CFRelease(mark);
+        if (key) CFRelease(key);
+    }
+    if (a) CFRelease(a);
+    if (b) CFRelease(b);
+    CFRelease(d);
+    return good;
+}
+static void join(verdict *v, int trusted) {
+    CFArrayRef chain = SecTrustCopyCertificateChain(v->trust);
+    CFIndex n = chain ? CFArrayGetCount(chain) : 0;
+    CFDataRef d = CFDataCreate(NULL, root_3, sizeof root_3);
+    SecCertificateRef root = SecCertificateCreateWithData(NULL, d);
+    CFRelease(d);
+    if (n > 1 && root && CFEqual(CFArrayGetValueAtIndex(chain, n - 1), root)) n--;
+    if (n && root) {
+        SecCertificateRef top = (SecCertificateRef)CFArrayGetValueAtIndex(chain, n - 1);
+        if (!CFEqual(top, root) && signed_by(top, root)) {
+            v->old = (SecCertificateRef)CFRetain(root);
+            v->below = n;
+            if (trusted) {
+                CFArrayRef one = CFArrayCreate(NULL, (const void **)&top, 1, &kCFTypeArrayCallBacks);
+                SecTrustSetAnchorCertificates(v->trust, one);
+                SecTrustSetAnchorCertificatesOnly(v->trust, true);
+                CFRelease(one);
+                CFErrorRef why = NULL;
+                v->error = 0;
+                if (!SecTrustEvaluateWithError(v->trust, &why)) { v->error = why ? (uint32_t)CFErrorGetCode(why) : 0; if (!v->error) v->error = (uint32_t)errSecNotTrusted; }
+                if (why) CFRelease(why);
+            }
+        }
+    }
+    if (root) CFRelease(root);
+    if (chain) CFRelease(chain);
 }
 static int is(der d, const char *oid, size_t n) { return d.tag == 6 && (size_t)(d.end - d.at) == n && !memcmp(d.at, oid, n); }
 // The parts of a certificate that this needs: its number, and its extensions.
@@ -641,57 +626,14 @@ static uint64_t gcm(const gcm_call *c) {
 typedef struct { uint64_t password, password_size, salt, salt_size, hash, rounds, to, size; } derive_call;
 
 uint64_t mast_secure(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
-    session *s = P(a);
+    if (what < 13) return mast_tls(what, a, b, c, d, e, f);
     verdict *v = P(a);
     SecKeyRef key = P(a);
     switch (what) {
-    case 1: return N(begin(P(a), b, c, d));
-    case 2: end(s); return 0;
-    case 3: return step(s, P(b), c, P(d));
-    case 4: {
-        uint64_t size = s->out_size;
-        if (b && size <= c) { memcpy(P(b), s->out, size); s->out_size = 0; }
-        return size;
-    }
-    case 5: return open_record(s, P(b), c, P(d), e, P(f));
-    case 6: { size_t done = 0; OSStatus r = SSLWrite(s->ssl, P(b), c, &done); return r ? (uint32_t)r : done == c ? 0 : (uint32_t)errSSLInternal; }
-    case 7: return (uint32_t)SSLClose(s->ssl);
-    case 8: {
-        SSLProtocol p = kSSLProtocolUnknown;
-        SSLCipherSuite suite = 0;
-        if (b == 0) { SSLGetNegotiatedProtocolVersion(s->ssl, &p); return (uint64_t)p; }
-        if (b == 1) { SSLGetNegotiatedCipher(s->ssl, &suite); return suite; }
-        return (uint64_t)s->asked;
-    }
-    case 9: return certificate(s->trust, b, P(c), d);
-    // The protocols above TLS that the client speaks, each with its length before it, as the extension has them.
-    case 10: {
-        CFMutableArrayRef names = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-        const uint8_t *p = P(b);
-        for (uint64_t i = 0; i < c && i + 1 + p[i] <= c; i += 1 + p[i]) {
-            CFStringRef n = CFStringCreateWithBytes(NULL, p + i + 1, p[i], kCFStringEncodingASCII, false);
-            if (n) { CFArrayAppendValue(names, n); CFRelease(n); }
-        }
-        OSStatus r = SSLSetALPNProtocols(s->ssl, names);
-        CFRelease(names);
-        return (uint32_t)r;
-    }
-    case 11: {
-        CFArrayRef names = NULL;
-        char text[256];
-        uint64_t size = 0;
-        if (SSLCopyALPNProtocols(s->ssl, &names) || !names) return 0;
-        if (CFArrayGetCount(names) && CFStringGetCString(CFArrayGetValueAtIndex(names, 0), text, sizeof text, kCFStringEncodingASCII)) {
-            size = strlen(text);
-            if (size <= c) memcpy(P(b), text, size);
-        }
-        CFRelease(names);
-        return size;
-    }
     case 20: return N(judge(P(a), b, P(c), d, P(e), f));
     case 21: return v->error;
-    case 22: return certificate(v->trust, b, P(c), d);
-    case 23: CFRelease(v->trust); free(v); return 0;
+    case 22: return certificate(v, b, P(c), d);
+    case 23: CFRelease(v->trust); if (v->old) CFRelease(v->old); free(v); return 0;
     case 24: return asked(v->trust, b);
     // A key from its bytes: 0 RSA, 2 a curve, and 1 for a private one; and the number of its bits.
     case 30: {

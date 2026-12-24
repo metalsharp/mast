@@ -1,11 +1,11 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// What wininet.dll and winhttp.dll have in common: URLs, headers, cookies, proxies, and an HTTP/1.1 client.
+// What wininet.dll and winhttp.dll have in common: URLs, headers, cookies, proxies, and a client of HTTP/1.1 and HTTP/2.
 //
 // Connections, TLS, certificates and names are the Mac's Network framework's. HTTP itself is spoken here, as
 // NSURLSession always decompresses, joins and sorts headers, drops the status line's text and adds headers of its own.
-// WebSockets are NSURLSession's, see socket.mm.
+// WebSockets begin with such a request, see socket.hpp, and HTTP/2 is below it, see http2.hpp.
 //
 // Everything here blocks the thread that calls it, and `cancel` ends that from another. Asynchronous functions of the
 // two DLLs run on threads of handles.hpp.
@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include "../common/windows.hpp"
@@ -28,7 +29,7 @@ enum : DWORD {
     NO_MORE_ITEMS = 259, IO_PENDING = 997, CANCELLED_BY_USER = 1223, INVALID_OPERATION = 4317,
     TIMEOUT = 12002, INTERNAL = 12004, INVALID_URL = 12005, BAD_SCHEME = 12006, NOT_RESOLVED = 12007, INVALID_OPTION = 12009, BAD_OPTION_LENGTH = 12010,
     NOT_SETTABLE = 12011, LOGIN_FAILURE = 12015, WRONG_OPERATION = 12016, CANCELLED = 12017, WRONG_TYPE = 12018, WRONG_STATE = 12019, CANNOT_CONNECT = 12029,
-    ABORTED = 12030, RESET = 12031, RESEND = 12032, CERT_DATE = 12037, CERT_NAME = 12038, SECURE_TO_PLAIN = 12040, CLIENT_CERT_NEEDED = 12044, CERT_AUTHORITY = 12045,
+    ABORTED = 12030, RESET = 12031, RESEND = 12032, CERT_DATE = 12037, CERT_NAME = 12038, SECURE_TO_PLAIN = 12040, CLIENT_CERT_NEEDED = 12044, NO_PRIVATE_KEY = 12185, PROTOCOL_MISMATCH = 12190, CERT_AUTHORITY = 12045,
     HEADER_NOT_FOUND = 12150, INVALID_RESPONSE = 12152, INVALID_HEADER = 12153, INVALID_QUERY = 12154, HEADER_EXISTS = 12155,
     REDIRECT_FAILED = 12156, CHANNEL_ERROR = 12157, DISCONNECTED = 12163, BAD_PROXY_SCRIPT = 12166, NO_PROXY_SCRIPT = 12167, INVALID_CERT = 12169, CERT_REVOKED = 12170,
     DECODING_FAILED = 12175, SECURE_FAILURE = 12175, HEAD_TOO_LARGE = 12182,
@@ -141,13 +142,33 @@ struct Hop { enum Kind { direct, http, socks } kind = direct; std::string host; 
 std::vector<Hop> hops(const ProxyChoice &choice, const Url &url);
 struct SystemProxy { bool detect = false; std::string script, servers, bypass; };
 SystemProxy system_proxy();
-// What a server asks for in WWW-Authenticate or Proxy-Authenticate, and the answer to it: Basic and Digest.
+// What a server asks for in WWW-Authenticate or Proxy-Authenticate. A scheme's data without a name is the value "".
 struct Challenge { std::string scheme; std::map<std::string, std::string> values; };
 enum : DWORD { BASIC = 1, NTLM = 2, PASSPORT = 4, DIGEST = 8, NEGOTIATE = 16 };
 std::vector<Challenge> challenges(const Headers &h, bool proxy);
 DWORD scheme_number(const std::string &name);
 std::string base64(const std::string &t);
-std::string authorization(const std::vector<Challenge> &asked, DWORD only, const std::string &user, const std::string &pass, const std::string &method, const std::string &target);
+// The login of an exchange at a server or a proxy: Basic, Digest, NTLM or Negotiate, whichever is the best of those that are
+// asked for, or `only` one. NTLM's and Negotiate's log a connection in, by two requests on it.
+struct Login {
+    bool proxy = false, given = false;                          // whether the program gave a name and a password
+    DWORD only = 0;
+    std::string user, pass;
+    std::string header;                                         // for the requests that follow, or ""
+    bool more = false;                                          // the server has something to say to it: no body goes with it
+    // Takes an answer of 401 or 407. False if there is nothing (more) to say.
+    bool next(const Headers &answer, const std::string &method, const std::string &target, const std::string &service, const std::string &certificate);
+    // The connection has to stay the same.
+    bool bound() const { return round > 0; }
+    // An answer came that asks for no login.
+    void done();
+    std::string owner() const;                                  // tells connections of one name from another's
+private:
+    int round = 0;                                              // of NTLM's and Negotiate's
+    DWORD scheme = 0, refused = 0;
+    bool tried = false;
+    std::string first;                                          // NTLM's first message
+};
 DWORD run_proxy_script(const std::string &script, const Url &url, std::vector<Hop> &out);
 bool connected();                                               // whether the Mac has a network
 
@@ -156,7 +177,15 @@ enum : DWORD { IGNORE_REVOCATION = 0x80, IGNORE_CA = 0x100, IGNORE_USAGE = 0x200
 // What is wrong with a certificate, WinHTTP's numbers.
 enum : DWORD { WRONG_REVOCATION = 1, WRONG_CERT = 2, WRONG_REVOKED = 4, WRONG_CA = 8, WRONG_NAME = 0x10, WRONG_DATE = 0x20, WRONG_USAGE = 0x40, WRONG_CHANNEL = 0x80000000 };
 struct Certificate { std::string der, subject, issuer; int64_t from = 0, until = 0; };
-struct Security { DWORD wrong = 0; bool client_cert_asked = false; int tls = 0, cipher = 0, bits = 0; Certificate certificate; };
+// The program's own certificate, for servers that ask for one.
+struct ClientCertificate {
+    std::shared_ptr<void> identity;                             // a sec_identity_t
+    std::string key;                                            // tells one from another
+    bool none = false, no_key = false;                          // the program says that it has none; it gave one without its private key
+};
+// From certificates in DER, the first being the program's, and its private key, a SecKeyRef.
+ClientCertificate client_certificate(const std::vector<std::string> &chain, void *key);
+struct Security { DWORD wrong = 0; bool client_cert_asked = false; std::vector<std::string> issuers; int tls = 0, cipher = 0, bits = 0; Certificate certificate; };
 // Checks a server's certificate as the Mac does. `trust` is a SecTrustRef.
 DWORD check_trust(void *trust, const std::string &host, bool revocation, Certificate &out);
 DWORD not_ignored(DWORD wrong, DWORD ignore);
@@ -167,10 +196,15 @@ struct Target {
     std::string host;
     uint16_t port = 0;
     Hop hop;
-    std::string proxy_auth;                                     // a Proxy-Authorization for CONNECT
+    // The login at the proxy that CONNECT goes to, which goes on there as long as the connection does.
+    std::shared_ptr<Login> login;
+    std::string owner, proxy_owner;                             // who the connection is logged in for, or ""
     std::string agent;
+    bool tunnel = false;                                        // by CONNECT, if the hop is an HTTP proxy
     DWORD ignore = 0, protocols = 0;                            // protocols: SP_PROT_..., 0 for the Mac's own choice
     bool revocation = false;
+    ClientCertificate client;
+    bool http2 = false;                                         // the server may choose it
     std::string key() const;                                    // connections with the same may serve each other's requests
 };
 // A connection.
@@ -181,8 +215,11 @@ public:
     virtual DWORD put(const void *data, size_t n, DWORD timeout) = 0;
     virtual DWORD fill(DWORD timeout) = 0;                      // waits for more of `in`, or `ended`
     virtual void interrupt() = 0;                               // ends what waits, now and later
-    virtual bool alive() = 0;
+    virtual bool alive() = 0;                                   // and nothing came
+    virtual bool up() = 0;                                      // connected, and in use or not
     virtual void rest() = 0;                                    // before it goes to the pool
+    virtual void post(std::string data) = 0;                    // sends without waiting
+    virtual DWORD sent(size_t, DWORD) { return OK; }            // waits until no more than so many bytes of that are left
     std::string in;                                             // what came and nobody took: from `at` on
     size_t at = 0;
     bool ended = false, used = false;
@@ -190,12 +227,20 @@ public:
     Security security;
     std::string remote, local;                                  // addresses
     uint16_t remote_port = 0, local_port = 0;
+    std::string group;                                          // the GUID that WinHTTP's requests mark it with, or ""
     Response refusal;                                           // of a proxy that didn't connect
     int system_error = 0;
+    bool http2 = false, is_stream = false;                      // the server chose it; this is one of its streams, see http2.hpp
+    // What a stream's end says of the request: nothing, that the server did nothing with it, or that it wants HTTP/1.1.
+    enum { nothing, once_more, older } advice = nothing;
+    std::optional<DWORD> reset_code;                            // of RST_STREAM
     size_t have() const { return in.size() - at; }
 };
 std::shared_ptr<Wire> make_wire(const Target &target);
-std::shared_ptr<Wire> pooled(const std::string &key);
+// `group`: only a connection marked with it, or one that isn't marked unless `marked`.
+std::shared_ptr<Wire> pooled(const std::string &key, const std::string &group = "", bool marked = false);
+// How many connections to a server there are, resting or not, by the group that they are marked with.
+std::map<std::string, DWORD> groups(const std::string &host, uint16_t port, bool secure);
 void to_pool(std::shared_ptr<Wire> wire);
 void close_idle();
 int winsock_error(int posix);
@@ -234,9 +279,14 @@ struct Settings {
     bool authenticate = true, authenticate_proxy = true;
     std::string user, pass, proxy_user, proxy_pass;
     bool has_user = false, has_proxy_user = false;
+    bool port_in_service = false;                               // in the name of a server that NTLM's login is for
     DWORD scheme = 0, proxy_scheme = 0;                         // which login alone, BASIC without being asked; 0: any
-    std::string agent;
+    ClientCertificate client;
+    std::string agent, group, match;                            // the GUID to mark a connection with, and that to look for
+    bool marked = false;                                        // and no connection without one
     size_t most_head = 65536;
+    bool http2 = false, http2_required = false, http2_with_certificate = false, http2_queue = true, http2_to_end = false;
+    DWORD http2_keep_alive = 0;
     bool of_winhttp = false;
 };
 
@@ -250,6 +300,8 @@ public:
     std::string method = "GET", version = "HTTP/1.1";
     Url url;
     Headers headers;                                            // the program's, in its order
+    std::string upgrade;                                        // the key, if it asks for a WebSocket
+    std::shared_ptr<Wire> take_wire();                          // of a WebSocket, after the answer 101
 
     DWORD send(const void *body, DWORD n, uint64_t total);
     DWORD write(const void *data, DWORD n);
@@ -258,6 +310,8 @@ public:
     DWORD read(void *to, DWORD n, DWORD *got, bool fill);
     DWORD available(DWORD *n);
     bool ready(DWORD n);                                        // whether read(n) needn't wait
+    // Goes on where one ended with RESEND, as the program sends its request again.
+    void go_on(Exchange &from);
     void cancel();
     bool cancelled() const { return stopped; }
     void finish();                                              // gives the connection back or closes it
@@ -266,9 +320,10 @@ public:
     std::shared_ptr<const Response> response;
     Asked asked;                                                // as it was sent
     Security security;
-    std::string remote, local;
+    std::string remote, local, service, proxy_service;          // the last two: whom a login by NTLM or Negotiate was for
     uint16_t remote_port = 0, local_port = 0;
-    bool via_proxy = false, decoded = false;
+    bool via_proxy = false, decoded = false, http2 = false;
+    DWORD reset_code = 0;                                       // of an HTTP/2 stream that the server ended
     uint64_t encoded_length = 0;                                // Content-Length of what was decoded, or 0
 
 private:
@@ -281,8 +336,10 @@ private:
     DWORD body_n = 0;
     uint64_t total = 0, written = 0;
     int redirects = 0;
-    bool tried_auth = false, tried_proxy_auth = false, head_sent = false;
-    std::string authorization, proxy_authorization;
+    bool head_sent = false, goes_on = false, again = false, older = false;      // older: not by HTTP/2
+    int moved = 0;                                              // how often it went elsewhere
+    Login server, proxy;
+    std::unique_ptr<Response> early;                            // an answer to a request whose body hasn't gone
     enum Framing { none, sized, chunked, open } framing = none;
     uint64_t left = 0;
     enum { chunk_size, chunk_data, chunk_end, trailer } chunk = chunk_size;
@@ -294,7 +351,8 @@ private:
 
     DWORD open_wire(bool fresh);
     DWORD transmit(bool fresh);
-    std::string make_head();
+    std::string make_head(bool with_body);
+    DWORD read_answer(Response &out);                           // the head of one that isn't informational
     DWORD read_head(Response &out);
     DWORD more(DWORD timeout);
     DWORD raw(void *to, size_t n, size_t *got);                 // of the body as it came, at least one byte or its end
@@ -304,6 +362,7 @@ private:
     void body_ends();
     bool wants_auth(const Response &r, bool proxy);
     void drop_wire();
+    bool elsewhere();                                           // whether what an HTTP/2 stream didn't do can be sent again
     void end_inflater();
 };
 

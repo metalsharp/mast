@@ -1,0 +1,358 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! advpack.dll, by Microsoft's pages "Advpack.dll Reference": what older installers run INF files, commands and cabinets with.
+//! The answers are HRESULTs. Texts are in the ANSI code page but for the functions whose names end in W.
+
+use crate::effects::*;
+use crate::inf::{self, NOTHING, joined, next, number, section};
+use crate::infrun::{self, Told, make_folders};
+use crate::k_base::{fail, maybe_narrow, maybe_wide};
+use crate::k_files as files;
+use crate::k_memory::{free_guest, guest_wide};
+use crate::own::{Buffer, SCRATCH, Wide, ascii, give_back, keep, keep_wide};
+use crate::process::guest_keep;
+use crate::rtl::last_error;
+use crate::state::*;
+use crate::text;
+
+const E_FAIL: u64 = 0x80004005;
+const E_INVALIDARG: u64 = 0x80070057;
+/// S_ASYNCHRONOUS: a command was started and not waited for.
+const RUNS: u64 = 0x401E8;
+
+fn hresult(e: u64) -> u64 { if e == 0 || e & 0x80000000 != 0 { e } else { 0x80070000 | e & 0xFFFF } }
+fn text_in<S: Sys>(s: &S, at: u64, narrow: bool) -> Result<Wide, Fault> { if narrow { maybe_narrow(s, at) } else { maybe_wide(s, at) } }
+
+/// Runs a line and waits for its end, or gives its process if `keep_it`.
+pub fn command<S: Sys>(s: &S, line: Wide, folder: Wide, quiet: bool, keep_it: bool) -> Result<(u64, u64), Fault> {
+    let (g, d) = (guest_wide(s, line)?, if folder.count == 0 { 0 } else { guest_wide(s, folder)? });
+    let m = guest_keep(s, 144);
+    s.clear(m, 144)?;
+    // STARTUPINFO, and at 112 PROCESS_INFORMATION. STARTF_USESHOWWINDOW 1 with SW_HIDE.
+    s.w32(m, if s.narrow() { 68 } else { 104 })?;
+    if quiet { s.w32(s.part(m, 60, 44), 1)?; }
+    let made = crate::child::CreateProcessW(s, 0, g, 0, 0, 0, 0, 0, d, m, m + 112)?;
+    let mut r = (0u64, 0u64);
+    if made == 0 { r.0 = last_error(s); }
+    else {
+        let (p, t) = (s.rp(m + 112)?, s.rp(m + 112 + s.word(m))?);
+        files::CloseHandle(s, t)?;
+        if keep_it { r.1 = p; } else {
+            crate::k_base::WaitForSingleObject(s, p, 0xFFFFFFFF)?;
+            crate::k_base::GetExitCodeProcess(s, p, m)?;
+            files::CloseHandle(s, p)?;
+        }
+    }
+    for at in [g, d, m].iter() { free_guest(s, *at); }
+    Ok(r)
+}
+/// The lines of the sections that a directive names, each a command. After a name, 1 and 3 say to hide it, 2 and 3 not to wait.
+fn commands<S: Sys>(s: &S, f: u64, name: Wide, key: &[u8]) -> Answer {
+    let Some(k) = section(f, name) else { return Ok(0); };
+    let mut i = 0u64;
+    while let Some(j) = next(s, f, k, i, Some(ascii(s, key))) {
+        let mut n = 1u64;
+        while n <= inf::count_fields(f, j) {
+            let w = inf::field(s, f, j, n);
+            n += 1;
+            let part = w.first(w.find(58));
+            let how = number(w.from(part.count + 1)).unwrap_or(0);
+            let Some(k) = section(f, part) else { continue; };
+            let mut i = 0u64;
+            while let Some(l) = next(s, f, k, i, None) {
+                let line = keep_wide(inf::rest(s, f, l));
+                let r = command(s, line, inf::folder(f), how & 1 != 0, how & 2 != 0);
+                give_back(line.at);
+                let (e, p) = r?;
+                if p != 0 { files::CloseHandle(s, p)?; }
+                if e != 0 { return Ok(e); }
+                i = l + 1;
+            }
+        }
+        i = j + 1;
+    }
+    Ok(0)
+}
+/// CustomDestination: the numbers of folders, whose paths are in the registry or, if they aren't there, given in the file.
+fn destinations<S: Sys>(s: &S, f: u64, name: Wide) -> Result<(), Fault> {
+    let Some(k) = section(f, name) else { return Ok(()); };
+    let Some(i) = next(s, f, k, 0, Some(ascii(s, b"CustomDestination"))) else { return Ok(()); };
+    let Some(k) = section(f, inf::field(s, f, i, 1)) else { return Ok(()); };
+    let mut i = 0u64;
+    while let Some(j) = next(s, f, k, i, None) {
+        let numbers = inf::key_of(s, f, j);
+        let place = inf::field(s, f, j, 1);
+        let place = place.first(place.find(44));
+        if let Some(k) = section(f, place) {
+            if let Some(l) = next(s, f, k, 0, None) {
+                let mut w = inf::field(s, f, l, 5);
+                let h = if inf::field(s, f, l, 1).is(b"HKCU") { 0x80000001 } else { 0x80000002 };
+                let path = inf::field(s, f, l, 2);
+                if let Ok(base) = crate::k_reg::node(s, h, path, 0) { if let Ok(k) = crate::registry::open(s, base, path) { if let Ok(v) = crate::registry::get(k, inf::field(s, f, l, 3)) {
+                    let found = Wide { at: peek(v + crate::registry::DATA), count: peek(v + crate::registry::SIZE) / 2 }.trim();
+                    if found.count != 0 { w = found; }
+                } } }
+                // The second of two numbers has the short name, and there is none.
+                let mut left = numbers;
+                while left.count != 0 { let one = left.first(left.find(44)); if let Some(n) = number(inf::trimmed(one)) { inf::name_folder(f, n, w); } left = left.from(one.count + 1); }
+            }
+        }
+        i = j + 1;
+    }
+    Ok(())
+}
+/// Does all of a section, with what an advanced INF has beside: the error, or 0.
+pub fn with<S: Sys>(s: &S, f: u64, name: Wide, owner: u64) -> Answer {
+    destinations(s, f, name)?;
+    let e = commands(s, f, name, b"RunPreSetupCommands")?;
+    if e != 0 { return Ok(e); }
+    let e = infrun::install(s, f, name, 0x7FF, 0x80000001, NOTHING, 0, owner, Told { f: 0, data: 0, narrow: false }, 0)?;
+    if e != 0 { return Ok(e); }
+    let lists: [(&[u8], bool); 2] = [(b"UnRegisterOCXs", false), (b"RegisterOCXs", true)];
+    for (key, make) in lists.iter() {
+        let Some(k) = section(f, name) else { continue; };
+        let Some(i) = next(s, f, k, 0, Some(ascii(s, key))) else { continue; };
+        let Some(k) = section(f, inf::field(s, f, i, 1)) else { continue; };
+        let mut i = 0u64;
+        while let Some(j) = next(s, f, k, i, None) { let e = control(s, inf::field(s, f, j, 1), inf::field(s, f, j, 2), inf::field(s, f, j, 3), *make)?; if e != 0 && *make { return Ok(e); } i = j + 1; }
+    }
+    if let Some(k) = section(f, name) {
+        if let Some(i) = next(s, f, k, 0, Some(ascii(s, b"DelDirs"))) {
+            if let Some(k) = section(f, inf::field(s, f, i, 1)) { let mut i = 0u64; while let Some(j) = next(s, f, k, i, None) { let _ = files::remove_folder(s, inf::field(s, f, j, 1)); i = j + 1; } }
+        }
+    }
+    commands(s, f, name, b"RunPostSetupCommands")
+}
+/// A line for a control: the file, `I` to call DllInstall too and `N` for that alone, and its argument.
+fn control<S: Sys>(s: &S, path: Wide, how: Wide, words: Wide, make: bool) -> Answer {
+    let flags = match how.get(0) | 32 { 105 => 3, 110 => 2, _ => 1 };
+    infrun::register(s, path, flags, words, make)
+}
+
+/// IsNTAdmin: whether the user is an administrator.
+pub fn IsNTAdmin<S: Sys>(s: &S, _zero: u64, _to: u64) -> Answer { crate::shellapi::IsUserAnAdmin(s) }
+
+fn launch<S: Sys>(s: &S, owner: u64, path: Wide, name: Wide, cabinet: Wide) -> Answer {
+    let folder = if path.find(92) < path.count { NOTHING } else { files::current(s) };
+    let full = joined(s, folder, path);
+    if cabinet.count != 0 {
+        let to = full.first(full.after_last(92));
+        let e = unpack(s, crate::path::full(s, cabinet), to, NOTHING)?;
+        if e != 0 { return Ok(e); }
+    }
+    infrun::whole(s, if files::found(s, full).is_ok() { full } else { path }, name, owner)
+}
+/// The parts of a line with commas between them, where quotes may be around one.
+fn cut<S: Sys>(s: &S, line: Wide, n: u64) -> Wide {
+    let (mut i, mut k, mut quoted) = (0u64, 0u64, false);
+    let mut b = Buffer::new(s);
+    while i < line.count {
+        let c = line.get(i);
+        i += 1;
+        if c == 34 { quoted = !quoted; continue; }
+        if c == 44 && !quoted { if k == n { break; } k += 1; continue; }
+        if k == n { b.unit(c); }
+    }
+    inf::trimmed(b.done())
+}
+fn launch_line<S: Sys>(s: &S, owner: u64, line: Wide, more: bool) -> Answer {
+    let line = keep_wide(line);
+    let r = launch(s, owner, cut(s, line, 0), cut(s, line, 1), if more { cut(s, line, 2) } else { NOTHING });
+    give_back(line.at);
+    Ok(hresult(r?))
+}
+pub fn LaunchINFSection<S: Sys>(s: &S, owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, true)?; launch_line(s, owner, w, false) }
+pub fn LaunchINFSectionW<S: Sys>(s: &S, owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, false)?; launch_line(s, owner, w, false) }
+pub fn LaunchINFSectionEx<S: Sys>(s: &S, owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, true)?; launch_line(s, owner, w, true) }
+pub fn LaunchINFSectionExW<S: Sys>(s: &S, owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, false)?; launch_line(s, owner, w, true) }
+
+fn run_setup<S: Sys>(s: &S, owner: u64, line: u64, name: u64, folder: u64, process: u64, flags: u64, narrow: bool) -> Answer {
+    if line == 0 { return Ok(E_INVALIDARG); }
+    s.wantp(process, 0)?;
+    let (line, name, folder) = (keep_wide(text_in(s, line, narrow)?), text_in(s, name, narrow)?, text_in(s, folder, narrow)?);
+    // RSC_FLAG_INF 1 and RSC_FLAG_QUIET 4
+    if flags & 1 != 0 {
+        let r = infrun::whole(s, joined(s, if line.find(92) < line.count { NOTHING } else { folder }, line), name, owner);
+        give_back(line.at);
+        return Ok(hresult(r?));
+    }
+    let r = command(s, line, folder, flags & 4 != 0, process != 0);
+    give_back(line.at);
+    let (e, p) = r?;
+    if e != 0 { return Ok(hresult(e)); }
+    if p != 0 { s.wp(process, p)?; return Ok(RUNS); }
+    Ok(0)
+}
+pub fn RunSetupCommand<S: Sys>(s: &S, owner: u64, line: u64, name: u64, folder: u64, _title: u64, process: u64, flags: u64, _zero: u64) -> Answer { run_setup(s, owner, line, name, folder, process, flags, true) }
+pub fn RunSetupCommandW<S: Sys>(s: &S, owner: u64, line: u64, name: u64, folder: u64, _title: u64, process: u64, flags: u64, _zero: u64) -> Answer { run_setup(s, owner, line, name, folder, process, flags, false) }
+
+/// Takes all files out of a cabinet, or those of a list with `:` between the names: the error, or 0.
+fn unpack<S: Sys>(s: &S, cabinet: Wide, folder: Wide, list: Wide) -> Answer {
+    if !make_folders(s, folder) { return Ok(3); }
+    let h = match crate::k_volumes::open_to_read(s, cabinet) { Ok(h) => h, Err(_) => return Ok(2) };
+    let reader = keep(96);
+    if let Ok((o, stat)) = files::stat_of(s, h) { crate::msi_db::file_reader(reader, o, stat.size); }
+    let c = crate::cab::open(s, reader);
+    let mut e = if c == 0 { 11 } else { 0 };
+    let mut i = 0u64;
+    while c != 0 && e == 0 && i < peek(c + crate::cab::C_FILES) {
+        let mark = s.t(SCRATCH);
+        let w = crate::cab::name(s, c, i);
+        let mut wanted = list.count == 0;
+        let mut l = list;
+        while l.count != 0 { let one = l.first(l.find(58)); if text::same(one, w) { wanted = true; } l = l.from(one.count + 1); }
+        // A name never leads out of the folder.
+        let mut out = w.get(0) == 92 || w.find(58) < w.count;
+        let mut p = w;
+        loop { let one = p.first(p.find(92)); if one.is(b"..") { out = true; } if one.count == p.count { break; } p = p.from(one.count + 1); }
+        if wanted && !out {
+            let to = joined(s, folder, w);
+            e = if make_folders(s, to.first(to.after_last(92))) { infrun::taken_out(s, c, i, to)? } else { 3 };
+        }
+        s.set_t(SCRATCH, mark);
+        i += 1;
+    }
+    if c != 0 { crate::cab::close(s, c); }
+    crate::object::close(s, h);
+    give_back(reader);
+    Ok(e)
+}
+fn extract<S: Sys>(s: &S, cabinet: u64, folder: u64, list: u64, narrow: bool) -> Answer {
+    if cabinet == 0 || folder == 0 { return Ok(E_INVALIDARG); }
+    let (a, b, c) = (text_in(s, cabinet, narrow)?, text_in(s, folder, narrow)?, text_in(s, list, narrow)?);
+    if !files::folder_exists(s, b) { return Ok(0x80070003); }
+    Ok(hresult(unpack(s, crate::path::full(s, a), crate::path::full(s, b), c)?))
+}
+pub fn ExtractFiles<S: Sys>(s: &S, cabinet: u64, folder: u64, _flags: u64, list: u64, _zero: u64, _none: u64) -> Answer { extract(s, cabinet, folder, list, true) }
+pub fn ExtractFilesW<S: Sys>(s: &S, cabinet: u64, folder: u64, _flags: u64, list: u64, _zero: u64, _none: u64) -> Answer { extract(s, cabinet, folder, list, false) }
+/// CABINFO: the cabinet, the INF in it, its section, the folder that they are taken out to, and flags.
+fn execute<S: Sys>(s: &S, owner: u64, at: u64, narrow: bool) -> Answer {
+    if at == 0 { return Ok(E_INVALIDARG); }
+    let w = s.word(at);
+    let (cabinet, file, name) = (text_in(s, s.rp(at)?, narrow)?, text_in(s, s.rp(at + w)?, narrow)?, text_in(s, s.rp(at + 2 * w)?, narrow)?);
+    let folder = text_in(s, at + 3 * w, narrow)?;
+    let full = if cabinet.find(92) < cabinet.count { cabinet } else { joined(s, folder, cabinet) };
+    let to = if folder.count == 0 { crate::path::full(s, full).first(crate::path::full(s, full).after_last(92)) } else { folder };
+    let e = unpack(s, crate::path::full(s, full), to, NOTHING)?;
+    if e != 0 { return Ok(hresult(e)); }
+    Ok(hresult(infrun::whole(s, joined(s, to, file), name, owner)?))
+}
+pub fn ExecuteCab<S: Sys>(s: &S, owner: u64, at: u64, _zero: u64) -> Answer { execute(s, owner, at, true) }
+pub fn ExecuteCabW<S: Sys>(s: &S, owner: u64, at: u64, _zero: u64) -> Answer { execute(s, owner, at, false) }
+
+/// RegInstall: the INF that a module has as a resource of the type and name REGINST, with the names and texts of a STRTABLE.
+fn reg_install<S: Sys>(s: &S, module: u64, name: u64, table: u64, narrow: bool) -> Answer {
+    let name = keep_wide(text_in(s, name, narrow)?);
+    let kind = guest_wide(s, ascii(s, b"REGINST"))?;
+    let found = crate::k_base::FindResourceExW(s, module, kind, kind, 0)?;
+    free_guest(s, kind);
+    if found == 0 { give_back(name.at); return Ok(hresult(last_error(s))); }
+    let n = crate::k_base::SizeofResource(s, module, found)?;
+    let at = crate::k_base::LoadResource(s, module, found)?;
+    let mut b = Buffer::new(s);
+    let from = s.span(at, n, READ)?;
+    // What the program gives comes as a first [Strings], which wins over the file's own of the same name.
+    b.ascii(b"[Strings]\r\n");
+    let mut line = |b: &mut Buffer<S>, key: Wide, value: Wide| { b.wide(key); b.ascii(b"=\""); let mut i = 0u64; while i < value.count { let c = value.get(i); if c == 34 { b.unit(34); } b.unit(c); i += 1; } b.ascii(b"\"\r\n"); };
+    if table != 0 {
+        let (count, first) = (s.r32(table)?, s.rp(s.part(table, 8, 4))?);
+        let mut i = 0u64;
+        while i < count { let e = first + 2 * s.word(table) * i; line(&mut b, text_in(s, s.rp(e)?, narrow)?, text_in(s, s.rp(e + s.word(table))?, narrow)?); i += 1; }
+    }
+    let g = guest_keep(s, 1040);
+    crate::k_base::GetModuleFileNameW(s, module, g, 520)?;
+    let path = s.wide(g)?;
+    line(&mut b, ascii(s, b"_MOD_PATH"), path);
+    line(&mut b, ascii(s, b"_SYS_MOD_PATH"), path);
+    if peek16(from) == 0xFEFF { b.bytes(from + 2, n - 2); } else { b.wide(text::widen(s, text::ANSI, from, n).0); }
+    let r = match inf::parse(s, b.done(), path) {
+        Ok(f) => { let r = with(s, f, crate::inf::for_this(s, f, name), 0); inf::close(f); r }
+        Err((e, _)) => Ok(e),
+    };
+    free_guest(s, g);
+    give_back(name.at);
+    Ok(hresult(r?))
+}
+pub fn RegInstall<S: Sys>(s: &S, module: u64, name: u64, table: u64) -> Answer { reg_install(s, module, name, table, true) }
+pub fn RegInstallW<S: Sys>(s: &S, module: u64, name: u64, table: u64) -> Answer { reg_install(s, module, name, table, false) }
+
+/// GetVersionFromFile: the two halves of the version, or the language and code page of its texts.
+fn version<S: Sys>(s: &S, path: Wide, high: u64, low: u64, number: bool) -> Answer {
+    let (v, language) = crate::k_reg::fixed_version(s, path).unwrap_or((0, 0));
+    s.want32(high, if number { v >> 32 } else { language })?;
+    s.want32(low, if number { v } else { 1200 })?;
+    Ok(0)
+}
+pub fn GetVersionFromFile<S: Sys>(s: &S, path: u64, high: u64, low: u64, number: u64) -> Answer { let w = text_in(s, path, true)?; version(s, w, high, low, number != 0) }
+pub fn GetVersionFromFileW<S: Sys>(s: &S, path: u64, high: u64, low: u64, number: u64) -> Answer { let w = text_in(s, path, false)?; version(s, w, high, low, number != 0) }
+
+/// DelNode: a file, or a folder with all that is in it. ADN_DEL_IF_EMPTY 1, ADN_DONT_DEL_DIR 2 and ADN_DONT_DEL_SUBDIRS 4.
+fn del_node<S: Sys>(s: &S, path: Wide, flags: u64) -> Answer {
+    let w = crate::path::full(s, path);
+    // Never a whole drive, nor what isn't a full path.
+    if path.get(1) != 58 && path.get(0) != 92 || w.count < 4 { return Ok(E_INVALIDARG); }
+    if !files::folder_exists(s, w) {
+        let _ = files::set_attributes(s, w, 0x80);
+        return Ok(if files::delete_file(s, w)? != 0 { 0 } else { E_FAIL });
+    }
+    if flags & 1 == 0 {
+        let r = crate::shellapi::empty_folder(s, w, flags & 4 != 0)?;
+        if !r { return Ok(E_FAIL); }
+    }
+    if flags & 2 != 0 { return Ok(0); }
+    Ok(if files::remove_folder(s, w)? != 0 { 0 } else { E_FAIL })
+}
+pub fn DelNode<S: Sys>(s: &S, path: u64, flags: u64) -> Answer { let w = text_in(s, path, true)?; del_node(s, w, flags) }
+pub fn DelNodeW<S: Sys>(s: &S, path: u64, flags: u64) -> Answer { let w = text_in(s, path, false)?; del_node(s, w, flags) }
+fn node_line<S: Sys>(s: &S, line: Wide) -> Answer { let (a, b) = (cut(s, line, 0), cut(s, line, 1)); del_node(s, a, number(b).unwrap_or(0)) }
+pub fn DelNodeRunDLL32<S: Sys>(s: &S, _owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, true)?; node_line(s, w) }
+pub fn DelNodeRunDLL32W<S: Sys>(s: &S, _owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, false)?; node_line(s, w) }
+/// AdvInstallFile: AIF_NOSKIP and the like have the same meaning as COPYFLG_*, and what is asked for is done without a question.
+fn install_file<S: Sys>(s: &S, a: [u64; 4], narrow: bool) -> Answer {
+    let (folder, name, to, new) = (text_in(s, a[0], narrow)?, text_in(s, a[1], narrow)?, text_in(s, a[2], narrow)?, text_in(s, a[3], narrow)?);
+    Ok(hresult(infrun::copy_plain(s, folder, name, crate::path::full(s, joined(s, to, if new.count == 0 { name } else { new })))?))
+}
+pub fn AdvInstallFile<S: Sys>(s: &S, _owner: u64, folder: u64, name: u64, to: u64, new: u64, _flags: u64, _zero: u64) -> Answer { install_file(s, [folder, name, to, new], true) }
+pub fn AdvInstallFileW<S: Sys>(s: &S, _owner: u64, folder: u64, name: u64, to: u64, new: u64, _flags: u64, _zero: u64) -> Answer { install_file(s, [folder, name, to, new], false) }
+
+/// How many files wait for the next start.
+fn waiting<S: Sys>(s: &S) -> u64 { files::waiting(s).count }
+pub fn NeedRebootInit<S: Sys>(s: &S) -> Answer { Ok(waiting(s)) }
+pub fn NeedReboot<S: Sys>(s: &S, before: u64) -> Answer { Ok(if waiting(s) != before & 0xFFFFFFFF { 1 } else { 0 }) }
+/// RebootCheckOnInstall. Partial: always S_FALSE, no file of the section would have to wait.
+pub fn RebootCheckOnInstall<S: Sys>(_s: &S, _owner: u64, _path: u64, _name: u64, _zero: u64) -> Answer { Ok(1) }
+
+fn translate<S: Sys>(s: &S, path: Wide, install: Wide, name: Wide, key: Wide, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    let f = match inf::open(s, path)? { Ok(f) => f, Err((e, _)) => return Ok(hresult(e)) };
+    destinations(s, f, install)?;
+    let r = entry(s, f, name, key, to, room, needed, narrow);
+    inf::close(f);
+    r
+}
+fn entry<S: Sys>(s: &S, f: u64, name: Wide, key: Wide, to: u64, room: u64, needed: u64, narrow: bool) -> Answer {
+    // SPAPI_E_LINE_NOT_FOUND and _SECTION_NOT_FOUND
+    let Some(k) = section(f, name) else { return Ok(0x800F0101); };
+    let Some(i) = next(s, f, k, 0, Some(key)) else { return Ok(0x800F0102); };
+    Ok(if inf::give(s, inf::rest(s, f, i), to, room, needed, narrow)? != 0 { 0 } else { hresult(last_error(s)) })
+}
+pub fn TranslateInfString<S: Sys>(s: &S, path: u64, install: u64, name: u64, key: u64, to: u64, room: u64, needed: u64, _zero: u64) -> Answer { let (a, b, c, d) = (text_in(s, path, true)?, text_in(s, install, true)?, text_in(s, name, true)?, text_in(s, key, true)?); translate(s, a, b, c, d, to, room, needed, true) }
+pub fn TranslateInfStringW<S: Sys>(s: &S, path: u64, install: u64, name: u64, key: u64, to: u64, room: u64, needed: u64, _zero: u64) -> Answer { let (a, b, c, d) = (text_in(s, path, false)?, text_in(s, install, false)?, text_in(s, name, false)?, text_in(s, key, false)?); translate(s, a, b, c, d, to, room, needed, false) }
+fn open_engine<S: Sys>(s: &S, path: Wide, install: Wide, to: u64) -> Answer {
+    let f = match inf::open(s, path)? { Ok(f) => f, Err((e, _)) => return Ok(hresult(e)) };
+    destinations(s, f, install)?;
+    let h = inf::handle(s, f)?;
+    s.wp(to, h)?;
+    Ok(0)
+}
+pub fn OpenINFEngine<S: Sys>(s: &S, path: u64, install: u64, _flags: u64, to: u64, _zero: u64) -> Answer { let (a, b) = (text_in(s, path, true)?, text_in(s, install, true)?); open_engine(s, a, b, to) }
+pub fn OpenINFEngineW<S: Sys>(s: &S, path: u64, install: u64, _flags: u64, to: u64, _zero: u64) -> Answer { let (a, b) = (text_in(s, path, false)?, text_in(s, install, false)?); open_engine(s, a, b, to) }
+pub fn CloseINFEngine<S: Sys>(s: &S, h: u64) -> Answer { inf::SetupCloseInfFile(s, h) }
+fn translate_open<S: Sys>(s: &S, h: u64, name: Wide, key: Wide, to: u64, room: u64, needed: u64, narrow: bool) -> Answer { let f = inf::inf_of(s, h)?; if f == 0 { Ok(E_INVALIDARG) } else { entry(s, f, name, key, to, room, needed, narrow) } }
+pub fn TranslateInfStringEx<S: Sys>(s: &S, h: u64, _path: u64, name: u64, key: u64, to: u64, room: u64, needed: u64, _zero: u64) -> Answer { let (a, b) = (text_in(s, name, true)?, text_in(s, key, true)?); translate_open(s, h, a, b, to, room, needed, true) }
+pub fn TranslateInfStringExW<S: Sys>(s: &S, h: u64, _path: u64, name: u64, key: u64, to: u64, room: u64, needed: u64, _zero: u64) -> Answer { let (a, b) = (text_in(s, name, false)?, text_in(s, key, false)?); translate_open(s, h, a, b, to, room, needed, false) }
+
+/// RegisterOCX: a line with the file, `I` or `N`, and the argument.
+fn register_line<S: Sys>(s: &S, line: Wide) -> Answer { let line = keep_wide(line); let r = control(s, cut(s, line, 0), cut(s, line, 1), cut(s, line, 2), true); give_back(line.at); Ok(hresult(r?)) }
+pub fn RegisterOCX<S: Sys>(s: &S, _owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, true)?; register_line(s, w) }
+pub fn RegisterOCXW<S: Sys>(s: &S, _owner: u64, _module: u64, line: u64, _show: u64) -> Answer { let w = text_in(s, line, false)?; register_line(s, w) }

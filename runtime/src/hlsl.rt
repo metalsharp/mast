@@ -1,0 +1,128 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The HLSL compiler: text in, a shader's code out. It has nothing of Windows in it: d3dcompiler_47.dll's functions, in
+//! `d3dcompiler`, copy what the program gave into a `Job` and give the `Outcome` back as blobs.
+//!
+//! `hlsl_pre` makes tokens of the text, `hlsl_parse` records of them (`hlsl_tree`), and `hlsl_eval`, `hlsl_calls` and
+//! `hlsl_entry` go through the entry point once and write down what it does as `hlsl_code`. `hlsl_pass` tidies that and gives
+//! registers, and `hlsl_sm4` and `hlsl_sm3` write it as Direct3D has it.
+
+use crate::effects::Fault;
+use crate::hlsl_base::*;
+use crate::hlsl_pre::*;
+use crate::hlsl_tree::*;
+use crate::state::*;
+
+/// A piece of text or data of the host's: where, and how many bytes.
+#[derive(Clone, Copy)]
+pub struct Bytes { pub at: u64, pub size: u64 }
+
+/// What D3DCompile was asked for. `macros` is a list of `macro_count` records of four words: a name's place and size, and
+/// its value's.
+#[derive(Clone, Copy)]
+pub struct Job {
+    pub source: Bytes,
+    pub name: Bytes,
+    pub macros: u64,
+    pub macro_count: u64,
+    pub entry: Bytes,
+    pub target: Bytes,
+    pub flags: u64,
+}
+
+/// Where `#include` gets its files. The data is the host's, and stays until `close`.
+pub trait Includes {
+    /// The file: `system` for <…>, not "…"; `parent` is the data of the file that asks, 0 for the source itself. None if it
+    /// can't be had.
+    fn open(&self, system: bool, name: Bytes, parent: u64) -> Result<Option<Bytes>, Fault>;
+    fn close(&self, data: Bytes) -> Result<(), Fault>;
+}
+
+/// The code, of size 0 if there is none, and the messages, of size 0 if there are none; without a zero at the end. Both are
+/// memory of `own::keep`, which the caller gives back.
+#[derive(Clone, Copy)]
+pub struct Outcome { pub code: Bytes, pub messages: Bytes, pub good: bool }
+
+/// The stage and the model that a target's name says.
+fn target(t: Bytes) -> Option<(u64, u64)> {
+    if t.size < 6 || t.get(2) != 95 { return None; }
+    let two = t.first(2);
+    let stage = if two.is(b"vs") { VS } else if two.is(b"ps") { PS } else if two.is(b"gs") { GEOMETRY } else if two.is(b"hs") { HS } else if two.is(b"ds") { DS } else if two.is(b"cs") { CS } else { return None; };
+    let v = t.from(3);
+    let model = if (v.is(b"1_1") || v.is(b"1_0")) && stage == VS { 11 } else if v.is(b"2_0") { 20 } else if v.is(b"2_a") { 21 } else if v.is(b"2_b") { 22 } else if v.is(b"2_sw") { 28 } else if v.is(b"3_0") { 30 } else if v.is(b"3_sw") { 38 }
+        else if v.is(b"4_0") || v.starts(b"4_0_level_9_") { 40 } else if v.is(b"4_1") { 41 } else if v.is(b"5_0") { 50 } else if v.is(b"5_1") { 51 } else { return None; };
+    if stage > PS && model < 40 || (stage == HS || stage == DS) && model < 50 { return None; }
+    Some((stage, model))
+}
+
+/// Copies of what outlives the arena.
+fn kept(b: Bytes) -> Bytes { if b.size == 0 { return NOTHING; } let at = crate::own::keep(b.size + 1); crate::own::copy(at, b.at, b.size); Bytes { at, size: b.size } }
+
+pub fn compile<I: Includes>(job: &Job, includes: &I) -> Result<Outcome, Fault> {
+    let (mut a, mut log) = (Arena::new(), Log::new());
+    let mut code = NOTHING;
+    let r = made(job, includes, &mut a, &mut log, &mut code);
+    let messages = kept(log.text.whole());
+    log.text.release();
+    a.release();
+    match r {
+        Ok(()) => Ok(Outcome { code, messages, good: true }),
+        Err(Halt::Fault(f)) => { crate::own::give_back(messages.at); crate::own::give_back(code.at); Err(f) }
+        Err(_) => { crate::own::give_back(code.at); Ok(Outcome { code: NOTHING, messages, good: false }) }
+    }
+}
+fn made<I: Includes>(job: &Job, includes: &I, a: &mut Arena, log: &mut Log, code: &mut Bytes) -> Got<()> {
+    let nowhere = Place { file: job.name, line: 1, column: 1, size: 0 };
+    let Some((stage, model)) = target(job.target) else { log.text.text(b"error X3506: unrecognized compiler target '"); log.text.bytes(job.target); log.text.text(b"'\n"); return Err(Halt::Said); };
+    log.strict = job.flags & 0x800 != 0;
+    log.fatal = job.flags & 0x40000 != 0;
+    let mut tokens;
+    {
+        let mut p = Pre::new(a, log);
+        p.source(job, includes)?;
+        tokens = p.out;
+    }
+    // The list ends with a token of its own, at the last one's place.
+    let last = if tokens.count == 0 { nowhere } else { token_place(tokens.record(tokens.count - 1)) };
+    let end = tokens.push(a);
+    put(end, T_KIND, END);
+    put(end, T_FILE, last.file.at);
+    put(end, T_FILE_SIZE, last.file.size);
+    put(end, T_LINE, last.line);
+    put(end, T_COLUMN, last.column + last.size);
+    let mut tries = 0u64;
+    loop {
+        let (size, errors) = (log.text.size, log.errors);
+        let mut h = Hl::new(*a, *log, tokens, stage, model, job.flags);
+        let mut r = h.unit();
+        if let Ok(()) = r {
+            let n = h.intern(job.entry);
+            let f = g(n, W_FUNCTION);
+            r = if f == 0 { Err(h.log.plain(3501, &[said(b"'"), job.entry, said(b"': entrypoint not found")])) } else { h.whole(f) };
+            if !h.e.again { if let Ok(()) = r { r = h.finish(code); } }
+        }
+        *a = h.a;
+        *log = h.log;
+        if !h.e.again {
+            if let Ok(()) = r { if log.errors != 0 { return Err(Halt::Said); } }
+            return r;
+        }
+        // An array has to be in memory: once more from the start.
+        log.text.size = size;
+        log.errors = errors;
+        tries += 1;
+        if tries > 200 { return Err(log.error(nowhere, 3000, &[said(b"program too complex")])); }
+    }
+}
+/// The source as the compiler sees it after `#include`, `#define` and `#if`.
+pub fn preprocess<I: Includes>(job: &Job, includes: &I) -> Result<Outcome, Fault> {
+    let (mut a, mut log) = (Arena::new(), Log::new());
+    let (r, tokens) = { let mut p = Pre::new(&mut a, &mut log); p.layout = true; let r = p.source(job, includes); (r, p.out) };
+    let mut code = NOTHING;
+    if let Ok(()) = r { let mut x = written(&tokens); code = kept(x.whole()); x.release(); }
+    let messages = kept(log.text.whole());
+    log.text.release();
+    a.release();
+    match r { Ok(()) => Ok(Outcome { code, messages, good: true }), Err(Halt::Fault(f)) => { crate::own::give_back(messages.at); Err(f) } Err(_) => Ok(Outcome { code: NOTHING, messages, good: false }) }
+}

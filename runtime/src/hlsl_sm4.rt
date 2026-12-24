@@ -1,0 +1,909 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Writes a shader as Direct3D 10 to 12 have it: the code of shader models 4 to 5.1. What describes it, the other parts of
+//! the container, is in `hlsl_parts`.
+
+use crate::hlsl::Bytes;
+use crate::hlsl_base::*;
+use crate::hlsl_calls::*;
+use crate::hlsl_code::*;
+use crate::hlsl_entry::*;
+use crate::hlsl_eval::*;
+use crate::hlsl_pass::*;
+use crate::hlsl_tree::*;
+use crate::state::*;
+
+const NONE: u64 = 0xFFFFFFFF;
+
+/// A thing that a program binds: the letter of its registers, its space, its first register, how many, its record, whether
+/// that is a buffer of constants, which of an array it is or `NONE`, and its number among those of its letter.
+pub const X_LETTER: u64 = 0;
+pub const X_SPACE: u64 = 1;
+pub const X_SLOT: u64 = 2;
+pub const X_COUNT: u64 = 3;
+pub const X_WHAT: u64 = 4;
+pub const X_CONSTANTS: u64 = 5;
+pub const X_NTH: u64 = 6;
+pub const X_ID: u64 = 7;
+const X_WORDS: u64 = 8;
+pub const LETTER_S: u64 = 0;
+pub const LETTER_T: u64 = 1;
+pub const LETTER_U: u64 = 2;
+pub const LETTER_B: u64 = 3;
+
+/// The kinds of registers that are read one component at a time, as rows of `Sm4::reads`.
+const READ_IN: u64 = 0;
+const READ_PATCH: u64 = 3;
+
+pub struct Sm4 {
+    pub w: Text,
+    pub counts: [u64; 37],
+    place: u64,
+    direct: u64,
+    registers: u64,
+    /// Which components of each input register are read in this phase, bit 8 for one that others are counted from.
+    reads: u64,
+    special: u64,
+    parts: [u64; 64],
+    pub binds: List,
+    pub features: u64,
+    inputs_done: u64,
+}
+
+/// Where a value is: the kind of register, its numbers, each with a value that is added, and the component.
+#[derive(Clone, Copy)]
+struct Where { kind: u64, n: u64, at: [u64; 3], plus: [u64; 3], part: u64, one: bool }
+/// Where results go: at each of the four places the result that goes there, or `NONE`.
+#[derive(Clone, Copy)]
+struct Target { kind: u64, register: u64, mask: u64, from: [u64; 4] }
+
+fn where_is(kind: u64, n: u64, a: u64, b: u64, part: u64) -> Where { Where { kind, n, at: [a, b, 0], plus: [0; 3], part, one: false } }
+
+/// Direct3D's number for an operation of one result from one of each operand.
+fn number_for(op: u64) -> u64 {
+    if op == ADD { 0 } else if op == MUL { 56 } else if op == MAD { 50 } else if op == DIV { 14 } else if op == MIN { 51 } else if op == MAX { 52 } else if op == RCP { 129 } else if op == SQRT { 75 } else if op == RSQ { 68 } else if op == EXP { 25 }
+    else if op == LOG { 47 } else if op == FRC { 26 } else if op == FLOOR { 65 } else if op == CEIL { 66 } else if op == TRUNC { 67 } else if op == NEAR { 64 } else if op == SIN || op == COS { 77 } else if op == LT { 49 } else if op == GE { 29 }
+    else if op == EQ { 24 } else if op == NE { 57 } else if op == FTOI { 27 } else if op == FTOU { 28 } else if op == ITOF { 43 } else if op == UTOF { 86 } else if op == HTOF { 131 } else if op == FTOH { 130 } else if op == IADD { 30 } else if op == INEG { 40 }
+    else if op == IMUL { 38 } else if op == UHIGH { 81 } else if op == IHIGH { 38 } else if op == UDIV || op == UREM { 78 } else if op == IMIN { 37 } else if op == IMAX { 36 } else if op == UMIN { 84 } else if op == UMAX { 83 } else if op == AND { 1 }
+    else if op == OR { 60 } else if op == XOR { 87 } else if op == NOT { 59 } else if op == SHL { 41 } else if op == ISHR { 42 } else if op == USHR { 85 } else if op == ILT { 34 } else if op == IGE { 33 } else if op == IEQ { 32 } else if op == INE { 39 }
+    else if op == ULT { 79 } else if op == UGE { 80 } else if op == SELECT { 55 } else if op == COUNT_BITS { 134 } else if op == FIRST_LOW { 136 } else if op == FIRST_HIGH { 135 } else if op == FIRST_HIGH_I { 137 } else if op == REVERSE { 141 }
+    else if op == UBFE { 138 } else if op == IBFE { 139 } else if op == BFI { 140 } else if op == DDX { 11 } else if op == DDY { 12 } else if op == DDX_COARSE { 122 } else if op == DDY_COARSE { 124 } else if op == DDX_FINE { 123 } else if op == DDY_FINE { 125 }
+    else if op == IMAD { 35 } else if op == MSAD { 213 } else { 54 }
+}
+/// A dimension's number in the code, by the kind of object.
+pub fn dimension(o: u64) -> u64 {
+    if o == O_TEXTURE1 || o == O_RW_TEXTURE1 { 2 } else if o == O_TEXTURE1S || o == O_RW_TEXTURE1S { 7 } else if o == O_TEXTURE2 || o == O_RW_TEXTURE2 { 3 } else if o == O_TEXTURE2S || o == O_RW_TEXTURE2S { 8 } else if o == O_TEXTURE3 || o == O_RW_TEXTURE3 { 5 }
+    else if o == O_CUBE { 6 } else if o == O_CUBES { 10 } else if o == O_MULTI { 4 } else if o == O_MULTIS { 9 } else if o == O_BYTES || o == O_RW_BYTES { 11 } else if o == O_STRUCTURED || o == O_RW_STRUCTURED || o == O_APPEND || o == O_CONSUME { 12 } else { 1 }
+}
+/// The four numbers for what a read gives, 4 bits each.
+pub fn gives(y: u64) -> u64 {
+    let e = g(y, Y_ELEMENT);
+    if dimension(g(y, Y_OBJECT)) >= 11 || e == 0 { return 0x6666; }
+    let b = g(e, Y_BASE);
+    let k = if g(e, Y_KIND) == STRUCT { 6 } else if g(e, Y_NORM) == 1 { 2 } else if g(e, Y_NORM) == 2 { 1 } else if b == DOUBLE { 7 } else if is_real(b) { 5 } else if is_signed(b) { 3 } else { 4 };
+    k * 0x1111
+}
+/// How many bytes an element of a structured buffer has.
+pub fn stride(y: u64) -> u64 { let mut none = 0u64; 4 * laid(g(y, Y_ELEMENT), TIGHT, 0, &mut none) }
+
+impl Hl {
+    pub fn finish(&mut self, code: &mut Bytes) -> Got<()> {
+        // DUMP
+        if self.old() { return self.finish_old(code); }
+        let p = self.tidied();
+        let mut s = Sm4 { w: Text::new(), counts: [0; 37], place: p.place, direct: p.outputs, registers: p.registers, reads: self.a.words(4 * 256), special: 0, parts: [0; 64], binds: List::new(8 * X_WORDS), features: 0, inputs_done: 0 };
+        self.unused();
+        self.seen(&mut s, 0, p.code.count);
+        let r = self.bound(&mut s);
+        if r.is_ok() { self.shader(&mut s, &p.code); }
+        let r = match r { Ok(()) => self.container(&mut s, code), Err(e) => Err(e) };
+        s.w.release();
+        r
+    }
+
+    // What is used.
+
+    /// Forgets what was noted while the shader was gone through: not all of that is still there.
+    fn unused(&mut self) {
+        let mut k = 0u64;
+        while k < self.e.resources.count { let q = self.e.resources.get(k); put(q, Q_USED, 0); let n = self.a.words(most(g(q, Q_COUNT), 1)); put(q, Q_PAIR, n); k += 1; }
+        k = 0;
+        while k < self.e.arrays.count { put(self.e.arrays.get(k), H_USED, 0); k += 1; }
+        k = 0;
+        while k < self.e.shared.count { put(self.e.shared.get(k), H_USED, 0); k += 1; }
+        k = 0;
+        while k < self.buffers.count {
+            let b = self.buffers.get(k);
+            put(b, B_USED, 0);
+            put(b, B_REACH, 0);
+            put(b, B_MOVING, 0);
+            let mut d = g(b, B_FIRST);
+            while d != 0 { let mut none = 0u64; let end = laid(g(d, D_TYPE), PACKED, g(d, D_OFFSET), &mut none); put(d, D_USED, 0); put(d, D_REGISTER, end); d = g(d, D_NEXT); }
+            k += 1;
+        }
+    }
+    /// Notes what the instructions from `from` to `to` read.
+    fn seen(&mut self, s: &mut Sm4, from: u64, to: u64) {
+        crate::own::fill(s.reads, 0, 8 * 4 * 256);
+        s.special = 0;
+        s.parts = [0; 64];
+        let mut k = from;
+        while k < to {
+            let n = self.x.order.get(k);
+            let i = self.x.all.get(n);
+            let op = g(i, I_OP);
+            k += 1;
+            if op == GONE { continue; }
+            let mut a = 0u64;
+            while a < 6 {
+                let l = g(i, I_A + a);
+                let c = (g(i, I_COUNTS) >> (4 * a) as u32) & 15;
+                let mut j = 0u64;
+                while j < c {
+                    let r = g(l, j);
+                    j += 1;
+                    if r == UNKNOWN || is_single(op) && g(i, I_USED) >> (j - 1) as u32 & 1 == 0 { continue; }
+                    let o = self.x.op(r);
+                    if o == THING { self.thing_seen(r); } else if (o == INCOMING || o == CONSTANT) && self.stays(r) { self.read_seen(s, self.x.at(r), 1 << (r & 3) as u32); }
+                }
+                a += 1;
+            }
+            if op == INCOMING || op == CONSTANT { self.read_seen(s, i, g(i, I_USED)); }
+            else if op == LOAD_ARRAY || op == STORE_ARRAY { put(g(i, I_X), H_USED, 1); }
+            else if op == EFFECT && g(i, I_Z) != 0 { put(g(i, I_Z), H_USED, 1); }
+            else if op == FETCH && g(i, I_X) == LD_RAW && g(i, I_WEB) != 0 { put(g(i, I_WEB), H_USED, 1); }
+        }
+    }
+    fn thing_seen(&mut self, r: u64) {
+        let i = self.x.at(r);
+        let q = g(i, I_X);
+        put(q, Q_USED, 1);
+        if g(i, I_COUNTS) == 0 { put(g(q, Q_PAIR), least(g(i, I_Y), most(g(q, Q_COUNT), 1) - 1), 1); }
+        else { let mut k = 0u64; while k < g(q, Q_COUNT) { put(g(q, Q_PAIR), k, 1); k += 1; } }
+    }
+    fn read_seen(&mut self, s: &mut Sm4, i: u64, parts: u64) {
+        let (x, y) = (g(i, I_X), g(i, I_Y));
+        if g(i, I_OP) == INCOMING {
+            let row = if x == T_IN { READ_IN } else if x == T_IN_POINTS { 1 } else if x == T_OUT_POINTS { 2 } else if x == T_PATCH { READ_PATCH } else { s.special |= 1 << x as u32; s.parts[x as usize] |= parts; return; };
+            let at = 256 * row + y;
+            put(s.reads, at, g(s.reads, at) | parts | if g(i, I_A + 1) != 0 { 0x100 } else { 0 });
+            return;
+        }
+        put(x, B_USED, 1);
+        let moving = (g(i, I_COUNTS) & 15) != 0 && g(g(i, I_A), 0) != UNKNOWN;
+        if moving || g(i, I_A + 1) != 0 && self.x.value(g(g(i, I_A + 1), 0)).is_none() { put(x, B_MOVING, 1); }
+        let mut d = g(x, B_FIRST);
+        while d != 0 {
+            let (from, to) = (g(d, D_OFFSET), g(d, D_REGISTER));
+            let mut hit = false;
+            if moving { if from / 4 <= y && (to + 3) / 4 > y { hit = true; put(x, B_REACH, most(g(x, B_REACH), (to + 3) / 4)); } }
+            else { let mut c = 0u64; while c < 4 { if parts >> c as u32 & 1 != 0 && 4 * y + c >= from && 4 * y + c < to { hit = true; } c += 1; } }
+            if hit { put(d, D_USED, 1); }
+            d = g(d, D_NEXT);
+        }
+        put(x, B_REACH, most(g(x, B_REACH), y + 1));
+    }
+
+    // Registers for resources.
+
+    /// `register(…)` for a letter, if it has one: its number and space.
+    fn asked(&self, places: u64, letter: u64) -> Option<(u64, u64)> {
+        let mut r = places;
+        let c = if letter == LETTER_S { 115 } else if letter == LETTER_T { 116 } else if letter == LETTER_U { 117 } else { 98 };
+        let own = if self.stage == VS { b"vs" } else if self.stage == PS { b"ps" } else if self.stage == GEOMETRY { b"gs" } else if self.stage == HS { b"hs" } else if self.stage == DS { b"ds" } else { b"cs" };
+        while r != 0 {
+            let p = g(r, R_PROFILE);
+            if g(r, R_LETTER) == c && (p == 0 || word(p).starts(own)) { return Some((g(r, R_NUMBER), g(r, R_SPACE))); }
+            r = g(r, R_NEXT);
+        }
+        None
+    }
+    fn bound(&mut self, s: &mut Sm4) -> Got<()> {
+        // Which registers are taken, of the first 256 of each letter in the space 0.
+        let taken = self.a.words(4 * 256);
+        let take = |l: u64, space: u64, from: u64, count: u64| { let mut i = from; while space == 0 && i < 256 && i - from < count { put(taken, 256 * l + i, 1); i += 1; } };
+        let free = |l: u64, count: u64| -> u64 { let mut at = 0u64; loop { let mut i = 0u64; while i < count && at + i < 256 && g(taken, 256 * l + at + i) == 0 { i += 1; } if i == count || at + i >= 256 { return at; } at += i + 1; } };
+        if self.stage == PS && self.model < 51 { let mut i = 0u64; while i < self.io.outputs.count { let e = self.io.outputs.get(i); if g(e, S_VALUE) == 64 { take(LETTER_U, 0, 0, g(e, S_REG) + 1); } i += 1; } }
+        for first in [true, false].iter() {
+            let mut k = 0u64;
+            while k < self.buffers.count {
+                let b = self.buffers.get(k);
+                k += 1;
+                let l = if g(b, B_TEXTURE) != 0 { LETTER_T } else { LETTER_B };
+                let count = most(g(b, B_COUNT), 1);
+                match self.asked(g(b, B_PLACES), l) {
+                    Some((n, space)) => if *first { put(b, B_SLOT, n); put(b, B_SPACE, space); take(l, space, n, count); },
+                    None => if !*first && g(b, B_USED) != 0 { let n = free(l, count); put(b, B_SLOT, n); take(l, 0, n, count); },
+                }
+                if !*first && g(b, B_USED) != 0 { let e = s.binds.push(&mut self.a); put(e, X_LETTER, l); put(e, X_SPACE, g(b, B_SPACE)); put(e, X_SLOT, g(b, B_SLOT)); put(e, X_COUNT, count); put(e, X_WHAT, b); put(e, X_CONSTANTS, 1); put(e, X_NTH, NONE); }
+            }
+            k = 0;
+            while k < self.e.resources.count {
+                let q = self.e.resources.get(k);
+                k += 1;
+                let o = g(g(q, Q_TYPE), Y_OBJECT);
+                let l = if is_sampler(o) { LETTER_S } else if is_written(o) { LETTER_U } else { LETTER_T };
+                let count = if g(q, Q_COUNT) == 0 { NONE } else { g(q, Q_COUNT) };
+                match self.asked(g(q, Q_PLACES), l) {
+                    Some((n, space)) => if *first { put(q, Q_SLOT, n); put(q, Q_SPACE, space); take(l, space, n, count); },
+                    None => if !*first && g(q, Q_USED) != 0 { let n = free(l, count); put(q, Q_SLOT, n); take(l, 0, n, count); },
+                }
+                if *first || g(q, Q_USED) == 0 { continue; }
+                if self.model < 51 && g(q, Q_ARRAY) != 0 {
+                    // Each on its own.
+                    let mut i = 0u64;
+                    while i < g(q, Q_COUNT) { if g(g(q, Q_PAIR), i) != 0 { let e = s.binds.push(&mut self.a); put(e, X_LETTER, l); put(e, X_SLOT, g(q, Q_SLOT) + i); put(e, X_COUNT, 1); put(e, X_WHAT, q); put(e, X_NTH, i); } i += 1; }
+                } else { let e = s.binds.push(&mut self.a); put(e, X_LETTER, l); put(e, X_SPACE, g(q, Q_SPACE)); put(e, X_SLOT, g(q, Q_SLOT)); put(e, X_COUNT, count); put(e, X_WHAT, q); put(e, X_NTH, NONE); }
+            }
+        }
+        // In the order of their registers.
+        let n = s.binds.count;
+        let key = |e: u64| -> u64 { g(e, X_LETTER) << 62 | (g(e, X_SPACE) & 0x3FFFFFFF) << 32 | g(e, X_SLOT) & 0xFFFFFFFF };
+        let mut i = 1u64;
+        let t = self.a.words(X_WORDS);
+        while i < n {
+            crate::own::copy(t, s.binds.record(i), 8 * X_WORDS);
+            let mut j = i;
+            while j > 0 && key(s.binds.record(j - 1)) > key(t) { crate::own::copy(s.binds.record(j), s.binds.record(j - 1), 8 * X_WORDS); j -= 1; }
+            crate::own::copy(s.binds.record(j), t, 8 * X_WORDS);
+            i += 1;
+        }
+        i = 0;
+        let mut id = [0u64; 4];
+        while i < n {
+            let e = s.binds.record(i);
+            let l = g(e, X_LETTER);
+            put(e, X_ID, id[l as usize]);
+            if g(e, X_CONSTANTS) != 0 { put(g(e, X_WHAT), B_ID, id[l as usize]); } else { put(g(e, X_WHAT), Q_ID, id[l as usize]); }
+            id[l as usize] += 1;
+            if i > 0 {
+                // Two of the program's own choice in one place.
+                let f = s.binds.record(i - 1);
+                if g(f, X_LETTER) == l && g(f, X_SPACE) == g(e, X_SPACE) && g(f, X_SLOT) + g(f, X_COUNT) > g(e, X_SLOT) {
+                    let (a, b) = (self.bound_name(e), self.bound_name(f));
+                    let n = self.node(E_NAME, self.tokens.record(0), 0, 0, 0, 0);
+                    return self.bad(n, 4500, &[said(b"overlapping register semantics not yet implemented: '"), a, said(b"' and '"), b, said(b"'")]);
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        let mut n = 0u64;
+        while i < self.e.shared.count { let h = self.e.shared.get(i); if g(h, H_USED) != 0 { put(h, H_ID, n); n += 1; } i += 1; }
+        i = 0;
+        n = 0;
+        while i < self.e.arrays.count { let h = self.e.arrays.get(i); if g(h, H_USED) != 0 { put(h, H_ID, n); n += 1; } i += 1; }
+        Ok(())
+    }
+    pub fn bound_name(&mut self, e: u64) -> Bytes {
+        let w = g(e, X_WHAT);
+        if g(e, X_CONSTANTS) != 0 { return word(g(w, B_NAME)); }
+        if g(e, X_NTH) == NONE { return word(g(w, Q_NAME)); }
+        let mut x = Text::new();
+        x.bytes(word(g(w, Q_NAME)));
+        x.byte(91);
+        x.number(g(e, X_NTH));
+        x.byte(93);
+        let b = copy_in(&mut self.a, x.whole());
+        x.release();
+        b
+    }
+
+    // Operands.
+
+    fn from(&self, s: &Sm4, r: u64) -> Where {
+        let i = self.x.at(r);
+        let op = g(i, I_OP);
+        if op == INCOMING && g(i, I_COUNTS) == 0 { return self.input_at(i, r & 3, 0, 0); }
+        if op == CONSTANT && self.stays(r) { return self.constant_at(i, r & 3); }
+        let p = g(s.place, r);
+        where_is(T_TEMP, 1, p / 4, 0, p & 3)
+    }
+    fn input_at(&self, i: u64, part: u64, point: u64, row: u64) -> Where {
+        let k = g(i, I_X);
+        let mut w = if g(i, I_Z) != 0 { where_is(k, 2, g(i, I_Z) - 1, g(i, I_Y), part) } else if k == T_IN || k == T_PATCH { where_is(k, 1, g(i, I_Y), 0, part) } else { where_is(k, 0, 0, 0, part) };
+        w.one = k == T_PRIMITIVE || k == T_POINT_ID;
+        w.plus[0] = point;
+        w.plus[if w.n == 2 { 1 } else { 0 }] |= row;
+        w
+    }
+    fn constant_at(&self, i: u64, part: u64) -> Where {
+        let b = g(i, I_X);
+        let moving = if g(i, I_A) != 0 { g(g(i, I_A), 0) } else { 0 };
+        if self.model < 51 { let mut w = where_is(8, 2, g(b, B_SLOT), g(i, I_Y), part); w.plus[1] = moving; return w; }
+        let mut w = Where { kind: 8, n: 3, at: [g(b, B_ID), g(b, B_SLOT), g(i, I_Y)], plus: [0, 0, moving], part, one: false };
+        if g(i, I_A + 1) != 0 { let r = g(g(i, I_A + 1), 0); match self.x.value(r) { Some(v) => w.at[1] += v, None => w.plus[1] = r } }
+        w
+    }
+    /// Writes an operand: `head` has its components.
+    fn operand_of(&self, s: &mut Sm4, head: u64, w: &Where, marks: u64) {
+        let mut t = head | w.kind << 12 | w.n << 20;
+        let mut k = 0u64;
+        while k < w.n { if w.plus[k as usize] != 0 { t |= (if w.at[k as usize] == 0 { 2 } else { 3 }) << (22 + 3 * k) as u32; } k += 1; }
+        if marks != 0 { t |= 0x80000000; }
+        s.w.u32(t);
+        if marks != 0 { s.w.u32(1 | marks << 6); }
+        k = 0;
+        while k < w.n {
+            let r = w.plus[k as usize];
+            if r == 0 || w.at[k as usize] != 0 { s.w.u32(w.at[k as usize]); }
+            if r != 0 { let p = self.from(s, r); if p.kind == T_TEMP { s.w.u32(0x10000A | p.part << 4); s.w.u32(p.at[0]); } else { self.operand_of(s, 0xA | p.part << 4, &p, 0); } }
+            k += 1;
+        }
+    }
+    /// An operand that is read: what is wanted at each of four places, `UNKNOWN` where it doesn't matter. `marks`: 1 its
+    /// negative, 2 its size. `single`: only the first.
+    fn operand_from(&self, s: &mut Sm4, refs: &[u64; 4], marks: u64, whole: bool, single: bool) {
+        let mut first = UNKNOWN;
+        for r in refs.iter() { if *r != UNKNOWN { first = *r; break; } }
+        if first == UNKNOWN || self.x.op(first) == NUMBER {
+            s.w.u32(if single { 0x4001 } else { 0x4002 });
+            for (k, r) in refs.iter().enumerate() {
+                if single && k != 0 { break; }
+                let mut v = if *r == UNKNOWN { 0 } else { self.x.value(*r).unwrap_or(0) };
+                if marks & 2 != 0 { v = if whole { let e = extended(v); if negative(e) { minus(e) & 0xFFFFFFFF } else { v } } else { v & 0x7FFFFFFF }; }
+                if marks & 1 != 0 && *r != UNKNOWN { v = if whole { minus(extended(v)) & 0xFFFFFFFF } else { v ^ 0x80000000 }; }
+                s.w.u32(v);
+            }
+            return;
+        }
+        let w = self.from(s, first);
+        if w.one { self.operand_of(s, 1, &w, marks); return; }
+        if single { self.operand_of(s, 0xA | w.part << 4, &w, marks); return; }
+        let mut swizzle = 0u64;
+        for (k, r) in refs.iter().enumerate() { let c = if *r == UNKNOWN { w.part } else { self.part_of(s, *r) }; swizzle |= c << (2 * k) as u32; }
+        self.operand_of(s, 6 | swizzle << 4, &w, marks);
+    }
+    fn part_of(&self, s: &Sm4, r: u64) -> u64 { if self.stays(r) { r & 3 } else { g(s.place, r) & 3 } }
+    /// One value.
+    fn scalar_from(&self, s: &mut Sm4, r: u64) { self.operand_from(s, &[r, 0, 0, 0], 0, false, true); }
+    /// A list's values at the first places, the others as the last or as nothing.
+    fn listed(&self, s: &mut Sm4, l: u64, n: u64) { let mut q = [UNKNOWN; 4]; let mut k = 0u64; while k < n && k < 4 { q[k as usize] = g(l, k); k += 1; } self.operand_from(s, &q, 0, false, false); }
+    /// Where an instruction's results go.
+    fn results(&self, s: &Sm4, n: u64) -> Target {
+        let i = self.x.all.get(n);
+        let mut t = Target { kind: T_TEMP, register: 0, mask: 0, from: [NONE; 4] };
+        let d = g(s.direct, n);
+        if d != 0 {
+            let o = self.x.all.get(d);
+            let e = g(o, I_X);
+            t.kind = g(e, S_KIND);
+            t.register = g(e, S_REG);
+            let c = g(o, I_COUNTS) & 15;
+            let mut j = 0u64;
+            while j < c { let at = g(o, I_Z) >> (2 * j) as u32 & 3; t.mask |= 1 << at as u32; t.from[at as usize] = g(g(o, I_A), j) & 3; j += 1; }
+            return t;
+        }
+        let mut c = 0u64;
+        while c < g(i, I_N) { if g(i, I_USED) >> c as u32 & 1 != 0 { let p = g(s.place, n << 2 | c); t.register = p / 4; t.mask |= 1 << (p & 3) as u32; t.from[(p & 3) as usize] = c; } c += 1; }
+        t
+    }
+    fn target(&self, s: &mut Sm4, t: &Target) {
+        if t.kind == T_TEMP || t.kind == T_OUT { s.w.u32(2 | t.mask << 4 | t.kind << 12 | 1 << 20); s.w.u32(t.register); }
+        else { s.w.u32(1 | t.kind << 12); }
+    }
+    fn nowhere(&self, s: &mut Sm4) { s.w.u32(0xD000); }
+
+    // Instructions.
+
+    fn starts(&self, s: &mut Sm4) -> u64 { let at = s.w.size; s.w.u32(0); at }
+    fn ends(&self, s: &mut Sm4, at: u64, word: u64) {
+        let n = (s.w.size - at) / 4;
+        s.w.set(at, word | n << 24);
+        let op = word & 0x7FF;
+        let c = &mut s.counts;
+        c[0] += 1;
+        let kind = if op == 0 || op >= 14 && op <= 17 || op == 24 || op == 25 || op == 26 || op == 29 || op == 47 || op >= 49 && op <= 52 || op == 56 || op == 57 || op >= 64 && op <= 68 || op == 75 || op == 77 || op == 11 || op == 12 || op >= 122 && op <= 125 { 4 }
+            else if op == 30 || op >= 32 && op <= 39 || op == 41 || op == 42 { 5 } else if op == 78 || op >= 79 && op <= 81 || op == 83 || op == 84 || op == 85 || op == 1 || op == 60 || op == 87 || op == 59 { 6 }
+            else if op == 62 || op == 2 || op == 7 || op == 18 || op == 4 { 7 } else if op == 31 || op == 3 || op == 8 || op == 13 || op == 76 { 8 } else if op == 54 { 19 } else if op == 55 { 20 } else if op == 9 || op == 118 { 12 } else if op == 19 || op == 117 { 13 }
+            else if op == 69 { 14 } else if op == 45 || op == 46 || op == 163 || op == 72 { 15 } else if op == 70 || op == 71 { 16 } else if op == 74 { 17 } else if op == 73 { 18 } else if op == 109 || op == 127 { 26 } else if op == 108 { 27 }
+            else if op == 27 || op == 28 || op == 43 || op == 86 || op == 201 || op == 202 || op >= 214 && op <= 217 { 21 } else if op == 190 { 34 } else if op >= 169 && op <= 189 && op != 178 && op != 179 { 35 } else { 0 };
+        if kind != 0 { c[kind as usize] += 1; }
+        if op == 26 || op >= 64 && op <= 67 { c[21] += 1; }
+    }
+    fn plain_op(&self, s: &mut Sm4, op: u64) { let at = self.starts(s); self.ends(s, at, op); }
+    /// Whether an instruction comes to any code.
+    fn is_something(&self, s: &Sm4, n: u64) -> bool {
+        let i = self.x.all.get(n);
+        let op = g(i, I_OP);
+        if op == GONE { return false; }
+        if op != COPY { return true; }
+        self.copied_parts(s, i).mask != 0
+    }
+    /// What a copy really moves.
+    fn copied_parts(&self, s: &Sm4, i: u64) -> Target {
+        let mut t = Target { kind: T_TEMP, register: 0, mask: 0, from: [NONE; 4] };
+        if g(i, I_A) == 0 { return t; }
+        let mut j = 0u64;
+        while j < g(i, I_Z) {
+            let r = g(g(i, I_A), j);
+            let to = g(s.place, g(i, I_X) << 2 | g(i, I_Y) >> (2 * j) as u32 & 3);
+            t.register = to / 4;
+            if self.stays(r) || g(s.place, r) != to { t.mask |= 1 << (to & 3) as u32; t.from[(to & 3) as usize] = j; }
+            j += 1;
+        }
+        t
+    }
+    fn after(&self, s: &Sm4, code: &List, k: u64, to: u64) -> u64 { let mut k = k + 1; while k < to && !self.is_something(s, code.get(k)) { k += 1; } k }
+    fn op_at(&self, code: &List, k: u64, to: u64) -> u64 { if k < to { g(self.x.all.get(code.get(k)), I_OP) } else { 0 } }
+
+    fn code_of(&mut self, s: &mut Sm4, code: &List, from: u64, to: u64) {
+        let mut k = from;
+        while k < to {
+            let n = code.get(k);
+            let i = self.x.all.get(n);
+            let op = g(i, I_OP);
+            if op == IF {
+                let mut next = self.after(s, code, k, to);
+                let mut no = 0u64;
+                if self.op_at(code, next, to) == ELSE {
+                    // Only the other way does something.
+                    no = 1;
+                    put(self.x.all.get(code.get(next)), I_OP, GONE);
+                    next = self.after(s, code, next, to);
+                }
+                let what = self.op_at(code, next, to);
+                if what == ENDIF { put(self.x.all.get(code.get(next)), I_OP, GONE); k += 1; continue; }
+                let end = self.after(s, code, next, to);
+                let test = if no == 0 { 0x40000 } else { 0 };
+                let at = self.starts(s);
+                self.scalar_from(s, g(g(i, I_A), 0));
+                if (what == BREAK || what == CONTINUE) && self.op_at(code, end, to) == ENDIF { self.ends(s, at, if what == BREAK { 3 } else { 8 } | test); k = end + 1; continue; }
+                self.ends(s, at, 31 | test);
+                k += 1;
+                continue;
+            }
+            if op == ELSE && self.op_at(code, self.after(s, code, k, to), to) == ENDIF { k += 1; continue; }
+            self.one_of(s, n, i, op);
+            k += 1;
+        }
+    }
+    fn one_of(&mut self, s: &mut Sm4, n: u64, i: u64, op: u64) {
+        if op == GONE { return; }
+        if op <= LAST_SINGLE { self.one_by_one(s, n, i, op); return; }
+        if op == COPY {
+            let t = self.copied_parts(s, i);
+            if t.mask == 0 { return; }
+            let at = self.starts(s);
+            self.target(s, &t);
+            let mut q = [UNKNOWN; 4];
+            for (k, f) in t.from.iter().enumerate() { if *f != NONE { q[k] = g(g(i, I_A), *f); } }
+            let one = t.mask & (t.mask - 1) == 0;
+            if one { for r in q.iter() { if *r != UNKNOWN { q = [*r, 0, 0, 0]; break; } } }
+            self.operand_from(s, &q, 0, false, one);
+            self.ends(s, at, 54);
+            return;
+        }
+        if op == OUTPUT {
+            let e = g(i, I_X);
+            let mut t = Target { kind: g(e, S_KIND), register: g(e, S_REG), mask: 0, from: [NONE; 4] };
+            let mut q = [UNKNOWN; 4];
+            let mut j = 0u64;
+            while j < g(i, I_COUNTS) & 15 { let at = g(i, I_Z) >> (2 * j) as u32 & 3; t.mask |= 1 << at as u32; q[at as usize] = g(g(i, I_A), j); j += 1; }
+            let at = self.starts(s);
+            self.target(s, &t);
+            // One that has a single component takes it from the first place.
+            let one = t.mask & (t.mask - 1) == 0;
+            if one { for r in q.iter() { if *r != UNKNOWN { q = [*r, 0, 0, 0]; break; } } }
+            self.operand_from(s, &q, marks_of(i, 0), false, one);
+            self.ends(s, at, 54 | if g(i, I_MARKS) & SATURATED != 0 { 0x2000 } else { 0 });
+            return;
+        }
+        if op == INCOMING || op == IMMEDIATE || op == LOAD_ARRAY || op == CONSTANT { self.moved_in(s, n, i, op); return; }
+        if op == STORE_ARRAY {
+            let mut w = where_is(3, 2, g(g(i, I_X), H_ID), g(i, I_Y), 0);
+            if g(i, I_A + 1) != 0 { w.plus[1] = g(g(i, I_A + 1), 0); }
+            let (mut q, mut mask) = ([UNKNOWN; 4], 0u64);
+            let mut j = 0u64;
+            while j < g(i, I_COUNTS) & 15 { let at = g(i, I_Z) >> (2 * j) as u32 & 3; mask |= 1 << at as u32; q[at as usize] = g(g(i, I_A), j); j += 1; }
+            let at = self.starts(s);
+            self.operand_of(s, 2 | mask << 4, &w, 0);
+            self.operand_from(s, &q, 0, false, false);
+            self.ends(s, at, 54);
+            s.counts[19] -= 1;
+            s.counts[11] += 1;
+            return;
+        }
+        if op == DOT {
+            let t = self.results(s, n);
+            let c = g(i, I_COUNTS) & 15;
+            let at = self.starts(s);
+            self.target(s, &t);
+            let mut a = 0u64;
+            while a < 2 { let l = g(i, I_A + a); let mut q = [UNKNOWN; 4]; let mut j = 0u64; while j < c { q[j as usize] = g(l, j); j += 1; } self.operand_from(s, &q, marks_of(i, a), false, false); a += 1; }
+            self.ends(s, at, 13 + c | controls(i, t.mask));
+            return;
+        }
+        if op == WIDE { self.wide_of(s, n, i); return; }
+        if op == FETCH { self.fetch_of(s, n, i); return; }
+        if op == EFFECT { self.effect_of(s, n, i); return; }
+        if op == DISCARD || op == SWITCH { let at = self.starts(s); self.scalar_from(s, g(g(i, I_A), 0)); self.ends(s, at, if op == SWITCH { 76 } else { 13 | 0x40000 }); return; }
+        if op == CASE { let at = self.starts(s); s.w.u32(0x4001); s.w.u32(g(i, I_X)); self.ends(s, at, 6); return; }
+        let code = if op == ELSE { 18 } else if op == ENDIF { 21 } else if op == LOOP { 48 } else if op == ENDLOOP { 22 } else if op == BREAK { 2 } else if op == CONTINUE { 7 } else if op == DEFAULT { 10 } else if op == ENDSWITCH { 23 } else { 58 };
+        self.plain_op(s, code);
+    }
+    fn one_by_one(&mut self, s: &mut Sm4, n: u64, i: u64, op: u64) {
+        let t = self.results(s, n);
+        if t.mask == 0 { return; }
+        let single = t.mask & (t.mask - 1) == 0;
+        let mut code = number_for(op) | controls(i, t.mask);
+        let at = self.starts(s);
+        if op == COS || op == UREM || op == IMUL { self.nowhere(s); }
+        self.target(s, &t);
+        if op == SIN || op == UDIV || op == UHIGH || op == IHIGH { self.nowhere(s); }
+        if op == RCP && self.model < 50 { code = code & !0x7FF | 14; s.w.u32(0x4002); for _ in 0..4 { s.w.u32(ONE); } }
+        if op == SAT { code |= 0x2000; }
+        let whole = op == IADD || op >= IMUL && op <= UMAX || op == INEG || op >= ILT && op <= UGE || op == IMAD || op == ITOF || op == UTOF;
+        let mut a = 0u64;
+        while a < 6 {
+            let l = g(i, I_A + a);
+            if l == 0 { a += 1; continue; }
+            let mut q = [UNKNOWN; 4];
+            for (k, f) in t.from.iter().enumerate() { if *f != NONE { q[k] = g(l, *f); } }
+            if single { for r in q.iter() { if *r != UNKNOWN { q = [*r, 0, 0, 0]; break; } } }
+            let mut m = marks_of(i, a);
+            if op == NEG { m ^= 1; } else if op == ABS { m = 2; }
+            self.operand_from(s, &q, m, whole, single);
+            a += 1;
+        }
+        self.ends(s, at, code);
+    }
+    /// Loads of registers whose numbers are computed.
+    fn moved_in(&mut self, s: &mut Sm4, n: u64, i: u64, op: u64) {
+        let t = self.results(s, n);
+        if t.mask == 0 { return; }
+        let first = if g(i, I_A) != 0 { g(g(i, I_A), 0) } else { 0 };
+        let mut swizzle = 0u64;
+        let mut some = 0u64;
+        for f in t.from.iter() { if *f != NONE { some = *f; break; } }
+        for (k, f) in t.from.iter().enumerate() { swizzle |= (if *f == NONE { some } else { *f }) << (2 * k) as u32; }
+        if op == CONSTANT && g(g(i, I_X), B_TEXTURE) != 0 {
+            // From a texture buffer: a read of the register's four.
+            let mut row = [UNKNOWN; 4];
+            if first != 0 {
+                let c = t.mask.trailing_zeros() as u64;
+                if g(i, I_Y) != 0 { let at = self.starts(s); let one = Target { kind: t.kind, register: t.register, mask: 1 << c as u32, from: [0; 4] }; self.target(s, &one); self.scalar_from(s, first); s.w.u32(0x4001); s.w.u32(g(i, I_Y)); self.ends(s, at, 30); }
+                else { row = [first; 4]; }
+                let at = self.starts(s);
+                if self.model == 50 { s.w.u32(0x80000042); s.w.u32(0x199983); }
+                self.target(s, &t);
+                if row[0] != UNKNOWN { self.operand_from(s, &row, 0, false, false); } else { s.w.u32(0x100006 | c * 0x550); s.w.u32(t.register); }
+                self.buffer_operand(s, g(i, I_X), swizzle);
+                self.ends(s, at, 45 | if self.model == 50 { 0x80000000 } else { 0 });
+                return;
+            }
+            let at = self.starts(s);
+            if self.model == 50 { s.w.u32(0x80000042); s.w.u32(0x199983); }
+            self.target(s, &t);
+            s.w.u32(0x4002);
+            for _ in 0..4 { s.w.u32(g(i, I_Y)); }
+            self.buffer_operand(s, g(i, I_X), swizzle);
+            self.ends(s, at, 45 | if self.model == 50 { 0x80000000 } else { 0 });
+            return;
+        }
+        let w = if op == CONSTANT { self.constant_at(i, 0) }
+            else if op == IMMEDIATE { let mut w = where_is(9, 1, g(i, I_Y), 0, 0); w.plus[0] = first; w }
+            else if op == LOAD_ARRAY { let mut w = where_is(3, 2, g(g(i, I_X), H_ID), g(i, I_Y), 0); w.plus[1] = first; w }
+            else { let (p, r) = (first, if g(i, I_A + 1) != 0 { g(g(i, I_A + 1), 0) } else { 0 }); self.input_at(i, 0, if g(i, I_Z) != 0 { p } else { 0 }, if g(i, I_Z) != 0 { r } else { p | r }) };
+        let at = self.starts(s);
+        self.target(s, &t);
+        self.operand_of(s, 6 | swizzle << 4, &w, 0);
+        self.ends(s, at, 54);
+        if op == LOAD_ARRAY { s.counts[19] -= 1; s.counts[11] += 1; }
+    }
+    fn buffer_operand(&self, s: &mut Sm4, b: u64, swizzle: u64) { let w = if self.model < 51 { where_is(7, 1, g(b, B_SLOT), 0, 0) } else { where_is(7, 2, g(b, B_ID), g(b, B_SLOT), 0) }; self.operand_of(s, 6 | swizzle << 4, &w, 0); }
+    fn wide_of(&mut self, s: &mut Sm4, n: u64, i: u64) {
+        let t = self.results(s, n);
+        let code = g(i, I_X);
+        s.features |= 1;
+        if code == 210 || code == 212 { s.features |= 0x20; }
+        let at = self.starts(s);
+        self.target(s, &t);
+        let mut a = 0u64;
+        while a < 3 {
+            let l = g(i, I_A + a);
+            let c = (g(i, I_COUNTS) >> (4 * a) as u32) & 15;
+            if c == 1 { self.scalar_from(s, g(l, 0)); }
+            else if c == 2 {
+                let (u, v) = (g(l, 0), g(l, 1));
+                if self.x.op(u) == NUMBER { s.w.u32(0x5002); for _ in 0..2 { s.w.u32(self.x.value(u).unwrap_or(0)); s.w.u32(self.x.value(v).unwrap_or(0)); } } else { self.operand_from(s, &[u, v, u, v], marks_of(i, a), false, false); }
+            }
+            a += 1;
+        }
+        self.ends(s, at, code);
+    }
+    /// A resource as an operand.
+    fn thing(&self, r: u64) -> Where {
+        let i = self.x.at(r);
+        let q = g(i, I_X);
+        let o = g(g(q, Q_TYPE), Y_OBJECT);
+        let kind = if is_sampler(o) { 6 } else if is_written(o) { 30 } else { 7 };
+        let slot = g(q, Q_SLOT) + g(i, I_Y);
+        if self.model < 51 { return where_is(kind, 1, slot, 0, 0); }
+        let mut w = where_is(kind, 2, g(q, Q_ID), slot, 0);
+        if g(i, I_COUNTS) != 0 { let m = g(g(i, I_A), 0); match self.x.value(m) { Some(v) => w.at[1] += v, None => { w.plus[1] = m; w.at[1] = g(q, Q_SLOT); } } }
+        w
+    }
+    fn fetch_of(&mut self, s: &mut Sm4, n: u64, i: u64) {
+        let t = self.results(s, n);
+        if t.mask == 0 { return; }
+        let x = g(i, I_X);
+        let (what, sampler) = (if g(i, I_A + 1) != 0 { g(g(i, I_A + 1), 0) } else { 0 }, if g(i, I_A + 2) != 0 { g(g(i, I_A + 2), 0) } else { 0 });
+        let mut swizzle = 0u64;
+        for (k, f) in t.from.iter().enumerate() { swizzle |= (if *f == NONE { k as u64 } else { *f }) << (2 * k) as u32; }
+        let list = |a: u64| -> (u64, u64) { (g(i, I_A + a), (g(i, I_COUNTS) >> (4 * a) as u32) & 15) };
+        let at = self.starts(s);
+        let mut code = x;
+        // Offsets, and what kind of resource it is.
+        let offset = g(i, I_Y);
+        let kinds = self.model == 50 && what != 0 && x != LOD && x != SAMPLEPOS && x != SAMPLEINFO;
+        if offset != 0 || kinds { code |= 0x80000000; }
+        if offset != 0 { s.w.u32(1 | (offset & 0xFFF) << 9 | if kinds { 0x80000000 } else { 0 }); }
+        if kinds {
+            let y = g(g(self.x.at(what), I_X), Q_TYPE);
+            let d = dimension(g(y, Y_OBJECT));
+            s.w.u32(0x80000002 | d << 6 | if d == 12 { stride(y) << 11 } else { 0 });
+            s.w.u32(3 | gives(y) << 6);
+        }
+        self.target(s, &t);
+        if x >= EVAL_SNAPPED && x <= EVAL_CENTROID {
+            let l = g(i, I_A);
+            let mut q = [UNKNOWN; 4];
+            for (k, f) in t.from.iter().enumerate() { if *f != NONE { q[k] = g(l, *f); } }
+            self.operand_from(s, &q, 0, false, false);
+            let (e, c) = list(3);
+            if x == EVAL_SAMPLE { self.scalar_from(s, g(e, 0)); } else if x == EVAL_SNAPPED { self.listed(s, e, c); }
+            self.ends(s, at, code);
+            return;
+        }
+        let (l, c) = list(0);
+        if x == RESINFO { code |= 0x1000; self.scalar_from(s, g(l, 0)); }
+        else if x == LD_RAW || x == LD_STRUCTURED { self.scalar_from(s, g(l, 0)); if x == LD_STRUCTURED { self.scalar_from(s, g(g(i, I_A + 3), 0)); } }
+        else if x == SAMPLEINFO { code |= 0x800; } else if x == SAMPLEPOS || x == BUFINFO { }
+        else { self.listed(s, l, c); }
+        if x == GATHER4_PO || x == GATHER4_PO_C { let (e, c) = list(4); self.listed(s, e, c); }
+        if what != 0 {
+            let w = self.thing(what);
+            self.operand_of(s, 6 | swizzle << 4, &w, 0);
+            if x == LD_TYPED { let e = g(g(g(self.x.at(what), I_X), Q_TYPE), Y_ELEMENT); if !(g(e, Y_FLAT) == 1 && g(e, Y_NORM) == 0 && !(g(e, Y_BASE) >= HALF)) { s.features |= 0x800; } }
+        } else if x == LD_RAW { let w = where_is(31, 1, g(g(i, I_WEB), H_ID), 0, 0); self.operand_of(s, 6 | swizzle << 4, &w, 0); }
+        else { s.w.u32(0xE006 | swizzle << 4); }
+        if sampler != 0 { let w = self.thing(sampler); if x >= GATHER4 && x <= GATHER4_PO_C && x != SAMPLEPOS && x != SAMPLEINFO { self.operand_of(s, 0xA | (g(i, I_Z) >> 8 & 3) << 4, &w, 0); } else { self.operand_of(s, 0, &w, 0); } }
+        let (e, c) = list(3);
+        if x == SAMPLE_D { self.listed(s, e, c); let (f, d) = list(4); self.listed(s, f, d); }
+        else if c != 0 && (x == SAMPLE_B || x == SAMPLE_L || x == SAMPLE_C || x == SAMPLE_C_LZ || x == LD_MS || x == SAMPLEPOS || x == GATHER4_C || x == GATHER4_PO_C) { self.scalar_from(s, g(e, 0)); }
+        self.ends(s, at, code);
+        if x == LD_RAW && what != 0 || x == LD_STRUCTURED { s.counts[15] += 1; }
+    }
+    fn effect_of(&mut self, s: &mut Sm4, n: u64, i: u64) {
+        let x = g(i, I_X);
+        let at = self.starts(s);
+        if x == EMIT || x == CUT {
+            if self.model < 50 { self.ends(s, at, if x == EMIT { 19 } else { 9 }); return; }
+            s.w.u32(0x110000);
+            s.w.u32(g(i, I_Y));
+            self.ends(s, at, x);
+            return;
+        }
+        if x == SYNC { self.ends(s, at, x | g(i, I_Y) << 11); return; }
+        if g(i, I_N) != 0 { let t = self.results(s, n); self.target(s, &t); }
+        let (l, c) = (g(i, I_A + 1), (g(i, I_COUNTS) >> 4) & 15);
+        let (v, m) = (g(i, I_A + 2), (g(i, I_COUNTS) >> 8) & 15);
+        let w = if g(i, I_A) != 0 { self.thing(g(g(i, I_A), 0)) } else { where_is(31, 1, g(g(i, I_Z), H_ID), 0, 0) };
+        let store = x == STORE_TYPED || x == STORE_RAW || x == STORE_STRUCTURED;
+        self.operand_of(s, if store { 2 | ((1 << m as u32) - 1) << 4 } else { 0 }, &w, 0);
+        if x == STORE_STRUCTURED { self.scalar_from(s, g(l, 0)); self.scalar_from(s, g(l, 1)); } else if c == 1 { self.scalar_from(s, g(l, 0)); } else if c > 1 { self.listed(s, l, c); }
+        if store { if m == 1 { self.scalar_from(s, g(v, 0)); } else { self.listed(s, v, m); } if w.kind != 31 { s.counts[36] += 1; } }
+        else { let mut j = 0u64; while j < m { self.scalar_from(s, g(v, j)); j += 1; } }
+        self.ends(s, at, x);
+    }
+
+    // Declarations.
+
+    fn ends_declared(&self, s: &mut Sm4, at: u64, word: u64) { let n = (s.w.size - at) / 4; s.w.set(at, word | n << 24); }
+    fn shader(&mut self, s: &mut Sm4, code: &List) {
+        let stage = self.stage;
+        let kind = if stage == PS { 0 } else if stage == VS { 1 } else if stage == GEOMETRY { 2 } else if stage == HS { 3 } else if stage == DS { 4 } else { 5 };
+        s.w.u32(kind << 16 | if stage == CS && self.model < 50 { 0x40 } else { (self.model / 10) << 4 | self.model % 10 });
+        s.w.u32(0);
+        let one = |s: &mut Sm4, word: u64| { s.w.u32(word | 1 << 24); };
+        if stage == HS {
+            one(s, 113);
+            one(s, 147 | self.io.points << 11);
+            one(s, 148 | self.io.made << 11);
+            one(s, 149 | self.io.domain << 11);
+            one(s, 150 | self.io.partition << 11);
+            one(s, 151 | self.io.shape << 11);
+            if self.io.most_factor != 0 { s.w.u32(152 | 2 << 24); s.w.u32(self.io.most_factor); }
+        } else if stage == DS { one(s, 147 | self.io.points << 11); one(s, 149 | self.io.domain << 11); }
+        let mut flags = if self.model >= 41 || stage == CS { 1 << 11 } else { 0 };
+        let mut k = 0u64;
+        while k < code.count { let i = self.x.all.get(code.get(k)); let op = g(i, I_OP); if op == WIDE { flags |= 1 << 12; if g(i, I_X) == 210 || g(i, I_X) == 212 { flags |= 1 << 17; } } else if op == MSAD { flags |= 1 << 18; s.features |= 0x40; } k += 1; }
+        if self.io.early { flags |= 1 << 13; }
+        if stage != CS && self.model < 50 { k = 0; while k < s.binds.count { let e = s.binds.record(k); if g(e, X_CONSTANTS) == 0 && dimension(g(g(g(e, X_WHAT), Q_TYPE), Y_OBJECT)) >= 11 { flags |= 1 << 14; } k += 1; } }
+        if self.flags & 4 != 0 && self.model >= 41 { flags |= 1 << 15; }
+        if flags != 0 { one(s, 106 | flags); }
+        // The numbers that it brings with it.
+        let rows = self.e.immediate.count / 4;
+        k = 0;
+        let mut own = false;
+        while k < code.count { if g(self.x.all.get(code.get(k)), I_OP) == IMMEDIATE { own = true; } k += 1; }
+        if own { s.w.u32(0x1835); s.w.u32(2 + 4 * rows); k = 0; while k < 4 * rows { s.w.u32(self.e.immediate.get(k)); k += 1; } s.counts[2] = rows; }
+        self.resources_of(s);
+
+        // Each phase has its own inputs and registers.
+        let mut from = 0u64;
+        let mut first = true;
+        loop {
+            let mut to = from;
+            while to < code.count && g(self.x.all.get(code.get(to)), I_OP) != PHASE { to += 1; }
+            if stage == HS { one(s, if first { 114 } else { 115 }); }
+            self.seen(s, from, to);
+            self.phase_of(s, first, code, from, to);
+            self.code_of(s, code, from, to);
+            self.plain_op(s, 62);
+            if to >= code.count { break; }
+            first = false;
+            from = to + 1;
+        }
+        s.w.set(4, s.w.size / 4);
+        s.counts[1] = s.registers;
+    }
+    fn resources_of(&mut self, s: &mut Sm4) {
+        let new = self.model >= 51;
+        for l in [LETTER_B, LETTER_S, LETTER_T, LETTER_U].iter() {
+            let mut k = 0u64;
+            while k < s.binds.count {
+                let e = s.binds.record(k);
+                k += 1;
+                if g(e, X_LETTER) != *l { continue; }
+                let q = g(e, X_WHAT);
+                let at = self.starts(s);
+                let slots = |s: &mut Sm4, kind: u64, head: u64| {
+                    if new { s.w.u32(0x306E46 & !0xFFF | 0xE46 | kind << 12); s.w.u32(g(e, X_ID)); s.w.u32(g(e, X_SLOT)); s.w.u32(if g(e, X_COUNT) == NONE { NONE } else { g(e, X_SLOT) + g(e, X_COUNT) - 1 }); } else { s.w.u32(0x100000 | head | kind << 12); s.w.u32(g(e, X_SLOT)); }
+                };
+                if g(e, X_CONSTANTS) != 0 && *l == LETTER_B {
+                    if new { slots(s, 8, 0); s.w.u32(g(q, B_REACH)); s.w.u32(g(e, X_SPACE)); } else { s.w.u32(0x208E46); s.w.u32(g(e, X_SLOT)); s.w.u32(g(q, B_REACH)); }
+                    self.ends_declared(s, at, 89 | g(q, B_MOVING) << 11);
+                    continue;
+                }
+                if g(e, X_CONSTANTS) != 0 { slots(s, 7, 0); s.w.u32(0x6666); if new { s.w.u32(g(e, X_SPACE)); } self.ends_declared(s, at, 88 | 1 << 11); continue; }
+                let y = g(q, Q_TYPE);
+                let o = g(y, Y_OBJECT);
+                if *l == LETTER_S { slots(s, 6, 0); if new { s.w.u32(g(e, X_SPACE)); } self.ends_declared(s, at, 90 | if g(q, Q_FLAGS) & 8 != 0 { 1 << 11 } else { 0 }); continue; }
+                let d = dimension(o);
+                let u = *l == LETTER_U;
+                slots(s, if u { 30 } else { 7 }, 0);
+                let mut word = if d == 11 { if u { 157 } else { 161 } } else if d == 12 { if u { 158 } else { 162 } } else if u { 156 | d << 11 } else { 88 | d << 11 };
+                if d == 12 { s.w.u32(stride(y)); } else if d != 11 { s.w.u32(gives(y)); }
+                if new { s.w.u32(g(e, X_SPACE)); }
+                if d == 4 || d == 9 { word |= (g(y, Y_SAMPLES) & 0x7F) << 16; }
+                let f = g(q, Q_FLAGS);
+                if u { if f & 4 != 0 { word |= 1 << 16; } if f & 64 != 0 { word |= 1 << 17; s.features |= 0x1000; } if f & 1 != 0 { word |= 1 << 23; } if self.stage != PS && self.stage != CS { s.features |= 4; } }
+                self.ends_declared(s, at, word);
+            }
+        }
+    }
+    fn element_at(&self, s: &mut Sm4, e: u64, word: u64, mask: u64, kind: u64, points: u64) {
+        let at = self.starts(s);
+        if kind != T_IN && kind != T_OUT && kind != T_PATCH && kind != T_IN_POINTS && kind != T_OUT_POINTS { s.w.u32(kind << 12 | if kind == T_MASK { 0 } else { 1 }); }
+        else if points != 0 { s.w.u32(0x200002 | mask << 4 | kind << 12); s.w.u32(points); s.w.u32(g(e, S_REG)); }
+        else { s.w.u32(0x100002 | mask << 4 | kind << 12); s.w.u32(g(e, S_REG)); }
+        let c = g(e, S_CODE);
+        if c != 0 && word & 0x7FF != 95 && word & 0x7FF != 101 && word & 0x7FF != 98 { s.w.u32(c); }
+        self.ends_declared(s, at, word);
+        s.counts[3] += 1;
+    }
+    fn phase_of(&mut self, s: &mut Sm4, first: bool, code: &List, from: u64, to: u64) {
+        let stage = self.stage;
+        // What isn't a register.
+        let mut k = 0u64;
+        while k < 64 {
+            if s.special >> k as u32 & 1 != 0 {
+                let at = self.starts(s);
+                s.w.u32(k << 12 | if k == T_THREAD || k == T_GROUP || k == T_IN_GROUP || k == T_DOMAIN { 2 | s.parts[k as usize] << 4 } else if k == T_COVERAGE || k == T_INNER { 1 } else { 0 });
+                self.ends_declared(s, at, 95);
+                s.counts[3] += 1;
+                if k == T_INNER { s.features |= 0x400; }
+                let mut j = 0u64;
+                while j < self.io.inputs.count { let e = self.io.inputs.get(j); if g(e, S_KIND) == k { put(e, S_USED, 15); } j += 1; }
+            }
+            k += 1;
+        }
+        // The registers that are read.
+        for (row, kind) in [(0u64, T_IN), (1, T_IN_POINTS), (2, T_OUT_POINTS), (3, T_PATCH)].iter() {
+            let list = if *kind == T_OUT_POINTS { self.io.outputs } else if *kind == T_PATCH { self.io.patch } else { self.io.inputs };
+            // Of an array that is read at a computed place, all.
+            let mut ranges = List::new(16);
+            let mut r = 0u64;
+            while r < 256 {
+                let m = g(s.reads, 256 * *row + r);
+                if m & 0x100 != 0 {
+                    let mut e = 0u64;
+                    k = 0;
+                    while k < list.count { let c = list.get(k); if g(c, S_REG) == r && g(c, S_OF) > 1 { e = c; break; } k += 1; }
+                    let (mut low, mut high, mut parts) = (r, r, 0u64);
+                    k = 0;
+                    while k < list.count { let c = list.get(k); if e != 0 && g(c, S_OF) == g(e, S_OF) && g(c, S_SIZE) == g(e, S_SIZE) && crate::own::same(g(c, S_NAME), g(e, S_NAME), g(c, S_SIZE)) { low = least(low, g(c, S_REG)); high = most(high, g(c, S_REG)); parts |= ((1 << g(c, S_WIDTH) as u32) - 1) << g(c, S_COL) as u32; } k += 1; }
+                    let mut q = low;
+                    while q <= high { put(s.reads, 256 * *row + q, g(s.reads, 256 * *row + q) & 0x1FF | m & 15 | parts); q += 1; }
+                    let mut known = false;
+                    k = 0;
+                    while k < ranges.count { if g(ranges.record(k), 0) == low { known = true; } k += 1; }
+                    if !known && high > low { let at = ranges.push(&mut self.a); put(at, 0, low); put(at, 1, high - low + 1); }
+                }
+                r += 1;
+            }
+            k = 0;
+            while k < list.count {
+                let e = list.get(k);
+                k += 1;
+                let r = g(e, S_REG);
+                if g(e, S_HIDDEN) != 0 || r > 255 || g(e, S_KIND) != T_IN && g(e, S_KIND) != T_OUT && g(e, S_KIND) != T_PATCH && g(e, S_KIND) != T_IN_POINTS && g(e, S_KIND) != T_OUT_POINTS { continue; }
+                let mask = g(s.reads, 256 * *row + r) & ((1 << g(e, S_WIDTH) as u32) - 1) << g(e, S_COL) as u32;
+                if mask == 0 { continue; }
+                if *kind != T_OUT_POINTS { put(e, S_USED, g(e, S_USED) | mask); }
+                let c = g(e, S_CODE);
+                let word = if stage == PS { (if c == 0 { 98 } else if c >= 6 && c <= 10 { 99 } else { 100 }) | g(e, S_LOOK) << 11 } else if c == 0 { 95 } else if c >= 6 && c <= 10 { 96 } else { 97 };
+                if stage == PS && (c == 10 || g(e, S_LOOK) >= 6) { s.counts[28] = 1; }
+                self.element_at(s, e, word, mask, *kind, if *kind == T_OUT_POINTS { self.io.made } else if *kind == T_PATCH || stage == VS || stage == PS { 0 } else { self.io.points });
+            }
+            k = 0;
+            while k < ranges.count {
+                let at = self.starts(s);
+                let (r, n) = (g(ranges.record(k), 0), g(ranges.record(k), 1));
+                let mask = g(s.reads, 256 * *row + r) & 15;
+                let points = if *kind == T_OUT_POINTS { self.io.made } else if *kind == T_PATCH || stage == VS || stage == PS { 0 } else { self.io.points };
+                s.w.u32(2 | mask << 4 | *kind << 12 | if points != 0 { 2 } else { 1 } << 20);
+                if points != 0 { s.w.u32(points); }
+                s.w.u32(r);
+                s.w.u32(n);
+                self.ends_declared(s, at, 91);
+                k += 1;
+            }
+        }
+        if s.registers != 0 && stage == GEOMETRY { self.temps(s); }
+        if stage == GEOMETRY { s.w.u32(93 | self.io.primitive << 11 | 1 << 24); }
+        // What comes out.
+        let list = if stage == HS && !first { self.io.patch } else { self.io.outputs };
+        k = from;
+        while k < to { let i = self.x.all.get(code.get(k)); if g(i, I_OP) == OUTPUT { self.written(i); } k += 1; }
+        k = 0;
+        while k < self.x.all.count { let d = g(s.direct, k); if d != 0 { self.written(self.x.all.get(d)); } k += 1; }
+        let streams = if stage == GEOMETRY { self.io.streams } else { 1 };
+        let mut t = 0u64;
+        while t < streams {
+            if stage == GEOMETRY { if self.model >= 50 { s.w.u32(143 | 3 << 24); s.w.u32(0x110000); s.w.u32(t); } s.w.u32(92 | self.io.topology[t as usize] << 11 | 1 << 24); }
+            k = 0;
+            while k < list.count {
+                let e = list.get(k);
+                k += 1;
+                if g(e, S_STREAM) != t { continue; }
+                let c = g(e, S_CODE);
+                if g(e, S_KIND) == T_STENCIL { s.features |= 0x200; }
+                self.element_at(s, e, if c == 0 || stage == PS || stage == HS && first { 101 } else if c >= 6 && c <= 10 { 102 } else { 103 }, ((1 << g(e, S_WIDTH) as u32) - 1) << g(e, S_COL) as u32, g(e, S_KIND), 0);
+            }
+            t += 1;
+        }
+        if stage == GEOMETRY {
+            s.w.u32(94 | 2 << 24);
+            s.w.u32(self.io.vertices);
+            if self.io.instances != 0 { s.w.u32(206 | 2 << 24); s.w.u32(self.io.instances); }
+        } else { self.temps(s); }
+        k = 0;
+        while k < self.e.arrays.count { let h = self.e.arrays.get(k); if g(h, H_USED) != 0 { s.w.u32(105 | 4 << 24); s.w.u32(g(h, H_ID)); s.w.u32(g(h, H_ROWS)); s.w.u32(g(h, H_WIDTH)); if first { s.counts[10] += g(h, H_ROWS); } } k += 1; }
+        if stage == CS {
+            k = 0;
+            while k < self.e.shared.count { let h = self.e.shared.get(k); if g(h, H_USED) != 0 { s.w.u32(159 | 4 << 24); s.w.u32(0x11F000); s.w.u32(g(h, H_ID)); s.w.u32(4 * g(h, H_STRIDE) * g(h, H_ROWS)); } k += 1; }
+            s.w.u32(155 | 4 << 24);
+            for n in self.io.threads.iter() { s.w.u32(*n); }
+        }
+    }
+    fn temps(&self, s: &mut Sm4) { if s.registers != 0 { s.w.u32(104 | 2 << 24); s.w.u32(s.registers); } }
+    fn written(&mut self, i: u64) { let e = g(i, I_X); let mut j = 0u64; while j < g(i, I_COUNTS) & 15 { put(e, S_USED, g(e, S_USED) | 1 << (g(i, I_Z) >> (2 * j) as u32 & 3) as u32); j += 1; } }
+}
+
+fn marks_of(i: u64, a: u64) -> u64 { let m = g(i, I_MARKS); (m >> a as u32 & 1) | (m >> (8 + a) as u32 & 1) << 1 }
+/// Whether a result is kept from 0 to 1, and whether it has to be exact.
+fn controls(i: u64, mask: u64) -> u64 { let m = g(i, I_MARKS); (if m & SATURATED != 0 { 0x2000 } else { 0 }) | if m & EXACT != 0 { mask << 19 } else { 0 } }

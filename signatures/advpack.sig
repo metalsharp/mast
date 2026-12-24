@@ -1,0 +1,53 @@
+# advpack.dll, by the pages of the Internet Explorer Advpack.dll Reference.
+dll advpack.dll 0x190000000
+
+module advpack advpub
+IsNTAdmin bool(u32,ptr) implemented
+LaunchINFSection i32(handle,handle,str,u32) implemented
+LaunchINFSectionW i32(handle,handle,wstr,u32) implemented
+LaunchINFSectionEx i32(handle,handle,str,u32) implemented
+LaunchINFSectionExW i32(handle,handle,wstr,u32) implemented
+RunSetupCommand i32(handle,str,str,str,str,ptr,u32,ptr) implemented
+RunSetupCommandW i32(handle,wstr,wstr,wstr,wstr,ptr,u32,ptr) implemented
+ExtractFiles i32(str,str,u32,str,u32,ptr) implemented
+ExtractFilesW i32(wstr,wstr,u32,wstr,u32,ptr) implemented
+ExecuteCab i32(handle,ptr,ptr) implemented
+ExecuteCabW i32(handle,ptr,ptr) implemented
+RegInstall i32(handle,str,ptr) implemented
+RegInstallW i32(handle,wstr,ptr) implemented
+GetVersionFromFile i32(str,ptr,ptr,bool) implemented
+GetVersionFromFileW i32(wstr,ptr,ptr,bool) implemented
+DelNode i32(str,u32) implemented
+DelNodeW i32(wstr,u32) implemented
+DelNodeRunDLL32 i32(handle,handle,str,u32) implemented
+DelNodeRunDLL32W i32(handle,handle,wstr,u32) implemented
+AdvInstallFile i32(handle,str,str,str,str,u32,u32) implemented
+AdvInstallFileW i32(handle,wstr,wstr,wstr,wstr,u32,u32) implemented
+NeedRebootInit u32() implemented
+NeedReboot bool(u32) implemented
+RebootCheckOnInstall i32(handle,str,str,u32) partial
+TranslateInfString i32(str,str,str,str,ptr,u32,ptr,u32) implemented
+TranslateInfStringW i32(wstr,wstr,wstr,wstr,ptr,u32,ptr,u32) implemented
+OpenINFEngine i32(str,str,u32,ptr,u32) implemented
+OpenINFEngineW i32(wstr,wstr,u32,ptr,u32) implemented
+CloseINFEngine i32(ptr) implemented
+TranslateInfStringEx i32(ptr,str,str,str,ptr,u32,ptr,u32) implemented
+TranslateInfStringExW i32(ptr,wstr,wstr,wstr,ptr,u32,ptr,u32) implemented
+RegisterOCX i32(handle,handle,str,u32) implemented
+RegisterOCXW i32(handle,handle,wstr,u32) implemented
+
+# The functions with ANSI texts have two names.
+LaunchINFSectionA = advpack.LaunchINFSection
+LaunchINFSectionExA = advpack.LaunchINFSectionEx
+RunSetupCommandA = advpack.RunSetupCommand
+ExtractFilesA = advpack.ExtractFiles
+ExecuteCabA = advpack.ExecuteCab
+RegInstallA = advpack.RegInstall
+GetVersionFromFileA = advpack.GetVersionFromFile
+DelNodeA = advpack.DelNode
+DelNodeRunDLL32A = advpack.DelNodeRunDLL32
+AdvInstallFileA = advpack.AdvInstallFile
+TranslateInfStringA = advpack.TranslateInfString
+OpenINFEngineA = advpack.OpenINFEngine
+TranslateInfStringExA = advpack.TranslateInfStringEx
+RegisterOCXA = advpack.RegisterOCX

@@ -37,7 +37,12 @@ static void translate(unsigned code, _EXCEPTION_POINTERS *p) {
 static void looks(unsigned, _EXCEPTION_POINTERS *) { calls++; }
 
 __declspec(noinline) static int load(volatile int *p) { return *p; }
+#ifdef __aarch64__
+// The processor gives 0 for it. Microsoft's compiler looks before it divides, and Clang doesn't.
+__declspec(noinline) static int divide(volatile int *a, volatile int *b) { if (!*b) __asm__ volatile("brk #0xF004"); return *a / *b; }
+#else
 __declspec(noinline) static int divide(volatile int *a, volatile int *b) { return *a / *b; }
+#endif
 #ifdef _M_IX86
 // Clang notes for x86 which `try` it is in only before calls that may throw: these are, by pointers that it can't follow.
 static int (*volatile load_at)(volatile int *) = load;

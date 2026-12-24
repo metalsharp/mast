@@ -45,6 +45,8 @@ const OVERLAPPED: u64 = 32;
 const ENDED: u64 = 128;
 /// It is a mailslot, see `mailslot`, whose P_SIZES is a record of its own.
 pub const MAILSLOT: u64 = 256;
+/// Among what another process gets to know, not in P_STATE: an instance that still listens, with the pipe's socket.
+const LISTENS: u64 = 512;
 
 // A served pipe's record, which its instances in this process share.
 const R_NAME: u64 = 0; // a kept C string
@@ -53,7 +55,9 @@ const R_LOCK: u64 = 16;
 const R_INSTANCES: u64 = 24;
 const R_MOST: u64 = 32;
 const R_NEXT: u64 = 40;
-const R_SIZE: u64 = 48;
+/// Another process has the pipe's socket too, by a handle that it inherited: the name isn't this one's to take away.
+const R_SHARED: u64 = 48;
+const R_SIZE: u64 = 56;
 
 const NONE_FD: u64 = 0xFFFFFFFFFFFFFFFF;
 const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFF;
@@ -86,6 +90,8 @@ pub fn pipe_name(name: Wide) -> Option<Wide> {
 /// differ in no case, as a C string.
 fn host_name<S: Sys>(s: &S, rest: Wide) -> u64 {
     let mut h = 0xCBF29CE484222325u64;
+    // Each process's input bridge serves the HID devices for that process.
+    if rest.count > 4 && is_hid(rest) { h ^= s.id() & !3; }
     let mut i = 0u64;
     while i < rest.count {
         let c = text::upper(rest.get(i));
@@ -127,6 +133,16 @@ fn new_pipe(fd: u64, state: u64, readable: bool, writable: bool) -> u64 {
     o
 }
 
+/// FileNameInfo gives the name after a backslash.
+fn name_it<S: Sys>(s: &S, o: u64, rest: Wide) {
+    let mut b = crate::own::Buffer::new(s);
+    b.ascii(b"\\\\\\");
+    b.wide(rest);
+    let full = crate::own::keep_wide(b.done());
+    poke(o + crate::file::FULL, full.at);
+    poke(o + crate::file::FULL + 8, full.count);
+}
+
 // Making and opening them.
 
 pub fn create<S: Sys>(s: &S, name: Wide, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64) -> Result<u64, u64> {
@@ -139,6 +155,7 @@ pub fn create<S: Sys>(s: &S, name: Wide, open_mode: u64, pipe_mode: u64, most: u
     let mut r = s.p(NAMED_PIPES);
     while r != 0 && !same_c(peek(r + R_NAME), host) { r = peek(r + R_NEXT); }
     if r != 0 {
+        settle(s, r);
         // FILE_FLAG_FIRST_PIPE_INSTANCE.
         if open_mode & 0x80000 != 0 { return Err(5); }
         if peek(r + R_MOST) != 255 && peek(r + R_INSTANCES) >= peek(r + R_MOST) { return Err(ERROR_PIPE_BUSY); }
@@ -167,6 +184,7 @@ pub fn create<S: Sys>(s: &S, name: Wide, open_mode: u64, pipe_mode: u64, most: u
     let o = new_pipe(NONE_FD, state, open_mode & 1 != 0, open_mode & 2 != 0);
     poke(o + P_SERVER, r);
     poke(o + P_SIZES, (out_size & 0xFFFFFFFF) | (in_size << 32));
+    name_it(s, o, rest);
     object::open(s, o).map_err(|_| 8)
 }
 fn create_named<S: Sys>(s: &S, name: Wide, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64, security: u64) -> Answer {
@@ -201,13 +219,7 @@ pub fn open<S: Sys>(s: &S, rest: Wide, access: u64, flags: u64) -> Result<u64, u
     let readable = access & 0x80000001 != 0 || access & 0x10000000 != 0;
     let writable = access & 0x40000002 != 0 || access & 0x10000000 != 0;
     let o = new_pipe(fd, state, readable, writable);
-    // FileNameInfo gives the name after a backslash.
-    let mut b = crate::own::Buffer::new(s);
-    b.ascii(b"\\\\\\");
-    b.wide(rest);
-    let full = crate::own::keep_wide(b.done());
-    poke(o + crate::file::FULL, full.at);
-    poke(o + crate::file::FULL + 8, full.count);
+    name_it(s, o, rest);
     object::open(s, o).map_err(|_| 8)
 }
 
@@ -442,10 +454,50 @@ pub fn work(record: u64) -> u64 {
     0
 }
 /// What another process gets to know of a connected end: how it is, and what is left of a message.
-pub fn given(o: u64) -> (u64, u64) { (peek(o + P_STATE) & !SERVER, peek(o + P_LEFT)) }
+pub fn given(o: u64) -> (u64, u64) {
+    if listening(o) != NONE_FD { return (peek(o + P_STATE) | LISTENS | peek(peek(o + P_SERVER) + R_MOST) << 32, peek(o + P_SIZES)); }
+    (peek(o + P_STATE) & !SERVER, peek(o + P_LEFT))
+}
+/// The socket of a server's instance that waits for its client, for another process to serve the pipe with, or no descriptor.
+/// Crashpad starts its handler so: it makes the pipe, and the handler that inherits it asks for its name and goes on with it.
+pub fn listening(o: u64) -> u64 {
+    if peek(o + P_STATE) & (SERVER | CONNECTED | ENDED | MAILSLOT) != SERVER || peek(o + FD) != NONE_FD { return NONE_FD; }
+    peek(peek(o + P_SERVER) + R_SOCKET)
+}
+/// Another process has the pipe of such an instance now.
+pub fn shared(o: u64) { poke(peek(o + P_SERVER) + R_SHARED, 1); }
+/// An instance that another process gave while it listened. This process serves the pipe from now on, and has its lock as
+/// soon as the other one lets go of it.
+fn taken_over<S: Sys>(s: &S, socket: u64, access: u64, how: u64, sizes: u64, rest: Wide) -> u64 {
+    let host = host_name(s, rest);
+    let mut r = s.p(NAMED_PIPES);
+    while r != 0 && !same_c(peek(r + R_NAME), host) { r = peek(r + R_NEXT); }
+    if r != 0 { s.close(socket); } else {
+        r = keep(R_SIZE);
+        let kept = keep(24);
+        crate::own::copy(kept, host, 18);
+        poke(r + R_NAME, kept);
+        poke(r + R_SOCKET, socket);
+        poke(r + R_LOCK, NONE_FD);
+        poke(r + R_MOST, how >> 32);
+        poke(r + R_NEXT, s.p(NAMED_PIPES));
+        s.set_p(NAMED_PIPES, r);
+        settle(s, r);
+    }
+    poke(r + R_INSTANCES, peek(r + R_INSTANCES) + 1);
+    let o = new_pipe(NONE_FD, how & 0xFFFFFFFF & !LISTENS, false, false);
+    poke(o + ACCESS, access);
+    poke(o + P_SERVER, r);
+    poke(o + P_SIZES, sizes);
+    o
+}
+/// Takes the lock of a pipe that came from another process, if that one has let go of it.
+fn settle<S: Sys>(s: &S, r: u64) { if peek(r + R_LOCK) == NONE_FD { if let Ok(lock) = s.lock_served(peek(r + R_NAME)) { poke(r + R_LOCK, lock); } } }
 /// An end that another process gave. Which of the pipe's ends it is matters to nothing that this process can do with it, but
 /// a server's can't be disconnected here.
-pub fn taken(fd: u64, access: u64, state: u64, left: u64) -> u64 {
+pub fn taken<S: Sys>(s: &S, fd: u64, access: u64, state: u64, left: u64, name: Wide) -> u64 {
+    // The name has the two units of a drive before it, see `name_it`.
+    if state & LISTENS != 0 { return if name.count > 3 { taken_over(s, fd, access, state, left, name.from(3)) } else { s.close(fd); 0 }; }
     let o = new_pipe(fd, state, false, false);
     poke(o + ACCESS, access);
     poke(o + P_LEFT, left);
@@ -471,6 +523,7 @@ pub fn ConnectNamedPipe<S: Sys>(s: &S, h: u64, overlapped: u64) -> Answer {
     let state = peek(o + P_STATE);
     if state & SERVER == 0 { return fail(s, 1); }
     if state & CONNECTED != 0 { return fail(s, ERROR_PIPE_CONNECTED); }
+    settle(s, peek(o + P_SERVER));
     // Disconnected by the client, and not yet by the server.
     if peek(o + FD) != NONE_FD { return fail(s, ERROR_NO_DATA); }
     let socket = peek(peek(o + P_SERVER) + R_SOCKET);
@@ -517,7 +570,12 @@ pub fn closed<S: Sys>(s: &S, o: u64) {
     poke(r + R_INSTANCES, left);
     if left != 0 { return; }
     // The last instance: no one serves the pipe now.
-    s.unserve(peek(r + R_NAME), peek(r + R_SOCKET), peek(r + R_LOCK));
+    let (socket, lock) = (peek(r + R_SOCKET), peek(r + R_LOCK));
+    if peek(r + R_SHARED) != 0 || lock == NONE_FD {
+        // Another process serves it still.
+        s.close(socket);
+        if lock != NONE_FD { s.close(lock); }
+    } else { s.unserve(peek(r + R_NAME), socket, lock); }
     let mut at = s.p(NAMED_PIPES);
     if at == r { s.set_p(NAMED_PIPES, peek(r + R_NEXT)); } else {
         while at != 0 && peek(at + R_NEXT) != r { at = peek(at + R_NEXT); }

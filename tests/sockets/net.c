@@ -10,6 +10,8 @@
 #include <ws2tcpip.h>
 #include <mswsock.h>
 #include <mstcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +53,14 @@ static int pair(int family, SOCKET *client, SOCKET *server) {
     return *server != INVALID_SOCKET;
 }
 
+// Whether the process takes next to no processor time for so many milliseconds.
+static int quiet_for(DWORD ms) {
+    FILETIME a, b, k[2], u[2];
+    GetProcessTimes(GetCurrentProcess(), &a, &b, &k[0], &u[0]);
+    Sleep(ms);
+    GetProcessTimes(GetCurrentProcess(), &a, &b, &k[1], &u[1]);
+    return (k[1].dwLowDateTime - k[0].dwLowDateTime) + (u[1].dwLowDateTime - u[0].dwLowDateTime) < ms * 10000 / 5;
+}
 static void streams(void) {
     SOCKET c, s;
     CHECK(pair(AF_INET, &c, &s));
@@ -124,6 +134,11 @@ static void nonblocking(void) {
     FD_ZERO(&rd); FD_SET(c, &rd);
     struct timeval quick = {0, 20000};
     CHECK(select(0, &rd, NULL, NULL, &quick) == 0 && rd.fd_count == 0);
+    // Nor does an error end the wait that doesn't come: the socket can send all the time, and nobody asked for that.
+    struct timeval while_ = {0, 200000};
+    FD_ZERO(&rd); FD_SET(c, &rd); FD_ZERO(&e); FD_SET(c, &e);
+    ULONGLONG began = GetTickCount64();
+    CHECK(select(0, &rd, NULL, &e, &while_) == 0 && !rd.fd_count && !e.fd_count && GetTickCount64() - began >= 150);
     send(s, "now", 3, 0);
     FD_ZERO(&rd); FD_SET(c, &rd);
     CHECK(select(0, &rd, NULL, NULL, &t) == 1);
@@ -136,10 +151,28 @@ static void nonblocking(void) {
     closesocket(l);
     SOCKET d = socket(AF_INET, SOCK_STREAM, 0);
     ioctlsocket(d, FIONBIO, &on);
-    connect(d, (struct sockaddr *)&a, n);
-    FD_ZERO(&w); FD_ZERO(&e);
-    FD_SET(d, &w); FD_SET(d, &e);
-    CHECK(select(0, NULL, &w, &e, &t) == 1 && FD_ISSET(d, &e));
+    CHECK(connect(d, (struct sockaddr *)&a, n) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    for (int i = 0; i < 2; i++) {
+        FD_ZERO(&w); FD_ZERO(&e);
+        FD_SET(d, &w); FD_SET(d, &e);
+        CHECK(select(0, NULL, &w, &e, &t) == 1 && FD_ISSET(d, &e) && !FD_ISSET(d, &w));
+    }
+    // The other end went: whoever waits for errors alone waits on.
+    shutdown(s, SD_SEND);
+    FD_ZERO(&rd); FD_SET(c, &rd);
+    CHECK(select(0, &rd, NULL, NULL, &t) == 1);
+    FD_ZERO(&e); FD_SET(c, &e);
+    began = GetTickCount64();
+    CHECK(select(0, NULL, NULL, &e, &while_) == 0 && GetTickCount64() - began >= 150);
+    // And still sees what comes meanwhile on another socket.
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in ua = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int un = sizeof ua;
+    CHECK(!bind(u, (struct sockaddr *)&ua, un) && !getsockname(u, (struct sockaddr *)&ua, &un));
+    sendto(u, "x", 1, 0, (struct sockaddr *)&ua, un);
+    FD_ZERO(&rd); FD_SET(u, &rd);
+    CHECK(select(0, &rd, NULL, &e, &t) == 1 && FD_ISSET(u, &rd));
+    closesocket(u);
     int error = 0, size = sizeof error;
     CHECK(!getsockopt(d, SOL_SOCKET, SO_ERROR, (char *)&error, &size) && error == WSAECONNREFUSED);
     closesocket(d);
@@ -304,6 +337,8 @@ static void routines_and_events(void) {
     send(c, "sel", 3, 0);
     CHECK(WSAWaitForMultipleEvents(1, &ev, FALSE, 5000, FALSE) == WSA_WAIT_EVENT_0);
     CHECK(!WSAEnumNetworkEvents(s, ev, &ne) && (ne.lNetworkEvents & FD_READ) && ne.iErrorCode[FD_READ_BIT] == 0);
+    // With all told, something unread and room to send, nothing is left to watch for: no time goes by on that.
+    CHECK(quiet_for(300));
     // It made the socket one that doesn't block, and it can't be undone while events are selected.
     u_long off = 0;
     CHECK(ioctlsocket(s, FIONBIO, &off) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
@@ -327,7 +362,16 @@ static void routines_and_events(void) {
     CHECK(!WSAEnumNetworkEvents(l, le, &ne) && (ne.lNetworkEvents & FD_ACCEPT));
     SOCKET t = accept(l, NULL, NULL);
     CHECK(t != INVALID_SOCKET);
+    CHECK(quiet_for(300));
+    // Only the close is wanted: it comes after what was sent before it was received.
+    CHECK(!WSAEventSelect(d, ce, FD_CLOSE));
+    send(t, "last", 4, 0);
     closesocket(t);
+    CHECK(WSAWaitForMultipleEvents(1, &ce, FALSE, 200, FALSE) == WSA_WAIT_TIMEOUT);
+    CHECK(quiet_for(300));
+    CHECK(recv(d, b, sizeof b, 0) == 4);
+    CHECK(WSAWaitForMultipleEvents(1, &ce, FALSE, 5000, FALSE) == WSA_WAIT_EVENT_0);
+    CHECK(!WSAEnumNetworkEvents(d, ce, &ne) && ne.lNetworkEvents == FD_CLOSE);
     closesocket(d);
     closesocket(l);
     WSACloseEvent(le);
@@ -391,6 +435,53 @@ static void extensions(void) {
     CloseHandle(port);
 }
 
+static DWORD WINAPI receiver(void *given) {
+    SOCKET s = *(SOCKET *)given;
+    static char all[600000];
+    int n = 0, r;
+    while ((r = recv(s, all + n, (int)sizeof all - n, 0)) > 0) n += r;
+    int good = n == 300009 && !memcmp(all, "head", 4) && !memcmp(all + 300004, "tail!", 5);
+    for (int i = 0; good && i < 300000; i++) good = all[4 + i] == (char)(i * 7 + i / 251);
+    return good;
+}
+// TransmitFile: a head, a file larger than what a socket holds, and a tail; then a part of it as a request with an offset.
+static void files(void) {
+    SOCKET c, s;
+    CHECK(pair(AF_INET, &c, &s));
+    HANDLE f = CreateFileA("transmit.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    static char data[300000];
+    for (int i = 0; i < 300000; i++) data[i] = (char)(i * 7 + i / 251);
+    DWORD n;
+    CHECK(WriteFile(f, data, sizeof data, &n, NULL));
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    HANDLE t = CreateThread(NULL, 0, receiver, &s, 0, NULL);
+    TRANSMIT_FILE_BUFFERS around = { (void *)"head", 4, (void *)"tail!", 5 };
+    u_long on = 1;
+    ioctlsocket(c, FIONBIO, &on);
+    CHECK(TransmitFile(c, f, 0, 0, NULL, &around, TF_DISCONNECT));
+    WaitForSingleObject(t, 20000);
+    DWORD good = 0;
+    GetExitCodeThread(t, &good);
+    CHECK(good == 1);
+    CloseHandle(t);
+    closesocket(c);
+    closesocket(s);
+    CHECK(pair(AF_INET, &c, &s));
+    WSAOVERLAPPED o = {0};
+    o.Offset = 1000;
+    CHECK(TransmitFile(c, f, 10, 0, &o, NULL, 0) || WSAGetLastError() == ERROR_IO_PENDING);
+    DWORD flags;
+    CHECK(WSAGetOverlappedResult(c, &o, &n, TRUE, &flags) && n == 10);
+    char b[20];
+    CHECK(recv(s, b, sizeof b, 0) == 10 && !memcmp(b, data + 1000, 10));
+    shutdown(c, SD_BOTH);
+    closesocket(c);
+    CHECK(!TransmitFile(c, f, 0, 0, NULL, NULL, 0) && WSAGetLastError() == WSAENOTSOCK);
+    closesocket(s);
+    CloseHandle(f);
+}
+
 static void names(void) {
     struct addrinfo hints = {0}, *list = NULL;
     hints.ai_family = AF_INET;
@@ -428,6 +519,12 @@ static void names(void) {
     char me[256];
     CHECK(!gethostname(me, sizeof me) && me[0] && !strchr(me, '.') == !strstr(me, ".local"));
     CHECK(gethostname(me, 1) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    DWORD here = htonl(INADDR_LOOPBACK);
+    struct in6_addr this_one = IN6ADDR_LOOPBACK_INIT;
+    struct hostent *named = gethostbyaddr((char *)&here, 4, AF_INET);
+    CHECK(named && !strcmp(named->h_name, "localhost") && named->h_length == 4 && *(DWORD *)named->h_addr_list[0] == here && !named->h_addr_list[1]);
+    named = gethostbyaddr((char *)&this_one, 16, AF_INET6);
+    CHECK(named && !strcmp(named->h_name, "localhost") && named->h_addrtype == AF_INET6 && !memcmp(named->h_addr_list[0], &this_one, 16));
     struct hostent *h = gethostbyname("localhost");
     CHECK(h && h->h_addrtype == AF_INET && h->h_length == 4 && h->h_addr_list[0] && *(u_long *)h->h_addr_list[0] == htonl(INADDR_LOOPBACK));
     struct servent *sv = getservbyname("http", "tcp");
@@ -478,6 +575,42 @@ static void children(void) {
     closesocket(l);
 }
 
+// The IP helper's notifications, with what tests/sockets/run.sh writes in the routing socket's place: that the first interface
+// has a new address, 10.1.2.3, and a message for a route.
+static volatile LONG address_news, interface_news, route_news, cancelled_news, address_right;
+static void WINAPI on_address(void *context, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE how) {
+    if (context == (void *)7 && how == MibAddInstance && row && row->InterfaceIndex == 1 && row->Address.Ipv4.sin_addr.s_addr == inet_addr("10.1.2.3")) address_right++;
+    InterlockedIncrement(&address_news);
+}
+static void WINAPI on_six(void *context, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE how) { (void)context; (void)row; (void)how; InterlockedIncrement(&cancelled_news); }
+static void WINAPI on_interface(void *context, MIB_IPINTERFACE_ROW *row, MIB_NOTIFICATION_TYPE how) { (void)context; if (how == MibParameterNotification && row && row->InterfaceIndex == 1) InterlockedIncrement(&interface_news); }
+static void WINAPI on_route(void *context, MIB_IPFORWARD_ROW2 *row, MIB_NOTIFICATION_TYPE how) { (void)context; if (how == MibDeleteInstance && row) InterlockedIncrement(&route_news); }
+static DWORD WINAPI blocked(void *unused) { (void)unused; return NotifyAddrChange(NULL, NULL); }
+static void news(void) {
+    HANDLE a, six, i, r, none, other, t = CreateThread(NULL, 0, blocked, NULL, 0, NULL);
+    CHECK(NotifyUnicastIpAddressChange(AF_INET, on_address, (void *)7, FALSE, &a) == NO_ERROR);
+    CHECK(NotifyUnicastIpAddressChange(AF_INET6, on_six, NULL, FALSE, &six) == NO_ERROR);
+    CHECK(NotifyIpInterfaceChange(AF_UNSPEC, on_interface, NULL, FALSE, &i) == NO_ERROR);
+    CHECK(NotifyRouteChange2(AF_UNSPEC, on_route, NULL, FALSE, &r) == NO_ERROR);
+    OVERLAPPED one = { 0 }, two = { 0 };
+    one.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    two.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(NotifyAddrChange(&none, &one) == ERROR_IO_PENDING);
+    CHECK(NotifyAddrChange(&other, &two) == ERROR_IO_PENDING);
+    CHECK(CancelIPChangeNotify(&two));
+    Sleep(200);
+    printf("listening\n");
+    CHECK(WaitForSingleObject(one.hEvent, 10000) == WAIT_OBJECT_0);
+    CHECK(one.Internal == 0);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    for (int n = 0; n < 100 && !(address_news && interface_news && route_news); n++) Sleep(20);
+    CHECK(address_news == 1 && address_right == 1);
+    CHECK(interface_news == 1);
+    CHECK(route_news == 1);
+    CHECK(cancelled_news == 0);
+    CHECK(CancelMibChangeNotify2(a) == NO_ERROR && CancelMibChangeNotify2(i) == NO_ERROR);
+}
+
 static int child(char **argv) {
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
@@ -503,10 +636,10 @@ int main(int argc, char **argv) {
     struct { const char *name; void (*run)(void); } checks[] = {
         {"streams", streams}, {"ipv6", ipv6}, {"nonblocking", nonblocking}, {"datagrams", datagrams},
         {"options", options}, {"overlapped", overlapped_port}, {"routines", routines_and_events},
-        {"extensions", extensions}, {"names", names}, {"children", children},
+        {"extensions", extensions}, {"files", files}, {"names", names}, {"children", children}, {"news", news},
     };
     for (unsigned i = 0; i < sizeof checks / sizeof *checks; i++) {
-        if (argc > 1 && strcmp(argv[1], checks[i].name)) continue;
+        if (argc > 1 ? strcmp(argv[1], checks[i].name) : checks[i].run == news) continue;
         int before = failures;
         checks[i].run();
         printf("%-12s %s\n", checks[i].name, failures == before ? "ok" : "FAILED");

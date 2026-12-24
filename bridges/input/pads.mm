@@ -1,7 +1,8 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// The pads, see pads.hpp, on the GameController framework, and on Core Haptics for their motors.
+// The pads, see pads.hpp, on the GameController framework, and on Core Haptics for their motors. Those that the framework
+// leaves out come from SDL, see sdl.hpp.
 //
 // MAST_PADS=FILE takes the place of the controllers, for tests: a line for each pad that is there, with its number, the
 // buttons in hexadecimal, both triggers and the four axes. The motors' values are written to FILE.motors.
@@ -11,10 +12,12 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include "../../include/mbi.h"
 #include "pads.hpp"
+#include "sdl.hpp"
 
 // Of ../common/windows.hpp, whose BOOL isn't Objective-C's.
 void say(mbi_log_level level, const char *format, ...) __attribute__((format(printf, 2, 3)));
@@ -23,8 +26,11 @@ void say(mbi_log_level level, const char *format, ...) __attribute__((format(pri
 @interface MastMotor : NSObject {
     CHHapticEngine *_engine;
     id<CHHapticAdvancedPatternPlayer> _player;
+    GCDeviceHaptics *_haptics;
+    GCHapticsLocality _place;
     float _strength, _sharpness;
     BOOL _playing;
+    CFAbsoluteTime _rests;          // no try before then: the engine raised an exception
 }
 - (instancetype)initWith:(GCDeviceHaptics *)haptics at:(GCHapticsLocality)place sharpness:(float)sharpness;
 - (void)strength:(float)strength;
@@ -34,18 +40,24 @@ void say(mbi_log_level level, const char *format, ...) __attribute__((format(pri
 - (instancetype)initWith:(GCDeviceHaptics *)haptics at:(GCHapticsLocality)place sharpness:(float)sharpness {
     if (!(self = [super init])) return nil;
     _sharpness = sharpness;
-    _engine = [haptics createEngineWithLocality:place];
-    if (!_engine) return nil;
+    _haptics = haptics;
+    _place = place;
+    return [self make] ? self : nil;
+}
+- (BOOL)make {
+    _engine = [_haptics createEngineWithLocality:_place];
+    if (!_engine) return NO;
     _engine.playsHapticsOnly = YES;
     __weak MastMotor *weak = self;
     _engine.resetHandler = ^{ [weak again]; };
     _engine.stoppedHandler = ^(CHHapticEngineStoppedReason) { [weak stopped]; };
-    return self;
+    return YES;
 }
 - (void)stopped { @synchronized(self) { _player = nil; _playing = NO; } }
 - (void)again { float s; @synchronized(self) { s = _strength; _strength = 0; _player = nil; _playing = NO; } [self strength:s]; }
 - (BOOL)begin {
     if (_player) return YES;
+    if (!_engine && (CFAbsoluteTimeGetCurrent() < _rests || ![self make])) return NO;
     if (![_engine startAndReturnError:nil]) return NO;
     NSArray *how = @[ [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1],
                       [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:_sharpness] ];
@@ -55,7 +67,15 @@ void say(mbi_log_level level, const char *format, ...) __attribute__((format(pri
     _player.loopEnabled = YES;
     return _player != nil;
 }
+// Core Haptics doesn't only give errors: an engine that has lost the controller or its server raises an exception when it is
+// used. A motor that doesn't turn is no reason to end the program, so such an engine goes, and a new one is made later.
 - (void)strength:(float)strength {
+    @try { [self turn:strength]; }
+    @catch (NSException *e) {
+        @synchronized(self) { _engine = nil; _player = nil; _playing = NO; _strength = 0; _rests = CFAbsoluteTimeGetCurrent() + 5; }
+    }
+}
+- (void)turn:(float)strength {
     @synchronized(self) {
         if (strength == _strength) return;
         _strength = strength;
@@ -77,6 +97,7 @@ struct Pad {
     uint32_t packet = 0;
     Info info;
     GCController *controller = nil;
+    uint32_t sdl = 0;               // the number of one of SDL's
     MastMotor *low = nil, *high = nil;
     uint16_t motors[2] = {};
 };
@@ -113,6 +134,7 @@ void remove(uint32_t i) {
         if (!all[i].there) return;
         all[i].there = false;
         all[i].controller = nil;
+        all[i].sdl = 0;
         all[i].low = all[i].high = nil;
         all[i].motors[0] = all[i].motors[1] = 0;
     }
@@ -174,6 +196,34 @@ void left(GCController *c) {
     }
 }
 
+// SDL's controllers, on the same queue as the framework's.
+void sdl_arrived(uint32_t id, const Info &info) {
+    auto *i = new Info(info);
+    dispatch_async(queue, ^{
+        std::unique_ptr<Info> info(i);
+        uint32_t place = MOST;
+        {
+            std::lock_guard g(lock);
+            for (uint32_t n = 0; n < MOST && place == MOST; n++) if (!all[n].there) place = n;
+            if (place == MOST) return;
+            all[place].sdl = id;
+        }
+        info->identity += place;
+        say(MBI_LOG_INFO, "pad %u: %s", place, info->name.c_str());
+        add(place, std::move(*info));
+    });
+}
+void of_sdl(uint32_t id, void (^then)(uint32_t place)) {
+    dispatch_async(queue, ^{
+        uint32_t place = MOST;
+        { std::lock_guard g(lock); for (uint32_t n = 0; n < MOST; n++) if (all[n].there && all[n].sdl == id) place = n; }
+        if (place != MOST) then(place);
+    });
+}
+void sdl_changed(uint32_t id, const State &s) { State now = s; of_sdl(id, ^(uint32_t place) { set(place, now); }); }
+void sdl_left(uint32_t id) { of_sdl(id, ^(uint32_t place) { remove(place); }); }
+void start_sdl() { sdl::start({ sdl_arrived, sdl_changed, sdl_left }); dispatch_sync(queue, ^{}); }
+
 void read_file() {
     bool seen[MOST] = {};
     if (FILE *f = fopen(fake.c_str(), "r")) {
@@ -209,6 +259,7 @@ void start() {
             dispatch_resume(poll);
             return;
         }
+        if (getenv("MAST_SDL_PADS")) { start_sdl(); return; }
         GCController.shouldMonitorBackgroundEvents = YES;   // as XInput does
         auto center = NSNotificationCenter.defaultCenter;
         dispatch_semaphore_t first = dispatch_semaphore_create(0);
@@ -222,7 +273,9 @@ void start() {
         }];
         __block bool some = false;
         dispatch_sync(queue, ^{ for (GCController *c in GCController.controllers) { arrived(c); some = true; } });
-        if (!some) dispatch_semaphore_wait(first, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC));
+        dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC);
+        start_sdl();
+        if (!some) dispatch_semaphore_wait(first, until);
     });
 }
 bool state(uint32_t pad, State &out, uint32_t *packet) {
@@ -260,7 +313,9 @@ void rumble(uint32_t pad, uint16_t low, uint16_t high) {
         }
         MastMotor *l, *h;
         GCController *c;
-        { std::lock_guard g(lock); l = all[pad].low; h = all[pad].high; c = all[pad].controller; }
+        uint32_t other;
+        { std::lock_guard g(lock); l = all[pad].low; h = all[pad].high; c = all[pad].controller; other = all[pad].sdl; }
+        if (other) { sdl::rumble(other, low, high); return; }
         if (!c.haptics) return;
         if (!l) {
             NSSet *places = c.haptics.supportedLocalities;
@@ -279,6 +334,6 @@ uint64_t listen(Listener listener) { start(); std::lock_guard g(lock); listeners
 void unlisten(uint64_t number) { std::lock_guard g(lock); listeners.erase(number); }
 bool handles(void *device) { return [GCController supportsHIDDevice:static_cast<IOHIDDeviceRef>(device)]; }
 std::string gpu() { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); return d ? d.name.UTF8String : "Apple GPU"; }
-void leave() { for (uint32_t i = 0; i < MOST; i++) rumble(i, 0, 0); if (queue) dispatch_sync(queue, ^{}); }
+void leave() { for (uint32_t i = 0; i < MOST; i++) rumble(i, 0, 0); if (queue) dispatch_sync(queue, ^{}); sdl::leave(); }
 
 } // namespace pads

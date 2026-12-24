@@ -1,0 +1,154 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The report of a program that stopped with an exception nothing took: what it was, the registers, the calls that led there,
+//! its threads and DLLs, and what it asked Mast for that isn't there. `mast_crash_report` in host/logs.c puts the Mac's
+//! part before it and writes it to ~/Library/Logs/Mast.
+
+use crate::effects::*;
+use crate::exception::{self, CONTEXT_SIZE, C_RIP};
+use crate::module;
+use crate::own::{Buffer, Wide, copy, fill, scratch};
+use crate::state::*;
+use crate::text;
+
+/// Among the settings of `k_process`: what was missing, the last few, and how many there were.
+const MISSED: u64 = 1776;
+const MISSED_ROOM: u64 = 2048;
+const FRAMES: u64 = 64;
+
+/// Something that the program asked for and Mast hasn't: a function, or one of a DLL.
+pub fn missed<S: Sys>(s: &S, at: u64, size: u64) {
+    if s.p(SETTINGS) == 0 { return; }
+    let place = crate::k_process::kept(s, MISSED);
+    if peek(place) == 0 { poke(place, crate::own::keep(MISSED_ROOM)); }
+    let list = peek(place);
+    let used = peek(list);
+    if used + size + 1 > MISSED_ROOM - 8 { return; }
+    copy(list + 8 + used, at, size);
+    poke8(list + 8 + used + size, 10);
+    poke(list, used + size + 1);
+}
+
+fn wide<S: Sys>(s: &S, b: &mut Buffer<S>, w: Wide) { let (at, n, _) = text::narrow(s, text::UTF8, w, 63); b.bytes(at, n); }
+/// A number with no more digits than it needs.
+fn short<S: Sys>(b: &mut Buffer<S>, v: u64) { let mut n = 1u64; while n < 16 && v >> (4 * n as u32) != 0 { n += 1; } b.hex(v, n, false); }
+/// An address with the module that it is in.
+fn place<S: Sys>(s: &S, b: &mut Buffer<S>, at: u64) {
+    b.hex(at, if s.narrow() { 8 } else { 12 }, false);
+    match module::containing(s, at) {
+        Some(m) => { b.text(b"  "); wide(s, b, module::name(m)); b.text(b" + "); b.hex(at - peek(m + module::BASE), 6, false);
+            // The nearest name that its DLL has before it. In code far from any it would mislead.
+            match crate::dbghelp::nearest_export(s, m, at) { Some((from, name, n)) => if at - from < 0x1000 { b.text(b"  "); b.bytes(name, least(n, 120)); b.text(b" + "); short(b, at - from); } None => {} }
+        }
+        None => b.text(b"  (no module)"),
+    }
+}
+fn name_of(code: u64) -> &'static [u8] {
+    match code {
+        0xC0000005 => b"access violation", 0xC000001D => b"illegal instruction", 0xC0000094 => b"division by zero", 0xC00000FD => b"stack overflow",
+        0x80000003 => b"breakpoint", 0xC0000409 => b"the program ended itself (fast fail)", 0xE06D7363 => b"C++ exception", 0xE0434352 => b".NET exception",
+        0xC0000374 => b"heap corruption", 0xC0000135 => b"a DLL wasn't found", 0xC0000139 => b"a function wasn't found", 0xC0000096 => b"privileged instruction",
+        0x80000004 => b"single step", 0xC0000006 => b"page couldn't be read", 0xC000008E => b"floating-point division by zero", _ => b"",
+    }
+}
+
+fn registers<S: Sys>(s: &S, b: &mut Buffer<S>, context: u64) {
+    if s.arm() && context != 0 { crate::arm::describe(b, context); b.text(b" pc "); b.hex(exception::pc_of(s, context), 16, false); b.byte(10); return; }
+    if context != 0 {
+        let names: [&[u8]; 16] = [b"rax ", b"rcx ", b"rdx ", b"rbx ", b"rsp ", b"rbp ", b"rsi ", b"rdi ", b"r8  ", b"r9  ", b"r10 ", b"r11 ", b"r12 ", b"r13 ", b"r14 ", b"r15 "];
+        for i in 0..16usize { b.text(names[i]); b.hex(peek(context + exception::C_RAX + 8 * i as u64), 16, false); b.text(if i % 4 == 3 { b"\n" } else { b"  " }); }
+        b.text(b"rip "); b.hex(peek(context + C_RIP), 16, false); b.byte(10);
+        return;
+    }
+    let names: [&[u8]; 8] = [b"eax ", b"ecx ", b"edx ", b"ebx ", b"esp ", b"ebp ", b"esi ", b"edi "];
+    for i in 0..8usize { b.text(names[i]); b.hex(s.t(RAX + 8 * i as u64) & 0xFFFFFFFF, 8, false); b.text(if i % 4 == 3 { b"\n" } else { b"  " }); }
+    b.text(b"eip "); b.hex(s.t(RIP) & 0xFFFFFFFF, 8, false); b.byte(10);
+}
+/// The calls that led there: 64-bit code by its tables, 32-bit code by its frames, as far as it has them.
+fn calls<S: Sys>(s: &S, b: &mut Buffer<S>, context: u64) {
+    let (low, high) = (s.t(STACK_LOW), s.t(STACK_HIGH));
+    let mut n = 0u64;
+    if context == 0 {
+        let mut frame = s.t(RBP) & 0xFFFFFFFF;
+        place(s, b, s.t(RIP) & 0xFFFFFFFF);
+        b.byte(10);
+        while n < FRAMES && frame & 3 == 0 && frame >= low && frame + 8 <= high {
+            let (Ok(next), Ok(back)) = (s.r32(frame), s.r32(frame + 4)) else { break; };
+            if back == 0 { break; }
+            place(s, b, back);
+            b.byte(10);
+            if next <= frame { break; }
+            frame = next;
+            n += 1;
+        }
+        return;
+    }
+    let c = scratch(s, CONTEXT_SIZE);
+    copy(c, context, CONTEXT_SIZE);
+    while n < FRAMES {
+        let (pc, sp) = (exception::pc_of(s, c), exception::sp_of(s, c));
+        if pc == 0 || sp < low || sp >= high { break; }
+        place(s, b, pc);
+        b.byte(10);
+        if exception::step(s, 0, c).is_err() || exception::no_further(s, c, pc, sp) { break; }
+        n += 1;
+    }
+}
+
+pub fn report<S: Sys>(s: &S, record: u64, context: u64) {
+    if s.p(SETTINGS) == 0 { return; }
+    let mark = s.t(crate::own::SCRATCH);
+    let mut b = Buffer::new(s);
+    let (code, at) = (peek32(record), peek(record + 16));
+    b.text(b"Program     "); wide(s, &mut b, module::full_path(module::nth(s, 0)));
+    b.text(if s.narrow() { b"\nKind        32-bit\n" } else { b"\nKind        64-bit\n" });
+    b.text(b"Ran for     "); b.number((s.ticks() - s.p(START_TICKS)) / 10000000, false); b.text(b" s\n");
+    b.text(b"\nException   "); b.hex(code, 8, false); b.text(b"  "); b.text(name_of(code)); b.byte(10);
+    b.text(b"At          "); place(s, &mut b, at); b.byte(10);
+    let n = least(peek32(record + 24), 15);
+    if code == 0xC0000005 && n >= 2 {
+        b.text(match peek(record + 32) { 0 => b"            it read ", 1 => b"            it wrote ", _ => b"            it ran " });
+        b.hex(peek(record + 40), if s.narrow() { 8 } else { 12 }, false); b.byte(10);
+    } else if n != 0 {
+        b.text(b"With        ");
+        for i in 0..n { short(&mut b, peek(record + 32 + 8 * i)); b.byte(32); }
+        b.byte(10);
+    }
+    b.text(b"Bytes       ");
+    for i in 0..16u64 { match s.r8(at + i) { Ok(v) => { b.hex(v, 2, false); b.byte(32); } Err(_) => break } }
+    b.text(b"\nThread      "); b.number(s.t(THREAD_ID), false);
+    b.text(b"\n\nRegisters\n"); registers(s, &mut b, context);
+    b.text(b"\nCalls\n"); calls(s, &mut b, context);
+    b.text(b"\nOther threads\n");
+    let mut t = s.p(THREADS);
+    while t != 0 {
+        if t != s.thread() { b.number(peek(t + THREAD_ID), false); b.text(b"  "); place(s, &mut b, peek(t + RIP)); b.text(b", began at "); place(s, &mut b, peek(t + START)); b.byte(10); }
+        t = peek(t + NEXT_THREAD);
+    }
+    let missed = peek(crate::k_process::kept(s, MISSED));
+    if missed != 0 { b.text(b"\nAsked for and not there\n"); b.bytes(missed + 8, peek(missed)); }
+    b.text(b"\nModules\n");
+    let mut i = 0u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = module::nth(s, i);
+        let base = peek(m + module::BASE);
+        b.hex(base, if s.narrow() { 8 } else { 12 }, false); b.text(b"  "); b.hex(peek(m + module::SIZE), 7, false); b.text(b"  ");
+        // What tells one build of a DLL from another.
+        let stamp = match s.r32(base + 0x3C) { Ok(nt) => s.r32(base + nt + 8).unwrap_or(0), Err(_) => 0 };
+        b.hex(stamp, 8, false); b.text(b"  ");
+        wide(s, &mut b, module::full_path(m));
+        b.byte(10);
+        i += 1;
+    }
+    let told = scratch(s, 1024);
+    fill(told, 0, 1024);
+    s.report(b.at, b.size, told);
+    if peek8(told) != 0 && crate::threads::error_mode(s) & 2 == 0 {
+        let mut l = Buffer::new(s);
+        l.text(b"a report is in ");
+        l.bytes(told, crate::own::size_of_text(told));
+        s.tell(l.at, l.size);
+    }
+    s.set_t(crate::own::SCRATCH, mark);
+}

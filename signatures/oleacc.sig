@@ -52,3 +52,6 @@ MastAcc_Clone i32(ptr,ptr) implemented -
 MastAcc_GetWindow i32(ptr,ptr) implemented -
 MastAcc_ContextSensitiveHelp i32(ptr,bool) implemented -
 data MastAccTables 1536
+
+module oleacc
+GetProcessHandleFromHwnd handle(handle) implemented https://learn.microsoft.com/en-us/windows/win32/winauto/getprocesshandlefromhwnd

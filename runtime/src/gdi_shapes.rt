@@ -1,0 +1,646 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! gdi32's lines and shapes, its paths, and what pens draw.
+//!
+//! Everything but a plain line of one pixel is a path: points in the DC's device coordinates, which `host/paths.h` fills
+//! and draws along. A DC that is between BeginPath and EndPath keeps what is drawn in its own path, and nothing is seen.
+//! A whole number is the middle of a pixel. Fills have the pixels whose middle is inside, or on a left or upper edge.
+
+use crate::effects::*;
+use crate::gdi::{self, *};
+use crate::k_base::fail;
+use crate::own::{copy, fill, give_back, keep, scratch};
+use crate::region::{self, Rect};
+use crate::state::*;
+
+const G_LINE: u64 = 3;
+const G_PATH: u64 = 17;
+const G_PATH_MAKE: u64 = 18;
+const G_PATH_ROWS: u64 = 19;
+const G_ARC: u64 = 20;
+const CAN_NOT_COMPLETE: u64 = 1003;
+const BAD_PARAMETER: u64 = 87;
+
+// Kinds of points, as GetPath gives them.
+pub const PT_CLOSE: u64 = 1;
+pub const PT_LINE: u64 = 2;
+pub const PT_BEZIER: u64 = 4;
+pub const PT_MOVE: u64 = 6;
+
+/// Six numbers that take a point elsewhere: x's part of x, x's of y, y's of x, y's of y, and the shifts.
+#[derive(Clone, Copy)]
+pub struct Map { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub e: f64, pub f: f64 }
+impl Map {
+    pub fn plain() -> Map { Map { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 } }
+    pub fn of(self, x: f64, y: f64) -> (f64, f64) { (x * self.a + y * self.c + self.e, x * self.b + y * self.d + self.f) }
+    /// This one, then the other.
+    pub fn then(self, o: Map) -> Map {
+        Map { a: self.a * o.a + self.b * o.c, b: self.a * o.b + self.b * o.d, c: self.c * o.a + self.d * o.c, d: self.c * o.b + self.d * o.d,
+              e: self.e * o.a + self.f * o.c + o.e, f: self.e * o.b + self.f * o.d + o.f }
+    }
+    pub fn moved(self, x: f64, y: f64) -> Map { Map { a: self.a, b: self.b, c: self.c, d: self.d, e: self.e + x, f: self.f + y } }
+    pub fn size(self) -> f64 { self.a * self.d - self.b * self.c }
+    /// The way back; nowhere for one that makes everything flat.
+    pub fn back(self) -> Map {
+        let k = self.size();
+        if k == 0.0 { return Map { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 }; }
+        let (a, b, c, d) = (self.d / k, -self.b / k, -self.c / k, self.a / k);
+        Map { a, b, c, d, e: -(self.e * a + self.f * c), f: -(self.e * b + self.f * d) }
+    }
+    pub fn turned(self) -> bool { self.b != 0.0 || self.c != 0.0 }
+    /// As host/draw.c reads it, at `to`.
+    pub fn put(self, to: u64) {
+        poke(to, self.a.to_bits()); poke(to + 8, self.b.to_bits()); poke(to + 16, self.c.to_bits());
+        poke(to + 24, self.d.to_bits()); poke(to + 32, self.e.to_bits()); poke(to + 40, self.f.to_bits());
+    }
+}
+pub fn length(x: f64, y: f64) -> f64 { if y == 0.0 { if x < 0.0 { -x } else { x } } else if x == 0.0 { if y < 0.0 { -y } else { y } } else { gdi::sqrt(x * x + y * y) } }
+/// The whole number nearest; a half goes up.
+pub fn near(v: f64) -> i64 { let w = v + 0.5; let t = w as i64; if t as f64 > w { t - 1 } else { t } }
+
+// Paths: where the points are, how many, and room for how many. A point has 24 bytes: its kind, x and y.
+const AT: u64 = 0;
+const COUNT: u64 = 8;
+const ROOM: u64 = 16;
+const POINT: u64 = 24;
+
+fn new_path() -> u64 { keep(24) }
+pub fn free_path(p: u64) { if p == 0 { return; } if peek(p + AT) != 0 { give_back(peek(p + AT)); } give_back(p); }
+fn reserve(p: u64, more: u64) {
+    let n = peek(p + COUNT);
+    if n + more <= peek(p + ROOM) { return; }
+    let room = 2 * (n + more) + 16;
+    let at = keep(POINT * room);
+    if peek(p + AT) != 0 { copy(at, peek(p + AT), POINT * n); give_back(peek(p + AT)); }
+    poke(p + AT, at);
+    poke(p + ROOM, room);
+}
+fn put(p: u64, kind: u64, at: (f64, f64)) {
+    reserve(p, 1);
+    let q = peek(p + AT) + POINT * peek(p + COUNT);
+    poke(q, kind); poke(q + 8, at.0.to_bits()); poke(q + 16, at.1.to_bits());
+    poke(p + COUNT, peek(p + COUNT) + 1);
+}
+/// The figure ends where it began.
+fn close(p: u64) { let n = peek(p + COUNT); if n != 0 { let q = peek(p + AT) + POINT * (n - 1); poke(q, peek(q) | PT_CLOSE); } }
+/// Points of the host's, moved by x and y, which are given back.
+fn take_points(p: u64, at: u64, n: u64, x: f64, y: f64) {
+    reserve(p, n);
+    let mut i = 0u64;
+    while i < n {
+        let q = at + POINT * i;
+        put(p, peek(q), (f64::from_bits(peek(q + 8)) + x, f64::from_bits(peek(q + 16)) + y));
+        i += 1;
+    }
+    if at != 0 { give_back(at); }
+}
+pub fn copied_path(p: u64) -> u64 {
+    if p == 0 { return 0; }
+    let q = new_path();
+    reserve(q, peek(p + COUNT));
+    copy(peek(q + AT), peek(p + AT), POINT * peek(p + COUNT));
+    poke(q + COUNT, peek(p + COUNT));
+    q
+}
+
+// Pens.
+
+/// What the DC's pen draws: nothing 0, a solid line of one pixel 1, one of one pixel with gaps 2, or a wide one 3; and how
+/// wide it is in the device's pixels.
+fn pen_kind<S: Sys>(s: &S, d: u64) -> (u64, f64) {
+    let o = of_type(s, peek(d + D_PEN), OBJ_PEN);
+    if o == 0 { return (0, 0.0); }
+    let style = peek(o + P_STYLE) & 0xF;
+    if style == 5 { return (0, 0.0); }
+    let m = matrix(d);
+    let scale = (length(m.a, m.b) + length(m.c, m.d)) / 2.0;
+    if peek(o + O_TYPE) == OBJ_EXTPEN {
+        if peek(o + P_EXT_STYLE) & PS_GEOMETRIC == 0 { return (if style == 0 || style == 6 { 1 } else { 2 }, 1.0); }
+        let wide = peek(o + P_WIDTH) as f64 * scale;
+        if wide >= 1.5 || peek(o + P_BRUSH) != 0 || (style != 0 && style != 6) { return (3, if wide < 1.0 { 1.0 } else { wide }); }
+        return (1, 1.0);
+    }
+    let wide = near(peek(o + P_WIDTH) as f64 * scale);
+    if wide > 1 { return (3, wide as f64); }
+    (if style == 0 || style == 6 { 1 } else { 2 }, 1.0)
+}
+/// host/paths.h's Stroke for the DC's pen, in scratch memory, or 0 for none.
+fn stroke<S: Sys>(s: &S, d: u64) -> u64 {
+    let (kind, _) = pen_kind(s, d);
+    if kind == 0 { return 0; }
+    let h = peek(d + D_PEN);
+    let o = of_type(s, h, OBJ_PEN);
+    let own = peek(o + O_TYPE) == OBJ_EXTPEN;
+    let all = peek(o + P_EXT_STYLE);
+    let r = scratch(s, 240);
+    fill(r, 0, 240);
+    poke(r, if kind == 3 { 0 } else { 1 });
+    poke(r + 8, rgb(s, d, if h == stock_handle(19) { peek(d + D_DC_PEN) } else { peek(o + P_COLOR) }));
+    if peek(o + P_BRUSH) != 0 { poke(r + 16, brush_ready(s, d, peek(o + P_BRUSH))); }
+    let dashes = r + 112;
+    let style = peek(o + P_STYLE) & 0xF;
+    let one = if kind != 3 { 3.0 } else { peek(o + P_WIDTH) as f64 };
+    // In units of a cosmetic pen, which are three pixels, or in widths of the pen.
+    let parts: [u64; 6] = match style {
+        1 => if kind == 3 { [3, 1, 0, 0, 0, 0] } else { [6, 2, 0, 0, 0, 0] },
+        2 => [1, 1, 0, 0, 0, 0],
+        3 => if kind == 3 { [3, 1, 1, 1, 0, 0] } else { [3, 2, 1, 2, 0, 0] },
+        4 => if kind == 3 { [3, 1, 1, 1, 1, 1] } else { [3, 1, 1, 1, 1, 1] },
+        _ => [0, 0, 0, 0, 0, 0],
+    };
+    let mut n = 0u64;
+    if own || kind != 3 { while n < 6 && parts[n as usize] != 0 { poke(dashes + 8 * n, (parts[n as usize] as f64 * one).to_bits()); n += 1; } }
+    if style == 7 {
+        let count = peek(o + P_COUNT);
+        // An odd number of lengths takes turns at being dashes and gaps.
+        let twice = if count & 1 != 0 { 2 * count } else { count };
+        while n < twice && n < 16 { poke(dashes + 8 * n, (peek32(peek(o + P_STYLES) + 4 * (n % count)) as f64 * if kind == 3 { 1.0 } else { 3.0 }).to_bits()); n += 1; }
+    }
+    if style == 8 { poke(dashes, 1.0f64.to_bits()); poke(dashes + 8, 1.0f64.to_bits()); n = 2; }
+    poke(r + 40, n);
+    if kind != 3 {
+        // The gaps of CreatePen's pens have the background's color; those of ExtCreatePen's let through what is there.
+        if !own && n != 0 && peek(d + D_BK_MODE) == 2 {
+            let b = scratch(s, BRUSH_HOST_SIZE);
+            fill(b, 0, BRUSH_HOST_SIZE);
+            poke(b + 8, rgb(s, d, peek(d + D_BK_COLOR)));
+            poke(r + 96, b);
+        }
+        return r;
+    }
+    let m = matrix(d);
+    let scale = (length(m.a, m.b) + length(m.c, m.d)) / 2.0;
+    let width = if scale > 0.0 && peek(o + P_WIDTH) as f64 * scale < 1.0 { 1.0 / scale } else { peek(o + P_WIDTH) as f64 };
+    // CreatePen's wide pens are round.
+    if own { poke(r + 24, (all >> 8) & 0xF); poke(r + 32, (all >> 12) & 0xF); }
+    poke(r + 48, width.to_bits());
+    poke(r + 56, (f32::from_bits(peek(d + D_MITER) as u32) as f64).to_bits());
+    poke(r + 64, m.a.to_bits()); poke(r + 72, m.b.to_bits()); poke(r + 80, m.c.to_bits()); poke(r + 88, m.d.to_bits());
+    r
+}
+
+// Drawing paths.
+
+/// host/paths.h's PathAsk, in scratch memory, for a path that is moved by x and y.
+fn ask<S: Sys>(s: &S, p: u64, x: i64, y: i64, brush: u64, mode: u64, line: u64, rop: u64) -> u64 {
+    let q = scratch(s, 64);
+    poke(q, peek(p + AT)); poke(q + 8, peek(p + COUNT));
+    poke(q + 16, (x as f64).to_bits()); poke(q + 24, (y as f64).to_bits());
+    poke(q + 32, brush); poke(q + 40, mode); poke(q + 48, line); poke(q + 56, rop);
+    q
+}
+/// Draws a path with the DC's brush inside, or along it with its pen, or both.
+fn draw<S: Sys>(s: &S, d: u64, p: u64, inside: bool, along: bool) {
+    if peek(p + COUNT) == 0 { return; }
+    let mark = s.t(crate::own::SCRATCH);
+    if let Some(t) = target(s, d) {
+        let brush = if inside { brush_for(s, d, peek(d + D_BRUSH)) } else { 0 };
+        let line = if along { stroke(s, d) } else { 0 };
+        if brush != 0 || line != 0 {
+            let q = ask(s, p, peek(d + D_ORIGIN_X) as i64, peek(d + D_ORIGIN_Y) as i64, brush, peek(d + D_POLYFILL), line, peek(d + D_ROP2));
+            s.gdi(G_PATH, t, q, 0, 0, 0, 0);
+            done(s, d);
+        }
+    }
+    s.set_t(crate::own::SCRATCH, mark);
+}
+/// A path's pixels as a region, in the same coordinates.
+fn rows<S: Sys>(s: &S, p: u64, mode: u64) -> u64 {
+    let mark = s.t(crate::own::SCRATCH);
+    let q = ask(s, p, 0, 0, 0, mode, 0, 0);
+    let bounds = scratch(s, 32);
+    poke(bounds, (-0x20000i64) as u64); poke(bounds + 8, (-0x20000i64) as u64); poke(bounds + 16, 0x20000); poke(bounds + 24, 0x20000);
+    let out = scratch(s, 16);
+    fill(out, 0, 16);
+    s.gdi(G_PATH_ROWS, q, bounds, out, 0, 0, 0);
+    let r = region::new();
+    region::append(r, peek(out), peek(out + 8));
+    if peek(out) != 0 { give_back(peek(out)); }
+    s.set_t(crate::own::SCRATCH, mark);
+    r
+}
+fn box_path(m: Map, l: f64, t: f64, r: f64, b: f64) -> u64 {
+    let p = new_path();
+    put(p, PT_MOVE, m.of(l, t)); put(p, PT_LINE, m.of(r, t)); put(p, PT_LINE, m.of(r, b)); put(p, PT_LINE | PT_CLOSE, m.of(l, b));
+    p
+}
+/// The pixels of a rectangle that a transform turns.
+pub fn box_region<S: Sys>(s: &S, m: Map, r: Rect) -> u64 {
+    let p = box_path(m, r.l as f64, r.t as f64, r.r as f64, r.b as f64);
+    let out = rows(s, p, 2);
+    free_path(p);
+    out
+}
+/// Fills a rectangle of logical coordinates that isn't upright on the device with one of the host's brushes.
+pub fn fill_turned<S: Sys>(s: &S, d: u64, r: Rect, brush: u64, rop2: u64) {
+    if brush == 0 { return; }
+    let Some(t) = target(s, d) else { return; };
+    let p = box_path(matrix(d), r.l as f64, r.t as f64, r.r as f64, r.b as f64);
+    let q = ask(s, p, peek(d + D_ORIGIN_X) as i64, peek(d + D_ORIGIN_Y) as i64, brush, 2, 0, rop2);
+    s.gdi(G_PATH, t, q, 0, 0, 0, 0);
+    done(s, d);
+    free_path(p);
+}
+
+/// Where a figure's points go: the DC's own path while it is open, or a new one that `finish` draws.
+fn sink(d: u64) -> u64 { if peek(d + D_PATH_STATE) == 1 { peek(d + D_PATH) } else { new_path() } }
+fn finish<S: Sys>(s: &S, d: u64, p: u64, inside: bool) {
+    if p == peek(d + D_PATH) { return; }
+    draw(s, d, p, inside, true);
+    free_path(p);
+}
+/// The current position begins a figure, unless the path's last line ended there.
+fn from_here(d: u64, p: u64, m: Map) {
+    let own = p == peek(d + D_PATH);
+    if own && peek(d + D_PATH_FRESH) == 0 { return; }
+    put(p, PT_MOVE, m.of((peek(d + D_POS_X) as i64) as f64, (peek(d + D_POS_Y) as i64) as f64));
+    if own { poke(d + D_PATH_FRESH, 0); }
+}
+fn pair_at(at: u64) -> (i64, i64) { (signed32(peek32(at)) as i64, signed32(peek32(at + 4)) as i64) }
+fn set_position(d: u64, x: i64, y: i64) { poke(d + D_POS_X, x as u64); poke(d + D_POS_Y, y as u64); }
+
+// Lines.
+
+pub fn move_to(d: u64, x: i64, y: i64) { set_position(d, x, y); poke(d + D_PATH_FRESH, 1); }
+/// Lines through points of 32-bit numbers in the runtime's memory, after the current position if `here`, which goes along.
+pub fn lines<S: Sys>(s: &S, d: u64, at: u64, count: u64, here: bool) {
+    if count == 0 { return; }
+    let open = peek(d + D_PATH_STATE) == 1;
+    if !open && pen_kind(s, d).0 <= 1 { straight(s, d, at, count, here); } else {
+        refresh(s, d);
+        let m = matrix(d);
+        let p = sink(d);
+        let mut i = 0u64;
+        if here { from_here(d, p, m); }
+        while i < count {
+            let (x, y) = pair_at(at + 8 * i);
+            put(p, if i == 0 && !here { PT_MOVE } else { PT_LINE }, m.of(x as f64, y as f64));
+            i += 1;
+        }
+        if !here { poke(d + D_PATH_FRESH, 1); }
+        finish(s, d, p, false);
+    }
+    if here { let (x, y) = pair_at(at + 8 * (count - 1)); set_position(d, x, y); }
+}
+fn straight<S: Sys>(s: &S, d: u64, at: u64, count: u64, here: bool) {
+    let mark = s.t(crate::own::SCRATCH);
+    if let Some(t) = target(s, d) {
+        let pen = scratch(s, 24);
+        let o = of_type(s, peek(d + D_PEN), OBJ_PEN);
+        poke(pen, if pen_kind(s, d).0 == 0 { 5 } else { 0 });
+        poke(pen + 8, 1);
+        poke(pen + 16, rgb(s, d, if peek(d + D_PEN) == stock_handle(19) { peek(d + D_DC_PEN) } else if o != 0 { peek(o + P_COLOR) } else { 0 }));
+        let q = scratch(s, 32);
+        let mut i = if here { 0 } else { 1 };
+        let (x, y) = if here { (peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64) } else { pair_at(at) };
+        let mut last = to_device(d, x, y);
+        while i < count {
+            let (x, y) = pair_at(at + 8 * i);
+            let next = to_device(d, x, y);
+            poke(q, last.0 as u64); poke(q + 8, last.1 as u64); poke(q + 16, next.0 as u64); poke(q + 24, next.1 as u64);
+            s.gdi(G_LINE, t, q, pen, peek(d + D_ROP2), 0, 0);
+            last = next;
+            i += 1;
+        }
+        done(s, d);
+    }
+    s.set_t(crate::own::SCRATCH, mark);
+}
+/// Several lines, each with a number of points of its own: `counts` in the runtime's memory.
+pub fn poly_lines<S: Sys>(s: &S, d: u64, at: u64, counts: u64, n: u64) {
+    let (mut i, mut from) = (0u64, 0u64);
+    while i < n { let c = peek32(counts + 4 * i); lines(s, d, at + 8 * from, c, false); from += c; i += 1; }
+}
+/// Cubic curves: three points each, after the first point given or after the current position.
+pub fn curves<S: Sys>(s: &S, d: u64, at: u64, count: u64, here: bool) {
+    refresh(s, d);
+    let m = matrix(d);
+    let p = sink(d);
+    let mut i = 0u64;
+    if here { from_here(d, p, m); }
+    while i < count {
+        let (x, y) = pair_at(at + 8 * i);
+        put(p, if i == 0 && !here { PT_MOVE } else { PT_BEZIER }, m.of(x as f64, y as f64));
+        i += 1;
+    }
+    if !here { poke(d + D_PATH_FRESH, 1); } else if count != 0 { let (x, y) = pair_at(at + 8 * (count - 1)); set_position(d, x, y); }
+    finish(s, d, p, false);
+}
+/// PolyDraw: a point and its kind each. False for kinds that don't fit together.
+pub fn poly_draw<S: Sys>(s: &S, d: u64, at: u64, kinds: u64, count: u64) -> bool {
+    let mut i = 0u64;
+    while i < count {
+        match peek8(kinds + i) & !PT_CLOSE {
+            PT_MOVE | PT_LINE => i += 1,
+            PT_BEZIER => { if i + 2 >= count || peek8(kinds + i + 1) & !PT_CLOSE != PT_BEZIER || peek8(kinds + i + 2) & !PT_CLOSE != PT_BEZIER { return false; } i += 3; }
+            _ => return false,
+        }
+    }
+    refresh(s, d);
+    let m = matrix(d);
+    let p = sink(d);
+    let own = p == peek(d + D_PATH);
+    let mut begun = own && peek(d + D_PATH_FRESH) == 0;
+    // Where the figure began, to which a closing line goes back.
+    let mut first = (peek(d + D_POS_X) as i64, peek(d + D_POS_Y) as i64);
+    i = 0;
+    while i < count {
+        let kind = peek8(kinds + i);
+        let (x, y) = pair_at(at + 8 * i);
+        if kind & !PT_CLOSE == PT_MOVE { begun = false; first = (x, y); } else {
+            if !begun { put(p, PT_MOVE, m.of((peek(d + D_POS_X) as i64) as f64, (peek(d + D_POS_Y) as i64) as f64)); begun = true; }
+            put(p, kind & !PT_CLOSE, m.of(x as f64, y as f64));
+        }
+        set_position(d, x, y);
+        if kind & PT_CLOSE != 0 && begun { close(p); begun = false; set_position(d, first.0, first.1); }
+        i += 1;
+    }
+    if own { poke(d + D_PATH_FRESH, if begun { 0 } else { 1 }); }
+    finish(s, d, p, false);
+    true
+}
+
+// Shapes.
+
+/// How a shape's box is drawn: a map, and the box in the coordinates that it takes. An upright one is made of the device's
+/// pixels, without the last column and row unless the DC is in the advanced mode; PS_INSIDEFRAME moves its edge inwards.
+fn frame<S: Sys>(s: &S, d: u64, r: Rect) -> (Map, f64, f64, f64, f64) {
+    refresh(s, d);
+    let m = matrix(d);
+    let less = if peek(d + D_GRAPHICS) == 2 { 0.0 } else { 1.0 };
+    let r = Rect::new(if r.l < r.r { r.l } else { r.r }, if r.t < r.b { r.t } else { r.b }, if r.l < r.r { r.r } else { r.l }, if r.t < r.b { r.b } else { r.t });
+    let o = of_type(s, peek(d + D_PEN), OBJ_PEN);
+    let (kind, wide) = pen_kind(s, d);
+    let framed = o != 0 && peek(o + P_STYLE) & 0xF == 6 && kind == 3;
+    if m.turned() {
+        let k = if framed { peek(o + P_WIDTH) as f64 / 2.0 } else { 0.0 };
+        return (m, r.l as f64 + k, r.t as f64 + k, r.r as f64 - less - k, r.b as f64 - less - k);
+    }
+    let q = rect_to_device(d, r).moved(-(peek(d + D_ORIGIN_X) as i64), -(peek(d + D_ORIGIN_Y) as i64));
+    let k = if framed { (wide - 1.0) / 2.0 } else { 0.0 };
+    (Map::plain(), q.l as f64 + k, q.t as f64 + k, q.r as f64 - less - k, q.b as f64 - less - k)
+}
+/// A point of a shape in the same coordinates as `frame`'s box.
+fn beside(d: u64, x: i64, y: i64) -> (f64, f64) {
+    let all = matrix(d);
+    if all.turned() { return (x as f64, y as f64); }
+    all.of(x as f64, y as f64)
+}
+/// The way that shapes go round: 1 counterclockwise as seen, 2 clockwise. A mirrored DC turns it.
+fn way(d: u64) -> u64 { if peek(d + D_MIRROR) != 0 && !matrix(d).turned() { 3 - peek(d + D_ARCDIR) } else { peek(d + D_ARCDIR) } }
+/// Curves around an ellipse's middle at (x, y) with radii w and h, from an angle over another in quarter turns, or between two
+/// points' rays. `first` is the kind of the first point, or 0 to leave it out. The last point, before the map.
+fn arc_into<S: Sys>(s: &S, p: u64, m: Map, x: f64, y: f64, w: f64, h: f64, ends: (f64, f64, f64, f64), way: u64, angles: bool, first: u64) -> (f64, f64) {
+    let mark = s.t(crate::own::SCRATCH);
+    let a = scratch(s, 64);
+    poke(a, x.to_bits()); poke(a + 8, y.to_bits()); poke(a + 16, w.to_bits()); poke(a + 24, h.to_bits());
+    poke(a + 32, ends.0.to_bits()); poke(a + 40, ends.1.to_bits()); poke(a + 48, ends.2.to_bits()); poke(a + 56, ends.3.to_bits());
+    let to = scratch(s, POINT * 16);
+    let n = s.gdi(G_ARC, a, way, if angles { 1 } else { 0 }, to, 0, 0);
+    let mut i = if first == 0 { 1u64 } else { 0 };
+    let mut last = (x, y);
+    while i < n {
+        let q = to + POINT * i;
+        last = (f64::from_bits(peek(q + 8)), f64::from_bits(peek(q + 16)));
+        put(p, if i == 0 { first } else { PT_BEZIER }, m.of(last.0, last.1));
+        i += 1;
+    }
+    s.set_t(crate::own::SCRATCH, mark);
+    last
+}
+const QUARTER: f64 = 1.5707963267948966;
+
+pub fn rectangle<S: Sys>(s: &S, d: u64, r: Rect) {
+    let (m, l, t, right, b) = frame(s, d, r);
+    if right < l || b < t { return; }
+    let p = sink(d);
+    // Counterclockwise from the upper right corner.
+    let round = way(d) == 1;
+    put(p, PT_MOVE, m.of(right, t));
+    put(p, PT_LINE, if round { m.of(l, t) } else { m.of(right, b) });
+    put(p, PT_LINE, m.of(l, b));
+    put(p, PT_LINE | PT_CLOSE, if round { m.of(right, b) } else { m.of(l, t) });
+    poke(d + D_PATH_FRESH, 1);
+    finish(s, d, p, true);
+}
+pub fn ellipse<S: Sys>(s: &S, d: u64, r: Rect) {
+    let (m, l, t, right, b) = frame(s, d, r);
+    if right < l || b < t { return; }
+    let p = sink(d);
+    let turn = if way(d) == 1 { 4.0 * QUARTER } else { -4.0 * QUARTER };
+    arc_into(s, p, m, (l + right) / 2.0, (t + b) / 2.0, (right - l) / 2.0, (b - t) / 2.0, (0.0, turn, 0.0, 0.0), 1, true, PT_MOVE);
+    close(p);
+    poke(d + D_PATH_FRESH, 1);
+    finish(s, d, p, true);
+}
+pub fn round_rect<S: Sys>(s: &S, d: u64, r: Rect, w: i64, h: i64) {
+    let (m, l, t, right, b) = frame(s, d, r);
+    if right < l || b < t { return; }
+    let all = matrix(d);
+    let (sx, sy) = if all.turned() { (1.0, 1.0) } else { (length(all.a, all.b), length(all.c, all.d)) };
+    let (mut w, mut h) = (abs_i(w) as f64 * sx / 2.0, abs_i(h) as f64 * sy / 2.0);
+    if w > (right - l) / 2.0 { w = (right - l) / 2.0; }
+    if h > (b - t) / 2.0 { h = (b - t) / 2.0; }
+    if w <= 0.0 || h <= 0.0 { rectangle(s, d, r); return; }
+    let p = sink(d);
+    // The corners in turn, from the right: its lower end, then up and round, or the other way.
+    let round = way(d) == 1;
+    let mut i = 0u64;
+    while i < 4 {
+        let k = if round { i } else { 3 - i };
+        let (x, y) = match k { 0 => (right - w, t + h), 1 => (l + w, t + h), 2 => (l + w, b - h), _ => (right - w, b - h) };
+        let from = QUARTER * k as f64;
+        arc_into(s, p, m, x, y, w, h, if round { (from, QUARTER, 0.0, 0.0) } else { (from + QUARTER, -QUARTER, 0.0, 0.0) }, 1, true, if i == 0 { PT_MOVE } else { PT_LINE });
+        i += 1;
+    }
+    close(p);
+    poke(d + D_PATH_FRESH, 1);
+    finish(s, d, p, true);
+}
+/// Pie 5, Chord 6, Arc 7 and ArcTo 8: the part of an ellipse between the rays through two points.
+pub fn arc<S: Sys>(s: &S, d: u64, kind: u64, r: Rect, x1: i64, y1: i64, x2: i64, y2: i64) {
+    let (m, l, t, right, b) = frame(s, d, r);
+    if right < l || b < t { return; }
+    let (p0, p1) = (beside(d, x1, y1), beside(d, x2, y2));
+    let p = sink(d);
+    if kind == 8 { from_here(d, p, matrix(d)); }
+    let (x, y) = ((l + right) / 2.0, (t + b) / 2.0);
+    let last = arc_into(s, p, m, x, y, (right - l) / 2.0, (b - t) / 2.0, (p0.0, p0.1, p1.0, p1.1), way(d), false, if kind == 8 { PT_LINE } else { PT_MOVE });
+    if kind == 5 { put(p, PT_LINE, m.of(x, y)); }
+    if kind <= 6 { close(p); }
+    if kind == 8 {
+        let (ex, ey) = m.of(last.0, last.1);
+        let (ex, ey) = matrix(d).back().of(ex, ey);
+        set_position(d, near(ex), near(ey));
+    } else { poke(d + D_PATH_FRESH, 1); }
+    finish(s, d, p, kind <= 6);
+}
+/// AngleArc: angles in degrees, counterclockwise from the right.
+pub fn angle_arc<S: Sys>(s: &S, d: u64, x: i64, y: i64, radius: u64, start: f64, sweep: f64) {
+    refresh(s, d);
+    let all = matrix(d);
+    let (cx, cy) = (x as f64, y as f64);
+    let (m, c, w, h) = if all.turned() { (all, (cx, cy), radius as f64, radius as f64) } else { (Map::plain(), all.of(cx, cy), radius as f64 * length(all.a, all.b), radius as f64 * length(all.c, all.d)) };
+    let p = sink(d);
+    from_here(d, p, all);
+    let one = QUARTER / 90.0;
+    let last = arc_into(s, p, m, c.0, c.1, w, h, (start * one, sweep * one, 0.0, 0.0), 1, true, PT_LINE);
+    let (ex, ey) = m.of(last.0, last.1);
+    let (ex, ey) = all.back().of(ex, ey);
+    set_position(d, near(ex), near(ey));
+    finish(s, d, p, false);
+}
+/// Polygons as one figure, so that the fill mode says what is inside of several: `counts` in the runtime's memory.
+pub fn polygons<S: Sys>(s: &S, d: u64, at: u64, counts: u64, n: u64) {
+    refresh(s, d);
+    let m = matrix(d);
+    let p = sink(d);
+    let (mut i, mut from) = (0u64, 0u64);
+    while i < n {
+        let c = peek32(counts + 4 * i);
+        let mut k = 0u64;
+        while k < c { let (x, y) = pair_at(at + 8 * (from + k)); put(p, if k == 0 { PT_MOVE } else { PT_LINE }, m.of(x as f64, y as f64)); k += 1; }
+        if c > 1 { close(p); }
+        from += c;
+        i += 1;
+    }
+    poke(d + D_PATH_FRESH, 1);
+    finish(s, d, p, true);
+}
+
+// Paths of the program's.
+
+/// What an open path takes of text: the host's points, which are the device's.
+pub fn add_outline(d: u64, at: u64, n: u64) {
+    take_points(peek(d + D_PATH), at, n, -((peek(d + D_ORIGIN_X) as i64) as f64), -((peek(d + D_ORIGIN_Y) as i64) as f64));
+    poke(d + D_PATH_FRESH, 1);
+}
+pub fn drop_path(d: u64) { free_path(peek(d + D_PATH)); poke(d + D_PATH, 0); poke(d + D_PATH_STATE, 0); }
+/// The DC and its path, which must have been ended; else the program is told so.
+fn ended<S: Sys>(s: &S, h: u64) -> (u64, u64) {
+    let d = dc_of(s, h);
+    if d == 0 { let _ = fail(s, 6); return (0, 0); }
+    if peek(d + D_PATH_STATE) != 2 { let _ = fail(s, CAN_NOT_COMPLETE); return (d, 0); }
+    (d, peek(d + D_PATH))
+}
+pub fn BeginPath<S: Sys>(s: &S, h: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return fail(s, 6); }
+    drop_path(d);
+    poke(d + D_PATH, new_path());
+    poke(d + D_PATH_STATE, 1);
+    poke(d + D_PATH_FRESH, 1);
+    Ok(1)
+}
+pub fn EndPath<S: Sys>(s: &S, h: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return fail(s, 6); }
+    if peek(d + D_PATH_STATE) != 1 { return fail(s, CAN_NOT_COMPLETE); }
+    poke(d + D_PATH_STATE, 2);
+    Ok(1)
+}
+pub fn AbortPath<S: Sys>(s: &S, h: u64) -> Answer { let d = dc_of(s, h); if d == 0 { return fail(s, 6); } drop_path(d); Ok(1) }
+pub fn CloseFigure<S: Sys>(s: &S, h: u64) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return fail(s, 6); }
+    if peek(d + D_PATH_STATE) != 1 { return fail(s, CAN_NOT_COMPLETE); }
+    if peek(d + D_PATH_FRESH) == 0 { close(peek(d + D_PATH)); }
+    poke(d + D_PATH_FRESH, 1);
+    Ok(1)
+}
+/// The path is drawn and is gone. Filling closes its open figures.
+fn use_path<S: Sys>(s: &S, h: u64, inside: bool, along: bool) -> Answer {
+    let (d, p) = ended(s, h);
+    if p == 0 { return Ok(0); }
+    if inside { close_all(p); }
+    draw(s, d, p, inside, along);
+    drop_path(d);
+    Ok(1)
+}
+fn close_all(p: u64) {
+    let (at, n) = (peek(p + AT), peek(p + COUNT));
+    let mut i = 1u64;
+    while i <= n {
+        let q = at + POINT * (i - 1);
+        if (i == n || peek(q + POINT) & !PT_CLOSE == PT_MOVE) && peek(q) & !PT_CLOSE != PT_MOVE { poke(q, peek(q) | PT_CLOSE); }
+        i += 1;
+    }
+}
+pub fn StrokePath<S: Sys>(s: &S, h: u64) -> Answer { use_path(s, h, false, true) }
+pub fn FillPath<S: Sys>(s: &S, h: u64) -> Answer { use_path(s, h, true, false) }
+pub fn StrokeAndFillPath<S: Sys>(s: &S, h: u64) -> Answer { use_path(s, h, true, true) }
+/// SelectClipPath: the path's inside put together with the clip region, by CombineRgn's modes.
+pub fn SelectClipPath<S: Sys>(s: &S, h: u64, mode: u64) -> Answer {
+    let (d, p) = ended(s, h);
+    if p == 0 { return Ok(0); }
+    let mode = mode & 0xFFFFFFFF;
+    if mode < 1 || mode > 5 { return fail(s, BAD_PARAMETER); }
+    let r = rows(s, p, peek(d + D_POLYFILL));
+    clip_to(s, d, r, mode);
+    region::free(r);
+    drop_path(d);
+    Ok(1)
+}
+pub fn PathToRegion<S: Sys>(s: &S, h: u64) -> Answer {
+    let (d, p) = ended(s, h);
+    if p == 0 { return Ok(0); }
+    let r = rows(s, p, peek(d + D_POLYFILL));
+    drop_path(d);
+    Ok(region_object(s, r))
+}
+/// The path made anew: only lines, or the outline of what the pen draws along it.
+fn remade<S: Sys>(s: &S, d: u64, p: u64, line: u64) {
+    let q = ask(s, p, 0, 0, 0, 0, line, 0);
+    let out = scratch(s, 16);
+    fill(out, 0, 16);
+    s.gdi(G_PATH_MAKE, q, out, 0, 0, 0, 0);
+    let made = new_path();
+    take_points(made, peek(out), peek(out + 8), 0.0, 0.0);
+    free_path(p);
+    poke(d + D_PATH, made);
+}
+pub fn FlattenPath<S: Sys>(s: &S, h: u64) -> Answer {
+    let (d, p) = ended(s, h);
+    if p == 0 { return Ok(0); }
+    let mark = s.t(crate::own::SCRATCH);
+    remade(s, d, p, 0);
+    s.set_t(crate::own::SCRATCH, mark);
+    Ok(1)
+}
+/// WidenPath: only for a pen that is wider than one pixel, or that is geometric.
+pub fn WidenPath<S: Sys>(s: &S, h: u64) -> Answer {
+    let (d, p) = ended(s, h);
+    if p == 0 { return Ok(0); }
+    let o = of_type(s, peek(d + D_PEN), OBJ_PEN);
+    let geometric = o != 0 && peek(o + O_TYPE) == OBJ_EXTPEN && peek(o + P_EXT_STYLE) & PS_GEOMETRIC != 0;
+    let kind = pen_kind(s, d).0;
+    if kind == 0 || (kind != 3 && !geometric) { return fail(s, CAN_NOT_COMPLETE); }
+    let mark = s.t(crate::own::SCRATCH);
+    let line = stroke(s, d);
+    if kind != 3 { poke(line, 0); poke(line + 48, 1.0f64.to_bits()); poke(line + 56, 10.0f64.to_bits()); poke(line + 64, 1.0f64.to_bits()); poke(line + 88, 1.0f64.to_bits()); }
+    remade(s, d, p, line);
+    s.set_t(crate::own::SCRATCH, mark);
+    Ok(1)
+}
+/// GetPath: the points in logical coordinates and their kinds, a byte each; how many there are, also without room.
+pub fn GetPath<S: Sys>(s: &S, h: u64, points: u64, kinds: u64, room: u64) -> Answer {
+    let (d, p) = ended(s, h);
+    if p == 0 { return Ok(0xFFFFFFFF); }
+    let n = peek(p + COUNT);
+    let room = signed32(room) as i64;
+    if room == 0 { return Ok(n); }
+    if room < n as i64 { fail(s, BAD_PARAMETER)?; return Ok(0xFFFFFFFF); }
+    refresh(s, d);
+    let back = matrix(d).back();
+    let mut i = 0u64;
+    while i < n {
+        let q = peek(p + AT) + POINT * i;
+        let (x, y) = back.of(f64::from_bits(peek(q + 8)), f64::from_bits(peek(q + 16)));
+        s.w32(points + 8 * i, near(x) as u64)?;
+        s.w32(points + 8 * i + 4, near(y) as u64)?;
+        s.w8(kinds + i, peek(q))?;
+        i += 1;
+    }
+    Ok(n)
+}

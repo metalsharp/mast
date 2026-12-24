@@ -28,7 +28,7 @@ uint64_t x86_collect(uint64_t *state);
 
 static uint64_t pages[0x8000], out[1 << 16];
 static uint8_t part[0x100000];
-static _Alignas(16) uint64_t state[0x200];
+static _Alignas(16) uint64_t state[0x280];
 static int wrong;
 
 static void check(int good, const char *what) { if (!good) { wrong++; printf("ahead: wrong: %s\n", what); } }
@@ -86,6 +86,7 @@ static int same(uint64_t base) {
 #define LARGE 0x800200000ull
 #define FUNCTIONS 3000
 #define ROUNDS 3
+uint64_t mast_translations_pack(uint8_t *at, uint64_t size);
 static void large(void) {
     uint64_t room = 0x100000, space = 64 << 20;
     uint8_t *c = mmap((void *)LARGE, room, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
@@ -110,8 +111,8 @@ static void large(void) {
     uint64_t starts[] = {LARGE}, sum = 0;
     for (int i = 0; i < 8; i++) sum += ((uint64_t *)DATA)[i] = 0x1234567 * (i + 1);
     start(LARGE);
-    uint64_t size = x86_ahead(state, starts, 1, LARGE, LARGE + room, file, space), count = file[3];
-    check(size != 0 && x86_load(state, file, size, LARGE) == count, "the large program wasn't translated and kept");
+    uint64_t size = translate_ahead(state, starts, 1, LARGE, LARGE + room, file, space, 0), count = file[3];
+    check(size != 0 && load_all(state, file, LARGE) == count, "the large program wasn't translated and kept");
     uint64_t taken = x86_cache(5), stop;
     start(LARGE);
     state[0] = 0; state[1] = ROUNDS; state[3] = DATA;
@@ -120,6 +121,40 @@ static void large(void) {
     taken = x86_cache(5) - taken;
     check(stop == STOP_BREAKPOINT && state[0] == ROUNDS * (FUNCTIONS * 5 * sum + FUNCTIONS * (FUNCTIONS - 1ull) / 2), "the large program's sum");
     check(x86_cache(0) != 0 && taken > count, "no block was taken from the file again after a collection");
+    // The same from starts that are known to run, with neighbours taken together and their jumps made straight.
+    uint64_t *many = malloc(8 * (FUNCTIONS + 1));
+    many[0] = LARGE;
+    for (int i = 0; i < FUNCTIONS; i++) many[i + 1] = LARGE + 0x8000 + i * 0x100;
+    x86_forget(state, LARGE, room);
+    size = translate_ahead(state, many, FUNCTIONS + 1, LARGE, LARGE + room, file, space, FUNCTIONS + 1);
+    uint64_t runs = 0;
+    for (uint64_t k = 0; k < file[3]; k++) runs += file[8 + 4 * k] >> 47 & 1;
+    check(size != 0 && runs == FUNCTIONS + 1, "not every start is known to run");
+    check(load_all(state, file, LARGE) == file[3], "the large program wasn't kept again");
+    uint64_t made = x86_cache(5);
+    start(LARGE);
+    state[0] = 0; state[1] = ROUNDS; state[3] = DATA;
+    while ((stop = x86_run(state, 0)) == STOP_SAFEPOINT) { x86_collect(state); state[0x320 / 8] = 0; }
+    check(stop == STOP_BREAKPOINT && state[0] == ROUNDS * (FUNCTIONS * 5 * sum + FUNCTIONS * (FUNCTIONS - 1ull) / 2), "the large program's sum with neighbours");
+    check(x86_cache(5) - made >= FUNCTIONS, "the neighbours weren't taken");
+    // The same from a packed file. Blocks of a piece that was changed are translated instead, and the program does what it did.
+    uint64_t before = size;
+    size = mast_translations_pack((uint8_t *)file, size);
+    check(size < before / 2 && file[6] > 8 && file[4] + file[5] == size, "the large program wasn't packed");
+    for (int changed = 0; changed < 2; changed++) {
+        if (changed) for (uint64_t i = 0; i < file[5]; i += file[5] / 7) ((uint8_t *)file)[file[4] + i] ^= 0x55;
+        x86_forget(state, LARGE, room);
+        check(load_all(state, file, LARGE) == file[3], "the packed program wasn't kept");
+        made = x86_cache(5);
+        uint64_t own = x86_cache(6);
+        start(LARGE);
+        state[0] = 0; state[1] = ROUNDS; state[3] = DATA;
+        while ((stop = x86_run(state, 0)) == STOP_SAFEPOINT) { x86_collect(state); state[0x320 / 8] = 0; }
+        check(stop == STOP_BREAKPOINT && state[0] == ROUNDS * (FUNCTIONS * 5 * sum + FUNCTIONS * (FUNCTIONS - 1ull) / 2), "the packed program's sum");
+        made = x86_cache(5) - made, own = x86_cache(6) - own;
+        check(made >= (changed ? 1 : FUNCTIONS) && (own > 0) == changed, "the packed program's blocks came from elsewhere");
+        printf("ahead: packed%s, %llu to %llu bytes in %llu pieces: %llu taken, %llu translated\n", changed ? " and changed" : "", before, size, file[6], made, own);
+    }
     printf("ahead: the large program has %llu blocks, %llu taken, %llu collections\n", count, taken, x86_cache(0));
 }
 
@@ -142,7 +177,7 @@ int main(void) {
     int wanted = sizeof want / sizeof want[0];
     uint64_t starts[] = {CODE};
     start(CODE);
-    uint64_t size = x86_ahead(state, starts, 1, CODE, CODE + SIZE, out, sizeof out);
+    uint64_t size = translate_ahead(state, starts, 1, CODE, CODE + SIZE, out, sizeof out, 0);
     check(size != 0, "nothing was translated");
     uint64_t count = out[3];
     for (int i = 0; i < wanted; i++) {
@@ -154,24 +189,48 @@ int main(void) {
         int found = 0;
         for (int i = 0; i < wanted; i++) found += START(k) == want[i];
         if (!found) { wrong++; printf("ahead: a block at %03llx, which nothing goes to\n", START(k)); }
-        if (START(k) == 0x2FF0) check(out[8 + 4 * k] >> 32 == 14, "the block before half an instruction ends elsewhere");
+        if (START(k) == 0x2FF0) check((out[8 + 4 * k] >> 32 & 0xFFFF) == 14, "the block before half an instruction ends elsewhere");
     }
 
     // Every block that runs comes from the file: no other is made.
     for (uint64_t at = 0; at <= BY; at += BY) {
-        check(x86_load(state, out, size, CODE + at) == count, "not every block was kept");
+        check(load_all(state, out, CODE + at) == count, "not every block was kept");
         uint64_t before = x86_cache(3), taken = x86_cache(5);
         check(same(CODE + at), "it ends in another way than interpreted");
         check(x86_cache(3) > before && x86_cache(3) - before == x86_cache(5) - taken, "a block that runs wasn't in the file");
         printf("ahead: %llu of the %llu blocks ran\n", x86_cache(5) - taken, count);
     }
 
+    // A block that isn't what was written is translated instead, and noted for the next time.
+    uint64_t *lesson = calloc(1, 4096), was = x86_cache(5);
+    x86_forget(state, CODE, 0x1000);
+    for (uint64_t k = 0; k < count; k++) if (START(k) == 0x100) ((uint8_t *)out)[out[4] + ((out[9 + 4 * k] & 0xFFFFFFFF) << 4)] ^= 1;
+    load_all(state, out, CODE);
+    check(x86_learn(state, CODE, SIZE, lesson, 4096) == 1, "it learns nothing");
+    check(same(CODE), "with a changed block in the file it ends in another way than interpreted");
+    check(x86_cache(5) > was, "nothing was taken beside a changed block");
+    // After the header is a bit for each two bytes, and then the list.
+    const uint32_t *list = (const uint32_t *)(lesson + 8 + (SIZE + 127) / 128);
+    check(lesson[1] == 64 && lesson[3] == 1 && *list == 0x100, "the changed block wasn't translated and noted, alone");
+    check(lesson[8 + 0x100 / 128] == 1, "that it was noted isn't marked");
+    // Translated again, as in another process that has this file too, it isn't noted twice; what is new is.
+    x86_forget(state, CODE, 0x1000);
+    check(same(CODE), "translated again it ends in another way than interpreted");
+    check(lesson[3] > 1, "the other blocks weren't noted");
+    for (uint64_t k = 1; k < lesson[1]; k++) check(list[k] != 0x100, "a block was noted twice");
+    // Without room for guesses there is only what is known to run.
+    uint64_t what[] = {(uint64_t)starts, 1, 1, CODE, CODE + SIZE, (uint64_t)out, sizeof out, 0};
+    check(x86_ahead(state, what) != 0 && out[3] == 1 && START(0) == 0, "blocks were made that nobody ran or asked for");
+    size = translate_ahead(state, starts, 1, CODE, CODE + SIZE, out, sizeof out, 1);
+    // What the program is known to run is said in the table, and nothing else.
+    for (uint64_t k = 0; k < out[3]; k++) check((out[8 + 4 * k] >> 47 & 1) == (START(k) == 0), "the file says wrongly what is known to run");
+
     // Once the program is dropped it is translated anew, and nothing comes from the file.
     x86_forget(state, CODE, 0x1000);
     uint64_t taken = x86_cache(5);
     check(same(CODE), "translated anew it ends in another way than interpreted");
     check(x86_cache(5) == taken, "a block was taken from the file after its code was forgotten");
-    x86_load(state, out, size, CODE);
+    load_all(state, out, CODE);
 
     // Its code changes, as the runtime does it and as the program does it: `add ebx, 5` adds 7, and then 9.
     ((uint8_t *)CODE)[0x102] = 7;

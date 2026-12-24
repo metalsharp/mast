@@ -26,6 +26,8 @@ public:
 // Those that are there, in the order in which they came.
 std::vector<std::shared_ptr<Device>> devices();
 std::shared_ptr<Device> by_path(const std::string &path);
+// A path as Windows gives it in most places: the device's part in capitals, and the class' GUID as it is.
+std::string spelled(const std::string &path);
 // Something that hears each input report of a device, on a thread that must not wait.
 uint64_t listen(std::function<void(Device &, const uint8_t *report, size_t size)> l);
 void unlisten(uint64_t n);

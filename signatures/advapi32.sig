@@ -80,7 +80,7 @@ ReportEventW bool(handle,u16,u16,u32,ptr,u16,u32,ptr,ptr) implemented
 ReportEventA bool(handle,u16,u16,u32,ptr,u16,u32,ptr,ptr) implemented
 
 module k_reg winreg
-RegNotifyChangeKeyValue i32(handle,bool,u32,handle,bool) partial
+RegNotifyChangeKeyValue i32(handle,bool,u32,handle,bool) implemented
 RegQueryValueW i32(handle,wstr,ptr,ptr) implemented
 RegQueryValueA i32(handle,str,ptr,ptr) implemented
 RegSetValueW i32(handle,wstr,u32,wstr,u32) implemented
@@ -484,8 +484,6 @@ RegLoadMUIStringW i32(handle,wstr,ptr,u32,ptr,u32,wstr) implemented
 RegLoadMUIStringA i32(handle,str,ptr,u32,ptr,u32,str) implemented
 RegGetKeySecurity i32(handle,u32,ptr,ptr) implemented
 RegSetKeySecurity i32(handle,u32,ptr) partial
-RegLoadAppKeyW i32(wstr,ptr,u32,u32,u32) stub 50 -
-RegLoadAppKeyA i32(str,ptr,u32,u32,u32) stub 50 -
 RegOverridePredefKey i32(handle,handle) stub 50 -
 RegReplaceKeyW i32(handle,wstr,wstr,wstr) stub 1314 -
 RegReplaceKeyA i32(handle,str,str,str) stub 1314 -
@@ -600,16 +598,16 @@ GetLocalManagedApplications u32(bool,ptr,ptr) stub 1 -
 GetManagedApplicationCategories u32(u32,ptr) stub 1 -
 
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md5init
-MD5Init void(ptr) implemented
-MD4Init = advapi32.MD5Init
+MD5Init = ntdll.MD5Init
+MD4Init = ntdll.MD4Init
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md5update
-MD5Update void(ptr,ptr,u32) implemented
+MD5Update = ntdll.MD5Update
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md5final
-MD5Final void(ptr) implemented
+MD5Final = ntdll.MD5Final
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md4update
-MD4Update void(ptr,ptr,u32) implemented
+MD4Update = ntdll.MD4Update
 module odds https://learn.microsoft.com/en-us/windows/win32/devnotes/md4final
-MD4Final void(ptr) implemented
+MD4Final = ntdll.MD4Final
 
 module odds aclapi
 BuildTrusteeWithObjectsAndSidW void(ptr,ptr,ptr,ptr,ptr) implemented
@@ -699,3 +697,7 @@ module odds
 MSChapSrvChangePassword u32(wstr,wstr,u8,ptr,ptr,ptr,ptr) stub 5 - https://learn.microsoft.com/en-us/windows/win32/devnotes/mschapsrvchangepassword
 MSChapSrvChangePassword2 u32(wstr,wstr,ptr,ptr,u8,ptr,ptr) stub 5 - https://learn.microsoft.com/en-us/windows/win32/devnotes/mschapsrvchangepassword2
 CveEventWrite i32(wstr,wstr) stub 0 - securitybaseapi
+
+module k_reg winreg
+RegLoadAppKeyW i32(wstr,ptr,u32,u32,u32) implemented
+RegLoadAppKeyA i32(str,ptr,u32,u32,u32) implemented

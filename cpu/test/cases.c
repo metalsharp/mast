@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     part[(CODE >> 12) & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
     part[(DATA >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE;
     // The state, and the thread's record after it, whose SAFEPOINT translated code reads.
-    _Alignas(16) uint64_t state[0x400 / 8];
+    _Alignas(16) uint64_t state[0x1400 / 8];
     int translate = getenv("TRANSLATE") != 0;
     long translated = 0, cases = 0;
     while (fgets(line, sizeof line, stdin)) {

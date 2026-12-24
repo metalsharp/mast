@@ -1,0 +1,726 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Debugging of one program by another, from Microsoft's "Debugging Events" and the pages of WaitForDebugEvent and its kin.
+//!
+//! The program that is debugged tells of itself. A thread that something happens to, an exception, a DLL that came, its own
+//! start or end, has every other thread of the process stand still, sends the event through the debugger's door, see `door`,
+//! and waits until ContinueDebugEvent comes through its own. One thread tells at a time. Meanwhile the process's door answers as
+//! ever, so that the debugger reads and writes its memory and its threads' registers.
+//!
+//! The debugger keeps a port for each thread of its own that debugs, as on Windows: the events that came and were not taken,
+//! those that were and wait for ContinueDebugEvent, and the processes.
+
+use crate::door;
+use crate::effects::*;
+use crate::exception::{self, CONTEXT_SIZE, C_RIP, RECORD_SIZE};
+use crate::k_base::{fail, process_by_number, refuse};
+use crate::module;
+use crate::narrow_exception;
+use crate::object::{self, CODE, COUNT, NUMBER, PROCESS_OBJECT, SIGNAL, THREAD_OBJECT};
+use crate::own::{Buffer, Wide, ascii, copy, fill, give_back, keep, scratch};
+use crate::rtl::set_last_error;
+use crate::state::*;
+use crate::status::*;
+use crate::sync;
+use crate::threads;
+
+// Among the settings of `k_process`: what this process has of its debugger, and the first of its own ports.
+const OWN: u64 = 1760;
+const PORTS: u64 = 1768;
+
+// The kinds of events.
+const EXCEPTION: u64 = 1;
+const CREATE_THREAD: u64 = 2;
+const CREATE_PROCESS: u64 = 3;
+const EXIT_THREAD: u64 = 4;
+const EXIT_PROCESS: u64 = 5;
+const LOAD_DLL: u64 = 6;
+const UNLOAD_DLL: u64 = 7;
+const OUTPUT_TEXT: u64 = 8;
+
+/// DEBUG_PROCESS and DEBUG_ONLY_THIS_PROCESS of CreateProcess.
+pub const WITH_CHILDREN: u64 = 1;
+pub const ONLY_THIS: u64 = 2;
+const DBG_CONTINUE: u64 = 0x10002;
+const DBG_EXCEPTION_HANDLED: u64 = 0x10001;
+const DBG_NOT_HANDLED: u64 = 0x80010001;
+/// STATUS_DEBUGGER_INACTIVE: what a program ends with whose debugger went.
+const DEBUGGER_INACTIVE: u64 = 0xC0000354;
+/// STATUS_PORT_ALREADY_SET.
+const PORT_ALREADY_SET: u64 = 0xC0000048;
+const ERROR_SEM_TIMEOUT: u64 = 121;
+
+const TURN_KEY: u64 = 10 << 56;
+const ANSWER_KEY: u64 = 11 << 56;
+const EVENT_KEY: u64 = 12 << 56;
+
+// The side of the program that is debugged.
+
+/// The debugger's process, 0 once it let go.
+const D_BY: u64 = 0;
+/// Which of its ports.
+const D_PORT: u64 = 8;
+/// Whether the processes that this one starts have the same debugger.
+const D_FOLLOW: u64 = 16;
+/// The thread that tells, or 0.
+const D_BUSY: u64 = 24;
+/// What came back for its event: whether, and the status.
+const D_ANSWERED: u64 = 32;
+const D_STATUS: u64 = 40;
+/// Whether the other threads stand still.
+pub const D_STILL: u64 = 48;
+/// The thread that tells a debugger which came later what there is.
+const D_TELLER: u64 = 56;
+/// Whether the program's start was told.
+const D_BEGUN: u64 = 64;
+/// Whether its end was.
+const D_ENDED: u64 = 72;
+/// Whether the debugger is a 64-bit program.
+const D_WIDE: u64 = 80;
+/// With a port's number: its debugger has the children too, and is a 64-bit program.
+const FOLLOWS: u64 = 1 << 32;
+const WIDE: u64 = 1 << 33;
+
+fn record<S: Sys>(s: &S) -> u64 { peek(crate::k_process::kept(s, OWN)) }
+/// Whether a debugger has this process.
+pub fn on<S: Sys>(s: &S) -> bool { let d = record(s); d != 0 && peek(d + D_BY) != 0 }
+/// Whether a new thread is to stand still, as the others do.
+pub fn still<S: Sys>(s: &S) -> bool { let d = record(s); d != 0 && peek(d + D_STILL) != 0 }
+/// The debugger that a process gets which this one starts: its number, and its port with whether it follows.
+pub fn passed_on<S: Sys>(s: &S) -> (u64, u64) {
+    if !on(s) || peek(record(s) + D_FOLLOW) == 0 { return (0, 0); }
+    (peek(peek(record(s) + D_BY) + NUMBER), peek(record(s) + D_PORT) | FOLLOWS | if peek(record(s) + D_WIDE) != 0 { WIDE } else { 0 })
+}
+
+/// BeingDebugged of the PEB, which IsDebuggerPresent reads.
+fn mark<S: Sys>(s: &S, on: bool) {
+    let v = if on { 1 } else { 0 };
+    poke8(s.p(PEB) + 2, v);
+    if s.narrow() { poke8(crate::narrow_process::peb(s) + 2, v); }
+}
+/// This process has the debugger of this number.
+fn taken<S: Sys>(s: &S, number: u64, port: u64, follow: bool) -> Result<u64, u64> {
+    let Some(by) = crate::peers::open(s, number) else { return Err(INVALID_PARAMETER); };
+    poke(by + COUNT, peek(by + COUNT) + 1);
+    let place = crate::k_process::kept(s, OWN);
+    if peek(place) == 0 { poke(place, keep(88)); }
+    let d = peek(place);
+    fill(d, 0, 88);
+    poke(d + D_BY, by);
+    poke(d + D_PORT, port & 0xFFFFFFFF);
+    poke(d + D_FOLLOW, if follow { 1 } else { 0 });
+    poke(d + D_WIDE, port & WIDE);
+    mark(s, true);
+    Ok(d)
+}
+/// As the process starts, for one that CreateProcess started to be debugged.
+pub fn born<S: Sys>(s: &S) {
+    let (number, port) = crate::child::debugger(s);
+    if number != 0 { let _ = taken(s, number, port, port & FOLLOWS != 0); }
+}
+/// The debugger is gone or let go: what waits goes on, and an exception is the program's own.
+fn free<S: Sys>(s: &S) {
+    let d = record(s);
+    if d == 0 || peek(d + D_BY) == 0 { return; }
+    let by = peek(d + D_BY);
+    poke(d + D_BY, 0);
+    mark(s, false);
+    thaw(s, d);
+    sync::wake_key(s, ANSWER_KEY, true);
+    sync::wake_key(s, TURN_KEY, true);
+    object::release(s, by);
+}
+fn lost<S: Sys>(s: &S) -> ! { free(s); crate::process::leave(s, DEBUGGER_INACTIVE) }
+
+fn freeze<S: Sys>(s: &S, d: u64, teller: u64) {
+    if peek(d + D_STILL) != 0 { return; }
+    poke(d + D_STILL, 1);
+    let mut t = s.p(THREADS);
+    while t != 0 {
+        if peek(t + THREAD_ID) != teller && peek(t + SUSPENDED) & threads::FROZEN == 0 { poke(t + SUSPENDED, peek(t + SUSPENDED) + threads::FROZEN); threads::ask(s, t); }
+        t = peek(t + NEXT_THREAD);
+    }
+}
+fn thaw<S: Sys>(s: &S, d: u64) {
+    if peek(d + D_STILL) == 0 { return; }
+    poke(d + D_STILL, 0);
+    let mut t = s.p(THREADS);
+    while t != 0 {
+        let before = peek(t + SUSPENDED);
+        if before & threads::FROZEN != 0 { poke(t + SUSPENDED, before - threads::FROZEN); if before == threads::FROZEN { sync::rouse(s, t); } }
+        t = peek(t + NEXT_THREAD);
+    }
+}
+
+/// This thread's turn to tell. Without a debugger, or for a thread that hides from it, there is nothing to tell.
+fn begin<S: Sys>(s: &S) -> Option<u64> {
+    let me = s.t(THREAD_ID);
+    if !on(s) || peek(s.t(OWN_OBJECT) + object::HIDDEN) != 0 { return None; }
+    let d = record(s);
+    while peek(d + D_BUSY) != 0 && peek(d + D_BUSY) != me {
+        sync::wait_key(s, TURN_KEY, sync::deadline(s, 5000000));
+        if !on(s) { return None; }
+    }
+    poke(d + D_BUSY, me);
+    freeze(s, d, me);
+    Some(d)
+}
+fn end<S: Sys>(s: &S, d: u64) {
+    poke(d + D_BUSY, 0);
+    thaw(s, d);
+    sync::wake_key(s, TURN_KEY, true);
+}
+/// A thread that ends while it tells, as another ended it, leaves the turn to the others.
+fn drop_turn<S: Sys>(s: &S) { let d = record(s); if d != 0 && peek(d + D_BUSY) == s.t(THREAD_ID) { end(s, d); } }
+
+/// Tells one event of the thread `of`, and waits for the debugger's answer: its status.
+fn tell<S: Sys>(s: &S, d: u64, of: u64, kind: u64, words: [u64; 4], more: u64, size: u64) -> u64 {
+    if peek(d + D_BY) == 0 { return DBG_NOT_HANDLED; }
+    let by = peek(d + D_BY);
+    // It stays while this thread asks, though the debugger may let go meanwhile.
+    poke(by + COUNT, peek(by + COUNT) + 1);
+    let r = tell_to(s, d, by, of, kind, words, more, size);
+    object::release(s, by);
+    match r { Some(status) => status, None => lost(s) }
+}
+/// The same: None if the debugger is gone.
+fn tell_to<S: Sys>(s: &S, d: u64, by: u64, of: u64, kind: u64, words: [u64; 4], more: u64, size: u64) -> Option<u64> {
+    let start = s.t(crate::own::SCRATCH);
+    let mut b = Buffer::new(s);
+    for w in words.iter() { b.u64(*w); }
+    if size != 0 { b.bytes(more, size); }
+    poke(d + D_ANSWERED, 0);
+    let given = [peek(d + D_PORT), of, kind | if s.narrow() { 1 << 32 } else { 0 }, s.id() & !3, 0];
+    if door::ask_with(s, by, door::HAPPENED, given, b.at, b.size).is_err() { return if peek(d + D_BY) == 0 { Some(DBG_NOT_HANDLED) } else { None }; }
+    s.set_t(crate::own::SCRATCH, start);
+    loop {
+        if peek(d + D_BY) == 0 { return Some(DBG_NOT_HANDLED); }
+        if peek(d + D_ANSWERED) != 0 { return Some(peek(d + D_STATUS)); }
+        if !s.alive(peek(by + crate::child::HOST_ID)) { return None; }
+        sync::wait_key(s, ANSWER_KEY, sync::deadline(s, 2500000));
+    }
+}
+fn once<S: Sys>(s: &S, kind: u64, words: [u64; 4], more: u64, size: u64) -> u64 {
+    let Some(d) = begin(s) else { return DBG_NOT_HANDLED; };
+    let r = tell(s, d, s.t(THREAD_ID), kind, words, more, size);
+    end(s, d);
+    r
+}
+
+fn block_of<S: Sys>(s: &S, t: u64) -> u64 { if s.narrow() { peek(t + TEB32) } else { peek(t + TEB) } }
+/// Where a module's entry in the loader's list has the address of its path.
+fn name_at<S: Sys>(s: &S, m: u64) -> u64 {
+    let e = peek(m + if s.narrow() { module::LINKS32 } else { module::LINKS });
+    if e == 0 { 0 } else { e + if s.narrow() { 0x28 } else { 0x50 } }
+}
+/// Tells of the DLLs that weren't told of. The program's own image goes with the process.
+fn tell_modules<S: Sys>(s: &S, d: u64, of: u64, all: bool) {
+    let mut i = 1u64;
+    while i < s.p(MODULE_COUNT) {
+        let m = module::nth(s, i);
+        if module::to_tell(m, all) {
+            let path = module::full_path(m);
+            tell(s, d, of, LOAD_DLL, [peek(m + module::BASE), name_at(s, m), 0, 0], path.at, 2 * path.count);
+        }
+        i += 1;
+    }
+}
+fn tell_process<S: Sys>(s: &S, d: u64, t: u64, all: bool) {
+    let m = module::nth(s, 0);
+    let path = module::full_path(m);
+    let of = peek(t + THREAD_ID);
+    tell(s, d, of, CREATE_PROCESS, [peek(m + module::BASE), block_of(s, t), peek(m + module::ENTRY), name_at(s, m)], path.at, 2 * path.count);
+    poke(d + D_BEGUN, 1);
+    tell_modules(s, d, of, all);
+}
+
+/// The process begins: its image and the system's first DLLs are there.
+pub fn started<S: Sys>(s: &S) {
+    let Some(d) = begin(s) else { return; };
+    tell_process(s, d, s.thread(), true);
+    end(s, d);
+}
+/// More DLLs are there, none of which has run.
+pub fn loaded<S: Sys>(s: &S) {
+    if !on(s) || peek(record(s) + D_BEGUN) == 0 { return; }
+    let Some(d) = begin(s) else { return; };
+    tell_modules(s, d, s.t(THREAD_ID), false);
+    end(s, d);
+}
+/// A DLL goes that was told of.
+pub fn unloaded<S: Sys>(s: &S, m: u64) { if on(s) && module::was_told(m) { once(s, UNLOAD_DLL, [peek(m + module::BASE), 0, 0, 0], 0, 0); } }
+
+/// The breakpoint that a debugger gets once everything of the program is there and before any of it runs, and the one that it
+/// asks for. No handler of the program's gets to see it.
+fn stop_here<S: Sys>(s: &S, d: u64) {
+    let Some(nt) = module::loaded(s, ascii(s, b"ntdll.dll")) else { return; };
+    let at = module::own(s, nt, b"DbgBreakPoint");
+    let r = scratch(s, RECORD_SIZE);
+    fill(r, 0, RECORD_SIZE);
+    poke32(r, BREAKPOINT);
+    poke(r + 16, at);
+    poke32(r + 24, 1);
+    // The debugger finds the thread past the instruction, and what it changes of the other registers stays.
+    let pc = s.t(RIP);
+    s.set_t(RIP, at + 1);
+    tell(s, d, s.t(THREAD_ID), EXCEPTION, [1, 0, 0, 0], r, RECORD_SIZE);
+    s.set_t(RIP, pc);
+}
+pub fn first_stop<S: Sys>(s: &S) {
+    loaded(s);
+    let Some(d) = begin(s) else { return; };
+    stop_here(s, d);
+    // 64-bit Windows stops a 32-bit program twice, once in each ntdll. A 32-bit debugger sees the second alone.
+    if s.narrow() && peek(d + D_WIDE) != 0 { stop_here(s, d); }
+    end(s, d);
+}
+/// DbgUiRemoteBreakin, in the thread that DebugBreakProcess or DebugActiveProcess had made.
+pub fn broken_in<S: Sys>(s: &S) {
+    let Some(d) = begin(s) else { return; };
+    stop_here(s, d);
+    end(s, d);
+}
+
+/// A thread begins, before any code of its own or of a DLL runs in it.
+pub fn thread_began<S: Sys>(s: &S) {
+    if !on(s) { return; }
+    let Some(d) = begin(s) else { return; };
+    let me = s.t(THREAD_ID);
+    if peek(d + D_TELLER) == me {
+        // A debugger came to a process that runs: it hears of all that there is as if it had just come.
+        poke(d + D_TELLER, 0);
+        let first = (s.id() & !3) + 4;
+        let mut main = s.p(THREADS);
+        while main != 0 && peek(main + THREAD_ID) != first { main = peek(main + NEXT_THREAD); }
+        if main == 0 { main = s.thread(); }
+        tell_process(s, d, main, true);
+        // The threads can't end now, but one that the Mac made may go.
+        let list = scratch(s, 8 * 1024);
+        let (mut n, mut t) = (0u64, s.p(THREADS));
+        while t != 0 && n < 1024 { if t != main && t != s.thread() { poke(list + 8 * n, peek(t + THREAD_ID)); n += 1; } t = peek(t + NEXT_THREAD); }
+        while n > 0 {
+            n -= 1;
+            let mut t = s.p(THREADS);
+            while t != 0 && peek(t + THREAD_ID) != peek(list + 8 * n) { t = peek(t + NEXT_THREAD); }
+            if t != 0 { tell(s, d, peek(t + THREAD_ID), CREATE_THREAD, [block_of(s, t), peek(t + START), 0, 0], 0, 0); }
+        }
+    }
+    // A thread of the Mac's has no function of the program's that it began with.
+    tell(s, d, me, CREATE_THREAD, [block_of(s, s.thread()), s.t(START), 0, 0], 0, 0);
+    end(s, d);
+}
+/// A thread ends. The last one's end is the process's.
+pub fn thread_ends<S: Sys>(s: &S, code: u64) {
+    drop_turn(s);
+    if on(s) && s.p(EXITING) == 0 && s.p(THREAD_COUNT) > 1 { once(s, EXIT_THREAD, [code & 0xFFFFFFFF, 0, 0, 0], 0, 0); }
+}
+/// The process ends: the threads that were still there, and then the process.
+pub fn leaving<S: Sys>(s: &S, code: u64) {
+    drop_turn(s);
+    if !on(s) || peek(record(s) + D_ENDED) != 0 { return; }
+    let Some(d) = begin(s) else { return; };
+    poke(d + D_ENDED, 1);
+    if peek(d + D_BEGUN) != 0 {
+        let mut t = s.p(THREADS);
+        while t != 0 {
+            let next = peek(t + NEXT_THREAD);
+            if t != s.thread() && peek(t + HOW) != threads::NATIVE { tell(s, d, peek(t + THREAD_ID), EXIT_THREAD, [code & 0xFFFFFFFF, 0, 0, 0], 0, 0); }
+            t = next;
+        }
+        tell(s, d, s.t(THREAD_ID), EXIT_PROCESS, [code & 0xFFFFFFFF, 0, 0, 0], 0, 0);
+    }
+    end(s, d);
+}
+
+/// An exception, whose record is in the 64-bit layout, before the program's handlers see it, or after none took it. The
+/// thread's registers are those at the exception. It tells whether the debugger took it, whose registers count then.
+pub fn raised<S: Sys>(s: &S, r: u64, first: bool) -> bool {
+    let Some(d) = begin(s) else { return false; };
+    let t = s.thread();
+    let own = scratch(s, CONTEXT_SIZE);
+    fill(own, 0, CONTEXT_SIZE);
+    if s.narrow() { narrow_exception::capture_at(t, own, narrow_exception::ALL); } else { exception::capture_at(t, own); }
+    // A debugger finds a thread past its breakpoint, and goes on from there if it says no more.
+    let pc = s.t(RIP);
+    if peek32(r) == BREAKPOINT && peek(r + 16) == pc && s.r8(pc).unwrap_or(0) == 0xCC { s.set_t(RIP, pc + 1); }
+    let status = tell(s, d, s.t(THREAD_ID), EXCEPTION, [if first { 1 } else { 0 }, 0, 0, 0], r, RECORD_SIZE);
+    end(s, d);
+    if status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED { return true; }
+    if s.narrow() { narrow_exception::restore_at(t, own); } else { exception::restore_at(t, own); }
+    false
+}
+
+/// OutputDebugString: the debugger gets where the text is, in both kinds of characters if the program gave wide ones.
+pub fn text<S: Sys>(s: &S, at: u64, wide: bool) -> Result<(), Fault> {
+    if at == 0 { return Ok(()); }
+    if !wide {
+        let mut n = 0u64;
+        while s.r8(at + n)? != 0 { n += 1; }
+        once(s, OUTPUT_TEXT, [at, n + 1, 0, 0], 0, 0);
+        return Ok(());
+    }
+    let w = s.wide(at)?;
+    let (p, n, _) = crate::text::narrow(s, crate::text::ANSI, w, 63);
+    let copy_at = crate::process::guest_keep(s, n + 1);
+    if copy_at == 0 { return Ok(()); }
+    copy(copy_at, p, n);
+    poke8(copy_at + n, 0);
+    once(s, OUTPUT_TEXT, [copy_at, n + 1, at, w.count + 1], 0, 0);
+    crate::k_memory::free_guest(s, copy_at);
+    Ok(())
+}
+
+// What the door of the program that is debugged is asked.
+
+/// Makes a thread that stops for the debugger: its number.
+fn break_in<S: Sys>(s: &S) -> Result<u64, u64> {
+    let Some(nt) = module::loaded(s, ascii(s, b"ntdll.dll")) else { return Err(DLL_NOT_FOUND); };
+    let (h, number) = threads::create(s, 0, 0, module::own(s, nt, b"DbgUiRemoteBreakin"), 0, threads::PLAIN)?;
+    object::close(s, h);
+    Ok(number)
+}
+pub fn asked_to_break<S: Sys>(s: &S) -> Result<(), u64> { break_in(s).map(|_| ()) }
+/// DebugActiveProcess on this process.
+pub fn attached<S: Sys>(s: &S, number: u64, port: u64) -> Result<(), u64> {
+    if on(s) { return Err(PORT_ALREADY_SET); }
+    if s.p(EXITING) != 0 { return Err(PROCESS_IS_TERMINATING); }
+    let d = taken(s, number, port, true)?;
+    // The others hear nothing of it before the thread that tells of them has its turn.
+    match break_in(s) {
+        Ok(teller) => { poke(d + D_TELLER, teller); poke(d + D_BUSY, teller); freeze(s, d, teller); Ok(()) }
+        Err(e) => { free(s); Err(e) }
+    }
+}
+pub fn detached<S: Sys>(s: &S, port: u64) -> Result<(), u64> {
+    if !on(s) || peek(record(s) + D_PORT) != port { return Err(0xC0000353); }
+    let d = record(s);
+    poke(d + D_BUSY, 0);
+    free(s);
+    Ok(())
+}
+pub fn continued<S: Sys>(s: &S, status: u64) {
+    let d = record(s);
+    if d == 0 { return; }
+    poke(d + D_STATUS, status);
+    poke(d + D_ANSWERED, 1);
+    sync::wake_key(s, ANSWER_KEY, true);
+}
+
+// The debugger's side.
+
+// A port: the next, the thread it is of, whether what it debugs ends with it, the events, and the processes.
+const P_NEXT: u64 = 0;
+const P_KEY: u64 = 8;
+const P_KILLS: u64 = 16;
+const P_EVENTS: u64 = 24;
+const P_PROCESSES: u64 = 32;
+// An event: the next, its process's and thread's numbers, its kind, whether WaitForDebugEvent gave it, how much there is, and that.
+const E_NEXT: u64 = 0;
+const E_PROCESS: u64 = 8;
+const E_THREAD: u64 = 16;
+const E_KIND: u64 = 24;
+const E_GIVEN: u64 = 32;
+const E_SIZE: u64 = 40;
+const E_WORDS: u64 = 48;
+const E_MORE: u64 = 80;
+// A process: the next, its object, its handle, its threads' handles, whether its end was told, and whether it stopped once.
+const G_NEXT: u64 = 0;
+const G_PROCESS: u64 = 8;
+const G_HANDLE: u64 = 16;
+const G_THREADS: u64 = 24;
+const G_ENDED: u64 = 32;
+const G_STOPPED: u64 = 40;
+// A thread of one: the next, its number and its handle.
+const T_NUMBER: u64 = 8;
+const T_HANDLE: u64 = 16;
+
+fn port<S: Sys>(s: &S, key: u64, make: bool) -> u64 {
+    let place = crate::k_process::kept(s, PORTS);
+    let mut p = peek(place);
+    while p != 0 && peek(p + P_KEY) != key { p = peek(p + P_NEXT); }
+    if p == 0 && make {
+        p = keep(40);
+        poke(p + P_KEY, key);
+        poke(p + P_KILLS, 1);
+        poke(p + P_NEXT, peek(place));
+        poke(place, p);
+    }
+    p
+}
+/// The port of the calling thread, which it has from now on: which one a process that it starts tells.
+pub fn own_port<S: Sys>(s: &S, follows: bool) -> u64 {
+    port(s, s.t(THREAD_ID), true);
+    door::open(s);
+    s.t(THREAD_ID) | if follows { FOLLOWS } else { 0 } | if s.narrow() { 0 } else { WIDE }
+}
+
+fn entry(p: u64, number: u64) -> u64 {
+    let mut g = peek(p + P_PROCESSES);
+    while g != 0 && peek(peek(g + G_PROCESS) + NUMBER) != number { g = peek(g + G_NEXT); }
+    g
+}
+fn enter<S: Sys>(s: &S, p: u64, number: u64) -> u64 {
+    let g = entry(p, number);
+    if g != 0 { return g; }
+    let o = process_by_number(s, number);
+    if o == 0 { return 0; }
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    let g = keep(48);
+    poke(g + G_PROCESS, o);
+    poke(g + G_NEXT, peek(p + P_PROCESSES));
+    poke(p + P_PROCESSES, g);
+    g
+}
+/// Takes a process out of a port, with the handles that its events gave.
+fn dismiss<S: Sys>(s: &S, p: u64, g: u64) {
+    let mut at = p + P_PROCESSES;
+    while peek(at) != 0 && peek(at) != g { at = peek(at) + G_NEXT; }
+    if peek(at) == g { poke(at, peek(g + G_NEXT)); }
+    let number = peek(peek(g + G_PROCESS) + NUMBER);
+    let mut at = p + P_EVENTS;
+    while peek(at) != 0 { let e = peek(at); if peek(e + E_PROCESS) == number { poke(at, peek(e + E_NEXT)); give_back(e); } else { at = e + E_NEXT; } }
+    while peek(g + G_THREADS) != 0 { let t = peek(g + G_THREADS); poke(g + G_THREADS, peek(t)); object::close(s, peek(t + T_HANDLE)); give_back(t); }
+    if peek(g + G_HANDLE) != 0 { object::close(s, peek(g + G_HANDLE)); }
+    object::release(s, peek(g + G_PROCESS));
+    give_back(g);
+}
+
+fn add<S: Sys>(s: &S, p: u64, number: u64, thread: u64, kind: u64, from: u64, size: u64) {
+    let e = keep(E_WORDS + size + 8);
+    poke(e + E_PROCESS, number);
+    poke(e + E_THREAD, thread);
+    poke(e + E_KIND, kind);
+    poke(e + E_SIZE, size);
+    copy(e + E_WORDS, from, size);
+    let mut at = p + P_EVENTS;
+    while peek(at) != 0 { at = peek(at) + E_NEXT; }
+    poke(at, e);
+    sync::wake_key(s, EVENT_KEY, true);
+}
+/// An event came through the door.
+pub fn arrived<S: Sys>(s: &S, key: u64, thread: u64, kind: u64, number: u64, from: u64, size: u64) -> Result<(), u64> {
+    let p = port(s, key, false);
+    if p == 0 || size < 32 { return Err(INVALID_PARAMETER); }
+    if enter(s, p, number) == 0 { return Err(INVALID_PARAMETER); }
+    add(s, p, number, thread, kind, from, size);
+    Ok(())
+}
+/// A process ended without a word, as TerminateProcess ends one: that is an event too.
+pub fn gone<S: Sys>(s: &S, o: u64) {
+    if s.p(SETTINGS) == 0 { return; }
+    let mut p = peek(crate::k_process::kept(s, PORTS));
+    let number = peek(o + NUMBER);
+    while p != 0 {
+        let g = entry(p, number);
+        if g != 0 && peek(g + G_ENDED) == 0 {
+            let mut at = p + P_EVENTS;
+            let mut told = false;
+            while peek(at) != 0 {
+                let e = peek(at);
+                if peek(e + E_PROCESS) == number && peek(e + E_KIND) & 0xFFFFFFFF == EXIT_PROCESS { told = true; }
+                if peek(e + E_PROCESS) == number && peek(e + E_GIVEN) == 0 && !told { poke(at, peek(e + E_NEXT)); give_back(e); } else { at = e + E_NEXT; }
+            }
+            if !told {
+                let w = scratch(s, 32);
+                fill(w, 0, 32);
+                poke(w, peek(o + CODE));
+                add(s, p, number, number + 4, EXIT_PROCESS, w, 32);
+            }
+        }
+        p = peek(p + P_NEXT);
+    }
+}
+
+/// A handle for a thread of a process that is debugged, which stays until the thread's end was told and continued.
+fn thread_handle<S: Sys>(s: &S, g: u64, number: u64) -> u64 {
+    let mut t = peek(g + G_THREADS);
+    while t != 0 && peek(t + T_NUMBER) != number { t = peek(t); }
+    if t != 0 { return peek(t + T_HANDLE); }
+    let Ok(h) = object::open(s, crate::far::thread(s, peek(g + G_PROCESS), number)) else { return 0; };
+    let t = keep(24);
+    poke(t + T_NUMBER, number);
+    poke(t + T_HANDLE, h);
+    poke(t, peek(g + G_THREADS));
+    poke(g + G_THREADS, t);
+    h
+}
+/// The file that an event names, open for reading: 0 if this process can't.
+fn file_of<S: Sys>(s: &S, e: u64) -> u64 {
+    let size = peek(e + E_SIZE);
+    if size <= 32 { return 0; }
+    let h = crate::k_files::create_file(s, Wide { at: e + E_MORE, count: (size - 32) / 2 }, 0x80000000, 7, 3, 0).unwrap_or(0);
+    if signed32(h) == 0xFFFFFFFFFFFFFFFF { 0 } else { h }
+}
+/// Writes a DEBUG_EVENT in the 64-bit layout.
+fn give<S: Sys>(s: &S, p: u64, e: u64, to: u64, wide: bool) -> Result<(), Fault> {
+    let kind = peek(e + E_KIND) & 0xFFFFFFFF;
+    let small = peek(e + E_KIND) >> 32 != 0;
+    let g = entry(p, peek(e + E_PROCESS));
+    let w = |i: u64| peek(e + E_WORDS + 8 * i);
+    let u = to + 16;
+    s.clear(to, 176)?;
+    s.w32(to, kind)?;
+    s.w32(to + 4, peek(e + E_PROCESS))?;
+    s.w32(to + 8, peek(e + E_THREAD))?;
+    match kind {
+        EXCEPTION => {
+            s.give(u, e + E_MORE, RECORD_SIZE)?;
+            s.w32(u + 152, w(0))?;
+            // To a 64-bit debugger a 32-bit program's breakpoints, past the first, and steps have codes of their own.
+            if small && !s.narrow() {
+                let code = peek32(e + E_MORE);
+                if code == BREAKPOINT && peek(g + G_STOPPED) != 0 { s.w32(u, 0x4000001F)?; }
+                if code == SINGLE_STEP { s.w32(u, 0x4000001E)?; }
+            }
+            poke(g + G_STOPPED, 1);
+        }
+        CREATE_THREAD => { s.w64(u, thread_handle(s, g, peek(e + E_THREAD)))?; s.w64(u + 8, w(0))?; s.w64(u + 16, w(1))?; }
+        CREATE_PROCESS => {
+            if peek(g + G_HANDLE) == 0 { poke(g + G_HANDLE, object::open(s, peek(g + G_PROCESS)).unwrap_or(0)); }
+            s.w64(u, file_of(s, e))?;
+            s.w64(u + 8, peek(g + G_HANDLE))?;
+            s.w64(u + 16, thread_handle(s, g, peek(e + E_THREAD)))?;
+            s.w64(u + 24, w(0))?;
+            s.w64(u + 40, w(1))?;
+            s.w64(u + 48, w(2))?;
+            s.w64(u + 56, w(3))?;
+            s.w16(u + 64, 1)?;
+        }
+        EXIT_THREAD | EXIT_PROCESS => {
+            s.w32(u, w(0))?;
+            if kind == EXIT_PROCESS { poke(g + G_ENDED, 1); }
+        }
+        LOAD_DLL => { s.w64(u, file_of(s, e))?; s.w64(u + 8, w(0))?; s.w64(u + 24, w(1))?; s.w16(u + 32, 1)?; }
+        UNLOAD_DLL => s.w64(u, w(0))?,
+        _ => {
+            let unicode = wide && w(2) != 0;
+            s.w64(u, if unicode { w(2) } else { w(0) })?;
+            s.w16(u + 8, if unicode { 1 } else { 0 })?;
+            s.w16(u + 10, least(if unicode { w(3) } else { w(1) }, 0xFFFF))?;
+        }
+    }
+    poke(e + E_GIVEN, 1);
+    Ok(())
+}
+
+fn wait<S: Sys>(s: &S, to: u64, time: u64, wide: bool) -> Answer {
+    s.span(to, 176, WRITE)?;
+    let p = port(s, s.t(THREAD_ID), false);
+    if p == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let end = sync::deadline(s, sync::milliseconds(time));
+    loop {
+        let mut e = peek(p + P_EVENTS);
+        while e != 0 && peek(e + E_GIVEN) != 0 { e = peek(e + E_NEXT); }
+        if e != 0 { give(s, p, e, to, wide)?; return Ok(1); }
+        // A process that this one didn't start may have gone.
+        let mut g = peek(p + P_PROCESSES);
+        while g != 0 {
+            let o = peek(g + G_PROCESS);
+            crate::peers::refresh(s, o);
+            if peek(o + SIGNAL) != 0 && peek(g + G_ENDED) == 0 { gone(s, o); }
+            g = peek(g + G_NEXT);
+        }
+        if peek(p + P_EVENTS) != 0 { let mut e = peek(p + P_EVENTS); while e != 0 && peek(e + E_GIVEN) != 0 { e = peek(e + E_NEXT); } if e != 0 { continue; } }
+        let left = sync::left(s, end);
+        if left == 0 { return fail(s, ERROR_SEM_TIMEOUT); }
+        sync::wait_key(s, EVENT_KEY, sync::deadline(s, least(left, 1000000)));
+    }
+}
+pub fn WaitForDebugEvent<S: Sys>(s: &S, to: u64, time: u64) -> Answer { wait(s, to, time, false) }
+pub fn WaitForDebugEventEx<S: Sys>(s: &S, to: u64, time: u64) -> Answer { wait(s, to, time, true) }
+
+pub fn ContinueDebugEvent<S: Sys>(s: &S, process: u64, thread: u64, status: u64) -> Answer {
+    let p = port(s, s.t(THREAD_ID), false);
+    if p == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    let (process, thread) = (process & 0xFFFFFFFF, thread & 0xFFFFFFFF);
+    let mut at = p + P_EVENTS;
+    while peek(at) != 0 && !(peek(peek(at) + E_GIVEN) != 0 && peek(peek(at) + E_PROCESS) == process && peek(peek(at) + E_THREAD) == thread) { at = peek(at) + E_NEXT; }
+    let e = peek(at);
+    if e == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let status = status & 0xFFFFFFFF;
+    // DBG_REPLY_LATER: the same event comes again, and the thread waits on.
+    if status == 0x40010001 { poke(e + E_GIVEN, 0); return Ok(1); }
+    let kind = peek(e + E_KIND) & 0xFFFFFFFF;
+    poke(at, peek(e + E_NEXT));
+    give_back(e);
+    let g = entry(p, process);
+    if g == 0 { return Ok(1); }
+    if kind == EXIT_THREAD {
+        let mut at = g + G_THREADS;
+        while peek(at) != 0 && peek(peek(at) + T_NUMBER) != thread { at = peek(at); }
+        let t = peek(at);
+        if t != 0 { poke(at, peek(t)); object::close(s, peek(t + T_HANDLE)); give_back(t); }
+    }
+    let _ = door::ask_with(s, peek(g + G_PROCESS), door::CONTINUE, [status, 0, 0, 0, 0], 0, 0);
+    if kind == EXIT_PROCESS { let g = entry(p, process); if g != 0 { dismiss(s, p, g); } }
+    Ok(1)
+}
+
+/// The process object of a number, for DebugActiveProcess and its counterpart, with a reference.
+fn other<S: Sys>(s: &S, id: u64) -> Result<u64, u64> {
+    let o = process_by_number(s, id);
+    if o == 0 { return Err(ERROR_BAD_PARAMETER); }
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    if crate::child::other(o) { Ok(o) } else { object::release(s, o); Err(ERROR_DENIED) }
+}
+pub fn DebugActiveProcess<S: Sys>(s: &S, id: u64) -> Answer {
+    let o = match other(s, id) { Ok(o) => o, Err(e) => return fail(s, e) };
+    let key = own_port(s, true);
+    let p = port(s, key & 0xFFFFFFFF, false);
+    let known = entry(p, peek(o + NUMBER)) != 0;
+    let r = if enter(s, p, peek(o + NUMBER)) == 0 { Err(ACCESS_DENIED) } else { door::ask_with(s, o, door::ATTACH, [s.id() & !3, key, 0, 0, 0], 0, 0) };
+    if r.is_err() && !known { let g = entry(p, peek(o + NUMBER)); if g != 0 { dismiss(s, p, g); } }
+    object::release(s, o);
+    match r { Ok(_) => Ok(1), Err(PORT_ALREADY_SET) => fail(s, ERROR_BAD_PARAMETER), Err(e) => refuse(s, e) }
+}
+pub fn DebugActiveProcessStop<S: Sys>(s: &S, id: u64) -> Answer {
+    let o = match other(s, id) { Ok(o) => o, Err(e) => return fail(s, e) };
+    let p = port(s, s.t(THREAD_ID), false);
+    let g = if p == 0 { 0 } else { entry(p, peek(o + NUMBER)) };
+    if g == 0 { object::release(s, o); return fail(s, ERROR_DENIED); }
+    let _ = door::ask_with(s, o, door::DETACH, [peek(p + P_KEY), 0, 0, 0, 0], 0, 0);
+    let g = entry(p, peek(o + NUMBER));
+    if g != 0 { dismiss(s, p, g); }
+    object::release(s, o);
+    Ok(1)
+}
+pub fn DebugSetProcessKillOnExit<S: Sys>(s: &S, kill: u64) -> Answer {
+    let p = port(s, s.t(THREAD_ID), false);
+    if p == 0 { return fail(s, ERROR_BAD_HANDLE); }
+    poke(p + P_KILLS, if kill & 0xFFFFFFFF != 0 { 1 } else { 0 });
+    Ok(1)
+}
+pub fn DebugBreakProcess<S: Sys>(s: &S, h: u64) -> Answer {
+    let o = match object::get(s, h, PROCESS_OBJECT) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let r = if crate::child::other(o) { door::ask_with(s, o, door::BREAK, [0, 0, 0, 0, 0], 0, 0).map(|_| ()) } else { asked_to_break(s) };
+    match r { Ok(()) => Ok(1), Err(e) => refuse(s, e) }
+}
+/// The debugger ends: what it debugs ends with it, or goes on alone if it asked for that.
+pub fn ending<S: Sys>(s: &S) {
+    if s.p(SETTINGS) == 0 { return; }
+    let mut p = peek(crate::k_process::kept(s, PORTS));
+    while p != 0 {
+        let mut g = peek(p + P_PROCESSES);
+        while g != 0 {
+            let o = peek(g + G_PROCESS);
+            crate::peers::refresh(s, o);
+            if peek(o + SIGNAL) == 0 && peek(g + G_ENDED) == 0 {
+                if peek(p + P_KILLS) == 0 { let _ = door::ask_with(s, o, door::DETACH, [peek(p + P_KEY), 0, 0, 0, 0], 0, 0); }
+                else if crate::peers::peer(o) { crate::peers::terminate(s, o, DEBUGGER_INACTIVE); }
+                else { crate::child::terminate(s, o, DEBUGGER_INACTIVE); }
+            }
+            g = peek(g + G_NEXT);
+        }
+        p = peek(p + P_NEXT);
+    }
+}
+pub fn CheckRemoteDebuggerPresent<S: Sys>(s: &S, process: u64, to: u64) -> Answer {
+    if to == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let o = match object::get(s, process, PROCESS_OBJECT) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let there = if crate::child::other(o) { door::debugged(s, o) } else { on(s) };
+    s.w32(to, if there { 1 } else { 0 })?;
+    Ok(1)
+}
+/// ProcessDebugObjectHandle: a handle for the object, which only this process sees, or none.
+pub fn object_handle<S: Sys>(s: &S) -> u64 { if !on(s) { return 0; } object::open(s, object::new(object::DEBUG)).unwrap_or(0) }

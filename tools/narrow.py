@@ -316,7 +316,7 @@ class Narrow:
                 continue
             if words[0] == 'export32':
                 m = re.match(r'export32\s+(\S+)\s*=\s*(\S+)\s*(.*)$', line)
-                if not m or m.group(2) not in library.exports and m.group(2) not in ('own', 'guest', 'x87', 'sse2'):
+                if not m or m.group(2) not in library.exports and m.group(2) not in library.narrow_names and m.group(2) not in ('own', 'guest', 'x87', 'sse2'):
                     self.stop('narrow', number, 'no function for ' + line)
                 if m.group(2) in ('guest', 'x87', 'sse2') and m.group(2) not in library.exports:
                     # Code of guest32.s, or code that calls a function with numbers from registers.
@@ -342,7 +342,8 @@ class Narrow:
                     functions.append(f)
                     library.narrow_names[f.name] = f
                 else:
-                    library.narrow_names[m.group(1)] = m.group(2)
+                    # Another name of a function, which may itself be one that 64-bit programs haven't.
+                    library.narrow_names[m.group(1)] = m.group(2) if m.group(2) in library.exports else library.narrow_names[m.group(2)]
                 continue
             row = library.exports.get(words[0])
             depth = 0
@@ -579,6 +580,6 @@ def headers(library, number, code_size, sections, directories, end, entry, progr
     head = b'MZ' + b'\0' * 58 + struct.pack('<I', 64) + b'PE\0\0'
     head += struct.pack('<HHIIIHH', 0x14C, len(sections), 0, 0, 0, 224, 0x0102 if program else 0x2102)
     head += struct.pack('<HBBIIIIII', 0x10B, 14, 0, code_size, 0, 0, entry, 0x1000, 0)
-    head += struct.pack('<IIIHHHHHHIIIIHHIIIIII', base(number), 4096, 512, 10, 0, 10, 0, 10, 0, 0, end, 1024, 0, 3, 0x140,
+    head += struct.pack('<IIIHHHHHHIIIIHHIIIIII', base(number), 4096, 512, 10, 0, 10, 0, 10, 0, 0, end, 1024, 0, 2 if library.name in ("regsvr32.exe", "rundll32.exe", "regedit.exe") else 3, 0x140,
                         0x40000, 0x1000, 0x100000, 0x1000, 0, 16)
     return head + b''.join(struct.pack('<II', *d) for d in directories)

@@ -86,10 +86,16 @@ AcceptEx bool(u64,u64,ptr,u32,u32,u32,ptr,ptr) implemented
 GetAcceptExSockaddrs void(ptr,u32,u32,u32,ptr,ptr,ptr,ptr) implemented
 ConnectEx bool(u64,ptr,i32,ptr,u32,ptr,ptr) implemented
 DisconnectEx bool(u64,ptr,u32,u32) implemented
+TransmitFile bool(u64,handle,u32,u32,ptr,ptr,u32) implemented
 
 module net_more winsock2
 WSAAsyncSelect i32(u64,handle,u32,i32) @101 implemented winsock
 WSAAsyncGetHostByName handle(handle,u32,str,ptr,i32) @103 partial winsock
+WSAAsyncGetHostByAddr handle(handle,u32,ptr,i32,i32,ptr,i32) @102 partial winsock
+WSAAsyncGetServByName handle(handle,u32,str,str,ptr,i32) @107 partial winsock
+WSAAsyncGetServByPort handle(handle,u32,i32,str,ptr,i32) @106 partial winsock
+WSAAsyncGetProtoByName handle(handle,u32,str,ptr,i32) @105 partial winsock
+WSAAsyncGetProtoByNumber handle(handle,u32,i32,ptr,i32) @104 partial winsock
 WSACancelAsyncRequest i32(handle) @108 implemented winsock
 WSASendDisconnect i32(u64,ptr) implemented
 WSASendMsg i32(u64,ptr,u32,ptr,ptr,ptr) partial
@@ -98,6 +104,7 @@ WSALookupServiceNextW i32(handle,u32,ptr,ptr) partial
 WSALookupServiceEnd i32(handle) implemented
 WSASetServiceW i32(ptr,i32,u32) partial
 WSAEnumNameSpaceProvidersW i32(ptr,ptr) implemented
+WSAEnumNameSpaceProvidersA i32(ptr,ptr) implemented
 WSAEnumProtocolsW i32(ptr,ptr,ptr) implemented
 WSAEnumProtocolsA i32(ptr,ptr,ptr) implemented
 MastAsyncSelect u32(ptr) implemented
@@ -108,7 +115,9 @@ WSCGetProviderPath i32(ptr,ptr,ptr,ptr) implemented
 
 module net_more ws2tcpip
 GetAddrInfoExW i32(wstr,wstr,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) partial
+GetAddrInfoExA i32(str,str,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) implemented
 FreeAddrInfoExW void(ptr) implemented
+FreeAddrInfoEx void(ptr) implemented
 GetAddrInfoExCancel i32(ptr) implemented
 GetAddrInfoExOverlappedResult i32(ptr) implemented
 
@@ -121,15 +130,9 @@ WSAJoinLeaf u64(u64,ptr,i32,ptr,ptr,ptr,ptr,u32) stub 0xFFFFFFFFFFFFFFFF 10045
 WSACancelBlockingCall i32() @113 stub 0xFFFFFFFF 10045
 WSASetBlockingHook ptr(ptr) @109 stub 0 10045
 WSAUnhookBlockingHook i32() @110 stub 0xFFFFFFFF 10045
-WSAAsyncGetHostByAddr handle(handle,u32,ptr,i32,i32,ptr,i32) @102 stub 0 11004
-WSAAsyncGetServByName handle(handle,u32,str,str,ptr,i32) @107 stub 0 11004
-WSAAsyncGetServByPort handle(handle,u32,i32,str,ptr,i32) @106 stub 0 11004
-WSAAsyncGetProtoByName handle(handle,u32,str,ptr,i32) @105 stub 0 11004
-WSAAsyncGetProtoByNumber handle(handle,u32,i32,ptr,i32) @104 stub 0 11004
 WSAGetQOSByName bool(u64,ptr,ptr) stub 0 10045
 WSANSPIoctl i32(handle,u32,ptr,u32,ptr,u32,ptr,ptr) stub 0xFFFFFFFF 10045
 WSAProviderConfigChange i32(ptr,ptr,ptr) stub 0xFFFFFFFF 10045
-WSAEnumNameSpaceProvidersA i32(ptr,ptr) stub 0xFFFFFFFF 10045
 WSAEnumNameSpaceProvidersExW i32(ptr,ptr) stub 0xFFFFFFFF 10045
 WSAEnumNameSpaceProvidersExA i32(ptr,ptr) stub 0xFFFFFFFF 10045
 WSALookupServiceBeginA i32(ptr,u32,ptr) stub 0xFFFFFFFF 10108
@@ -145,8 +148,6 @@ WSAGetServiceClassNameByClassIdA i32(ptr,ptr,ptr) stub 0xFFFFFFFF 10109
 ProcessSocketNotifications u32(handle,u32,ptr,u32,u32,ptr,ptr) stub 50 -
 
 module sys_rest ws2tcpip
-GetAddrInfoExA i32(str,str,u32,ptr,ptr,ptr,ptr,ptr,ptr,ptr) stub 10045 -
-FreeAddrInfoEx void(ptr) stub 0 -
 SetAddrInfoExW i32(wstr,wstr,ptr,u32,ptr,u32,u32,ptr,ptr,ptr,ptr,ptr) stub 10013 -
 SetAddrInfoExA i32(str,str,ptr,u32,ptr,u32,u32,ptr,ptr,ptr,ptr,ptr) stub 10013 -
 

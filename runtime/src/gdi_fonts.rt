@@ -1,0 +1,296 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! gdi32's fonts as a whole: those that programs bring along, the lists of families and faces, and the sizes that a TrueType
+//! font has beyond TEXTMETRIC.
+//!
+//! host/added-fonts.h keeps the fonts of programs, for this process alone: a font that one program adds without FR_PRIVATE
+//! isn't seen by the others.
+
+use crate::effects::*;
+use crate::gdi::{dc_font, dc_of, shorter, text_metrics};
+use crate::k_base::{fail, narrow_in, maybe_narrow, maybe_wide};
+use crate::own::{Buffer, Wide, copy, fill, give_back, scratch};
+use crate::state::*;
+use crate::text;
+use crate::window;
+
+const G_FONT_ADD: u64 = 23;
+const G_FONT_REMOVE: u64 = 24;
+const G_FAMILIES: u64 = 25;
+const G_FACES: u64 = 26;
+const G_FONT_OUTLINE: u64 = 27;
+const G_FONT_DATA: u64 = 28;
+const G_KERNING: u64 = 29;
+
+/// A text with a zero after it.
+fn ended<S: Sys>(s: &S, w: Wide) -> u64 { let p = scratch(s, 2 * w.count + 2); copy(p, w.at, 2 * w.count); poke16(p + 2 * w.count, 0); p }
+
+// Fonts of programs.
+
+/// Where a font's file is on the Mac, as UTF-8 with a zero, which is also the name that it is known by. 0 if it can't be.
+fn mac_file<S: Sys>(s: &S, name: Wide) -> u64 {
+    let to = scratch(s, 4096);
+    let n = crate::bridge::mac_path(s, ended(s, name), to, 4096);
+    if n == 0 || n > 4096 { 0 } else { to }
+}
+/// The name in Windows' folder of fonts, for one without a folder.
+fn in_fonts<S: Sys>(s: &S, name: Wide) -> Wide {
+    let mut b = Buffer::new(s);
+    b.ascii(b"C:\\Windows\\Fonts\\");
+    b.wide(name);
+    b.done()
+}
+fn add<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
+    if name.count == 0 { return fail(s, 87); }
+    let mut name = name;
+    let mut found = crate::k_volumes::whole_file(s, name);
+    if found.is_err() && name.find(92) >= name.count && name.find(47) >= name.count {
+        name = in_fonts(s, name);
+        found = crate::k_volumes::whole_file(s, name);
+    }
+    let Ok((at, size)) = found else { return fail(s, 2); };
+    let path = mac_file(s, name);
+    let count = scratch(s, 8);
+    poke(count, 0);
+    if path != 0 { s.gdi(G_FONT_ADD, at, size, flags & 0x30, path, count, key_of(s, path)); }
+    give_back(at);
+    Ok(peek(count))
+}
+fn key_of<S: Sys>(s: &S, path: u64) -> u64 { ended(s, text::widen(s, text::UTF8, path, crate::own::size_of_text(path)).0) }
+fn remove<S: Sys>(s: &S, name: Wide, flags: u64) -> Answer {
+    if name.count == 0 { return Ok(0); }
+    let mut turn = 0u64;
+    while turn < 2 {
+        let path = mac_file(s, if turn == 0 { name } else { in_fonts(s, name) });
+        if path != 0 && s.gdi(G_FONT_REMOVE, 0, key_of(s, path), flags & 0x30, 0, 0, 0) != 0 { return Ok(1); }
+        turn += 1;
+    }
+    Ok(0)
+}
+/// AddFontResourceEx: the fonts of a file, with FR_PRIVATE 0x10 or FR_NOT_ENUM 0x20. How many there are, or 0 for a file that
+/// has none.
+pub fn AddFontResourceExW<S: Sys>(s: &S, path: u64, flags: u64, _reserved: u64) -> Answer { let w = maybe_wide(s, path)?; add(s, w, flags) }
+pub fn AddFontResourceExA<S: Sys>(s: &S, path: u64, flags: u64, _reserved: u64) -> Answer { let w = maybe_narrow(s, path)?; add(s, w, flags) }
+pub fn AddFontResourceW<S: Sys>(s: &S, path: u64) -> Answer { let w = maybe_wide(s, path)?; add(s, w, 0) }
+pub fn AddFontResourceA<S: Sys>(s: &S, path: u64) -> Answer { let w = maybe_narrow(s, path)?; add(s, w, 0) }
+/// RemoveFontResourceEx: with the flags that the file was added with. As often as it was added.
+pub fn RemoveFontResourceExW<S: Sys>(s: &S, path: u64, flags: u64, _reserved: u64) -> Answer { let w = maybe_wide(s, path)?; remove(s, w, flags) }
+pub fn RemoveFontResourceExA<S: Sys>(s: &S, path: u64, flags: u64, _reserved: u64) -> Answer { let w = maybe_narrow(s, path)?; remove(s, w, flags) }
+pub fn RemoveFontResourceW<S: Sys>(s: &S, path: u64) -> Answer { let w = maybe_wide(s, path)?; remove(s, w, 0) }
+pub fn RemoveFontResourceA<S: Sys>(s: &S, path: u64) -> Answer { let w = maybe_narrow(s, path)?; remove(s, w, 0) }
+/// AddFontMemResourceEx: fonts from memory, which only this process sees and which no list has.
+pub fn AddFontMemResourceEx<S: Sys>(s: &S, at: u64, size: u64, _reserved: u64, count: u64) -> Answer {
+    let size = size & 0xFFFFFFFF;
+    if at == 0 || size == 0 || count == 0 { return fail(s, 87); }
+    let n = scratch(s, 8);
+    poke(n, 0);
+    let id = s.gdi(G_FONT_ADD, s.span(at, size, READ)?, size, 0x30, 0, n, 0);
+    s.w32(count, peek(n))?;
+    Ok(id)
+}
+pub fn RemoveFontMemResourceEx<S: Sys>(s: &S, h: u64) -> Answer { if h == 0 { return fail(s, 87); } Ok(s.gdi(G_FONT_REMOVE, h, 0, 0, 0, 0, 0)) }
+
+// Lists of fonts.
+
+// host/draw.c's FaceAsk.
+const FACE_SIZE: u64 = 320;
+/// A character set's bit in a font's FONTSIGNATURE, or 64 for one that has none.
+fn charset_bit(c: u64) -> u64 {
+    match c { 0 => 0, 238 => 1, 204 => 2, 161 => 3, 162 => 4, 177 => 5, 178 => 6, 186 => 7, 163 => 8, 222 => 16, 128 => 17, 134 => 18, 129 => 19, 136 => 20, 77 => 29, 255 => 30, 2 => 31, _ => 64 }
+}
+/// Text into a field of `room` characters, with a zero, cut off if it is longer.
+fn put<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) {
+    if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); copy(to, at, least(n, room - 1)); } else { copy(to, w.at, 2 * least(w.count, room - 1)); }
+}
+fn name_at(at: u64, room: u64) -> Wide { let mut n = 0u64; while n < room && peek16(at + 2 * n) != 0 { n += 1; } Wide { at, count: n } }
+/// Tells the program's function of one face: ENUMLOGFONTEX and NEWTEXTMETRICEX, neither of which has a pointer in it.
+fn tell<S: Sys>(s: &S, family: Wide, f: u64, charset: u64, proc: u64, lp: u64, narrow: bool) -> Answer {
+    let mark = window::room_mark(s);
+    let lf = window::room_low(s, 352);
+    let tm = window::room_low(s, 104);
+    let fixed = peek(f + 64) == 1;
+    let weight = peek(f);
+    poke32(lf, peek(f + 16)); poke32(lf + 4, peek(f + 48)); poke32(lf + 16, weight); poke8(lf + 20, if peek(f + 8) != 0 { 255 } else { 0 });
+    poke8(lf + 23, charset); poke8(lf + 24, 3); poke8(lf + 25, 2); poke8(lf + 26, 1);
+    poke8(lf + 27, if fixed { 0x31 } else { 0x22 });
+    let unit = if narrow { 1 } else { 2 };
+    put(s, lf + 28, 32, family, narrow);
+    let (full, style, script) = (lf + 28 + 32 * unit, lf + 28 + 96 * unit, lf + 28 + 128 * unit);
+    put(s, full, 64, name_at(f + 128, 64), narrow);
+    put(s, style, 32, name_at(f + 256, 32), narrow);
+    put(s, script, 32, crate::own::ascii(s, match charset { 0 => b"Western" as &[u8], 2 => b"Symbol", 238 => b"Central European", 204 => b"Cyrillic", 161 => b"Greek", 162 => b"Turkish", 177 => b"Hebrew", 178 => b"Arabic", 186 => b"Baltic", 163 => b"Vietnamese", 222 => b"Thai", 128 => b"Japanese", 134 => b"CHINESE_GB2312", 129 => b"Hangul", 136 => b"CHINESE_BIG5", _ => b"" }), narrow);
+    poke32(tm, peek(f + 16)); poke32(tm + 4, peek(f + 24)); poke32(tm + 8, peek(f + 32)); poke32(tm + 12, peek(f + 40));
+    poke32(tm + 20, peek(f + 48)); poke32(tm + 24, peek(f + 56)); poke32(tm + 28, weight); poke32(tm + 36, 96); poke32(tm + 40, 96);
+    let q = if narrow { poke8(tm + 44, 0x20); poke8(tm + 45, 0xFF); poke8(tm + 46, 0x1F); poke8(tm + 47, 0x20); tm + 48 } else { poke16(tm + 44, 0x20); poke16(tm + 46, 0xFFFC); poke16(tm + 48, 0x1F); poke16(tm + 50, 0x20); tm + 52 };
+    poke8(q, if peek(f + 8) != 0 { 255 } else { 0 });
+    poke8(q + 3, if fixed { 0x36 } else { 0x27 });
+    poke8(q + 4, charset);
+    // ntmFlags: NTM_ITALIC 1, NTM_BOLD 0x20, NTM_REGULAR 0x40; the em, the cell and the average width in the font's units.
+    let r = if narrow { tm + 56 } else { tm + 60 };
+    let flags = if peek(f + 8) != 0 { 1 } else { 0 } | if weight >= 700 { 0x20 } else { 0 };
+    poke32(r, if flags == 0 { 0x40 } else { flags }); poke32(r + 4, peek(f + 80)); poke32(r + 8, peek(f + 88)); poke32(r + 12, peek(f + 96));
+    copy(r + 16, f + 104, 24);
+    // TRUETYPE_FONTTYPE 4.
+    let last = s.call(proc, &[lf, tm, 4, lp])? & 0xFFFFFFFF;
+    window::room_back(s, mark);
+    Ok(last)
+}
+/// Without a name one face of each family, else all faces of that family. A character set other than DEFAULT_CHARSET 1 leaves
+/// out the fonts that don't have it. A font is told of once, not once for each of its character sets.
+fn enumerate<S: Sys>(s: &S, h: u64, name: Wide, charset: u64, proc: u64, lp: u64, narrow: bool) -> Answer {
+    if dc_of(s, h) == 0 || proc == 0 { return fail(s, 87); }
+    let mark = s.t(crate::own::SCRATCH);
+    let (list, units) = if name.count != 0 { (ended(s, name), name.count + 1) } else {
+        let need = s.gdi(G_FAMILIES, 0, 0, 0, 0, 0, 0) + 256;
+        let at = scratch(s, 2 * need);
+        fill(at, 0, 2 * need);
+        (at, least(s.gdi(G_FAMILIES, at, need, 0, 0, 0, 0), need))
+    };
+    let f = scratch(s, 4 * FACE_SIZE);
+    let (mut at, mut last) = (0u64, 1u64);
+    while at < units && last != 0 {
+        let family = name_at(list + 2 * at, units - at);
+        at += family.count + 1;
+        if family.count == 0 { continue; }
+        let n = s.gdi(G_FACES, family.at, family.count, f, if name.count != 0 { 4 } else { 1 }, 0, 0);
+        let mut i = 0u64;
+        while i < n && last != 0 {
+            let one = f + FACE_SIZE * i;
+            i += 1;
+            let signature = peek32(one + 104 + 16);
+            let symbol = peek(one + 72) != 0 || signature == 0x80000000;
+            let bit = charset_bit(charset);
+            if charset != 1 && (bit == 64 || if signature == 0 { (charset == 2) != symbol || bit != 0 && !symbol } else { signature >> (bit as u32) & 1 == 0 }) { continue; }
+            last = tell(s, family, one, if charset != 1 { charset } else if symbol { 2 } else { 0 }, proc, lp, narrow)?;
+        }
+    }
+    s.set_t(crate::own::SCRATCH, mark);
+    Ok(last)
+}
+/// EnumFontFamiliesEx: the LOGFONT's name and character set say which.
+pub fn EnumFontFamiliesExW<S: Sys>(s: &S, h: u64, want: u64, proc: u64, lp: u64, _flags: u64) -> Answer {
+    if want == 0 { return fail(s, 87); }
+    let p = s.span(want, 92, READ)?;
+    enumerate(s, h, name_at(p + 28, 32), peek8(p + 23), proc, lp, false)
+}
+pub fn EnumFontFamiliesExA<S: Sys>(s: &S, h: u64, want: u64, proc: u64, lp: u64, _flags: u64) -> Answer {
+    if want == 0 { return fail(s, 87); }
+    let charset = s.r8(want + 23)?;
+    let name = narrow_in(s, want + 28)?;
+    enumerate(s, h, name, charset, proc, lp, true)
+}
+pub fn EnumFontFamiliesW<S: Sys>(s: &S, h: u64, face: u64, proc: u64, lp: u64) -> Answer { let w = maybe_wide(s, face)?; enumerate(s, h, w, 1, proc, lp, false) }
+pub fn EnumFontFamiliesA<S: Sys>(s: &S, h: u64, face: u64, proc: u64, lp: u64) -> Answer { let w = maybe_narrow(s, face)?; enumerate(s, h, w, 1, proc, lp, true) }
+pub fn EnumFontsW<S: Sys>(s: &S, h: u64, face: u64, proc: u64, lp: u64) -> Answer { EnumFontFamiliesW(s, h, face, proc, lp) }
+pub fn EnumFontsA<S: Sys>(s: &S, h: u64, face: u64, proc: u64, lp: u64) -> Answer { EnumFontFamiliesA(s, h, face, proc, lp) }
+
+/// GetFontData: a table of the DC's font by its name, or for 0 a whole font file: from `offset` on as much as there is room for,
+/// or without a place how much there is. GDI_ERROR for a table that the font hasn't got. A collection's font comes alone.
+pub fn GetFontData<S: Sys>(s: &S, h: u64, table: u64, offset: u64, to: u64, size: u64) -> Answer {
+    let d = dc_of(s, h);
+    let (table, offset, size) = (table & 0xFFFFFFFF, offset & 0xFFFFFFFF, size & 0xFFFFFFFF);
+    // "ttcf", which is the whole collection.
+    if d == 0 || table == 0x66637474 { return Ok(0xFFFFFFFF); }
+    let out = scratch(s, 8);
+    poke(out, 0);
+    let all = s.gdi(G_FONT_DATA, dc_font(s, d).0, table, out, 0, 0, 0);
+    let at = peek(out);
+    if at == 0 || offset > all { if at != 0 { give_back(at); } return Ok(0xFFFFFFFF); }
+    let n = if to == 0 || size == 0 { all - offset } else { least(size, all - offset) };
+    let r = if to == 0 || size == 0 { Ok(()) } else { s.give(to, at + offset, n) };
+    give_back(at);
+    r?;
+    Ok(n)
+}
+
+// OUTLINETEXTMETRIC.
+
+/// Its fields from PANOSE on are at the same places after TEXTMETRIC, which is 4 bytes shorter in the A form. The four names
+/// are offsets from the start, with the texts after the structure.
+fn outline<S: Sys>(s: &S, h: u64, size: u64, to: u64, narrow: bool) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return fail(s, 6); }
+    let (font, across, up, _) = dc_font(s, d);
+    let o = scratch(s, 8 * 48);
+    let names = scratch(s, 2 * 4 * 128);
+    fill(o, 0, 8 * 48);
+    fill(names, 0, 2 * 4 * 128);
+    if s.gdi(G_FONT_OUTLINE, font, o, names, 0, 0, 0) == 0 { return Ok(0); }
+    let word = s.word(to);
+    let k = if narrow { 4 } else { 0 };
+    let pointers = round_up(200 - k, word);
+    let texts = pointers + 4 * word;
+    let b = scratch(s, texts + 2 * 4 * 128);
+    fill(b, 0, texts + 2 * 4 * 128);
+    copy(b + 4, text_metrics(s, d, narrow), if narrow { 56 } else { 60 });
+    let q = b - k;
+    let mut i = 0u64;
+    while i < 10 { poke8(q + 65 + i, peek(o + 8 * i)); i += 1; }
+    // Numbers of the font's own, then lengths, some of them across.
+    let put32 = |at: u64, i: u64| { poke32(q + at, peek(o + 8 * i)); };
+    put32(76, 10); put32(80, 11); put32(84, 12); put32(88, 13); put32(92, 14); put32(96, 15); put32(148, 28);
+    let scaled = |at: u64, i: u64, by: f64| { poke32(q + at, shorter(peek(o + 8 * i) as i64, by) as u64); };
+    i = 0;
+    while i < 5 { scaled(100 + 4 * i, 16 + i, up); i += 1; }
+    scaled(120, 21, across); scaled(124, 22, up); scaled(128, 23, across); scaled(132, 24, up);
+    scaled(136, 25, up); scaled(140, 26, up); scaled(144, 27, up);
+    i = 0;
+    while i < 8 { scaled(152 + 4 * i, 29 + i, if i & 1 == 0 { across } else { up }); i += 1; }
+    i = 0;
+    while i < 4 { scaled(184 + 4 * i, 37 + i, up); i += 1; }
+    let mut end = texts;
+    i = 0;
+    while i < 4 {
+        let w = name_at(names + 256 * i, 127);
+        if word == 4 { poke32(b + pointers + 4 * i, end); } else { poke(b + pointers + 8 * i, end); }
+        if narrow { let (at, n, _) = text::narrow(s, text::ANSI, w, 63); copy(b + end, at, n); end += n + 1; } else { copy(b + end, w.at, 2 * w.count); end += 2 * w.count + 2; }
+        i += 1;
+    }
+    poke32(b, end);
+    if to == 0 { return Ok(end); }
+    let n = least(size & 0xFFFFFFFF, end);
+    s.give(to, b, n)?;
+    Ok(n)
+}
+/// GetOutlineTextMetrics: how much room it needs without a place for it. A smaller one gets as much as it holds.
+pub fn GetOutlineTextMetricsW<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer { outline(s, h, size, to, false) }
+pub fn GetOutlineTextMetricsA<S: Sys>(s: &S, h: u64, size: u64, to: u64) -> Answer { outline(s, h, size, to, true) }
+
+/// GetKerningPairs: KERNINGPAIRs of 8 bytes, two characters and what their step changes by, from the font's `kern` table.
+/// The runtime's text isn't kerned, as GDI's isn't: a program does that itself.
+fn kerning_pairs<S: Sys>(s: &S, h: u64, most: u64, to: u64, narrow: bool) -> Answer {
+    let d = dc_of(s, h);
+    if d == 0 { return Ok(0); }
+    let (font, across, _, _) = dc_font(s, d);
+    // The table is the host's, which keeps it with the font: characters, and pixels in 65536ths, 8 bytes each.
+    let at = scratch(s, 8);
+    poke(at, 0);
+    let all = s.gdi(G_KERNING, font, at, 0, 0, 0, 0);
+    let from = peek(at);
+    let most = if to == 0 { 0xFFFFFFFF } else { most & 0xFFFFFFFF };
+    let (mut i, mut n) = (0u64, 0u64);
+    while i < all && n < most {
+        let v = peek(from + 8 * i);
+        i += 1;
+        let (mut a, mut b) = (v & 0xFFFF, (v >> 16) & 0xFFFF);
+        if narrow {
+            let mark = s.t(crate::own::SCRATCH);
+            let (x, y) = (window::narrow_char(s, a), window::narrow_char(s, b));
+            s.set_t(crate::own::SCRATCH, mark);
+            // What the ANSI page lacks is a question mark in it.
+            if x == 0 || y == 0 || x == 63 && a != 63 || y == 63 && b != 63 { continue; }
+            a = x;
+            b = y;
+        }
+        if to != 0 {
+            s.w16(to + 8 * n, a)?;
+            s.w16(to + 8 * n + 2, b)?;
+            s.w32(to + 8 * n + 4, crate::gdi_shapes::near((signed32(v >> 32) as i64) as f64 / 65536.0 / across) as u64)?;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+pub fn GetKerningPairsW<S: Sys>(s: &S, h: u64, most: u64, to: u64) -> Answer { kerning_pairs(s, h, most, to, false) }
+pub fn GetKerningPairsA<S: Sys>(s: &S, h: u64, most: u64, to: u64) -> Answer { kerning_pairs(s, h, most, to, true) }

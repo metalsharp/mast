@@ -1,0 +1,542 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The instructions of the SIMD unit after a VEX prefix: AVX, AVX2, FMA and F16C, and AES and pclmulqdq in either form,
+//! after their pages in volume 2 of Intel's manual, as Rattle's x86 model has none of them. Those that SSE has too are done
+//! by `vector`'s functions, in each half of a register by itself.
+//!
+//! With a VEX prefix the first source is VEX.vvvv, which `Insn::v` has, the bits above a result of 128 bits or one lane are
+//! set to 0, and an operand in memory may be at any address, but for the moves that say otherwise.
+
+use crate::decode::Insn;
+use crate::float::{self, Unit};
+use crate::memory::{WRITE, check, peek, poke, read, read_wide, write, write_wide};
+use crate::ops;
+use crate::state::*;
+use crate::vector::{at_lane, blend, combine, combines, compare_strings, count, dot, each_lane, lane, low_source, pairs, shift_by_constant,
+    shuffle, signs, with_lane};
+
+/// Writes a register: both halves, the upper one 0 unless the instruction is one of 256 bits.
+fn put(cpu: Cpu, insn: &Insn, number: u64, low: u128, high: u128) {
+    cpu.set_vector(number, low);
+    cpu.set_upper(number, if insn.vex == 2 { high } else { 0 });
+}
+
+/// The other operand: 32 bytes for an instruction of 256 bits, else 16 and a 0.
+fn source(cpu: Cpu, insn: &Insn) -> Result<(u128, u128), Stop> {
+    if insn.vex != 2 { return Ok((half_source(cpu, insn)?, 0)); }
+    if insn.direct { return Ok((cpu.vector(insn.rm), cpu.upper(insn.rm))); }
+    check(cpu, insn.address, 32, crate::memory::READ)?;
+    let low = read_wide(cpu, insn.address, false)?;
+    Ok((low, read_wide(cpu, insn.address.wrapping_add(16), false)?))
+}
+/// 16 bytes of it, whatever the width.
+fn half_source(cpu: Cpu, insn: &Insn) -> Result<u128, Stop> {
+    if insn.direct { Ok(cpu.vector(insn.rm)) } else { read_wide(cpu, insn.address, false) }
+}
+
+/// Half `h` of a register.
+fn half(cpu: Cpu, number: u64, h: u64) -> u128 { if h == 0 { cpu.vector(number) } else { cpu.upper(number) } }
+
+/// Where a move says that its operand in memory is aligned, by 16 or 32 bytes.
+fn aligned(insn: &Insn) -> Result<(), Stop> {
+    if insn.sub != 0 && !insn.direct && insn.address & if insn.vex == 2 { 31 } else { 15 } != 0 { Err(PROTECTION) } else { Ok(()) }
+}
+
+/// The constant of the upper half: blends and shufpd have the bits of its lanes after those of the lower one.
+pub fn upper_constant(insn: &Insn, how: u64) -> u64 {
+    if insn.op == ops::BLEND { if insn.size == 1 { how } else { how >> (count(insn.size) as u32) } }
+    else if insn.op == ops::SHUFP && insn.size == 3 { how >> 2 }
+    else if insn.op == ops::MPSADBW { how >> 3 }
+    else { how }
+}
+
+pub fn execute(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    let size = insn.size;
+    let how = insn.imm & 0xFF;
+    if insn.op >= ops::FARITH && insn.op <= ops::FLOAT_TO_FLOAT { return floating(cpu, insn); }
+    if insn.op >= ops::AES { return ciphers(cpu, insn); }
+    if insn.op == ops::SHIFT_BYTES || (insn.op == ops::VSHIFT && insn.x != 0) {
+        put(cpu, insn, insn.v, shift_by_constant(insn, cpu.vector(insn.rm), how), shift_by_constant(insn, cpu.upper(insn.rm), how));
+        return Ok(true);
+    }
+    if combines(insn.op) {
+        // A shift by a register takes 128 bits of it, for both halves.
+        let (low, high) = if insn.op == ops::VSHIFT { let b = half_source(cpu, insn)?; (b, b) } else { source(cpu, insn)? };
+        let x = combine(insn, cpu.vector(insn.v), low, how, cpu.vector(insn.own));
+        let y = combine(insn, cpu.upper(insn.v), high, upper_constant(insn, how), cpu.upper(insn.own));
+        put(cpu, insn, insn.reg, x, y);
+        return Ok(true);
+    }
+    let old = cpu.vector(insn.v);
+    let (x, y) = match insn.op {
+        ops::CLEAR_UPPER => {
+            let mut i = 0u64;
+            while i < if cpu.narrow() { 8 } else { 16 } {
+                if insn.sub != 0 { cpu.set_vector(i, 0); }
+                cpu.set_upper(i, 0);
+                i = i.wrapping_add(1);
+            }
+            return Ok(true);
+        }
+        ops::VMOV => {
+            aligned(insn)?;
+            let (low, high) = source(cpu, insn)?;
+            if insn.x != 0 { put(cpu, insn, insn.rm, cpu.vector(insn.reg), cpu.upper(insn.reg)); return Ok(true); }
+            (low, high)
+        }
+        ops::VSTORE => {
+            aligned(insn)?;
+            if insn.vex == 2 { check(cpu, insn.address, 32, WRITE)?; }
+            write_wide(cpu, insn.address, false, cpu.vector(insn.reg))?;
+            if insn.vex == 2 { write_wide(cpu, insn.address.wrapping_add(16), false, cpu.upper(insn.reg))?; }
+            return Ok(true);
+        }
+        ops::SCALAR_LOAD => (read(cpu, insn.address, size)? as u128, 0),
+        ops::SCALAR_MERGE => {
+            let (from, to) = if insn.x != 0 { (insn.reg, insn.rm) } else { (insn.rm, insn.reg) };
+            put(cpu, insn, to, with_lane(old, 0, size, lane(cpu.vector(from), 0, size)), 0);
+            return Ok(true);
+        }
+        ops::MOVQ => {
+            let (from, to) = if insn.x != 0 { (insn.reg, insn.rm) } else { (insn.rm, insn.reg) };
+            put(cpu, insn, to, lane(cpu.vector(from), 0, 3) as u128, 0);
+            return Ok(true);
+        }
+        ops::HALF_LOAD => (with_lane(old, insn.sub, 3, read(cpu, insn.address, 3)?), 0),
+        ops::HALF_MERGE => (with_lane(old, insn.sub, 3, lane(cpu.vector(insn.rm), insn.sub ^ 1, 3)), 0),
+        ops::DUPLICATE => {
+            if size == 3 && insn.vex != 2 {
+                let x = low_source(cpu, insn, 3)?;
+                (at_lane(x, 0, 3) | at_lane(x, 1, 3), 0)
+            } else {
+                let (low, high) = source(cpu, insn)?;
+                let pick = if size == 3 { 0x44 } else if insn.sub != 0 { 0xF5 } else { 0xA0 };
+                (shuffle(low, pick, 2, 0), shuffle(high, pick, 2, 0))
+            }
+        }
+        ops::FROM_GPR => ((if insn.direct { cpu.part(insn.rm, size, true) } else { read(cpu, insn.address, size)? }) as u128, 0),
+        ops::INSERT => {
+            let x = if insn.direct { cpu.reg(insn.rm) } else { read(cpu, insn.address, size)? };
+            (with_lane(old, how & count(size).wrapping_sub(1), size, x), 0)
+        }
+        ops::INSERTPS => {
+            let v = if insn.direct { lane(cpu.vector(insn.rm), how >> 6, 2) } else { read(cpu, insn.address, 2)? };
+            (blend(with_lane(old, (how >> 4) & 3, 2, v), 0, how & 15, 2), 0)
+        }
+        ops::WIDEN => {
+            // Half as many bytes, or fewer, as the result has, of which the upper half has the later ones.
+            let part = 4u64.wrapping_sub(size.wrapping_sub(insn.x)).wrapping_add(insn.vex.wrapping_sub(1));
+            let a = if part == 4 { half_source(cpu, insn)? } else { low_source(cpu, insn, part)? as u128 };
+            (widen(insn, a, 0), widen(insn, a, count(size)))
+        }
+        ops::PMOVMSKB | ops::MOVMSK => {
+            let low = signs(cpu.vector(insn.rm), size);
+            let high = if insn.vex == 2 { signs(cpu.upper(insn.rm), size) << (count(size) as u32) } else { 0 };
+            cpu.set_reg(insn.reg, low | high);
+            return Ok(true);
+        }
+        ops::PTEST | ops::TEST_SIGNS => {
+            let (low, high) = source(cpu, insn)?;
+            let (mut inside, mut outside) = (low & old, low & !old);
+            if insn.vex == 2 {
+                inside |= high & cpu.upper(insn.reg);
+                outside |= high & !cpu.upper(insn.reg);
+            }
+            if insn.op == ops::TEST_SIGNS {
+                inside = signs(inside, size) as u128;
+                outside = signs(outside, size) as u128;
+            }
+            cpu.set_flags(STATUS, if inside == 0 { ZF } else { 0 } | if outside == 0 { CF } else { 0 });
+            return Ok(true);
+        }
+        ops::BROADCAST => {
+            if size == 4 { let x = half_source(cpu, insn)?; (x, x) }
+            else {
+                let v = low_source(cpu, insn, size)?;
+                let mut x = 0u128;
+                let mut i = 0u64;
+                while i < count(size) { x |= at_lane(v, i, size); i = i.wrapping_add(1); }
+                (x, x)
+            }
+        }
+        ops::PERMUTE_LANES => {
+            let (low, high) = source(cpu, insn)?;
+            if insn.x != 0 {
+                if size == 2 { (shuffle(low, how, 2, 0), shuffle(high, how, 2, 0)) }
+                else { (pick_doubles(low, ((how & 1) << 1) | ((how & 2) << 2)), pick_doubles(high, (how >> 1) & 2 | (how & 8))) }
+            } else { (permute(old, low, size), permute(cpu.upper(insn.v), high, size)) }
+        }
+        ops::PERMUTE_WORDS => {
+            let (low, high) = source(cpu, insn)?;
+            (pick_words(low, high, old), pick_words(low, high, cpu.upper(insn.v)))
+        }
+        ops::PERMUTE_QUADS => {
+            let (low, high) = source(cpu, insn)?;
+            let quad = |i: u64| -> u128 { let k = (how >> ((i << 1) as u32)) & 3; lane(if k < 2 { low } else { high }, k & 1, 3) as u128 };
+            (quad(0) | (quad(1) << 64), quad(2) | (quad(3) << 64))
+        }
+        ops::PERMUTE_HALVES => {
+            let (low, high) = source(cpu, insn)?;
+            let above = cpu.upper(insn.v);
+            let one = |which: u64| -> u128 { if which & 8 != 0 { 0 } else { match which & 3 { 0 => old, 1 => above, 2 => low, _ => high } } };
+            (one(how), one(how >> 4))
+        }
+        ops::INSERT_HALF => {
+            let b = half_source(cpu, insn)?;
+            if how & 1 != 0 { (old, b) } else { (b, cpu.upper(insn.v)) }
+        }
+        ops::EXTRACT_HALF => {
+            let x = half(cpu, insn.reg, how & 1);
+            if insn.direct { cpu.set_vector(insn.rm, x); cpu.set_upper(insn.rm, 0); } else { write_wide(cpu, insn.address, false, x)?; }
+            return Ok(true);
+        }
+        ops::MASKED_MOVE => return masked(cpu, insn),
+        ops::SHIFT_EACH => {
+            let (low, high) = source(cpu, insn)?;
+            (shift_each(insn, old, low), shift_each(insn, cpu.upper(insn.v), high))
+        }
+        ops::GATHER => return gather(cpu, insn),
+        ops::FUSED => return fused(cpu, insn),
+        ops::FROM_HALF_FLOAT => {
+            let a = if insn.vex == 2 { half_source(cpu, insn)? } else { low_source(cpu, insn, 3)? as u128 };
+            let mut unit = Unit::new(cpu);
+            let (mut x, mut y) = (0u128, 0u128);
+            let mut i = 0u64;
+            while i < 4 {
+                x |= at_lane(from_half(&mut unit, lane(a, i, 1)), i, 2);
+                if insn.vex == 2 { y |= at_lane(from_half(&mut unit, lane(a, i.wrapping_add(4), 1)), i, 2); }
+                i = i.wrapping_add(1);
+            }
+            unit.settle()?;
+            (x, y)
+        }
+        ops::TO_HALF_FLOAT => {
+            let mut unit = Unit::new(cpu);
+            let mode = if how & 4 != 0 { unit.mode() } else { how & 3 };
+            let mut x = 0u128;
+            let mut i = 0u64;
+            while i < insn.vex << 2 {
+                x |= at_lane(to_half(&mut unit, lane(half(cpu, insn.reg, i >> 2), i & 3, 2), mode), i, 1);
+                i = i.wrapping_add(1);
+            }
+            // An exception that isn't masked leaves memory as it was, and so does a page that refuses the write.
+            if !insn.direct { check(cpu, insn.address, insn.vex << 3, WRITE)?; }
+            unit.settle()?;
+            if insn.direct { cpu.set_vector(insn.rm, x); cpu.set_upper(insn.rm, 0); }
+            else if insn.vex == 2 { write_wide(cpu, insn.address, false, x)?; }
+            else { write(cpu, insn.address, 3, x as u64)?; }
+            return Ok(true);
+        }
+        ops::PCMPSTR => {
+            compare_strings(cpu, insn)?;
+            if insn.sub == 0 { cpu.set_upper(0, 0); }
+            return Ok(true);
+        }
+        // The rest is as without the prefix, and none of it writes a register of the SIMD unit.
+        ops::SCALAR_STORE | ops::HALF_STORE | ops::TO_GPR | ops::EXTRACT | ops::MASKMOVDQU | ops::LDMXCSR | ops::STMXCSR => {
+            let mut plain = *insn;
+            plain.vex = 0;
+            return crate::vector::execute(cpu, &plain);
+        }
+        _ => return Ok(false),
+    };
+    put(cpu, insn, insn.reg, x, y);
+    Ok(true)
+}
+
+/// The lanes of `a` from `start` on, made as wide as the instruction has them.
+fn widen(insn: &Insn, a: u128, start: u64) -> u128 {
+    let mut x = 0u128;
+    let mut i = 0u64;
+    while i < count(insn.size) {
+        let at = start.wrapping_add(i);
+        // Past the 16 bytes there is nothing, and nobody looks at it.
+        let v = if at < count(insn.x) { lane(a, at, insn.x) } else { 0 };
+        x |= at_lane(if insn.sub != 0 { signed(v, insn.x) } else { v }, i, insn.size);
+        i = i.wrapping_add(1);
+    }
+    x
+}
+
+/// The two doubles of `a` that bits 1 and 3 of `how` name.
+fn pick_doubles(a: u128, how: u64) -> u128 { at_lane(lane(a, (how >> 1) & 1, 3), 0, 3) | at_lane(lane(a, (how >> 3) & 1, 3), 1, 3) }
+/// vpermilps and vpermilpd by a register: for words the low two bits of each, for doubles bit 1.
+fn permute(a: u128, by: u128, size: u64) -> u128 {
+    if size == 3 { return pick_doubles(a, lane(by, 0, 3) & 2 | ((lane(by, 1, 3) & 2) << 2)); }
+    let mut x = 0u128;
+    let mut i = 0u64;
+    while i < 4 { x |= at_lane(lane(a, lane(by, i, 2) & 3, 2), i, 2); i = i.wrapping_add(1); }
+    x
+}
+/// Four of the eight words of `low` and `high`, by the low three bits of each word of `by`.
+fn pick_words(low: u128, high: u128, by: u128) -> u128 {
+    let mut x = 0u128;
+    let mut i = 0u64;
+    while i < 4 {
+        let k = lane(by, i, 2) & 7;
+        x |= at_lane(lane(if k < 4 { low } else { high }, k & 3, 2), i, 2);
+        i = i.wrapping_add(1);
+    }
+    x
+}
+
+fn shift_each(insn: &Insn, a: u128, by: u128) -> u128 {
+    let size = insn.size;
+    let mut x = 0u128;
+    let mut i = 0u64;
+    while i < count(size) {
+        let one = crate::vector::shift_lanes(insn.sub, lane(a, i, size) as u128, lane(by, i, size), size);
+        x |= at_lane(lane(one, 0, size), i, size);
+        i = i.wrapping_add(1);
+    }
+    x
+}
+
+/// vmaskmovps and the like: only the lanes whose mask has its top bit are read, or written, and may fault.
+fn masked(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    let size = insn.size;
+    let lanes = count(size).wrapping_mul(insn.vex);
+    let place = |i: u64| -> u64 { insn.wrap(insn.address.wrapping_add(i << (size as u32))) };
+    let chosen = |i: u64| -> bool { lane(half(cpu, insn.v, i / count(size)), i % count(size), size) & top(size) != 0 };
+    let mut i = 0u64;
+    if insn.x != 0 {
+        while i < lanes { if chosen(i) { check(cpu, place(i), 1u64 << (size as u32), WRITE)?; } i = i.wrapping_add(1); }
+        i = 0;
+        while i < lanes {
+            if chosen(i) { poke(place(i), size, lane(half(cpu, insn.reg, i / count(size)), i % count(size), size)); }
+            i = i.wrapping_add(1);
+        }
+        return Ok(true);
+    }
+    let (mut x, mut y) = (0u128, 0u128);
+    while i < lanes {
+        if chosen(i) {
+            let v = read(cpu, place(i), size)?;
+            if i < count(size) { x |= at_lane(v, i, size); } else { y |= at_lane(v, i.wrapping_sub(count(size)), size); }
+        }
+        i = i.wrapping_add(1);
+    }
+    put(cpu, insn, insn.reg, x, y);
+    Ok(true)
+}
+
+/// vpgatherdd and the like. Each lane that was read is there, with its mask 0, if a later one faults, so the
+/// instruction goes on from there when it runs again.
+fn gather(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    let (size, index_size) = (insn.size, insn.sub.wrapping_add(2));
+    if insn.reg == insn.v || insn.reg == insn.own || insn.v == insn.own { return Err(ILLEGAL); }
+    // As many lanes as the wider of the two has.
+    let lanes = (insn.vex << 4) >> ((if size > index_size { size } else { index_size }) as u32);
+    let base = insn.address.wrapping_sub(insn.segment);
+    let mut i = 0u64;
+    while i < lanes {
+        let (h, k) = (i / count(size), i % count(size));
+        let mask = half(cpu, insn.v, h);
+        if lane(mask, k, size) & top(size) != 0 {
+            let by = signed(lane(half(cpu, insn.own, i / count(index_size)), i % count(index_size), index_size), index_size);
+            let v = read(cpu, insn.place(base.wrapping_add(by << (insn.scale as u32))), size)?;
+            let x = with_lane(half(cpu, insn.reg, h), k, size, v);
+            if h == 0 { cpu.set_vector(insn.reg, x); } else { cpu.set_upper(insn.reg, x); }
+        }
+        let rest = with_lane(mask, k, size, 0);
+        if h == 0 { cpu.set_vector(insn.v, rest); } else { cpu.set_upper(insn.v, rest); }
+        i = i.wrapping_add(1);
+    }
+    let bytes = lanes << (size as u32);
+    if bytes == 8 { cpu.set_vector(insn.reg, lane(cpu.vector(insn.reg), 0, 3) as u128); }
+    if bytes != 32 { cpu.set_upper(insn.reg, 0); }
+    cpu.set_vector(insn.v, 0);
+    cpu.set_upper(insn.v, 0);
+    Ok(true)
+}
+
+/// FMA. `sub` has in its low three bits what is done: x × y + z, x × y − z, −(x × y) + z, −(x × y) − z, and the
+/// first two by turns, the second in the even lanes (4) or in the odd ones (5). The bits above say which operands they
+/// are, as the digits of the name do: 132, 213 or 231.
+fn fused(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    let size = insn.size;
+    let double = size == 3;
+    let mut unit = Unit::new(cpu);
+    let (b, b_high) = if insn.x != 0 { source(cpu, insn)? } else { (low_source(cpu, insn, size)? as u128, 0) };
+    let mut result = [cpu.vector(insn.reg), cpu.upper(insn.reg)];
+    let mut h = 0u64;
+    while h < insn.vex {
+        let (first, second, third) = (half(cpu, insn.reg, h), half(cpu, insn.v, h), if h == 0 { b } else { b_high });
+        let (x, y, z) = match insn.sub >> 3 { 0 => (first, third, second), 1 => (second, first, third), _ => (second, third, first) };
+        let mut r = first;
+        let mut i = 0u64;
+        while i < if insn.x != 0 { count(size) } else { 1 } {
+            let kind = match insn.sub & 7 { 4 => 1 ^ (i & 1), 5 => i & 1, k => k };
+            r = with_lane(r, i, size, unit.fused(lane(x, i, size), lane(y, i, size), lane(z, i, size), kind, double));
+            i = i.wrapping_add(1);
+        }
+        result[h as usize] = r;
+        h = h.wrapping_add(1);
+    }
+    unit.settle()?;
+    put(cpu, insn, insn.reg, result[0], result[1]);
+    Ok(true)
+}
+
+/// A number of 16 bits as one of 32, which is always exact.
+fn from_half(unit: &mut Unit, a: u64) -> u64 {
+    let sign = (a & 0x8000) << 16;
+    let (exponent, fraction) = ((a >> 10) & 31, a & 0x3FF);
+    if exponent == 31 {
+        if fraction == 0 { return sign | 0x7F800000; }
+        if fraction & 0x200 == 0 { unit.raised |= float::INVALID; }
+        return sign | 0x7FC00000 | (fraction << 13);
+    }
+    if exponent != 0 { return sign | (exponent.wrapping_add(112) << 23) | (fraction << 13); }
+    if fraction == 0 { return sign; }
+    // One that is denormal there is normal here.
+    let up = (fraction.leading_zeros() as u64).wrapping_sub(53);
+    sign | (113u64.wrapping_sub(up) << 23) | (((fraction << (up as u32)) & 0x3FF) << 13)
+}
+
+/// A number of 32 bits as one of 16, rounded by `mode`. Whether results are flushed to 0 doesn't matter to it.
+fn to_half(unit: &mut Unit, given: u64, mode: u64) -> u64 {
+    let sign = (given >> 16) & 0x8000;
+    let size = given & 0x7FFFFFFF;
+    if size > 0x7F800000 {
+        if size & 0x400000 == 0 { unit.raised |= float::INVALID; }
+        return sign | 0x7E00 | ((size >> 13) & 0x3FF);
+    }
+    if size == 0x7F800000 { return sign | 0x7C00; }
+    let a = unit.read(given, false) & 0x7FFFFFFF;
+    if a == 0 { return sign; }
+    if a < 0x800000 { unit.raised |= float::DENORMAL; }
+    let exponent = (a >> 23) as i64;
+    let digits = if a < 0x800000 { a } else { (a & 0x7FFFFF) | 0x800000 };
+    // How many bits go: 13 for a normal result, and more for a denormal one, until nothing is left.
+    let least = if exponent < 113 { 126i64.wrapping_sub(if exponent == 0 { 1 } else { exponent }) as u64 } else { 13 };
+    let gone = if least > 40 { 40 } else { least };
+    let kept = digits >> (gone as u32);
+    let rest = digits & (1u64 << (gone as u32)).wrapping_sub(1);
+    let middle = 1u64 << (gone.wrapping_sub(1) as u32);
+    let up = match mode {
+        0 => rest > middle || (rest == middle && kept & 1 != 0),
+        1 => rest != 0 && sign != 0,
+        2 => rest != 0 && sign == 0,
+        _ => false,
+    };
+    let rounded = kept.wrapping_add(up as u64);
+    let result = if exponent < 113 { rounded } else { ((exponent.wrapping_sub(113) as u64) << 10).wrapping_add(rounded) };
+    if result >= 0x7C00 {
+        unit.raised |= float::OVERFLOW | float::INEXACT;
+        let infinite = mode == 0 || (mode == 1 && sign != 0) || (mode == 2 && sign == 0);
+        return sign | if infinite { 0x7C00 } else { 0x7BFF };
+    }
+    if rest != 0 { unit.raised |= float::INEXACT; }
+    // Tiny is what is below the least normal number after rounding as if the exponent had no end, so with 13 bits gone.
+    let tiny = exponent < 112 || (exponent == 112 && {
+        let (rest, kept) = (digits & 0x1FFF, digits >> 13);
+        let up = match mode { 0 => rest > 0x1000 || (rest == 0x1000 && kept & 1 != 0), 1 => rest != 0 && sign != 0, 2 => rest != 0 && sign == 0, _ => false };
+        kept.wrapping_add(up as u64) < 0x800
+    });
+    if tiny && (rest != 0 || unit.control & (float::UNDERFLOW << 7) == 0) { unit.raised |= float::UNDERFLOW; }
+    sign | result
+}
+
+/// The conversions, comparisons and arithmetic that SSE has too.
+fn floating(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    let size = insn.size;
+    let double = size == 3;
+    let wide = insn.vex == 2;
+    let old = cpu.vector(insn.v);
+    let above = cpu.upper(insn.v);
+    let how = insn.imm & 0xFF;
+    let mut unit = Unit::new(cpu);
+    let (mut x, mut y) = (0u128, 0u128);
+    let mut i = 0u64;
+    match insn.op {
+        ops::FARITH | ops::FSQRT | ops::FCMP | ops::FROUND | ops::FESTIMATE => {
+            if insn.x != 0 {
+                let (low, high) = source(cpu, insn)?;
+                x = each_lane(&mut unit, insn, old, low, how, count(size));
+                if wide { y = each_lane(&mut unit, insn, above, high, how, count(size)); }
+            } else {
+                x = each_lane(&mut unit, insn, old, low_source(cpu, insn, size)? as u128, how, 1);
+            }
+        }
+        ops::FPAIRWISE | ops::FADDSUB => {
+            let (low, high) = source(cpu, insn)?;
+            x = pairs(&mut unit, insn, old, low);
+            if wide { y = pairs(&mut unit, insn, above, high); }
+        }
+        ops::FDOT => {
+            let (low, high) = source(cpu, insn)?;
+            x = dot(cpu, insn, old, low, how)?;
+            if wide { y = dot(cpu, insn, above, high, how)?; }
+            put(cpu, insn, insn.reg, x, y);
+            return Ok(true);
+        }
+        ops::INT_TO_FLOAT => {
+            let from = if insn.direct { cpu.part(insn.rm, insn.x, true) } else { read(cpu, insn.address, insn.x)? };
+            x = with_lane(old, 0, size, unit.from_integer(signed(from, insn.x), double));
+        }
+        ops::INT_TO_FLOATS => {
+            // Doubles come from half as many bytes.
+            let (low, high) = if !double { source(cpu, insn)? } else if wide { let b = half_source(cpu, insn)?; (b, b >> 64) } else { (low_source(cpu, insn, 3)? as u128, 0) };
+            while i < count(size) {
+                x |= at_lane(unit.from_integer(signed(lane(low, i, 2), 2), double), i, size);
+                if wide { y |= at_lane(unit.from_integer(signed(lane(high, i, 2), 2), double), i, size); }
+                i = i.wrapping_add(1);
+            }
+        }
+        ops::FLOATS_TO_INTS => {
+            let (low, high) = source(cpu, insn)?;
+            let mode = if insn.sub != 0 { float::TOWARD_ZERO } else { unit.mode() };
+            while i < count(size) {
+                x |= at_lane(unit.to_integer(lane(low, i, size), double, 2, mode), i, 2);
+                if wide { y |= at_lane(unit.to_integer(lane(high, i, size), double, 2, mode), i, 2); }
+                i = i.wrapping_add(1);
+            }
+            // Four doubles make 16 bytes.
+            if double { x |= y << 64; y = 0; }
+        }
+        ops::FLOAT_TO_FLOAT => {
+            let target = size ^ 1;
+            if insn.x == 0 {
+                x = with_lane(old, 0, target, unit.convert(low_source(cpu, insn, size)?, double));
+            } else {
+                let (low, high) = if double { source(cpu, insn)? } else if wide { let b = half_source(cpu, insn)?; (b, b >> 64) } else { (low_source(cpu, insn, 3)? as u128, 0) };
+                while i < 2 {
+                    x |= at_lane(unit.convert(lane(low, i, size), double), i, target);
+                    if wide { y |= at_lane(unit.convert(lane(high, i, size), double), i, target); }
+                    i = i.wrapping_add(1);
+                }
+                if double { x |= y << 64; y = 0; }
+            }
+        }
+        // Those that write a general register or the flags are as without the prefix.
+        _ => {
+            let mut plain = *insn;
+            plain.vex = 0;
+            return crate::vector::execute(cpu, &plain);
+        }
+    }
+    unit.settle()?;
+    put(cpu, insn, insn.reg, x, y);
+    Ok(true)
+}
+
+/// AES and pclmulqdq, with a VEX prefix or without. Without one what is in memory has to be aligned, the first source is
+/// the destination, and the upper half stays.
+pub fn ciphers(cpu: Cpu, insn: &Insn) -> Result<bool, Stop> {
+    let how = insn.imm & 0xFF;
+    let b = if insn.direct { cpu.vector(insn.rm) } else { read_wide(cpu, insn.address, insn.vex == 0)? };
+    let a = cpu.vector(insn.v);
+    let mut both = [a as u64, (a >> 64) as u64, b as u64, (b >> 64) as u64];
+    let what = match insn.op { ops::AES => insn.sub, ops::AES_KEY => 5, _ => 6 };
+    if what == 6 {
+        if how & 1 != 0 { both[0] = both[1]; }
+        if how & 0x10 != 0 { both[2] = both[3]; }
+    }
+    crate::host::block(what, &mut both as *mut [u64; 4] as usize as u64, how);
+    let at = &both as *const [u64; 4] as usize as u64;
+    cpu.set_vector(insn.reg, peek(at, 3) as u128 | ((peek(at.wrapping_add(8), 3) as u128) << 64));
+    if insn.vex != 0 { cpu.set_upper(insn.reg, 0); }
+    Ok(true)
+}

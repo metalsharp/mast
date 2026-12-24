@@ -31,10 +31,24 @@ typedef struct { u32 size, major, minor, build, platform; wchar service[128]; u1
 typedef struct { u32 size; char *reserved, *desktop, *title; u32 x, y, width, height, columns, rows, fill, flags; u16 show, reserved2; u8 *data; HANDLE in, out, err; } STARTUPINFOA;
 typedef struct { u32 max; u8 preset[2], lead[12]; } CPINFO;
 typedef struct EXCEPTION_RECORD { u32 code, flags; struct EXCEPTION_RECORD *next; void *address; u32 count; u64 information[15]; } EXCEPTION_RECORD;
+#ifdef __aarch64__
+typedef struct __declspec(align(16)) { u32 flags, cpsr; u64 x[31], sp, pc, v[64]; u32 fpcr, fpsr; u8 rest[0x390 - 0x318]; } CONTEXT;
+#define PLACE(c) ((c).pc)
+#define STACK(c) ((c).sp)
+#define RESULT(c) ((c).x[0])
+#define OWN_FRAME __builtin_sponentry()
+#define ARCHITECTURE 12
+#else
 typedef struct __declspec(align(16)) {
     u64 home[6]; u32 flags, mxcsr; u16 cs, ds, es, fs, gs, ss; u32 eflags; u64 debug[6];
     u64 rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, rip; u8 rest[0x4D0 - 0x100];
 } CONTEXT;
+#define PLACE(c) ((c).rip)
+#define STACK(c) ((c).rsp)
+#define RESULT(c) ((c).rax)
+#define OWN_FRAME __builtin_frame_address(0)
+#define ARCHITECTURE 9
+#endif
 typedef struct { EXCEPTION_RECORD *record; CONTEXT *context; } EXCEPTION_POINTERS;
 typedef struct { void *debug; i32 count, recursion; HANDLE owner, semaphore; u64 spin; } CRITICAL_SECTION_;
 typedef struct { u16 length, room; wchar *at; } UNICODE_STRING;
