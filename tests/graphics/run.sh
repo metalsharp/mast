@@ -31,7 +31,7 @@ one() { # NAME BRIDGE PROGRAM TITLE CHECKS [ARGUMENTS...]
   printf 'window %s\nwait 1200\nscreen %s\nwait 400\nscreen %s\nwait 400\nscreen %s\n' "$title" "$out/$name.png" "$out/$name-2.png" "$out/$name-3.png" > "$out/$name.script"
   echo "$name"
   local code=0
-  MAST_INPUT_SCRIPT="$out/$name.script" timeout 120 "$mast" run "$program" "$@" > "$out/$name.txt" 2>&1 & local run=$!
+  MAST_INPUT_SCRIPT="$out/$name.script" timeout 120 "$mast" run ${MAST_RUN_OPTIONS:-} "$program" "$@" > "$out/$name.txt" 2>&1 & local run=$!
   # What draws with these is a game, whose windows belong to the helper that Game Mode knows. Others may still translate for
   # programs that ran before.
   local helper=none i

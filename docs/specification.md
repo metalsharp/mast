@@ -455,8 +455,13 @@ crashed, function missing.
 > The rules above hold for ordinary programs, not for an attacker.
 
 The answer to that is to run `mast-host` in the App Sandbox. It works: the 4 KB pages, the memory order, JIT and Metal do inside it, and
-[`tests/sandbox`](../tests/sandbox) runs programs so. Making it the default is M7's: ○. So are the question before the
-first start of a downloaded program, and the name of its signer in it: ○.
+[`tests/sandbox`](../tests/sandbox) runs programs so.
+
+- **A sandbox by a switch:** ● [`mast run --sandbox`](m7.md#a-program-in-a-sandbox), or `sandbox = on` for a game. macOS itself then keeps the
+  program, and all that it starts, from everything but its container, its own folder and what the user granted. Every graphics engine
+  runs in it.
+- **As the default:** ○ M7's.
+- **The question before a downloaded program's first start,** with its signer's name: ● see [Starting programs](launching.md).
 
 ---
 
@@ -583,7 +588,7 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 | What | When |
 | --- | --- |
 | WinRT's own classes, WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
-| Sandbox as the default, question before a first start, signer's name | M7 |
+| Sandbox as the default | M7 |
 | Record and replay, debug server | M7 |
 | Compatibility table, updates, notarised release | M7 |
 | Dark mode, sleep and wake, alternate data streams, composition by programs | No milestone yet |

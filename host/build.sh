@@ -45,6 +45,7 @@ compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
 bash readers/build.sh
 compile -Wall -Werror -O2 -I . -c host/readers.c -o build/host/readers.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/sockets.c -o build/host/sockets.o
+compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/confine.c -o build/host/confine.o
 compile -Wall -Werror -O2 -c host/share.c -o build/host/share.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 compile -Wall -Werror -O2 -I . -c host/logs.c -o build/host/logs.o

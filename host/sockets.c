@@ -13,7 +13,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sandbox.h>
 #include <sys/proc_info.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -65,42 +64,11 @@ uint64_t mast_sockets(uint64_t process, uint64_t udp, Row *rows, uint64_t most) 
     return n;
 }
 
-// A program without a network, MAST_NETWORK=off: the Mac's sandbox lets it and all that it starts reach nothing but this
-// Mac itself, and Windows' functions tell it that no cable is in. It is put on before any code of the program's runs, and
-// nothing takes it off again.
-
-static const char no_network[] =
-    "(version 1)\n(allow default)\n(deny mach-lookup (global-name \"com.apple.dnssd.service\"))\n"
-    // Before those of addresses: after them it would hold for this Mac's own too.
-    "(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))\n"
-    "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:*\"))\n"
-    "(deny network-inbound (local ip))\n(allow network-inbound (local ip \"localhost:*\"))\n";
-static int offline;
-
-// Whether the Mac refuses a way out: nothing is sent, as connecting a datagram socket only names the other end. 192.0.2.1 is
-// an address for examples, RFC 5737.
-static int shut(void) {
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in a = { .sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(0xC0000201) };
-    int r = connect(s, (struct sockaddr *)&a, sizeof a) && errno == EPERM;
-    close(s);
-    return r;
-}
-// At the process's start: 0, or -1 if there is to be no network and it can't be kept from the program.
-int64_t mast_network(void) {
-    const char *wanted = getenv("MAST_NETWORK");
-    if (!wanted || strcmp(wanted, "off")) return 0;
-    char *why = NULL;
-    // A process that another one started has its sandbox already, and can't have a second.
-    if (!shut() && sandbox_init(no_network, 0, &why)) { if (why) sandbox_free_error(why); }
-    offline = 1;
-    return shut() ? 0 : -1;
-}
-int64_t mast_offline(void) { return offline; }
+int64_t mast_offline(void);
 // getifaddrs. Without a network all but the Mac's own loopback is there and down, without addresses.
 int64_t mast_interfaces(struct ifaddrs **list) {
     int r = getifaddrs(list);
-    if (r || !offline) return r;
+    if (r || !mast_offline()) return r;
     for (struct ifaddrs *i = *list, *before = NULL; i; i = i->ifa_next) {
         int own = (i->ifa_flags & IFF_LOOPBACK) != 0;
         if (!own) i->ifa_flags &= ~(unsigned)(IFF_UP | IFF_RUNNING);
