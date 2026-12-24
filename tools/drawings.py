@@ -30,19 +30,19 @@ def spec_state(p):
     p.gap(6)
     for title, words, items in [
             ('Loader', 'puts a Windows program into memory', [
-                ('Programs', 2, '64-bit and 32-bit x86'), ('ARM64 programs', 0, 'refused with a message'),
+                ('Programs', 2, '64-bit and 32-bit x86'), ('ARM64 programs', 1, 'run as they are'),
                 ('Containers', 2, 'no prefix, no setup step'), ('Processes', 2, 'one Mac process each')]),
             ('Translator', 'turns x86 code into arm64 code', [
                 ('While it runs', 2, 'blocks, chained'), ('Ahead of time', 2, 'saved, up to 1 GB'),
-                ('AVX, AES', 0, 'reported as absent'), ('Proof', 1, 'register arithmetic')]),
-            ('Windows API', '10,698 functions in 143 DLLs', [
+                ('AVX2, AES', 2, 'translated; no AVX-512'), ('Proof', 1, 'register arithmetic')]),
+            ('Windows API', '10,746 functions in 145 DLLs', [
                 ('System, windows', 2, 'tiers 0 and 1'), ('Games', 2, 'tier 2'),
-                ('Installers, launchers', 1, 'tier 3; no printing'), ('Modern desktop', 1, 'tier 4; .NET Framework')]),
+                ('Installers, launchers', 1, 'tier 3, with printing'), ('Modern desktop', 1, 'tier 4; .NET Framework')]),
             ('Bridges', 'lead to the Mac\u2019s own frameworks', [
                 ('Graphics', 2, 'six engines, on Metal'), ('Sound, controllers', 2, 'no real pad tried yet'),
                 ('Video', 1, 'plays; no capture'), ('Network, services', 2, 'HTTP, BITS, tasks, WMI')]),
             ('Around it', 'what makes it a product', [
-                ('Mac apps', 2, 'for installed programs'), ('Policy', 1, 'files, not yet network'),
+                ('Mac apps', 2, 'for installed programs'), ('Policy', 1, 'files, and the network'),
                 ('Record, replay', 0, 'planned for M7'), ('Notarised release', 0, 'planned for M7')])]:
         p.heading(title, words)
         p.cells([(name, w) for name, _, w in items], False, state=[s for _, s, _ in items])
@@ -97,8 +97,8 @@ def layers(p):
 def spec_milestones(p):
     items = [('M0', 2, 'Foundations', 'Rattle makes arm64 code'), ('M1', 2, 'First program', 'loader, containers'), ('M2', 2, 'Translator', 'x86-64 to arm64'),
              ('M3', 2, 'Threads', 'waits, processes, speed'), ('M4', 2, 'Windows', 'GUI programs, Finder'), ('M5', 1, 'Games', 'graphics, sound, 32-bit, launchers'),
-             ('M6', 0, 'Breadth', 'ARM64, printing, debugging'), ('M7', 0, 'First alpha', 'sandbox, replay, notarised')]
-    p.legend([(2, 'complete and confirmed'), (1, 'in progress'), (0, 'no date yet')])
+             ('M6', 1, 'Breadth', 'ARM64, printing, debugging'), ('M7', 1, 'First alpha', 'sandbox, replay, notarised')]
+    p.legend([(2, 'complete and confirmed'), (1, 'in progress')])
     p.gap(20)
     each = (p.right - p.left) / len(items)
     for i, (name, state, title, words) in enumerate(items):
@@ -368,11 +368,12 @@ def m5_graphics(p):
     p.table(('Program uses', 'Mast takes', 'Its shaders become', 'On the Mac'), [
         ('Direct3D 9, 10, 11, 12', 'Mullion', 'AIR, Metal\u2019s own code', 'Metal'),
         ('Direct3D 8', 'DXVK, then MetalVulkan', 'SPIR-V, then Metal\u2019s language', 'Metal'),
+        ('Direct3D 3 to 7', 'D7VK, then MetalVulkan', 'SPIR-V, then Metal\u2019s language', 'Metal'),
         ('Vulkan', 'MetalVulkan', 'Metal\u2019s language', 'Metal'), ('OpenGL', 'WineMetalGL', 'SPIR-V, then Metal\u2019s language', 'Metal'),
         ('OpenCL', 'MetalCL', 'LLVM\u2019s code, then AIR', 'Metal')], (24, 25, 33, 18), path=(1,), arrow=3)
     p.gap(18)
     p.cells([('If an engine can\u2019t start', 'the next one with the same DLL is tried'),
-             ('MAST_BRIDGES=DXVK', 'chooses DXVK for Direct3D 9 to 11'),
+             ('MAST_BRIDGES=DXVK', 'chooses DXVK for Direct3D 9 to 11, and VKD3D-Proton for 12'),
              ('D3DMetal', 'for Direct3D 11 and 12, with a person\u2019s own copy of Apple\u2019s toolkit')], False)
     p.gap(12)
     p.bar('GPU', 'All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.')
@@ -488,20 +489,21 @@ def narrow_objects(p):
 
 # docs/blood.md
 
-@picture('Where Blood would go in Mast')
+@picture('Where Blood is in Mast')
 def blood_places(p):
-    p.legend([(0, 'nothing of this is there yet: each step waits for the one before')])
+    p.legend([(2, 'there'), (0, 'not there yet')])
     p.gap(6)
-    places = p.cells([('1  Readers', 'of what comes from outside: cabinets, compound files, RTF, XML, installer tables. Bytes in, answer out.'),
-                      ('2  Models', 'of where threads meet: locks, waits, the thread pool. They stand beside the runtime, not in it.'),
-                      ('3  New modules', 'of the Windows API, once 1 has shown what a call, a trap and a foreign thread cost.')])
+    places = p.cells([('Readers', 'of cabinets, MSZIP and LZX. Bytes in, answer out, and every index checked.'),
+                      ('Text', 'between UTF-16, UTF-8 and code pages, and comparing it, many characters at a time.'),
+                      ('Models', 'of where threads meet. verify goes through every state. They stand beside the runtime, not in it.'),
+                      ('More readers', 'compound files, RTF, XML, installer tables')], False, state=[2, 2, 2, 0])
     top = p.y
     p.gap(34)
-    for i in (0, 2):
+    for i in (0, 1):
         x = places[i][0] + places[i][2] / 2
         p.arrow((x, top + 3), (x, p.y - 3), both=True)
-    p.text(WIDTH / 2, p.y - 12, 'a few functions in C', 13, 'soft', anchor='middle')
-    p.bar('Rattle', 'keeps the translator, the processor\u2019s meaning and the proofs, and the API as it is')
+    p.text(places[0][0] + places[0][2] + 4, p.y - 12, 'a few functions in C', 13, 'soft', anchor='middle')
+    p.bar('Rattle', 'keeps the translator, the processor\u2019s meaning and the proofs, and the API')
     p.gap(12)
     p.bar('Not used', 'Blood\u2019s cryptography and TLS, which its own authors call unaudited', 'line')
 

@@ -17,7 +17,7 @@ each engine's in `Bridges/<engine>/LICENSE`. Two longer lists belong to this pag
 - [third_party/LICENSES-native.md](third_party/LICENSES-native.md): every native library and font, with version, copyright and address.
 - [third_party/wine-mono/LICENSES.md](third_party/wine-mono/LICENSES.md): every part of the Mono image.
 
-**On this page:** [Where everything is](#where-everything-is) · [Engines](#graphics-and-compute-engines) · [Rattle](#rattle-and-the-processors-model) · [Mono](#mono-and-net) · [Media, TLS, controllers, fonts](#media-tls-controllers-and-fonts) · [Data](#data) · [Build tools](#used-to-build-and-test-and-not-in-the-framework) · [Passing Mast on](#what-this-asks-of-whoever-passes-mast-on)
+**On this page:** [Where everything is](#where-everything-is) · [Engines](#graphics-and-compute-engines) · [Rattle](#rattle-and-the-processors-model) · [Blood](#blood) · [Mono](#mono-and-net) · [Media, TLS, controllers, fonts](#media-tls-controllers-and-fonts) · [Data](#data) · [Build tools](#used-to-build-and-test-and-not-in-the-framework) · [Passing Mast on](#what-this-asks-of-whoever-passes-mast-on)
 
 ## Where everything is
 
@@ -39,6 +39,8 @@ Each is a dylib of its own in `Bridges/`, which anyone can replace.
 | Mullion | LGPL-2.1-or-later | Dttdrv, on the work of the DXMT project | https://github.com/dttdrv/mullion |
 | MetalVulkan | Apache-2.0, as MoltenVK is; the repository's own files AGPL-3.0 | The Brenwill Workshop Ltd. and MoltenVK's contributors; changes by MetalSharp | https://github.com/metalsharp/MetalVulkan |
 | DXVK, on MetalVulkan | Zlib; the parts from Mullion LGPL-2.1-or-later | 2017 Philip Rebohle, 2019 Joshua Ashton, 2019 Robin Kertels, 2023 Jeffrey Ellison; changes by MetalSharp | https://github.com/metalsharp/MetalVulkan, folder `dxvk` |
+| VKD3D-Proton, the Direct3D 12 of DXVK's bridge | LGPL-2.1-or-later | Hans-Kristian Arntzen, Joshua Ashton and others, as `Bridges/DXVK/LICENSE` lists; changes by MetalSharp | https://github.com/HansKristian-Work/vkd3d-proton |
+| D7VK, the Direct3D 7, 6, 5 and 3 of DXVK's bridge | Zlib | WinterSnowfall, on the work of DXVK's authors | https://github.com/WinterSnowfall/d7vk |
 | WineMetalGL | LGPL-3.0-or-later | MetalSharp | https://github.com/metalsharp/MetalSharp-Wine, branch `source/winemetalgl` |
 | MetalCL | LGPL-3.0-or-later | MetalSharp | https://github.com/metalsharp/MetalCL |
 | D3DMetal's bridge | MIT | 2026 Turing Software LLC; changes by MetalSharp | https://github.com/metalsharp/MetalSharp-Wine, branch `source/d3dmetal-native` |
@@ -62,7 +64,11 @@ What is built into them:
 | dxbc-spirv | DXVK | MIT | 2025 Philip Rebohle |
 | libdisplay-info | DXVK | MIT | 2022 The libdisplay-info Contributors |
 | cereal | MetalVulkan | BSD-3-Clause | 2013-2022 Randolph Voorhies, Shane Grant |
-| Metal Shader Converter's headers; the converter itself isn't there | MetalVulkan | Apache-2.0 | 2023-2025 Apple Inc. |
+| Metal Shader Converter, `libmetalirconverter.dylib`: a library of Apple's, as Apple signed it, which is only for converting shaders | MetalVulkan | Apple's own agreement: `Bridges/MetalVulkan/LICENSE.metal-shaderconverter.rtf`, and `ACKNOWLEDGEMENTS.metal-shaderconverter.rtf` | Apple Inc. |
+| Metal Shader Converter's headers | MetalVulkan | Apache-2.0 | 2023-2025 Apple Inc. |
+| DirectXShaderCompiler, as `libdxbcconverter.dylib` | MetalVulkan | NCSA, and others by file | 2003-2015 University of Illinois at Urbana-Champaign; Microsoft Corporation; others |
+| The cores of NGX, `Programs/nvngx.dll`: MetalSharp's own, signed by MetalSharp. NVIDIA's DLSS isn't in them | Mullion, DXVK, D3DMetal's bridge | LGPL-2.1-or-later | MetalSharp, on Mullion's |
+| dxil-spirv | DXVK | MIT | 2019-2022 Hans-Kristian Arntzen for Valve Corporation |
 | JsonCpp, in the SPIR-V headers' tools | DXVK | MIT or public domain | 2007-2010 Baptiste Lepilleur |
 | libclc | MetalCL | Apache-2.0 WITH LLVM-exception | The LLVM project's contributors |
 | Parts of PoCL | MetalCL | MIT | 2011-2025 pocl developers |
@@ -70,8 +76,9 @@ What is built into them:
 | OpenCL's headers | MetalCL | Apache-2.0 | The Khronos Group Inc. |
 
 > [!WARNING]
-> **Apple's D3DMetal is not in Mast and may not be passed on with it.** The bridge loads the copy that a person got from Apple
-> in the Game Porting Toolkit, whose own licence applies.
+> **Apple's D3DMetal is not in Mast.** The bridge loads the copy that a person got from Apple in the Game Porting Toolkit, whose
+> own licence applies. That licence lets the framework be passed on only whole and unchanged, not commercially, and for use on
+> Apple's computers.
 
 ## Rattle and the processor's model
 
@@ -84,6 +91,16 @@ Mast's core is compiled with Rattle, and Rattle's library and the tables made fr
 | Definitions of Lean 4's core library | Apache-2.0 | Microsoft Corporation, Lean FRO, LLC, and others |
 | Formulas after the Cephes library | The terms in its `readme` | Stephen L. Moshier |
 | What Rattle's library took from other projects, such as Rust's standard library, memchr, hashbrown and mimalloc | MIT, Apache-2.0, BSD, Zlib, BSL-1.0 and Unlicense, by file | As `Licenses/rattle/rattle/NOTICE` lists |
+
+## Blood
+
+The readers of compressed files and the text conversions in `readers/` are Mast's own code, compiled with Blood 0.0.19. What Blood's
+library adds to them is in `libmast.dylib`.
+
+| Part | Licence | Copyright |
+| --- | --- | --- |
+| Blood and its library | MIT, text in `Licenses/blood` | Anomaly |
+| What Blood took from others | By file, in `Licenses/blood/THIRD-PARTY-NOTICES.md` | As listed there |
 
 ## Mono and .NET
 
@@ -136,10 +153,12 @@ owners' and aren't in the repository.
 ## What this asks of whoever passes Mast on
 
 - **Pass on these texts**: `Resources/Licenses` and the `LICENSE` in each bridge stay with the framework.
-- **Offer the sources.** Mast's core is under the AGPL, and FFmpeg, GStreamer, GLib, GnuTLS, GMP, Nettle, libusb, Mullion, WineMetalGL and MetalCL are
+- **Offer the sources.** Mast's core is under the AGPL, and FFmpeg, GStreamer, GLib, GnuTLS, GMP, Nettle, libusb, Mullion, VKD3D-Proton, WineMetalGL and MetalCL are
   under the LGPL. This repository has what is needed: the pinned sources, patches and build scripts.
 - **LGPL libraries stay replaceable**: they are dylibs of their own. Someone who changes one signs the framework again with an
   identity of their own.
+- **Apple's Metal Shader Converter stays as it is**: `libmetalirconverter.dylib` is neither changed nor signed again, and its two texts
+  stay beside it.
 - **Fonts under the OFL** aren't sold by themselves, and a changed one gets another name.
 - **Patents are another matter.** H.264, HEVC, AAC and MPEG-4 part 2 are patented in some countries, and these licences
   don't cover that. Macs decode the first three. VC-1, WMV, WMA and ASF aren't decoded.

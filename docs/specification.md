@@ -14,14 +14,14 @@ runtime to install by hand, and no settings page that has to be visited.
 | --- | --- |
 | **Milestone** | M0 to M4 complete, [M5 in progress](m5.md) |
 | **Runs on** | Apple silicon, macOS 27 or later. Tried on an M6 only |
-| **Runs** | 64-bit and 32-bit x86 programs |
-| **Windows API** | 10,698 functions in 143 DLLs; 8,602 of them answer, 2,096 only fail as documented |
+| **Runs** | 64-bit and 32-bit x86 programs, and ARM64 programs with some gaps |
+| **Windows API** | 10,746 functions in 145 DLLs; 8,679 of them answer, 2,067 only fail as documented |
 | **Size** | 439 MB, 172 MB zipped, of which Mono is about 227 MB unzipped |
 | **Licence** | AGPL-3.0 only. Nothing is published before the [first alpha](#the-first-alpha) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/spec-state-dark.svg">
-  <img src="../assets/docs/spec-state-light.svg" width="100%" alt="Where each part of Mast stands. Loader: programs of 64 and 32 bits, containers and processes are built; ARM64 programs are not there. Translator: translation while a program runs and ahead of time is built; AVX and AES are not there; the proof covers register arithmetic. Windows API, 10,698 functions in 143 DLLs: system, windows and games are built; installers and launchers are partly there, without printing; the modern desktop is partly there, with .NET Framework. Bridges: graphics with six engines, sound, controllers, network and services are built, though no real controller has been tried; video plays but there is no capture. Around it: Mac apps for installed programs are built; the policy covers files but not yet the network; record and replay and a notarised release are planned for M7.">
+  <img src="../assets/docs/spec-state-light.svg" width="100%" alt="Where each part of Mast stands. Loader: programs of 64 and 32 bits, containers and processes are built; ARM64 programs are partly there. Translator: translation while a program runs and ahead of time is built; AVX and AES are not there; the proof covers register arithmetic. Windows API, 10,698 functions in 143 DLLs: system, windows and games are built; installers and launchers are partly there, without printing; the modern desktop is partly there, with .NET Framework. Bridges: graphics with six engines, sound, controllers, network and services are built, though no real controller has been tried; video plays but there is no capture. Around it: Mac apps for installed programs are built; the policy covers files but not yet the network; record and replay and a notarised release are planned for M7.">
 </picture>
 
 Throughout this page: **●** built · **◐** partly there · **○** not there yet. "Built" means that it works in its tests. What each
@@ -154,7 +154,7 @@ One Windows process is one Mac process.
 | **PE images** | Headers, sections, relocations, imports by name and number, forwarders, API sets, delay loads, TLS, `.pdata`. Each size and place is checked before it is used | ● |
 | **DLLs side by side** | Manifests, common controls 6, and `WinSxS`, where redistributables put the older C++ runtimes | ● |
 | **32-bit programs** | All that a program can reach lies below 4 GB; [the design](m5-32bit.md) | ● |
-| **ARM64 programs** | Would run without translation, each page scanned first. Now refused with a message | ○ |
+| **ARM64 programs** | [Run as they are](m6.md#programs-for-arm64), without translation, in a host of their own | ◐ |
 | **.NET images** | Go to Mono. Those with native code in them (C++/CLI) don't run | ◐ |
 | **Memory** | Pages of 4 KB as on Windows. Reserve and commit, guard pages, stacks that grow, write watch, sections, placeholders | ● |
 | **Threads** | Each is a thread of the Mac's, with x86's memory order and two stacks: the program's, and one for Mast's code | ● |
@@ -187,12 +187,12 @@ It takes x86 code block by block and writes arm64 code for it. Its pages are [M2
 
 | Part | How it works | Today |
 | --- | --- | :-: |
-| **While it runs** | Blocks are translated as they are reached, by several threads side by side, into a cache of 256 MB | ● |
+| **While it runs** | Blocks are translated as they are reached, by several threads side by side, into a cache of 512 MB | ● |
 | **Ahead of time** | A list of what a program ran is kept, and a background process translates it for the next start | ● |
 | **On disk** | One file for each image, for every address it may load at, each block with a digest and the whole with a key from the Keychain. At most 1 GB | ● |
 | **Interpreter** | Takes what has no template. `MAST_INTERPRET=1` runs everything in it | ● |
 | **Instructions** | General ones, x87, MMX, SSE to SSE4.2, POPCNT and CRC32, in 64 and 32 bits | ● |
-| **AVX, AVX2, FMA, AES, SHA, BMI** | `cpuid` says that they aren't there, so programs take another way, or say that they need them | ○ |
+| **AVX, AVX2, FMA, AES, SHA, BMI** | Translated, and `cpuid` says that they are there. No AVX-512 | ● |
 | **Code that writes code** | Written pages lose their blocks. V8, LuaJIT and PyPy run | ● |
 | **Regions** | Hot blocks joined, with flags followed across them | ○ |
 
@@ -264,9 +264,9 @@ ret
 | Status | Functions | Means |
 | --- | --: | --- |
 | Conformant | 14 | Tests cover every flag and error that the page documents |
-| Implemented | 6,679 | All that its page says, though the tests don't cover it all |
-| Partial | 1,909 | Some of it. The code says what is missing |
-| Stub | 2,096 | Fails as its page says |
+| Implemented | 6,755 | All that its page says, though the tests don't cover it all |
+| Partial | 1,910 | Some of it. The code says what is missing |
+| Stub | 2,067 | Fails as its page says |
 
 It is written in Rattle, in `runtime/src`. What a function needs of the Mac, such as memory, files, the clock and windows, it gets
 through one interface, `Sys`, so tests can run it on a Mac that isn't there: with a disk that fails at every step, for example.
@@ -358,10 +358,11 @@ the bridge says what types its functions have, and Mast makes the calls, for 64-
 | --- | --- | :-: | --- |
 | Direct3D 9 to 12 | Mullion | ● | |
 | Direct3D 8; 9 to 11 if chosen | DXVK on MetalVulkan | ● | |
-| Direct3D 12 on MetalVulkan | VKD3D-Proton | ◐ | Draws in a first test, not in Mast yet |
+| Direct3D 12 on MetalVulkan, if chosen | VKD3D-Proton | ● | |
+| Direct3D 3 to 7, DirectDraw | D7VK on MetalVulkan; Mast's own DirectDraw for plain pictures | ◐ | Test programs, no game yet |
 | Vulkan, OpenGL, OpenCL | MetalVulkan, WineMetalGL, MetalCL | ● | |
 | Direct3D 11 and 12, optional | D3DMetal | ● | Only with the user's own copy of Game Porting Toolkit 4, for 64-bit programs |
-| DLSS Super Resolution | MetalFX | ◐ | In test programs. No game with it has run |
+| DLSS Super Resolution | MetalFX | ◐ | Runs in Subnautica 2 with every Direct3D 12 engine. Deadlock doesn't offer it yet |
 | Sound | Mast's audio engine on Core Audio | ● | 32 ms from the program to the output |
 | Controllers | Game Controller, SDL 3, IOKit | ◐ | Tested with described and virtual devices, no real one |
 | Video, drawing, network, services | Mast's own bridges | ● | |
@@ -550,7 +551,7 @@ There is no Windows PC in the project, by the owner's decision, so nothing was c
 | **Exit test** | Passes by script: Nidhogg 2 from its start into a match, its picture and sound checked. Steam's installer runs to Finish | The owner hasn't confirmed it. No real controller, no person at the sound |
 | **Steam** | Installs, updates, signs in, shows the library, starts Nidhogg 2 | Most other games, to be tried again since their redistributables run |
 | **Launchers** | Ubisoft Connect, Battle.net and Epic reach their login. Rockstar's signs in and shows its main window | Games from them |
-| **Graphics** | Direct3D 8 to 12, Vulkan, OpenGL, OpenCL | Direct3D 12 on MetalVulkan; a game with DLSS |
+| **Graphics** | Direct3D 8 to 12, Vulkan, OpenGL, OpenCL | Deadlock doesn't offer DLSS |
 | **32-bit programs** | Steam, all setups, Portal 2 and Mirror's Edge | |
 | **Video** | Test clips | A game that plays one |
 
@@ -581,12 +582,10 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 
 | What | When |
 | --- | --- |
-| ARM64 programs | M6 |
 | WinRT's own classes, WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
 | Sandbox as the default, question before a first start, signer's name | M7 |
 | Record and replay, debug server | M7 |
 | Compatibility table, updates, notarised release | M7 |
-| AVX and the instructions around it | No milestone yet |
 | Dark mode, sleep and wake, alternate data streams, composition by programs | No milestone yet |
 | Macs or builds without the entitlement | After the alpha |
 
@@ -611,8 +610,8 @@ The small gaps of each part are on the pages of [M1](m1.md#what-later-milestones
 | Engines and bridges | C++, Objective-C++, each engine as its project has it |
 | Processor models, proofs, test runner | Lean |
 
-[Blood](blood.md) was to take over parts of the API once its compiler is public. It is since 22 December 2026, and is to be tried after the
-work on M5.
+[Blood](blood.md) is public since 22 December 2026. The readers of compressed files and the text conversions are written in it, and it checks
+models of where threads meet.
 
 ## Decisions
 
@@ -624,11 +623,11 @@ work on M5.
 | Core licence | AGPL-3.0 only | Owner |
 | Lowest macOS | 27 | Owner |
 | Rosetta | Never, neither in the product nor in the build | Owner |
-| Language of the API layer | Rattle, until Blood is out and has passed its checks | Owner |
+| Language of the API layer | Rattle, and Blood where it helps most | Owner |
 | Containers of launchers | One for each launcher, shared by all that it installs | Owner |
 | Source of expected results | Public documentation; no Windows PC for now | Owner |
 | Windows Media formats | Not decoded, as that would need a lawyer | Owner |
-| Shaders of MetalVulkan | By SPIR-V only; Apple's converter isn't used | Owner |
+| Shaders of MetalVulkan | Direct3D 12's by Apple's Metal Shader Converter, all others by SPIR-V | Owner |
 | Reported GPU | GeForce RTX 4080 for all engines | Owner |
 | 32-bit programs | In M5 and not M6, as installers are 32-bit | Owner |
 | Translation cache | At most 1 GB, cleared by itself | Owner |

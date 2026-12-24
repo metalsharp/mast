@@ -7,13 +7,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 to=$1
-mkdir -p "$to/native" "$to/wine-mono" "$to/rattle"
+mkdir -p "$to/native" "$to/wine-mono" "$to/rattle" "$to/blood"
 cp LICENSE "$to/"
 # The page without what only leads to other files of the repository: its picture and the lines to other pages.
 awk '/^<picture>/ { skip = 1 } !skip && !/^<sub>/ && !/^← / { print } /^<\/picture>/ { skip = 0 }' third_party_licensing.md | cat -s > "$to/third_party_licensing.md"
 cp -R third_party/licenses/. "$to/native/"
 cp third_party/LICENSES-native.md "$to/native/README.md"
 cp third_party/wine-mono/LICENSES.md "$to/wine-mono/README.md"
+cp readers/licences/* "$to/blood/"
 # FROM TO ARGUMENTS-OF-FIND...: the files, in the folders where they were.
 texts() {
   local from=$1 under=$2; shift 2
