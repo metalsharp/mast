@@ -463,7 +463,7 @@ The answer to that is to run `mast-host` in the App Sandbox. It works: the 4 KB 
 - **A sandbox by a switch:** ● [`mast run --sandbox`](m7.md#a-program-in-a-sandbox), or `sandbox on` for a game. macOS itself then keeps the
   program, and all that it starts, from everything but its container, its own folder and what the user granted. Every graphics engine
   runs in it.
-- **As the default:** ○ M7's.
+- **As the default:** ○ [Tried with every suite, and decided against](m7.md#a-program-in-a-sandbox) until a process outside of it makes keys, apps and links for the program.
 - **The question before a downloaded program's first start,** with its signer's name: ● see [Starting programs](launching.md).
 
 ---
@@ -592,7 +592,7 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 | What | When |
 | --- | --- |
 | More of WinRT's own classes, programs with WebView2, fetching .NET 5 and later | M7, Tier 4 |
-| Sandbox as the default | M7 |
+| Sandbox as the default, with a process outside of it that helps | After the alpha |
 | Compatibility table, updates, notarised release | M7 |
 | Dark mode, sleep and wake, alternate data streams, composition by programs | No milestone yet |
 | Macs or builds without the entitlement | After the alpha |
