@@ -920,6 +920,7 @@ static void features(void) {
     CHECK(!(r[2] >> 4 & 1) || 1);
     cpuid(7, 0, r); CHECK((r[1] & 0x128) == 0x128 && !(r[1] & 0x20010000) && r[0] == 0);       // BMI1, AVX2 and BMI2, but no AVX-512 or SHA
     cpuid(0x80000001, 0, r); CHECK((r[2] & 0x21) == 0x21);
+    cpuid(4, 2, r); cpuid(0x80000006, 0, s); CHECK((s[2] & 0xFF) == (r[1] & 0xFFF) + 1 && s[2] >> 16 == 256);         // the second level's lines of 64 bytes, and its KB
     start(); in.r[2] = 0; go(xgetbv_); CHECK((u32)out.r[0] == 7 && (u32)out.r[3] == 0);
     in.r[2] = 5; LONG had = faults; go(xgetbv_); CHECK(faults == had + 1 && fault_code == EXCEPTION_ACCESS_VIOLATION);
     cpuid(13, 0, r); cpuid(13, 2, s); CHECK(r[0] == 7 && r[1] == 832 && r[2] == 832 && s[0] == 256 && s[1] == 576);
