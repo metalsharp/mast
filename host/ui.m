@@ -19,6 +19,7 @@
 #include "host/panel.h"
 #include "host/tray.h"
 #include "host/layout.h"
+#import "host/voice.h"
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
@@ -42,11 +43,11 @@ enum {
     UI_PRESENT, UI_CURSOR, UI_SCREEN, UI_ACTIVATE, UI_ALERT, UI_PANEL, UI_CLIP_GET, UI_CLIP_SET, UI_CLIP_COUNT,
     UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT, UI_OPEN, UI_TRASH, UI_IDENTITY, UI_BUNDLES, UI_ALPHA,
     UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE, UI_LOOK, UI_TRAY,
-    UI_SHAPE = 42, UI_POWER = 60, UI_DOCK, UI_SOON
+    UI_SHAPE = 42, UI_POWER = 60, UI_DOCK, UI_SOON, UI_VOICE
 };
 // The events that go to mast_ui_event.
 enum {
-    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE, EV_DROP, EV_DRAG, EV_RAW, EV_TRAY, EV_LAYOUT, EV_SOON
+    EV_MOUSE = 1, EV_KEY, EV_WHEEL, EV_RESIZE, EV_MOVE, EV_CLOSE, EV_ACTIVATE, EV_QUIT, EV_EXPOSE, EV_MINIMIZE, EV_DROP, EV_DRAG, EV_RAW, EV_TRAY, EV_LAYOUT, EV_SOON, EV_VOICE
 };
 // Window flags of UI_WINDOW_NEW.
 enum { W_TITLED = 1, W_RESIZABLE = 2, W_CLOSABLE = 4, W_MINIMIZABLE = 8, W_TOOL = 16, W_TOPMOST = 32, W_POPUP = 64, W_QUIET = 128, W_THROUGH = 256 };
@@ -151,6 +152,11 @@ static void start(void);
 void mast_ui_on_main(void (^work)(void)) { on_main(work); }
 void mast_ui_start(void) { start(); }
 void mast_ui_tray_event(uint64_t number, uint64_t what, int64_t x, int64_t y) { to_runtime(EV_TRAY, 0, number, what, (uint64_t)x, (uint64_t)y); }
+
+// For host/voice.m.
+void mast_ui_voice_event(uint64_t id, uint64_t a, uint64_t b, uint64_t c, uint64_t d) { to_runtime(EV_VOICE, id, a, b, c, d); }
+static Slot *slot_with(uint64_t id) { for (int i = 0; id && i < SLOTS; i++) if (slots[i].used && slots[i].id == id) return &slots[i]; return NULL; }
+NSView *mast_ui_voice_view(uint64_t id) { Slot *s = slot_with(id); return s && s->window && [s->window isVisible] ? s->view : nil; }
 
 // The Mac's keyboard layout is another.
 static void layout_changed(void) { to_runtime(EV_LAYOUT, 0, 0, 0, 0, 0); }
@@ -398,6 +404,14 @@ static void fit_of(int i, double *scale, double *x, double *y) {
 }
 static uint64_t from_window(int64_t x, int64_t y) { return 1ull << 63 | ((uint64_t)(x + 0x8000) & 0xFFFF) << 32 | ((uint64_t)(y + 0x4000) & 0x7FFF) << 48; }
 static NSPoint in_program(int i, NSPoint p) { double k, x, y; fit_of(i, &k, &x, &y); return NSMakePoint((p.x - x) / k, (p.y - y) / k); }
+NSRect mast_ui_voice_place(uint64_t id, NSRect r) {
+    Slot *s = slot_with(id);
+    if (!s || !s->window || !s->view) return NSZeroRect;
+    double k, x, y;
+    fit_of((int)(s - slots), &k, &x, &y);
+    return [s->window convertRectToScreen:[s->view convertRect:NSMakeRect(x + r.origin.x * k, y + r.origin.y * k, r.size.width * k, r.size.height * k) toView:nil]];
+}
+int mast_ui_voice_active(uint64_t id) { Slot *s = slot_with(id); return s && s->window && (scripted ? script_key_slot == s - slots : [s->window isKeyWindow]); }
 // A point of the program's screen on the Mac's, from the top left of both: while a window fills the screen, where its
 // picture has it.
 static CGPoint on_mac(CGPoint p) {
@@ -479,6 +493,14 @@ static void hold_pointer(void) {
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)updateLayer { to_runtime(EV_EXPOSE, slots[slot].id, 0, 0, 0, 0); }
+// VoiceOver, see voice.m: what is in the window in place of the view itself. One that fills the screen, a game's, is one element with
+// the window's title, and the program isn't asked.
+- (BOOL)isAccessibilityElement { return slots[slot].full_width != 0; }
+- (NSAccessibilityRole)accessibilityRole { return slots[slot].full_width ? NSAccessibilityImageRole : NSAccessibilityGroupRole; }
+- (NSString *)accessibilityLabel { return slots[slot].full_width ? [[self window] title] : nil; }
+- (NSArray *)accessibilityChildren { return slots[slot].full_width ? @[] : mast_voice_children(slots[slot].id); }
+- (id)accessibilityFocusedUIElement { return slots[slot].full_width ? self : mast_voice_focused(slots[slot].id) ?: self; }
+- (id)accessibilityHitTest:(NSPoint)at { return slots[slot].full_width ? self : mast_voice_hit(slots[slot].id, at) ?: NSAccessibilityUnignoredAncestor(self); }
 - (void)mouse:(NSEvent *)e kind:(uint64_t)kind {
     if (not_the_script(kind >= 1 && kind <= 3)) return;
     if (kind == 0) mast_input_moved(e); else mast_input_button((uint32_t)[e buttonNumber], kind <= 3);
@@ -608,6 +630,7 @@ static void hold_pointer(void) {
 - (BOOL)canBecomeKeyWindow { return !(slots[slot].flags & W_QUIET); }
 - (BOOL)canBecomeMainWindow { return !(slots[slot].flags & (W_QUIET | W_TOOL)); }
 // The Mac keeps windows below its menu bar. One without a title bar is where the program put it, as on Windows.
+- (id)accessibilityFocusedUIElement { return [slots[slot].view accessibilityFocusedUIElement] ?: self; }
 - (NSRect)constrainFrameRect:(NSRect)r toScreen:(NSScreen *)on { return slots[slot].flags & W_TITLED ? [super constrainFrameRect:r toScreen:on] : r; }
 @end
 
@@ -938,6 +961,8 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 //   tray N HOW         a click on the program's icon number N in the notification area: left, right or double; or
 //                      snap PATH, its picture as a PNG
 //   notice N           a click on that icon's balloon
+//   voice PATH         what VoiceOver would hear of the window, a line for each element, see host/voice.m
+//   voice-do DO|ROLE|NAME|WITH   does something with one of these elements, as VoiceOver would
 //   log TEXT           a line in MAST_INPUT_LOG, with the front window's title
 //   windows PREFIX     every window's picture, as `screen`, in PREFIX-process-number.png
 //   frames PREFIX      what the program's Metal layers last got, also while the Mac is locked, see host/frame.m
@@ -1442,6 +1467,8 @@ static void *run_script(void *arg) {
             int x = 0, y = 0;
             if (sscanf(rest, "%d %d", &x, &y) != 2) ok = 0; else on_main(^{ mast_input_by(x, y); });
         }
+        else if (!strcmp(line, "voice")) ok = script_slot >= 0 && mast_voice_write(slots[script_slot].id, rest);
+        else if (!strcmp(line, "voice-do")) ok = script_slot >= 0 && mast_voice_do(slots[script_slot].id, rest);
         else if (!strcmp(line, "log")) say_script("log", rest);
         else if (!strcmp(line, "counts")) script_counts();
         else if (!strcmp(line, "windows")) script_windows(rest);
@@ -2107,6 +2134,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         if (a == 2) return mast_tray_place(b, (int64_t *)c);
         return mast_tray_notice(b, c, first[0], first[1], second[0], second[1]);
     }
+    case UI_VOICE: return mast_voice_told(a, b, c, d, e, f);
     case UI_SOON: {
         // a: the slot. Its window gets EV_SOON a frame from now, whatever its thread does then.
         int i = (int)a - 1;
