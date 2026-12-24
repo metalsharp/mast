@@ -1,0 +1,241 @@
+<sub>[Mast](../README.md) / [Docs](../README.md#docs) / The build for Rosetta 2</sub>
+
+# The build for Rosetta 2
+
+**A second Mast, for macOS 15 and later, that anyone can build without a certificate.** The main build is arm64, translates x86 itself
+and needs macOS 27. This one is an x86-64 process that Rosetta 2 runs, and the program's code runs in it as it is, without Mast's
+translator. Console programs, windows, sound, media, sockets, 32-bit programs, Direct3D 3 to 12, Vulkan, OpenGL and OpenCL pass Mast's
+tests in it. No game was tried yet.
+
+| At a glance | |
+| --- | --- |
+| **State** | Second stage, 24 December 2026: with the graphics engines and the libraries of others |
+| **Runs on** | Meant for macOS 15 and later on Apple silicon. Tried on macOS 27.4 only |
+| **Needs to build** | No certificate, no entitlement, no provisioning profile, nothing of the Keychain |
+| **A call of the API** | About 400 ns in a 64-bit program, 60 ns with [the shared gs](#two-ways-to-cross), 110 ns in a 32-bit one. The main build: 22 and 45 ns |
+| **Compiled by** | rustc, for tests. A build for others has to be [Rattle's own](#rattles-own-compiler) |
+
+**On this page:** [Build it](#build-it) · [Libraries and engines](#libraries-and-engines) · [How it differs](#how-it-differs) · [Two ways to cross](#two-ways-to-cross) · [What a call costs](#what-a-call-costs) · [Tests](#tests) · [What Rosetta doesn't do](#what-rosetta-doesnt-do) · [Not there yet](#not-there-yet) · [Rattle's own compiler](#rattles-own-compiler)
+
+## Build it
+
+```sh
+host/build-intel.sh                                                     # build/intel/mast.framework and build/intel/Mast.app
+tools/dev run --with build/intel/mast.framework PROGRAM.exe             # tries a program, with folders of its own
+tools/dev test --with build/intel/mast.framework intel                  # what only this build has: no certificate, an icon
+tools/dev test --with build/intel/mast.framework conformance threads    # suites
+```
+
+The script looks for all that it needs before it begins, and says what is missing:
+
+| Needs | For | Without it |
+| --- | --- | --- |
+| Xcode's command-line tools | clang, codesign, python3, the SDK | Nothing builds |
+| Rosetta 2, `softwareupdate --install-rosetta` | Running what it makes | Nothing of it starts |
+| Rust, with `rustup target add x86_64-apple-darwin` | The runtime | Nothing builds |
+| Blood, `tools/blood.sh` | `readers/` | Nothing builds |
+| `TARGET=x86_64-apple-macos15.0 third_party/build.sh`, with nasm beside what the main build wants | GnuTLS, SDL, FFmpeg and GStreamer, the fonts, SDL for Windows | Nothing builds. With only the main build's libraries it does, and the package has no `Libraries/Bundled` |
+| Mono, `third_party/wine-mono/build.sh` | .NET Framework's libraries | Nothing builds |
+| `tools/engines-intel.sh` | [Direct3D, Vulkan, OpenGL and OpenCL](#libraries-and-engines) | The package builds, without them |
+| mingw-w64, for x86-64 and i686 | Most suites' programs | The package builds, and those suites stop at once |
+
+Every binary gets an ad-hoc signature. `MAST_SIGN_RELEASE` names a certificate for a release, and no other variable is looked at. Memory that
+becomes code needs no entitlement under Rosetta, and the main build's one use of the Keychain, the key of its
+[translation cache](m3.md), isn't in this build, which translates nothing. `tests/intel/plain.sh` checks both.
+
+The Mac may still ask the person, as for any app: at a program's first notification, its first use of the microphone, and its first look
+into folders that macOS protects.
+
+## Libraries and engines
+
+```sh
+TARGET=x86_64-apple-macos15.0 third_party/build.sh                      # build/intel/third_party
+LLVM_INTEL=FOLDER tools/engines-intel.sh                                # build/intel/bridges, or name some: mullion, dxvk, ...
+host/build-intel.sh                                                     # takes both
+```
+
+Both scripts only read `src/`. The first uses the main build's recipes, and those of arm64 are the same text as before, so nothing of the main
+build is made again. The second copies each engine's sources to `build/intel/engines`, changes the processor and the oldest system there, puts
+the patches of `third_party/patches/engines` on it and runs the engine's own script.
+
+| Engine | Bridge | Patch |
+| --- | --- | --- |
+| Mullion | Direct3D 9 to 12, NVAPI, DLSS | Waiting without arm64's `isb` and `yield`; which place in a vtable a method has; a program's object as private data in Direct3D 9 |
+| MetalVulkan, which is MoltenVK | Vulkan | The program's two kinds of debug functions |
+| DXVK, with VKD3D-Proton and D7VK | Direct3D 3 to 12, DLSS | A method's place in a vtable; private data in Direct3D 8 and 9 |
+| WineMetalGL | OpenGL, GLU | A 64-bit number that is too large for `glGet` becomes the largest and not the smallest |
+| MetalCL | OpenCL | None |
+
+An engine may run a function of the program's that nothing told Mast of. The main build notices that. Here the function would just run, with its arguments in
+the wrong places. So an engine has to say so first, with `object_from_program` or `call_program` of `mbi.h`: that is what the patches about
+private data and debug functions do.
+
+**DLSS and Apple's shader converter work here.** The engines' core for NVIDIA's NGX, which their CI signs, is a Windows DLL for x86-64, and Apple signed Metal Shader Converter for both
+processors. Both go into the package as they are, with their signatures. MetalVulkan's own converter from DXBC has an x86-64 part too.
+
+### What macOS 15 hasn't got
+
+The engines are compiled for macOS 15.0, and ask before they use what came later. On macOS 15 they do without this, by their code; nobody has seen it there:
+
+| | Missing before macOS 26 |
+| --- | --- |
+| Mullion | Tiled resources, the depth bounds test, DLSS ray reconstruction and frame generation, Metal 4's queue and counters |
+| MetalVulkan and DXVK on it | Sparse resources, the depth bounds test, the bias of samplers' levels, Metal's language 4 with ray tracing's intersection buffers, ray reconstruction |
+| WineMetalGL | Sparse textures |
+| MetalCL | Nothing that the compiler sees |
+
+`tests/intel/system.py SDK PACKAGE` compares what the package's binaries need with an SDK of macOS 15. The 80 binaries of 24 December need nothing that the
+15.5 SDK lacks, without a check. Such calls come in easily: libusb, GLib and GnuTLS had taken `pipe2` and `strchrnul` from the newer SDK by themselves.
+
+## How it differs
+
+`tools/intel.py` changes a copy of the sources in `build/intel/tree`, each change by the text that it replaces, so the main build's stay as
+they are. What is new is in `host/intel/`. Files that both share have a few parts for x86-64, and their arm64 code is the same as without.
+
+| | Main build | This one |
+| --- | --- | --- |
+| The program's code | Translated by Mast | Runs as it is, under Rosetta |
+| Into the runtime | From translated code | The stub jumps through a page behind `KUSER_SHARED_DATA` |
+| The TEB, 64 bits | One load from the thread's records | gs, see below |
+| 32-bit code | Translated | Runs behind a descriptor for flat 32-bit code. fs has one for each thread's TEB, and a far call leads out |
+| Memory protection | The translator checks each access | The Mac's own pages, which have 4 KB here, and its signals |
+| Native code and the program's | Can't be mistaken for each other | Could call each other directly with the wrong convention: vtables and function pointers that both see are [doors](#doors) |
+| Programs at their usual address | A segment set aside | The same, with the host itself at 8 GB and no zero page |
+
+### Doors
+
+A bridge's object has a vtable that the program reads, and a program gives callbacks to a bridge. In the main build either call ends in
+the translator. Here both are x86-64, with different conventions, and nothing would stop the wrong one. So what stands there is a door,
+which sees by the return address who calls and leads to the right side. Functions and objects inside structures get theirs for the length
+of the call, by the descriptions that 32-bit programs need anyway.
+
+## Two ways to cross
+
+A 64-bit program finds its TEB by gs, and the Mac's functions find their thread by it too.
+
+- **By default gs changes** with each way in and out, by a call of the Mac's kernel. Everything in the TEB is where programs expect it. Two
+  changes are nearly all that a call costs.
+- **With `MAST_INTEL_GS=shared` gs stays the Mac's**, and 11 words at its beginning are exchanged with the TEB's: the stack's bounds, the
+  fiber, the TEB's address, the thread's numbers, its variables, the PEB and the last error. That is what compilers use by gs. A program
+  that reads another place of the TEB by gs itself finds the Mac's there, and one that writes there breaks the Mac's thread. One
+  that moves its stack by the TEB's address and then reads the bounds by gs sees the old ones until its next call.
+
+So the second way is six times as fast and right for less. It is an option until more programs were tried with it.
+
+## What a call costs
+
+In nanoseconds, the best of seven rounds, on an M6 with macOS 27.4, with other work on the Mac:
+
+| | 64-bit, default | 64-bit, shared | 64-bit, main build | 32-bit | 32-bit, main build |
+| --- | --- | --- | --- | --- | --- |
+| `SetEvent` | 379 | 64 | 24 | 106 | 45 |
+| `WaitForSingleObject` | 401 | 96 | 37 | 162 | 60 |
+| `GetSystemMetrics` | 376 | 59 | 21 | 112 | 39 |
+| `sin` of msvcrt | 385 | 66 | 43 | 160 | 78 |
+| `qsort`, one callback | 893 | 191 | 144 | 325 | 203 |
+| `VirtualProtect` | 897 | 599 | 29 | 808 | 52 |
+| `HeapAlloc` and `HeapFree` | 6 | 8 | 28 | 12 | 45 |
+| `GetLastError` | 1.3 | 1.6 | 5.3 | 1.3 | 2.6 |
+
+What stays in the program's own code is faster than in the main build, and what crosses is slower. `VirtualProtect` changes the Mac's pages here.
+
+## Tests
+
+On 24 December 2026, macOS 27.4, with gs changing by default, on the package with libraries and engines, but for the third row:
+
+| | Suites |
+| --- | --- |
+| **Pass** | bridge, broker, choices, confined, crash, crt32, cxx, ddraw, debug, display, engines, exit, framework, gui, input, intel, locale, mods, msi, offline, ole, options, processes, readers, runtimes, sandbox, setups, shaders, sockets, system, threads, and in 64 and 32 bits audio, drawing, media, net and services; gdiplus in 64 |
+| **Pass but for a part** | conformance: 2142 fields of 589 exports, 2 differ, [division by zero](#what-rosetta-doesnt-do) by x87 and by SSE. both: only `gate`, which jumps to selector 33h |
+| **Passed before the engines were in, not run again** | cxx32, gdiplus in 32 bits, launching, models, printing, urls |
+| **Not run** | graphics, cards, dotnet, corpus, stress, m4 and fuzz. narrow tests tables, not a package. arm and translator are about what this build hasn't got |
+
+The engines' own programs, in `mast-tests` of each: what `calls9` to `calls12` print through Mullion is what they print in the main build, but for
+one line about a monitor, and the main build's output is two days older than that program. Through every engine, 64-bit and 32-bit programs print the same.
+Direct3D 3 to 7 draw their frames in both widths, and the triangles of Direct3D 8 to 12, Vulkan and OpenGL have the right colours. Ray tracing and OpenCL's sums are right too. DLSS makes a better picture
+than enlarging, by both engines, with the bridges' own core. With the signed core `dlss11` and `dlss12` stop at a check of an unknown parameter's
+name, as they do in the main build.
+
+In cxx, the part with Microsoft's own redistributables was skipped, as they weren't there. With the shared gs these passed at the first stage: audio, gdiplus, net and services in
+64 bits, broker, crash, crt32, cxx, debug, locale, msi, offline, processes, readers, setups, sockets and threads, and conformance with the same two
+differences.
+
+Several suites look at `build/mast.framework` itself, so in a checkout without the main build a copy of the package goes there first:
+`cp -Rc build/intel/mast.framework build/intel/Mast.app build/`, and then `--with build/mast.framework`. `tools/dev test` sees that a package is
+x86-64, and has the suites' own programs for the Mac compiled for that.
+
+## What Rosetta doesn't do
+
+Found by tests of its behaviour, `tests/intel/facts.c` among them:
+
+- **32-bit code can't switch to 64-bit code by itself.** A far jump, call or return to selector 33h ends the process, as does loading
+  a segment register with Windows' usual numbers, such as 2Bh or 53h. Some protections and tools do that. Mast can't catch it.
+- **Real numbers raise no exceptions.** A program that unmasks division by zero gets no exception, from x87 or from SSE.
+- **Data that isn't aligned** doesn't fault where x86 says that it must, as with `movaps`.
+- **AVX and AVX2 are there only if asked for,** by a variable of Rosetta's that Mast sets for each program. On macOS 15 this wasn't tried.
+- **It has an end.** Apple keeps Rosetta as a general tool
+  [through macOS 27](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment), so this build is for macOS 15, 26
+  and 27, and the main build for what comes after.
+
+## Not there yet
+
+| | What it takes |
+| --- | --- |
+| **macOS 15** | A Mac with it. The compiler finds no function that is too new for it without a check, but nothing was run there. Files opened inside a folder only (`O_RESOLVE_BENEATH`) and the search for the Mac's thread block are the first to look at |
+| **Games** | None was tried. What a [call costs](#what-a-call-costs) shows most in games with many small calls, so the shared gs matters there |
+| **D3DMetal** | Not built here. Apple decides about its x86-64 part and its licence |
+| **.NET Framework** | Mono's own part for the Mac |
+| **ARM64 programs** | Never: Rosetta is for x86-64 processes only |
+| **A Mac with an Intel processor** | Not a goal, and not tried |
+
+## Rattle's own compiler
+
+rustc compiles the runtime here, which is for tests: what others get has to be built by Rattle. This is the plan, from reading
+`src/mast-rattle/rattle`. Nothing of it is written.
+
+**The way.** `bootstrap/arm64` compiles Rattle to arm64 instructions, `optimize.py` reads those and writes what they do as LLVM's IR, and clang
+compiles that. The IR belongs to no processor but for a few places. So the arm64 instructions stay as the step in between, for this build too, and
+the same IR goes to clang for x86-64. Rattle's original backend is no shortcut: it writes x86-64, but whole programs for Linux, with no way in from C or out to it, every
+value in memory, and without `sqrt`, `mul_add` and the conversions between integers and real numbers.
+
+| File | Now | What changes | Lines, about | Days |
+| --- | --- | --- | --- | --- |
+| `bootstrap/arm64/optimize.py` | 854 lines | The table below | 90 | 2 |
+| `bootstrap/arm64/assemble.py` | 350 | The target for clang (line 299). `RATTLE_OPTIMIZE=0` (from line 311) writes arm64's own code and is refused for x86-64, so the entry stubs (from line 200) stay as they are | 15 | ½ |
+| `bootstrap/arm64/forward.py`, `src/*.antt` | 297 and 1,982 | Nothing: `forward.py` is for `RATTLE_OPTIMIZE=0` only, and the instructions are the same | 0 | 0 |
+| `reference/stage0/stage0.sh` | 226 | `TARGET=x86_64-macos` takes arm64's way at lines 38 and 204, and is handed on | 5 | ¼ |
+| `api-layer/build.sh` | main tree | `TARGET` isn't fixed to arm64, and the working folder has its name | 10 | ¼ |
+| `tools/intel.py`, `host/build-intel.sh` | main tree | `RUNTIME=rattle` builds the changed tree with that instead of `tools/quick.py`. The six functions named `$INODE64` on x86-64 are in its import list already | 25 | ½ |
+| Tests | | Each instruction of `optimize.py` for real numbers against arm64's, on chosen and random operands; the `numbers` program and conformance with rustc's build and Rattle's | 250 | 2 |
+| Finding what is wrong | | The suites of this page on the result | | 3 to 5 |
+
+So about 400 lines and two weeks, with the risk in the last two rows.
+
+**In `optimize.py`:**
+
+| Lines | What | For x86-64 |
+| --- | --- | --- |
+| 28, 818, 842 | The processor, the target, the name of the stack register | `x86-64-v2`, which every Rosetta has; `x86_64-apple-macosx15.0.0`; `rsp` |
+| 304 | `scvtf`, `ucvtf` | `sitofp`, `uitofp` |
+| 307 | `fcvtzs`, `fcvtzu`: what doesn't fit becomes the nearest limit, a NaN 0 | `llvm.fptosi.sat`, `llvm.fptoui.sat`, which say just that. x86's instruction alone gives the smallest integer: WineMetalGL had that fault |
+| 314 | `fmul`, `fdiv`, `fadd`, `fsub` | The same as SSE's instructions in assembly, with their two operands |
+| 319 | `fmov`, `fabs`, `fneg`, `fsqrt` | Masks of bits for the first three, `sqrtsd` and `sqrtss` |
+| 322, 324 | `fcvt` between the two sizes | `cvtss2sd`, `cvtsd2ss` |
+| 326 | `fcmp` and the flags | LLVM's `fcmp`, and the four flags put together from it, as `condition` reads them |
+| 330 | `fmadd`, rounded once | `llvm.fma`, which calls the Mac's `fma` where the processor has no such instruction |
+| 820 | `brk` with a number | `ud2`, with the number behind it for whoever reads a crash |
+| 755 to 813 | C's functions, all of whose results are 64 bits | Only 32 are certain: a `bool` or `u8` that comes back has to be cut to its size, by a new letter in the import list. LLVM does the rest of the calling convention |
+
+**What isn't settled:**
+
+- **The bits of a NaN.** x86 makes a negative one where arm64 makes a positive, and picks another operand's when both are NaN. A program of
+  Windows expects x86's, so here the processor is right and the main build has to imitate it. Whether Rattle's own rules leave it open has to be read
+  in its library's documentation and its tests before line 314 is written.
+- **How long it takes.** The main build's runtime takes 50 minutes, nearly all for the step before `optimize.py`. The changed sources can't share the results,
+  as their functions have other numbers. If `tools/intel.py`'s 24 changes to the runtime's sources became one constant that clang sees as `RATTLE_TARGET`, both builds could use
+  one run.
+- **Proof.** Nothing here is proved, as nothing of the arm64 part is.
+
+---
+
+← [Technical guide](technical.md) · [Docs](../README.md#docs) · Next: [Games and programs](games.md) →

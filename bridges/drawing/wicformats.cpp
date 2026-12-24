@@ -90,6 +90,11 @@ float to_srgb(float v) {
 
 static float bits_at(uint32_t v, int at, int n) { return static_cast<float>(v >> at & ((1u << n) - 1)) / static_cast<float>((1u << n) - 1); }
 static uint32_t bits_of(float v, int at, int n) { return static_cast<uint32_t>(lrintf(std::clamp(v, 0.f, 1.f) * static_cast<float>((1u << n) - 1))) << at; }
+#if defined(__x86_64__)
+using half = _Float16;      // which can be passed there
+#else
+using half = __fp16;
+#endif
 template <class T> static T get(const uint8_t *at) { T v; memcpy(&v, at, sizeof v); return v; }
 template <class T> static void put(uint8_t *at, T v) { memcpy(at, &v, sizeof v); }
 
@@ -98,7 +103,7 @@ static float channel(const Format &f, const uint8_t *at) {
     switch (f.number) {
     case Integer: return f.depth == 8 ? static_cast<float>(*at) / 255.f : static_cast<float>(get<uint16_t>(at)) / 65535.f;
     case Fixed: return f.depth == 16 ? static_cast<float>(get<int16_t>(at)) / 8192.f : static_cast<float>(static_cast<double>(get<int32_t>(at)) / 16777216.);
-    case Half: return static_cast<float>(get<__fp16>(at));
+    case Half: return static_cast<float>(get<half>(at));
     default: return get<float>(at);
     }
 }
@@ -113,7 +118,7 @@ static void channel_to(const Format &f, uint8_t *at, float v) {
         if (f.depth == 16) put(at, static_cast<int16_t>(lrintf(std::clamp(v * 8192.f, -32768.f, 32767.f))));
         else put(at, static_cast<int32_t>(std::clamp(llrint(static_cast<double>(v) * 16777216.), -2147483648LL, 2147483647LL)));
         break;
-    case Half: put(at, static_cast<__fp16>(v)); break;
+    case Half: put(at, static_cast<half>(v)); break;
     default: put(at, v);
     }
 }

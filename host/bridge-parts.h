@@ -70,6 +70,17 @@ typedef struct {
 // host/bridge.c
 extern int bridge_level, bridge_narrow;     // what is logged; whether the process is a 32-bit program's
 extern int bridge_arm;                      // or an ARM64 program's
+// Whether both sides could run the other's functions, with nothing to tell of it: then what each calls the other's by are doors.
+#if defined(__x86_64__)
+#define DOORED (!bridge_narrow)
+// A 32-bit program's functions need one too, and what comes back may be one.
+uint64_t bridge_door_in(uint64_t function);
+uint64_t bridge_door_out(uint64_t at);
+#else
+#define bridge_door_in(function) (function)
+#define bridge_door_out(at) (at)
+#define DOORED bridge_arm
+#endif
 extern uint8_t **bridge_pages;              // the guest's page table
 extern __thread uint64_t bridge_current;    // the records of this thread
 void bridge_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -104,6 +115,12 @@ typedef struct Maker { void *(*get)(struct Maker *m, uint64_t key, size_t size);
 // With the lock of `tables` held; the others run without it.
 Structure *structure_named(Scope *s, const char *name, size_t length);
 size_t structure_size(const Structure *s, int wide);
+#if defined(__x86_64__)
+// Whether a structure leads to objects or functions, and what a 64-bit program has of them there: see `lend_doors` in bridge.c.
+int structure_leads(Structure *s);
+typedef struct { void (*object)(void *of, uint64_t object, const mbi_interface *is, Scope *scope); void (*function)(void *of, uint64_t *place, const char *types, Scope *scope); void *of; } Seen;
+void structure_walk(const Structure *s, uint64_t at, const Seen *seen);
+#endif
 int structure_same(const Structure *s);     // whether both layouts are one, with nothing in it to convert
 // The program's structures at `from` in the 64-bit layout at `to`. With `raw`, what is in them has no meaning: it only comes
 // back as it was unless the function changes it. With `before`, a copy of what `from` had, only what differs from that.

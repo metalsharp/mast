@@ -52,10 +52,18 @@ static void *stays(size_t size, int code) {
 void narrow_stub(uint8_t *to, uint32_t number, const Types *types) {
     uint32_t value = number | NATIVE_BIT;
     uint16_t drop = types && !types->cdecl ? 4 * types->slots : 0;
+#if defined(__x86_64__)
+    // mov eax, number; call 2B:7FFE2010h; ret n: see host/intel/dispatch.s. A stub has room for 16 bytes.
+    to[0] = 0xB8;
+    memcpy(to + 1, &value, 4);
+    memcpy(to + 5, "\x9a\x10\x20\xfe\x7f\x2b\x00\xc2", 8);
+    memcpy(to + 13, &drop, 2);
+#else
     memcpy(to, "\x8b\xff\x55\x8b\xec\x5d\xb8", 7);
     memcpy(to + 7, &value, 4);
     memcpy(to + 11, "\x0f\x05\xc2", 3);
     memcpy(to + 14, &drop, 2);
+#endif
 }
 
 // Interfaces.
@@ -252,6 +260,7 @@ uint32_t narrow_text_out(uint64_t at, int unit) {
 }
 
 uint32_t narrow_function_out(uint64_t function, const char *text, const void *const *refs, Scope *scope) {
+    function = bridge_door_out(function);
     if (function >> 32 == 0) return (uint32_t)function;
     bridge_lock();
     uint64_t *there = table_find(&functions, function), stub = there ? *there : 0;
@@ -369,6 +378,7 @@ void *narrow_low(const void *address, size_t size) {
     return (void *)(low + (at - from));
 }
 uint32_t narrow_pointer_out(uint64_t at) {
+    at = bridge_door_out(at);
     // A pointer of all ones, such as INVALID_HANDLE_VALUE, is a number.
     if (at >> 32 == 0 || at >> 31 == 0x1FFFFFFFF) return (uint32_t)at;
     void *low = narrow_low((void *)at, 0);
@@ -517,7 +527,7 @@ uint64_t mast_native_narrow(uint64_t t, const Native *n) {
         case 'z': v = (uint64_t)(int64_t)(int32_t)v; break;
         case 'k': v = narrow_handle_in((uint32_t)v); break;
         case 'O': v = narrow_object_in((uint32_t)v, a->ref, scope); break;
-        case 'c': if (v) bridge_see_function(v, a->ref, NULL, scope); break;
+        case 'c': if (v) { bridge_see_function(v, a->ref, NULL, scope); v = bridge_door_in(v); } break;
         case 'q': iid = v < 0x10000 ? NULL : (const uint8_t *)v; break;
         case 'o': case 'Q':
             if (v < 0x10000) break;
@@ -570,12 +580,17 @@ uint64_t mast_native_narrow(uint64_t t, const Native *n) {
                 structure_widen(a->structure, from, copy, &inside, 0, NULL);
                 from = copy;
             }
+#if !defined(__x86_64__)
             // A large one goes by its address, and the function may write to it.
             if (size > 16) { void *copy = room_get(&room, size); memcpy(copy, from, size); v = (uint64_t)copy; from = &v; size = 8; }
+#endif
             break;
         case 'F': case 'D': from = (const void *)v; size = (a->kind == 'F' ? 4 : 8) * a->size; break;
         }
         if (a->where == 2) memcpy(out + a->at, from, size);
+#if defined(__x86_64__)
+        else if (a->where == 1) { if (size & 4) registers[8 + a->at + size / 8] = 0; memcpy(&registers[8 + a->at], from, size); }
+#endif
         else if (a->where == 1) { size_t each = a->kind == 'f' || a->kind == 'F' ? 4 : 8; for (size_t k = 0; k * each < size; k++) { registers[8 + a->at + k] = 0; memcpy(&registers[8 + a->at + k], (const char *)from + each * k, each); } }
         else { registers[a->at] = 0; if (a->where == 3) registers[a->at + 1] = 0; if (size < 4) size = 4; memcpy(&registers[a->at], from, size); }
     }

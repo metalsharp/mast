@@ -57,7 +57,8 @@ for compiler in x86_64 i686; do
   (cd "$out" && "$mast" run "late-$compiler.exe") || failed=$((failed + 1))
 done
 
-if [ "$(x86_64-w64-mingw32-gcc -dumpmachine | cut -c1-7)" != aarch64 ]; then    # ARM64 programs, see tests/arm/suites.sh, aren't translated.
+# ARM64 programs, see tests/arm/suites.sh, aren't translated, and in the build for Rosetta 2 none is.
+if [ "$(x86_64-w64-mingw32-gcc -dumpmachine | cut -c1-7)" != aarch64 ] && [ "$(lipo -archs "$mast")" != x86_64 ]; then
 # The code cache under pressure: a budget of 4 MB, which the program's code fills many times over while four
 # threads run it. Generations are dropped and the answers are the interpreter's.
 python3 tests/threads/cache.py "$out/cache.c"

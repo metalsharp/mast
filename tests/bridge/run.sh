@@ -15,11 +15,11 @@ mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 # By the certificate's hash, as two may have the same name.
 codesign -d --extract-certificates="$out/certificate" build/mast.framework/Versions/A/Libraries/libmast.dylib 2>/dev/null || true
 signer=$([ -s "$out/certificate0" ] && shasum "$out/certificate0" | cut -c1-40 || true)
-clang -target arm64-apple-macos27.0 -dynamiclib -O2 -Wall -Werror -fvisibility=hidden -Wl,-no_deduplicate "$here/echo.m" \
+clang -target "${TARGET:-arm64-apple-macos27.0}" -dynamiclib -O2 -Wall -Werror -fvisibility=hidden -Wl,-no_deduplicate "$here/echo.m" \
   -framework Foundation -framework Metal -o "$out/bridges/echo/libecho.dylib"
-clang -target arm64-apple-macos27.0 -dynamiclib -O2 -Wall -Werror -fvisibility=hidden "$here/broken.c" -o "$out/bridges/broken/libbroken.dylib"
+clang -target "${TARGET:-arm64-apple-macos27.0}" -dynamiclib -O2 -Wall -Werror -fvisibility=hidden "$here/broken.c" -o "$out/bridges/broken/libbroken.dylib"
 mkdir -p "$out/second"
-clang -target arm64-apple-macos27.0 -dynamiclib -O2 -Wall -Werror -fvisibility=hidden "$here/second.c" -o "$out/second/libsecond.dylib"
+clang -target "${TARGET:-arm64-apple-macos27.0}" -dynamiclib -O2 -Wall -Werror -fvisibility=hidden "$here/second.c" -o "$out/second/libsecond.dylib"
 codesign --force --timestamp=none --sign "${signer:--}" "$out"/bridges/*/*.dylib "$out"/second/*.dylib
 for name in echo broken; do cp "$here/$name/bridge.conf" LICENSE "$out/bridges/$name/"; done
 

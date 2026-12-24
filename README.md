@@ -36,6 +36,7 @@ ___
 | --- | --- |
 | [Technical guide](docs/technical.md) | Commands, what is where in this repository, building and testing |
 | [By command](docs/agents.md) | `tools/dev`, one command for builds, tests and trying programs, made for coding agents |
+| [The build for Rosetta 2](docs/rosetta.md) | A second build for macOS 15 and later, without a certificate: how to make it, what works in it |
 | [Games and programs](docs/games.md) | What was tried with Mast, and how far it came |
 | [Starting programs](docs/launching.md) | Double-clicking an `.exe`, apps for games of launchers, ReShade and other mods |
 | [Signature table](signatures/README.md) | How each Windows function is described, and how much of it is there |

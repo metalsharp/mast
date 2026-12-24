@@ -78,6 +78,9 @@ struct Structure {
     int self;                       // the number of the field with the structure's own size, or -1
     int count;
     Field *fields;
+#if defined(__x86_64__)
+    int leads;                      // 0 not known, 1 asked now, 2 no, 3 yes
+#endif
 };
 
 static const struct { const char *name; uint8_t kind, near, far; } kinds[] = {
@@ -374,7 +377,7 @@ void structure_widen(const Structure *s, const void *from, void *to, Maker *m, i
             case LONG: w = (uint64_t)(int64_t)(int32_t)v; break;
             case HANDLE: w = narrow_handle_in(v); break;
             case OBJECT: w = narrow_object_in(v, f->interface, s->scope); break;
-            case CALL: if (v) bridge_see_function(v, f->types, NULL, s->scope); break;
+            case CALL: if (v) { bridge_see_function(v, f->types, NULL, s->scope); w = bridge_door_in(v); } break;
             case TO: {
                 uint32_t n = many(s, f, from, 0);
                 // A resource's number is no address, and neither is a count without an array.
@@ -463,3 +466,38 @@ void structure_shrink(const Structure *s, const void *from, void *to, Maker *m, 
         }
     }
 }
+
+#if defined(__x86_64__)
+int structure_leads(Structure *s) {
+    if (s->leads) return s->leads == 3;
+    s->leads = 1;
+    int r = 0;
+    for (int i = 0; i < s->count; i++) {
+        const Field *f = &s->fields[i];
+        r |= f->kind == OBJECT || f->kind == CALL || ((f->kind == NESTED || f->kind == TO) && f->other && structure_leads(f->other));
+    }
+    s->leads = r ? 3 : 2;
+    return r;
+}
+void structure_walk(const Structure *s, uint64_t at, const Seen *seen) {
+    uint32_t end = extent(s, (const void *)at, 1);
+    int found = 0;
+    for (int i = 0; i < s->count; i++) {
+        const Field *f = &s->fields[i];
+        if (!is_there(s, f, (const void *)at, 1, &found) || f->far + (uint64_t)f->far_unit * f->count > end) continue;
+        if (f->kind != OBJECT && f->kind != CALL && !((f->kind == NESTED || f->kind == TO) && f->other->leads == 3)) continue;
+        uint64_t p = at + f->far;
+        for (uint32_t k = 0; k < f->count; k++, p += f->far_unit) {
+            if (f->kind == NESTED) { structure_walk(f->other, p, seen); continue; }
+            uint64_t v = get((const void *)p, 8);
+            if (v < 0x10000) continue;
+            if (f->kind == OBJECT) seen->object(seen->of, v, f->interface, s->scope);
+            else if (f->kind == CALL) seen->function(seen->of, (uint64_t *)p, f->types, s->scope);
+            else {
+                uint32_t n = many(s, f, (const void *)at, 1);
+                if (n <= MOST_STRUCTURES) for (uint32_t j = 0; j < n; j++) structure_walk(f->other, v + (uint64_t)j * f->other->far_size, seen);
+            }
+        }
+    }
+}
+#endif
