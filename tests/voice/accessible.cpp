@@ -3,7 +3,8 @@
 //
 // A window that draws everything itself and tells of it with an IAccessible of its own: a button, a check box and an edit field that
 // are numbers in one object, a list that is an object with items in it, and a real button, a window. `hang` never comes back once
-// asked, `slow` takes a while, and `gone` ends its window as it is asked.
+// asked, `slow` takes a while, `gone` ends its window as it is asked and `dies` itself. `thread` has
+// no object of its own but a button of another thread's in the window, and with `stuck` that thread doesn't answer.
 #include <windows.h>
 #include <oleauto.h>
 #include <stdio.h>
@@ -42,6 +43,7 @@ static FromWindow from_window;
 static HWND top, real;
 static const char *how = "";
 static int checked = 1, picked = 2, focused = 1, alive;
+static bool other;
 static wchar_t city[100] = L"Rome";
 
 static HRESULT text(const wchar_t *t, BSTR *to) { *to = t ? SysAllocString(t) : NULL; return t ? S_OK : S_FALSE; }
@@ -133,6 +135,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_GETOBJECT && (DWORD)l == (DWORD)OBJID_CLIENT) {
         if (!strcmp(how, "hang")) { say("hangs", 0); Sleep(4000); say("back", 0); }
         if (!strcmp(how, "slow")) Sleep(700);
+        if (!strcmp(how, "dies")) { say("dies", 0); ExitProcess(7); }
+        if (other) return DefWindowProcW(h, m, w, l);
         if (!strcmp(how, "gone")) { say("goes", 0); DestroyWindow(h); return 0; }
         Part *p = new Part(0);
         LRESULT r = give(ACC, w, p);
@@ -143,8 +147,17 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY && strcmp(how, "gone")) PostQuitMessage(0);
     return DefWindowProcW(h, m, w, l);
 }
+static DWORD WINAPI elsewhere(void *ready) {
+    HWND h = CreateWindowExW(0, L"BUTTON", L"&Elsewhere", WS_CHILD | WS_VISIBLE, 100, 110, 80, 24, top, (HMENU)8, NULL, NULL);
+    SetEvent((HANDLE)ready);
+    if (!strcmp(how, "stuck")) Sleep(3000);
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) DispatchMessageW(&m);
+    return h != NULL;
+}
 int main(int n, char **a) {
     if (n > 1) how = a[1];
+    other = !strcmp(how, "thread") || !strcmp(how, "stuck");
     HMODULE acc = LoadLibraryA("oleacc.dll");
     give = (Give)(void *)GetProcAddress(acc, "LresultFromObject");
     from_window = (FromWindow)(void *)GetProcAddress(acc, "AccessibleObjectFromWindow");
@@ -155,6 +168,7 @@ int main(int n, char **a) {
     top = CreateWindowExW(0, L"VoiceAccessible", L"Voice accessible", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 80, 80, 300, 220, NULL, NULL, NULL, NULL);
     real = CreateWindowExW(0, L"BUTTON", L"&Real", WS_CHILD | WS_VISIBLE, 10, 110, 80, 24, top, (HMENU)7, NULL, NULL);
     ShowWindow(top, SW_SHOW);
+    if (other) { HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL); CreateThread(NULL, 0, elsewhere, ready, 0, NULL); while (MsgWaitForMultipleObjects(1, &ready, FALSE, INFINITE, QS_ALLINPUT) == 1) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); } }
     SetFocus(top);
     SetTimer(NULL, 0, !strcmp(how, "gone") ? 3000 : 30000, NULL);
     MSG m;
