@@ -33,11 +33,13 @@ const PIECE: u64 = 0x10000;
 fn wininet<S: Sys>(s: &S, name: &[u8]) -> u64 { crate::bridge::export(s, b"wininet.dll", name) }
 
 /// Fetches a URL and hands its bytes to a file, whose handle it is given, or keeps them: the HRESULT, where they are kept, for
-/// the caller to give back, and how many. A callback hears of each piece, and may end it with E_ABORT.
-fn fetch<S: Sys>(s: &S, url: u64, callback: u64, file: u64) -> Result<(u64, u64, u64), Fault> {
+/// the caller to give back, and how many. A callback hears of each piece, and may end it with E_ABORT, or
+/// else an engine of `inseng`, for which a file that ends too early is an error.
+fn fetch<S: Sys>(s: &S, url: u64, callback: u64, file: u64, engine: u64) -> Result<(u64, u64, u64), Fault> {
     let (open, open_url, read, query, close) = (wininet(s, b"InternetOpenW"), wininet(s, b"InternetOpenUrlW"), wininet(s, b"InternetReadFile"), wininet(s, b"HttpQueryInfoW"), wininet(s, b"InternetCloseHandle"));
     if open == 0 || open_url == 0 || read == 0 || query == 0 || close == 0 { return Ok((DOWNLOAD_FAILURE, 0, 0)); }
     let tell = |done: u64, all: u64, what: u64| -> Result<bool, Fault> {
+        if engine != 0 { return crate::inseng::goes_on(s, engine, done, what == ENDS); }
         if callback == 0 { return Ok(true); }
         Ok(invoke(s, callback, ON_PROGRESS, &[done, all, what, url])? != E_ABORT)
     };
@@ -81,6 +83,7 @@ fn fetch<S: Sys>(s: &S, url: u64, callback: u64, file: u64) -> Result<(u64, u64,
             if !tell(have, crate::state::most(all, have), if first { BEGINS } else { GOES_ON })? { result = E_ABORT; }
             first = false;
         }
+        if result == 0 && engine != 0 && have < all { result = DOWNLOAD_FAILURE; }
         if result == 0 { tell(have, crate::state::most(all, have), ENDS)?; }
         s.call(close, &[h])?;
     }
@@ -94,13 +97,15 @@ fn fetch<S: Sys>(s: &S, url: u64, callback: u64, file: u64) -> Result<(u64, u64,
 fn has_scheme(w: Wide) -> bool { let n = w.find(58); n > 1 && n < w.count && letter(w.get(0)) }
 fn letter(c: u64) -> bool { (c | 32) >= 97 && (c | 32) <= 122 }
 
-fn to_file<S: Sys>(s: &S, url: Wide, name: Wide, callback: u64) -> Answer {
+/// Whether a download that ended with this error may go well a moment later.
+pub fn worth_another(r: u64) -> bool { r == RESOURCE_NOT_FOUND || r == DOWNLOAD_FAILURE }
+pub fn to_file<S: Sys>(s: &S, url: Wide, name: Wide, callback: u64, engine: u64) -> Answer {
     if !has_scheme(url) { return Ok(INVALID_URL); }
     let (u, n) = (guest_text(s, url), guest_text(s, name));
     // GENERIC_WRITE, CREATE_ALWAYS.
     let file = crate::k_files::CreateFileW(s, n, 0x40000000, 0, 0, 2, 0x80, 0)?;
     let r = if file == 0xFFFFFFFFFFFFFFFF { 0x80070000 | crate::k_base::GetLastError(s)? & 0xFFFF } else {
-        let r = fetch(s, u, callback, file)?.0;
+        let r = fetch(s, u, callback, file, engine)?.0;
         crate::k_files::CloseHandle(s, file)?;
         if r != 0 { crate::k_files::DeleteFileW(s, n)?; }
         r
@@ -112,12 +117,12 @@ fn to_file<S: Sys>(s: &S, url: Wide, name: Wide, callback: u64) -> Answer {
 pub fn URLDownloadToFileW<S: Sys>(s: &S, _caller: u64, url: u64, name: u64, _zero: u64, callback: u64) -> Answer {
     if url == 0 || name == 0 { return Ok(E_INVALIDARG); }
     let (u, n) = (s.wide(url)?, s.wide(name)?);
-    to_file(s, u, n, callback)
+    to_file(s, u, n, callback, 0)
 }
 pub fn URLDownloadToFileA<S: Sys>(s: &S, _caller: u64, url: u64, name: u64, _zero: u64, callback: u64) -> Answer {
     if url == 0 || name == 0 { return Ok(E_INVALIDARG); }
     let (u, n) = (narrow_in(s, url)?, narrow_in(s, name)?);
-    to_file(s, u, n, callback)
+    to_file(s, u, n, callback, 0)
 }
 /// The cache of these functions is the folder of temporary files, with a name for each fetch.
 fn to_cache<S: Sys>(s: &S, url: Wide, callback: u64) -> Result<(u64, Wide), Fault> {
@@ -130,7 +135,7 @@ fn to_cache<S: Sys>(s: &S, url: Wide, callback: u64) -> Result<(u64, Wide), Faul
     guest_free(s, prefix);
     guest_free(s, room);
     if made == 0 { return Ok((DOWNLOAD_FAILURE, name)); }
-    Ok((to_file(s, url, name, callback)?, name))
+    Ok((to_file(s, url, name, callback, 0)?, name))
 }
 pub fn URLDownloadToCacheFileW<S: Sys>(s: &S, _caller: u64, url: u64, to: u64, room: u64, _zero: u64, callback: u64) -> Answer {
     if url == 0 || to == 0 { return Ok(E_INVALIDARG); }
@@ -156,7 +161,7 @@ fn stream<S: Sys>(s: &S, url: Wide, to: u64, callback: u64) -> Answer {
     s.wp(to, 0)?;
     if !has_scheme(url) { return Ok(INVALID_URL); }
     let u = guest_text(s, url);
-    let (r, at, size) = fetch(s, u, callback, 0)?;
+    let (r, at, size) = fetch(s, u, callback, 0, 0)?;
     guest_free(s, u);
     if r != 0 { return Ok(r); }
     let o = crate::stream::with_bytes(s, at, size)?;

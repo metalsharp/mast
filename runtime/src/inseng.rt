@@ -1,0 +1,500 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! inseng.dll's install engine, which setups of Internet Explorer's time download with, DirectX's web setup above all. A
+//! program gives it a .cif file, a text in the form of an INF file with a section for each component, chooses components and
+//! hears of the download through an object of its own.
+//!
+//! Microsoft has no page about its interfaces. What is here was found by watching DirectX's web setup, dxwsetup.exe and the
+//! dxupdate.dll that it loads: an object of ours that wrote down each call, how far the stack went and what the arguments
+//! led to, together with the names of the calls and the lines that the setup itself writes to C:\Windows\Logs\DirectX.log.
+//! Partial: a method that no program was seen to call gives E_NOTIMPL and a line for whoever runs the program. By the setup's
+//! texts one of them ends a download, but which isn't known; a program that takes its own object away ends it too. Nothing is
+//! installed here: the setup unpacks what was downloaded itself.
+
+use crate::comobj::*;
+use crate::effects::*;
+use crate::inf;
+use crate::k_base::narrow_in;
+use crate::k_memory::guest_narrow;
+use crate::own::{Buffer, SCRATCH, Wide, ascii, give_back, keep_wide, scratch};
+use crate::state::*;
+
+const CLASS_NOT_AVAILABLE: u64 = 0x80040111;
+const NO_AGGREGATION: u64 = 0x80040110;
+const E_PENDING: u64 = 0x8000000A;
+const E_ABORT: u64 = 0x80004004;
+/// ERROR_BAD_FORMAT, for a cabinet that is none or broken.
+const BAD_CABINET: u64 = 0x8007000B;
+const NO_SIGNATURE: u64 = 0x800B0100;
+
+/// The last 8 bytes of all of its GUIDs, 6E4496xx-C509-11CF-AAFA-00AA00B6015C, and the first 8 without the last byte of the
+/// first number: 86 is the class, 89 the engine, and 87 the interface that is asked how a download goes.
+const REST: u64 = 0x5C01B600AA00FAAA;
+const FIRST: u64 = 0x11CFC5096E449600;
+fn own(n: u64) -> (u64, u64) { (FIRST + n, REST) }
+const NOTHING: Wide = Wide { at: 0, count: 0 };
+
+// The engine. Its texts are the runtime's memory, each a place and a length.
+pub const TIMES_PART: u64 = 16;
+const CALLBACK: u64 = 24;
+const URL: u64 = 32;
+const FOLDER: u64 = 48;
+/// The .cif file as `inf` read it, and its components, a list.
+const FILE: u64 = 64;
+const FIRST_PART: u64 = 72;
+/// How many components were chosen.
+const CHOSEN: u64 = 80;
+/// Whether it downloads, that it is to stop, how many calls to the program's object haven't come back, and the thread.
+const RUNS: u64 = 88;
+const STOP: u64 = 96;
+const TELLS: u64 = 104;
+const WORKER: u64 = 112;
+/// While it downloads: the component, the file's name for the program, the KB of the files before it, and what was told last.
+const NOW: u64 = 120;
+const NOW_FILE: u64 = 128;
+const BEFORE: u64 = 136;
+const TOLD: u64 = 144;
+const ENGINE_SIZE: u64 = 152;
+
+// A component, which its engine keeps: the program doesn't release one.
+const C_NEXT: u64 = 16;
+const C_SECTION: u64 = 24;
+/// Which of those that were chosen it is, from 1 on, or 0.
+const C_TURN: u64 = 32;
+/// Its name and what it is called, in the program's memory and code page.
+const C_ID: u64 = 40;
+const C_TITLE: u64 = 48;
+/// KB to download.
+const C_SIZE: u64 = 56;
+const COMPONENT_SIZE: u64 = 64;
+
+// The .cif file's object and the list of its components: the engine, and the next component.
+const F_ENGINE: u64 = 16;
+const F_NEXT: u64 = 24;
+const F_SIZE: u64 = 32;
+
+/// Where the address of MastEngine_Work is in the block of vtables.
+pub const WORK: u64 = ROOM * 6;
+
+/// Which class an object of one gives for an IID.
+pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
+    match class {
+        INS_ENGINE => if iid == own(0x89) { class } else if iid == own(0x87) { INS_TIMES } else { NO_CLASS },
+        INS_FACTORY => if iid == (1, C0) { class } else { NO_CLASS },
+        _ => NO_CLASS,
+    }
+}
+/// What an object lets go of with its last reference.
+pub fn gone<S: Sys>(s: &S, class: u64, o: u64) -> Result<(), Fault> {
+    if class == INS_FILE || class == INS_LIST { release(s, peek(o + F_ENGINE))?; }
+    if class == INS_ENGINE {
+        let c = peek(o + CALLBACK);
+        poke(o + CALLBACK, 0);
+        release(s, c)?;
+        close_file(s, o);
+        set_text(o + URL, NOTHING);
+        set_text(o + FOLDER, NOTHING);
+    }
+    Ok(())
+}
+fn text_at(at: u64) -> Wide { Wide { at: peek(at), count: peek(at + 8) } }
+fn set_text(at: u64, w: Wide) {
+    let old = peek(at);
+    let new = if w.count == 0 { NOTHING } else { keep_wide(w) };
+    poke(at, new.at);
+    poke(at + 8, new.count);
+    if old != 0 { give_back(old); }
+}
+fn close_file<S: Sys>(s: &S, o: u64) {
+    let mut c = peek(o + FIRST_PART);
+    poke(o + FIRST_PART, 0);
+    poke(o + CHOSEN, 0);
+    while c != 0 {
+        let next = peek(c + C_NEXT);
+        free(s, peek(c + C_ID));
+        free(s, peek(c + C_TITLE));
+        free(s, c);
+        c = next;
+    }
+    if peek(o + FILE) != 0 { inf::close(peek(o + FILE)); }
+    poke(o + FILE, 0);
+}
+
+// The class object.
+
+pub const FACTORY_METHODS: [&[u8]; 2] = [b"MastEngine_CreateInstance", b"MastEngine_LockServer"];
+pub fn DllGetClassObject<S: Sys>(s: &S, class: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_INVALIDARG); }
+    s.wp(to, 0)?;
+    if guid(s, class)? != own(0x86) { return Ok(CLASS_NOT_AVAILABLE); }
+    let o = new(s, INS_FACTORY, DATA);
+    given(s, o, iid, to)
+}
+/// DllCanUnloadNow: S_FALSE, it stays.
+pub fn DllCanUnloadNow<S: Sys>(_s: &S) -> Answer { Ok(S_FALSE) }
+/// A new object's interface for the caller, and the object's own reference given back.
+fn given<S: Sys>(s: &S, o: u64, iid: u64, to: u64) -> Answer {
+    if o == 0 { return Ok(E_OUTOFMEMORY); }
+    let r = room(s, 8);
+    if r == 0 { return Ok(E_OUTOFMEMORY); }
+    s.w64(r, 0)?;
+    let answer = MastObject_QueryInterface(s, o, iid, r)?;
+    let p = s.r64(r)?;
+    free(s, r);
+    MastObject_Release(s, o)?;
+    s.wp(to, p)?;
+    Ok(answer)
+}
+pub fn MastEngine_CreateInstance<S: Sys>(s: &S, _o: u64, outer: u64, iid: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    if outer != 0 { return Ok(NO_AGGREGATION); }
+    let o = new(s, INS_ENGINE, ENGINE_SIZE);
+    if o != 0 { give_part(s, o, INS_TIMES); }
+    given(s, o, iid, to)
+}
+pub fn MastEngine_LockServer<S: Sys>(_s: &S, _o: u64, _lock: u64) -> Answer { Ok(S_OK) }
+
+// The engine's methods, from number 3 on. The numbers of those that were seen: 5, 8, 10 to 12, 16, 17, 20, 25 and 26.
+
+const UNKNOWN: &[u8] = b"MastEngine_Unknown";
+pub const METHODS: [&[u8]; 24] = [UNKNOWN, UNKNOWN, b"MastEngine_DownloadComponents", UNKNOWN, UNKNOWN, b"MastEngine_Prepare", UNKNOWN,
+    b"MastEngine_RegisterCallback", b"MastEngine_UnregisterCallback", b"MastEngine_SetAction", UNKNOWN, UNKNOWN, UNKNOWN,
+    b"MastEngine_SetBaseUrl", b"MastEngine_SetDownloadDir", UNKNOWN, UNKNOWN, b"MastEngine_SetWindow", UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN,
+    b"MastEngine_SetLocalCif", b"MastEngine_GetCifFile"];
+/// Of the interface that is asked how a download goes, 4 is called at each step with a place for a few numbers.
+pub const TIMES_METHODS: [&[u8]; 2] = [UNKNOWN, b"MastEngine_GetTimes"];
+/// Of the .cif file's object, 3 gives a list of the components, and of the list, 3 gives the next one.
+pub const FILE_METHODS: [&[u8]; 1] = [b"MastEngine_EnumComponents"];
+pub const LIST_METHODS: [&[u8]; 1] = [b"MastEngine_NextComponent"];
+/// Of a component: 30, 32 and 34.
+pub const COMPONENT_METHODS: [&[u8]; 32] = [UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN,
+    UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN,
+    b"MastEngine_IsToDownload", UNKNOWN, b"MastEngine_GetAction", UNKNOWN, b"MastEngine_GetDownloadSize"];
+
+/// How many arguments it has isn't known, so a 32-bit program's stack may be wrong after it.
+pub fn MastEngine_Unknown<S: Sys>(s: &S, _o: u64) -> Answer {
+    tell(s, b"inseng.dll: the program called a method of the install engine that isn't known, which gave E_NOTIMPL.");
+    Ok(E_NOTIMPL)
+}
+/// Called with 0 before a download. What it sets can't be seen.
+pub fn MastEngine_Prepare<S: Sys>(_s: &S, _o: u64, _zero: u64) -> Answer { Ok(S_OK) }
+/// Given the setup's window. The engine shows none of its own.
+pub fn MastEngine_SetWindow<S: Sys>(_s: &S, _o: u64, _window: u64) -> Answer { Ok(S_OK) }
+/// What the numbers mean can't be seen: whatever they are, the setup shows nothing else. So it gets none.
+pub fn MastEngine_GetTimes<S: Sys>(_s: &S, _o: u64, _to: u64) -> Answer { Ok(E_NOTIMPL) }
+
+pub fn MastEngine_RegisterCallback<S: Sys>(s: &S, o: u64, callback: u64) -> Answer {
+    if callback == 0 { return Ok(E_POINTER); }
+    if peek(o + RUNS) != 0 { return Ok(E_PENDING); }
+    add_ref(s, callback)?;
+    let old = peek(o + CALLBACK);
+    poke(o + CALLBACK, callback);
+    release(s, old)?;
+    Ok(S_OK)
+}
+/// The program frees its object after this, also in the middle of a download, which ends then: so a call to the object that
+/// is still going on has to come back first. It may wait for this thread's window.
+pub fn MastEngine_UnregisterCallback<S: Sys>(s: &S, o: u64) -> Answer {
+    let old = peek(o + CALLBACK);
+    if old == 0 { return Ok(S_OK); }
+    poke(o + CALLBACK, 0);
+    poke(o + STOP, 1);
+    if peek(o + WORKER) != s.t(THREAD_ID) {
+        let m = room(s, 64);
+        loop {
+            // This lets messages through that other threads send, and takes none away.
+            crate::user::PeekMessageW(s, m, 0, 0, 0, 0)?;
+            if peek(o + TELLS) == 0 { break; }
+            crate::k_base::Sleep(s, 5)?;
+        }
+        free(s, m);
+    }
+    release(s, old)?;
+    Ok(S_OK)
+}
+pub fn MastEngine_SetBaseUrl<S: Sys>(s: &S, o: u64, url: u64) -> Answer {
+    if url == 0 { return Ok(E_POINTER); }
+    if peek(o + RUNS) != 0 { return Ok(E_PENDING); }
+    set_text(o + URL, narrow_in(s, url)?);
+    Ok(S_OK)
+}
+pub fn MastEngine_SetDownloadDir<S: Sys>(s: &S, o: u64, folder: u64) -> Answer {
+    if folder == 0 { return Ok(E_POINTER); }
+    if peek(o + RUNS) != 0 { return Ok(E_PENDING); }
+    set_text(o + FOLDER, narrow_in(s, folder)?);
+    Ok(if crate::infrun::make_folders(s, text_at(o + FOLDER)) { S_OK } else { of_win32(crate::k_base::GetLastError(s)?) })
+}
+
+// The .cif file.
+
+fn first_field<S: Sys>(s: &S, f: u64, k: u64, key: &[u8]) -> Wide {
+    match inf::next(s, f, k, 0, Some(ascii(s, key))) { Some(i) => inf::trimmed(inf::field(s, f, i, 1)), None => NOTHING }
+}
+pub fn MastEngine_SetLocalCif<S: Sys>(s: &S, o: u64, path: u64) -> Answer {
+    if path == 0 { return Ok(E_POINTER); }
+    if peek(o + RUNS) != 0 { return Ok(E_PENDING); }
+    let name = narrow_in(s, path)?;
+    let f = match inf::open(s, name)? { Ok(f) => f, Err((e, _)) => return Ok(if failed(e) { e } else { of_win32(e) }) };
+    close_file(s, o);
+    poke(o + FILE, f);
+    let mut link = o + FIRST_PART;
+    let mut k = 0u64;
+    while k < inf::section_count(f) {
+        if first_field(s, f, k, b"SectionType").is(b"Component") {
+            let c = new(s, INS_COMPONENT, COMPONENT_SIZE);
+            if c == 0 { return Ok(E_OUTOFMEMORY); }
+            poke(link, c);
+            link = c + C_NEXT;
+            let title = first_field(s, f, k, b"DisplayName");
+            poke(c + C_SECTION, k);
+            poke(c + C_ID, guest_narrow(s, inf::section_name(f, k))?);
+            poke(c + C_TITLE, guest_narrow(s, if title.count != 0 { title } else { inf::section_name(f, k) })?);
+            // `Size=` has the KB of the download first.
+            poke(c + C_SIZE, least(inf::number(first_field(s, f, k, b"Size")).unwrap_or(0), 0x1000000));
+        }
+        k += 1;
+    }
+    Ok(S_OK)
+}
+fn component(o: u64, id: Wide) -> u64 {
+    let mut c = peek(o + FIRST_PART);
+    while c != 0 && !crate::text::same(inf::section_name(peek(o + FILE), peek(c + C_SECTION)), id) { c = peek(c + C_NEXT); }
+    c
+}
+/// `Platform=` names the versions of Windows that a component is for. DirectX's says NT5 for all since 2000.
+fn for_this<S: Sys>(s: &S, f: u64, k: u64) -> bool {
+    let Some(i) = inf::next(s, f, k, 0, Some(ascii(s, b"Platform"))) else { return true; };
+    let mut n = 1u64;
+    while n <= inf::count_fields(f, i) { if inf::trimmed(inf::field(s, f, i, n)).starts(b"NT") { return true; } n += 1; }
+    false
+}
+/// Chooses a component, behind those that it depends on.
+fn choose<S: Sys>(s: &S, o: u64, c: u64) {
+    if peek(c + C_TURN) != 0 { return; }
+    // Two may depend on each other.
+    poke(c + C_TURN, NO_CLASS);
+    let f = peek(o + FILE);
+    if let Some(i) = inf::next(s, f, peek(c + C_SECTION), 0, Some(ascii(s, b"Dependencies"))) {
+        let mut n = 1u64;
+        while n <= inf::count_fields(f, i) {
+            let d = component(o, inf::trimmed(inf::field(s, f, i, n)));
+            if d != 0 && for_this(s, f, peek(d + C_SECTION)) { choose(s, o, d); }
+            n += 1;
+        }
+    }
+    poke(o + CHOSEN, peek(o + CHOSEN) + 1);
+    poke(c + C_TURN, peek(o + CHOSEN));
+}
+/// SetAction: 1 for a component that is wanted. The last argument was always 0.
+pub fn MastEngine_SetAction<S: Sys>(s: &S, o: u64, id: u64, action: u64, _zero: u64) -> Answer {
+    if id == 0 { return Ok(E_POINTER); }
+    if peek(o + RUNS) != 0 { return Ok(E_PENDING); }
+    if peek(o + FILE) == 0 { return Ok(E_UNEXPECTED); }
+    let c = component(o, narrow_in(s, id)?);
+    if c == 0 { return Ok(E_INVALIDARG); }
+    if action & 0xFFFFFFFF == 0 { poke(c + C_TURN, 0); } else { choose(s, o, c); }
+    Ok(S_OK)
+}
+
+/// GetICifFile: the object for the file, with a reference.
+pub fn MastEngine_GetCifFile<S: Sys>(s: &S, o: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    if peek(o + FILE) == 0 { return Ok(E_UNEXPECTED); }
+    of_engine(s, INS_FILE, o, to)
+}
+fn of_engine<S: Sys>(s: &S, class: u64, engine: u64, to: u64) -> Answer {
+    let p = new(s, class, F_SIZE);
+    if p == 0 { return Ok(E_OUTOFMEMORY); }
+    add_ref(s, engine)?;
+    poke(p + F_ENGINE, engine);
+    poke(p + F_NEXT, peek(engine + FIRST_PART));
+    s.wp(to, p)?;
+    Ok(S_OK)
+}
+/// EnumComponents: the list, with a reference. The two other arguments were always 0.
+pub fn MastEngine_EnumComponents<S: Sys>(s: &S, p: u64, to: u64, _zero: u64, _none: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    s.wp(to, 0)?;
+    of_engine(s, INS_LIST, peek(p + F_ENGINE), to)
+}
+/// The next component, which the engine keeps, or S_FALSE.
+pub fn MastEngine_NextComponent<S: Sys>(s: &S, p: u64, to: u64) -> Answer {
+    if to == 0 { return Ok(E_POINTER); }
+    let c = peek(p + F_NEXT);
+    s.wp(to, c)?;
+    if c == 0 { return Ok(S_FALSE); }
+    poke(p + F_NEXT, peek(c + C_NEXT));
+    Ok(S_OK)
+}
+// dxupdate.dll adds up what its files need: it asks each component 32, one that says 1 there 30, and adds what 34 gives if that
+// isn't 0. All three give a number and no HRESULT.
+pub fn MastEngine_GetAction<S: Sys>(_s: &S, c: u64) -> Answer { Ok(if peek(c + C_TURN) != 0 { 1 } else { 0 }) }
+pub fn MastEngine_IsToDownload<S: Sys>(_s: &S, _c: u64) -> Answer { Ok(1) }
+pub fn MastEngine_GetDownloadSize<S: Sys>(_s: &S, c: u64) -> Answer { Ok(peek(c + C_SIZE)) }
+
+// The download, on a thread of its own: the setup waits for an event, or goes on with its window's messages.
+
+// The methods of the program's object, by the lines that it writes for each. OnEngineStatusChange, 3, isn't called: what its
+// numbers mean can't be seen.
+const ON_START_INSTALL: u64 = 4;
+const ON_START_COMPONENT: u64 = 5;
+const ON_PROGRESS: u64 = 6;
+const ON_STOP_COMPONENT: u64 = 7;
+const ON_STOP_INSTALL: u64 = 8;
+/// OnEngineProblem, with a place for what to do. The setup writes down the error of the two before and goes on to install what
+/// it has, as if nothing were wrong: only this one makes it end with an error, with each number that was tried but 1. What
+/// Windows' numbers mean isn't known, and neither is what the program puts into the place, so the download ends in any case.
+const ON_PROBLEM: u64 = 9;
+const PROBLEM: u64 = 2;
+/// The phase that is told while a file comes. The setup writes it down, and its bar moves with this one.
+const DOWNLOADING: u64 = 1;
+
+/// Calls the program's object. False when the download is to end: it was taken away, or it gave an error.
+fn say<S: Sys>(s: &S, o: u64, i: u64, arguments: &[u64]) -> Result<bool, Fault> {
+    // Counted first, so that the object isn't freed between the look at it and the call.
+    poke(o + TELLS, peek(o + TELLS) + 1);
+    let c = peek(o + CALLBACK);
+    let r = if c == 0 { Ok(E_ABORT) } else { invoke(s, c, i, arguments) };
+    poke(o + TELLS, peek(o + TELLS) - 1);
+    if failed(r?) { poke(o + STOP, 1); }
+    Ok(peek(o + STOP) == 0)
+}
+/// DownloadComponents: S_OK as soon as it goes on by itself. Its flags were always 0x10. The files are left in the folder.
+pub fn MastEngine_DownloadComponents<S: Sys>(s: &S, o: u64, _flags: u64) -> Answer {
+    if peek(o + RUNS) != 0 { return Ok(E_PENDING); }
+    if peek(o + FILE) == 0 || peek(o + URL) == 0 || peek(o + FOLDER) == 0 { return Ok(E_UNEXPECTED); }
+    poke(o + RUNS, 1);
+    poke(o + STOP, 0);
+    add_ref(s, o)?;
+    match crate::threads::create(s, 0, 0, peek(s.p(INS_TABLES) + WORK), o, 0) {
+        Ok((h, _)) => { let _ = crate::object::close(s, h); Ok(S_OK) }
+        Err(_) => { poke(o + RUNS, 0); release(s, o)?; Ok(E_OUTOFMEMORY) }
+    }
+}
+pub fn MastEngine_Work<S: Sys>(s: &S, o: u64) -> Answer {
+    poke(o + WORKER, s.t(THREAD_ID));
+    let r = all(s, o)?;
+    // The program may begin another download as soon as it hears of the end.
+    poke(o + RUNS, 0);
+    // The setup waits for this one, whatever happened. The text is only written down.
+    let t = guest_narrow(s, NOTHING)?;
+    say(s, o, ON_STOP_INSTALL, &[r, t, 0])?;
+    free(s, t);
+    if peek(o + WORKER) == s.t(THREAD_ID) { poke(o + WORKER, 0); }
+    release(s, o)?;
+    Ok(0)
+}
+/// The chosen component whose turn is `n`.
+fn turn(o: u64, n: u64) -> u64 {
+    let mut c = peek(o + FIRST_PART);
+    while c != 0 && peek(c + C_TURN) != n { c = peek(c + C_NEXT); }
+    c
+}
+/// Downloads what was chosen, as far as the first error, which it gives.
+fn all<S: Sys>(s: &S, o: u64) -> Answer {
+    let (mut whole, mut n) = (0u64, 1u64);
+    while n <= peek(o + CHOSEN) { let c = turn(o, n); if c != 0 { whole += peek(c + C_SIZE); } n += 1; }
+    let mut r = if say(s, o, ON_START_INSTALL, &[whole, 0])? { S_OK } else { E_ABORT };
+    n = 1;
+    while r == S_OK && n <= peek(o + CHOSEN) {
+        let c = turn(o, n);
+        n += 1;
+        if c == 0 { continue; }
+        let mark = s.t(SCRATCH);
+        r = one(s, o, c)?;
+        s.set_t(SCRATCH, mark);
+        if r != S_OK && r != E_ABORT {
+            let what = room(s, 8);
+            if what != 0 { s.w32(what, 0)?; say(s, o, ON_PROBLEM, &[PROBLEM, what])?; }
+            free(s, what);
+        }
+        let on = say(s, o, ON_STOP_COMPONENT, &[peek(c + C_ID), r, DOWNLOADING, peek(c + C_TITLE), 0])?;
+        if !on && r == S_OK { r = E_ABORT; }
+    }
+    Ok(r)
+}
+/// Downloads the files of a component, `URL1="name.cab",3` and so on. What the number means isn't known.
+fn one<S: Sys>(s: &S, o: u64, c: u64) -> Answer {
+    let (f, k) = (peek(o + FILE), peek(c + C_SECTION));
+    poke(o + NOW, c);
+    poke(o + BEFORE, 0);
+    poke(o + TOLD, NO_CLASS);
+    if !say(s, o, ON_START_COMPONENT, &[peek(c + C_ID), peek(c + C_SIZE), 0, peek(c + C_TITLE)])? { return Ok(E_ABORT); }
+    let mut n = 1u64;
+    loop {
+        let mut key = Buffer::new(s);
+        key.ascii(b"URL");
+        key.number(n, true);
+        let Some(i) = inf::next(s, f, k, 0, Some(key.done())) else { break; };
+        let name = inf::trimmed(inf::field(s, f, i, 1));
+        // The file gets the last part of the name, so a .cif file can't put one outside of the folder.
+        let mut at = name.count;
+        while at > 0 { let u = name.get(at - 1); if u == 47 || u == 92 || u == 58 { break; } at -= 1; }
+        let last = name.from(at);
+        if last.count == 0 || last.is(b"..") || last.is(b".") { return Ok(E_INVALIDARG); }
+        let base = text_at(o + URL);
+        let mut url = Buffer::new(s);
+        url.wide(base);
+        if base.get(base.count - 1) != 47 { url.unit(47); }
+        url.wide(name);
+        let told = guest_narrow(s, last)?;
+        poke(o + NOW_FILE, told);
+        let r = file(s, o, url.done(), inf::joined(s, text_at(o + FOLDER), last))?;
+        poke(o + NOW_FILE, 0);
+        free(s, told);
+        if r != S_OK { return Ok(r); }
+        n += 1;
+    }
+    Ok(if peek(o + STOP) == 0 { S_OK } else { E_ABORT })
+}
+/// Downloads a file, which stays only if it is as it should be.
+fn file<S: Sys>(s: &S, o: u64, url: Wide, to: Wide) -> Answer {
+    // Of a hundred files one may fail for a moment.
+    let mut r = crate::urls::to_file(s, url, to, 0, o)?;
+    let mut again = 2u64;
+    while again > 0 && crate::urls::worth_another(r) && peek(o + STOP) == 0 { r = crate::urls::to_file(s, url, to, 0, o)?; again -= 1; }
+    if r != S_OK { return Ok(r); }
+    r = crate::signed::error_of(s, to)?;
+    // One that nobody signed is left to the program, which looks at the signatures of what it installs itself.
+    if r == NO_SIGNATURE { r = if to.from(to.count - least(to.count, 4)).is(b".cab") && !is_cabinet(s, to) { BAD_CABINET } else { S_OK }; }
+    if r != S_OK { let _ = crate::k_files::delete_file(s, to); }
+    Ok(r)
+}
+/// Whether a file is a cabinet of which everything can be unpacked. A server may give a page in its place.
+fn is_cabinet<S: Sys>(s: &S, name: Wide) -> bool {
+    let Ok(h) = crate::k_volumes::open_to_read(s, name) else { return false; };
+    let reader = scratch(s, 96);
+    let mut good = false;
+    if let Ok((o, stat)) = crate::k_files::stat_of(s, h) {
+        crate::msi_db::file_reader(reader, o, stat.size);
+        let c = crate::cab::open(s, reader);
+        if c != 0 {
+            good = true;
+            let mut i = 0u64;
+            while good && i < peek(c + crate::cab::C_FILES) {
+                let mut done = 0u64;
+                // The rest of a file that goes on is in the next cabinet of a set.
+                while good && done < crate::cab::size(c, i) && !crate::cab::goes_on(c, i) {
+                    match crate::cab::part(s, c, i, done) { Some((_, n)) => done += n, None => good = false }
+                }
+                i += 1;
+            }
+            crate::cab::close(s, c);
+        }
+    }
+    crate::object::close(s, h);
+    good
+}
+/// `urls` has so many bytes of a file: false when it is to stop.
+pub fn goes_on<S: Sys>(s: &S, o: u64, done: u64, ended: bool) -> Result<bool, Fault> {
+    if peek(o + STOP) != 0 || peek(o + CALLBACK) == 0 { return Ok(false); }
+    let c = peek(o + NOW);
+    let kb = least(peek(o + BEFORE) + (done + 1023) / 1024, peek(c + C_SIZE));
+    if ended { poke(o + BEFORE, kb); }
+    if kb == peek(o + TOLD) { return Ok(true); }
+    poke(o + TOLD, kb);
+    say(s, o, ON_PROGRESS, &[peek(c + C_ID), DOWNLOADING, peek(c + C_TITLE), peek(o + NOW_FILE), kb, peek(c + C_SIZE)])
+}

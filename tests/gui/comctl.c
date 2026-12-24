@@ -368,7 +368,7 @@ static void make_template(void) {
     page_template.pt = 8;
     wcscpy(page_template.face, L"MS Shell Dlg");
 }
-static int sheet_step;
+static int sheet_step, wizard_disabled;
 static void CALLBACK sheet_timer(HWND w, UINT m, UINT_PTR id, DWORD t) {
     (void)w; (void)m; (void)t;
     static int busy;
@@ -387,7 +387,7 @@ static void CALLBACK wizard_timer(HWND w, UINT m, UINT_PTR id, DWORD t) {
     if (!sheet_window || busy) return;
     busy = 1;
     switch (sheet_step++) {
-    case 0: PropSheet_SetWizButtons(sheet_window, PSWIZB_NEXT); PropSheet_PressButton(sheet_window, PSBTN_NEXT); break;
+    case 0: PropSheet_SetWizButtons(sheet_window, wizard_disabled ? 0 : PSWIZB_NEXT); PropSheet_PressButton(sheet_window, PSBTN_NEXT); break;
     case 1: PropSheet_SetWizButtons(sheet_window, PSWIZB_BACK | PSWIZB_FINISH); snap(sheet_window, L"wizard"); break;
     default: KillTimer(NULL, id); PropSheet_PressButton(sheet_window, PSBTN_FINISH);
     }
@@ -436,6 +436,14 @@ static void test_sheets(void) {
     CHECK(r != 0 && r != -1, "wizard: %lld", (long long)r);
     CHECK(wizard_next == 1 && wizard_finish == 1, "PSN_WIZNEXT %d, PSN_WIZFINISH %d", wizard_next, wizard_finish);
     CHECK(page_active[1] == 1, "wizard's second page shown");
+    // PSM_PRESSBUTTON goes on with the button disabled too, which DirectX's web setup counts on.
+    for (int i = 0; i < 2; i++) hp[i] = CreatePropertySheetPageW(&pages[i]);
+    memset(page_active, 0, sizeof page_active);
+    wizard_next = wizard_finish = sheet_step = 0; sheet_window = NULL; wizard_disabled = 1;
+    timer = SetTimer(NULL, 0, 40, wizard_timer);
+    r = PropertySheetW(&w);
+    KillTimer(NULL, timer);
+    CHECK(r != 0 && r != -1 && wizard_next == 1 && wizard_finish == 1 && page_active[1] == 1, "a disabled Next that the program presses: %lld, %d, %d", (long long)r, wizard_next, wizard_finish);
 }
 
 // Task dialogs.

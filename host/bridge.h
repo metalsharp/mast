@@ -15,8 +15,8 @@
 #define BRIDGE_LIST 8         // a: a DLL's name: the name of the bridge that has it; or 0, and b: a number from 0: a bridge's name
 #define BRIDGE_REMOTE 10      // a: a window in one of this process's, b: the number of the frames that it shows, or 0
 #define BRIDGE_SERVE 11       // a: the name that this process takes others' frames by, a C string
-#define BRIDGE_FILE 12        // a: a DLL's name: the path of a file that shows as it in System32, a C string, or 0
-#define BRIDGE_FILES 13       // a: where the names of all DLLs go that this process can have from bridges, b: room: their size
+#define BRIDGE_FILE 12        // a: a DLL's name: the path of a file that shows as it in the system's folder, a C string, or 0; b: 1 for a 64-bit program's DLL in any process
+#define BRIDGE_FILES 13       // a: where the names of all DLLs go that this process can have from bridges, b: room, and 1 << 32 for those of 64-bit programs in any process: their size
 #define BRIDGE_TOGETHER 14    // a: a DLL's name: from now on the DLLs of bridges without it come from those with it, where these have them
 #define BRIDGE_EXPORT 9       // a: a DLL's name, b: a function's, or #N: whether its bridge has it, for `mast check`
 

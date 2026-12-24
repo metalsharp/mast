@@ -196,6 +196,26 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `MastDxva_TestDevice` | dxva2.dll | implemented | `runtime/src/mfdevice.rt` | no page of its own | – | Waits | Waits |
 | `MastDxva_UnlockDevice` | dxva2.dll | implemented | `runtime/src/mfdevice.rt` | no page of its own | – | Waits | Waits |
 | `MastEditProc` | user32.dll | implemented | `runtime/src/controls.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-masteditproc) | – | Waits | Waits |
+| `MastEngine_CreateInstance` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_DownloadComponents` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_EnumComponents` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_GetAction` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_GetCifFile` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_GetDownloadSize` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_GetTimes` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_IsToDownload` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_LockServer` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_NextComponent` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_Prepare` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_RegisterCallback` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_SetAction` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_SetBaseUrl` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_SetDownloadDir` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_SetLocalCif` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_SetWindow` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_Unknown` | inseng.dll | partial | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_UnregisterCallback` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
+| `MastEngine_Work` | inseng.dll | implemented | `runtime/src/inseng.rt` | no page of its own | – | Waits | Waits |
 | `MastEnum_Clone` | ole32.dll | implemented | `runtime/src/enumerate.rt` | no page of its own | – | Waits | Waits |
 | `MastEnum_Next` | ole32.dll | implemented | `runtime/src/enumerate.rt` | no page of its own | – | Waits | Waits |
 | `MastEnum_Reset` | ole32.dll | implemented | `runtime/src/enumerate.rt` | no page of its own | – | Waits | Waits |
@@ -834,9 +854,9 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `MastNetPoint_Unadvise` | netprofm.dll | implemented | `runtime/src/netlist.rt` | no page of its own | – | Waits | Waits |
 | `MastNotifyNews` | iphlpapi.dll | implemented | `runtime/src/netwatch.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifynews) | – | Waits | Waits |
 | `MastNotifyStart` | iphlpapi.dll | implemented | `runtime/src/iphlpapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-mastnotifystart) | – | Waits | Waits |
-| `MastObject_AddRef` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_QueryInterface` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
-| `MastObject_Release` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_AddRef` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_QueryInterface` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
+| `MastObject_Release` | ole32.dll, d3dcompiler_47.dll, dxva2.dll, hnetcfg.dll, inseng.dll, mfplat.dll, mscoree.dll, msxml3.dll, netprofm.dll, oleacc.dll, oleaut32.dll, propsys.dll, riched20.dll, rpcrt4.dll, uiautomationcore.dll | implemented | `runtime/src/comobj.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_Close` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_Count` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |
 | `MastOldHost_CreateDomain` | mscoree.dll | implemented | `runtime/src/clr.rt` | no page of its own | – | Waits | Waits |

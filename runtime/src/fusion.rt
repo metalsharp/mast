@@ -41,10 +41,11 @@ pub fn offers(class: u64, iid: (u64, u64)) -> u64 {
 }
 
 /// What an assembly is called. A version of `ANY` in a part isn't said, nor is a token without `signed`: 0 unknown, 1 none, 2 it is.
+/// `old` is for a file that says it was made for .NET 1.
 #[derive(Clone, Copy)]
-pub struct Name { pub name: Wide, pub version: [u64; 4], pub culture: Wide, pub signed: u64, pub token: u64, pub machine: u64 }
+pub struct Name { pub name: Wide, pub version: [u64; 4], pub culture: Wide, pub signed: u64, pub token: u64, pub machine: u64, pub old: bool }
 const ANY: u64 = 0xFFFFFFFF;
-fn unnamed() -> Name { Name { name: NOTHING, version: [ANY; 4], culture: NOTHING, signed: 0, token: 0, machine: 0 } }
+fn unnamed() -> Name { Name { name: NOTHING, version: [ANY; 4], culture: NOTHING, signed: 0, token: 0, machine: 0, old: false } }
 
 // The tables of ECMA-335, partition II, 22, as far as the one of the assembly itself: 2 and 4 are numbers of that size, S, G
 // and B places in the heaps of strings, GUIDs and blobs, t and two digits a row of another table, and small letters one of
@@ -160,6 +161,8 @@ fn name_in<S: Sys>(s: &S, at: u64, size: u64) -> Option<Name> {
         }
     }
     r.machine = if machine == 0x8664 { 2 } else if flags & 1 == 0 || flags & 2 != 0 { 1 } else { 0 };
+    // The metadata begins with the version of .NET that it was made for, such as v1.1.4322.
+    r.old = four(root + 16) & 0xFFFFFF == 0x2E3176;
     Some(r)
 }
 /// The name of an assembly's file, whose texts are the call's.
@@ -232,8 +235,9 @@ fn own_folder<S: Sys>(s: &S, n: &Name) -> Wide {
 
 const ROOT: &[u8] = b"C:\\Windows\\assembly\\";
 const OF_MONO: &[u8] = b"C:\\Windows\\Mono\\lib\\mono\\gac";
-fn kind_folder(machine: u64) -> &'static [u8] { match machine { 1 => b"GAC_32", 2 => b"GAC_64", _ => b"GAC_MSIL" } }
-/// A folder of the cache, of one kind of processor: 3 is what Mono brings.
+fn kind_folder(machine: u64) -> &'static [u8] { match machine { 1 => b"GAC_32", 2 => b"GAC_64", 4 => b"GAC", _ => b"GAC_MSIL" } }
+/// A folder of the cache, of one kind of processor: 3 is what Mono brings, and 4 has those of .NET 1, which knew one kind only.
+/// DirectX's setup looks for the Managed DirectX that it installed, which is for x86, in `GAC` alone.
 fn cache<S: Sys>(s: &S, kind: u64) -> Wide { if kind == 3 { return ascii(s, OF_MONO); } let mut b = Buffer::new(s); b.ascii(ROOT); b.ascii(kind_folder(kind)); b.done() }
 /// What Mono is told to look below, by the same number.
 pub fn prefix<S: Sys>(s: &S, kind: u64) -> Wide { let mut b = Buffer::new(s); b.ascii(ROOT); b.ascii(b"Mono\\"); b.ascii(kind_folder(kind)); b.done() }
@@ -262,7 +266,7 @@ pub fn install<S: Sys>(s: &S, path: Wide, flags: u64) -> Answer {
     let n = match name_of_file(s, path) { Ok(n) => n, Err(e) => return Ok(e) };
     if n.signed != 2 { return Ok(PRIVATE); }
     let file = path.from(path.after_last(92));
-    let to = file_in(s, cache(s, n.machine), &n, file);
+    let to = file_in(s, cache(s, if n.old && n.machine != 2 { 4 } else { n.machine }), &n, file);
     let folder = to.first(to.after_last(92) - 1);
     if files::found(s, to).is_ok() && flags & 2 == 0 {
         let version = |w: Wide| -> u64 { match crate::k_reg::fixed_version(s, w) { Some((v, _)) => v, None => 0 } };
@@ -284,9 +288,8 @@ pub fn install<S: Sys>(s: &S, path: Wide, flags: u64) -> Answer {
 fn matches<S: Sys>(s: &S, wanted: &Name, own_only: bool) -> Result<(u64, u64), Fault> {
     let mut list = Buffer::new(s);
     let mut count = 0u64;
-    let last = if own_only { 3u64 } else { 4 };
-    for kind in 0..last {
-        if kind < 3 && wanted.machine != 0 && wanted.machine != kind { continue; }
+    for kind in 0..5u64 {
+        if kind == 3 && own_only || kind < 3 && wanted.machine != 0 && wanted.machine != kind || kind == 4 && wanted.machine == 2 { continue; }
         let base = cache(s, kind);
         let (names, n) = crate::shellapi::names(s, base, if wanted.name.count != 0 { wanted.name } else { ascii(s, b"*") })?;
         for i in 0..n {
@@ -336,8 +339,10 @@ pub fn uninstall<S: Sys>(s: &S, n: &Name) -> Answer {
         let folder = number_at(list, i);
         let k = folder.after_last(92);
         let up = folder.first(k - 1);
-        let link = join(s, linked(s, peek(list + 24 * i + 16)), folder.from(up.after_last(92)));
-        for w in [folder, link].iter() {
+        let (kind, name) = (peek(list + 24 * i + 16), folder.from(up.after_last(92)));
+        // One of .NET 1 may be for x86 or for any processor.
+        let links = [join(s, linked(s, if kind == 4 { 0 } else { kind }), name), join(s, linked(s, if kind == 4 { 1 } else { kind }), name)];
+        for w in [folder, links[0], links[1]].iter() {
             if !files::folder_exists(s, *w) { continue; }
             crate::shellapi::empty_folder(s, *w, false)?;
             let _ = files::remove_folder(s, *w);
@@ -437,10 +442,11 @@ pub fn CreateInstallReferenceEnum<S: Sys>(s: &S, to: u64, name: u64, _flags: u64
     let o = new(s, FUSION_REFERENCES, WITH_ONE);
     out(s, to, o)
 }
-/// GetCachePath. Partial: other caches have no place: ASM_CACHE_GAC 2, ASM_CACHE_ROOT 8 and ASM_CACHE_ROOT_EX 0x80.
+/// GetCachePath. Partial: other caches have no place: ASM_CACHE_GAC 2, ASM_CACHE_ROOT 8 and ASM_CACHE_ROOT_EX 0x80. For the
+/// first DirectX's setup expects `GAC`: the list of its files has `GAC\name\version`, and it puts this in front.
 pub fn GetCachePath<S: Sys>(s: &S, flags: u64, to: u64, size: u64) -> Answer {
     if size == 0 { return Ok(E_INVALIDARG); }
-    let w = match flags & 0xFFFFFFFF { 2 => cache(s, 0), 8 | 0x80 => ascii(s, b"C:\\Windows\\assembly"), _ => return Ok(E_INVALIDARG) };
+    let w = match flags & 0xFFFFFFFF { 2 => cache(s, 4), 8 | 0x80 => ascii(s, b"C:\\Windows\\assembly"), _ => return Ok(E_INVALIDARG) };
     give(s, w, to, size)
 }
 fn give<S: Sys>(s: &S, w: Wide, to: u64, size: u64) -> Answer {
@@ -619,7 +625,8 @@ pub fn MastFusionName_GetDisplayName<S: Sys>(s: &S, o: u64, to: u64, size: u64, 
     if flags & 1 != 0 && n.version[0] != ANY { b.ascii(b", Version="); put_version(&mut b, n.version); }
     if flags & 2 != 0 && peek(o + N_CULTURED) != 0 { b.ascii(b", Culture="); if n.culture.count == 0 { b.ascii(b"neutral"); } else { b.wide(n.culture); } }
     if flags & 4 != 0 && n.signed != 0 { b.ascii(b", PublicKeyToken="); if n.signed == 1 { b.ascii(b"null"); } else { let mut t = Buffer::new(s); put_token(&mut t, n.token); b.wide(small(s, t.done())); } }
-    if flags & 0x20 != 0 && n.signed != 0 { b.ascii(b", processorArchitecture="); b.ascii(match n.machine { 1 => b"x86", 2 => b"AMD64", _ => b"MSIL" }); }
+    // Names of .NET 1 have no processor, and DirectX's setup takes the folder from it.
+    if flags & 0x20 != 0 && n.signed != 0 && n.machine != 4 { b.ascii(b", processorArchitecture="); b.ascii(match n.machine { 1 => b"x86", 2 => b"AMD64", _ => b"MSIL" }); }
     let w = b.done();
     give(s, w, to, size)
 }

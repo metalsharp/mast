@@ -259,23 +259,26 @@ static void scan(void) {
     if (wanted && *wanted) choose(wanted);
 }
 
+// Whether 32-bit programs' DLLs are meant. A 32-bit program finds those of 64-bit ones in System32, as files to look at.
+static __thread int of_system32;
+static int narrow_image(void) { return bridge_narrow && !of_system32; }
 static int lists(const Bridge *b, const char *dll) {
-    for (int i = 0; bridge_narrow && i < b->narrow_count; i++) if (same_name(b->narrow_dlls[i], dll)) return 1;
-    if (bridge_narrow && !b->narrow) return 0;
+    for (int i = 0; narrow_image() && i < b->narrow_count; i++) if (same_name(b->narrow_dlls[i], dll)) return 1;
+    if (narrow_image() && !b->narrow) return 0;
     for (int i = 0; i < b->dll_count; i++) if (same_name(b->dlls[i], dll)) return 1;
     return 0;
 }
 // The path of a DLL that the bridge brings as a file of Windows' kind, or 0. Such a file keeps its signature, which NVIDIA's
 // NGX looks at before it loads its core, and what is checked is what runs.
 static int program_file(const Bridge *b, const char *dll, char *to, size_t room) {
-    for (int i = 0; b->own && i < (bridge_narrow ? b->narrow_count : b->dll_count); i++) {
-        const char *name = bridge_narrow ? b->narrow_dlls[i] : b->dlls[i];
+    for (int i = 0; b->own && i < (narrow_image() ? b->narrow_count : b->dll_count); i++) {
+        const char *name = narrow_image() ? b->narrow_dlls[i] : b->dlls[i];
         if (!same_name(name, dll)) continue;
-        snprintf(to, room, "%s/%s/%s", b->folder, bridge_narrow ? "x86" : bridge_arm ? "arm64" : "x64", name);
+        snprintf(to, room, "%s/%s/%s", b->folder, narrow_image() ? "x86" : bridge_arm ? "arm64" : "x64", name);
         return !access(to, R_OK);
     }
     // These are x64's.
-    for (int i = 0; !bridge_narrow && !bridge_arm && i < b->program_count; i++) {
+    for (int i = 0; !narrow_image() && !bridge_arm && i < b->program_count; i++) {
         if (!same_name(b->programs[i], dll)) continue;
         snprintf(to, room, "%s/Programs/%s", b->folder, b->programs[i]);
         return !access(to, R_OK);
@@ -1640,7 +1643,7 @@ static int file_folder(const Bridge *b, char *to, size_t room) {
     snprintf(library, sizeof library, "%s/%s", b->folder, b->library);
     if (stat(library, &is)) return 0;
     int n = snprintf(to, room, "%s%s/Bridges/.files/%s-%llx-%llx-%d/", given ? given : home ? home : "/tmp", given ? "" : "/Library/Caches/Mast",
-                     b->name, (unsigned long long)is.st_mtimespec.tv_sec, (unsigned long long)is.st_size, bridge_narrow ? 32 : 64);
+                     b->name, (unsigned long long)is.st_mtimespec.tv_sec, (unsigned long long)is.st_size, narrow_image() ? 32 : 64);
     return n > 1 && (size_t)n < room && to[0] == '/';
 }
 static int host_log_wanted(mbi_log_level at) { return (int)at <= bridge_level; }
@@ -1875,17 +1878,17 @@ static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
     memcpy(b + 64, "PE\0\0", 4);
     uint8_t *h = b + 68;
     // What both kinds have is at the same places up to the stack's sizes, but for the base.
-    size_t optional = bridge_narrow ? 224 : 240;
-    put16(h, bridge_narrow ? 0x14C : bridge_arm ? 0xAA64 : 0x8664); put16(h + 2, 3); put16(h + 16, optional); put16(h + 18, bridge_narrow ? 0x2102 : 0x2022);
+    size_t optional = narrow_image() ? 224 : 240;
+    put16(h, narrow_image() ? 0x14C : bridge_arm ? 0xAA64 : 0x8664); put16(h + 2, 3); put16(h + 16, optional); put16(h + 18, narrow_image() ? 0x2102 : 0x2022);
     uint8_t *o = h + 20, *directories = o + optional - 128;
-    put16(o, bridge_narrow ? 0x10B : 0x20B); o[2] = 14; put32(o + 4, text); put32(o + 20, 0x1000);
+    put16(o, narrow_image() ? 0x10B : 0x20B); o[2] = 14; put32(o + 4, text); put32(o + 20, 0x1000);
     // A place of its own for each image is found when it is loaded.
-    if (bridge_narrow) put32(o + 28, 0x10000000); else put64(o + 24, 0x180000000);
+    if (narrow_image()) put32(o + 28, 0x10000000); else put64(o + 24, 0x180000000);
     put32(o + 32, 4096); put32(o + 36, 512);
-    put16(o + 40, 10); put16(o + 44, 10); put16(o + 48, bridge_narrow ? 6 : 10);
-    put32(o + 56, whole); put32(o + 60, 1024); put16(o + 68, 3); put16(o + 70, bridge_narrow ? 0x140 : 0x160);
+    put16(o + 40, 10); put16(o + 44, 10); put16(o + 48, narrow_image() ? 6 : 10);
+    put32(o + 56, whole); put32(o + 60, 1024); put16(o + 68, 3); put16(o + 70, narrow_image() ? 0x140 : 0x160);
     static const uint32_t stacks[4] = { 0x40000, 0x1000, 0x100000, 0x1000 };
-    for (int i = 0; i < 4; i++) { if (bridge_narrow) put32(o + 72 + 4 * i, stacks[i]); else put64(o + 72 + 8 * i, stacks[i]); }
+    for (int i = 0; i < 4; i++) { if (narrow_image()) put32(o + 72 + 4 * i, stacks[i]); else put64(o + 72 + 8 * i, stacks[i]); }
     put32(directories - 4, 16);
     put32(directories, at); put32(directories + 4, exports);
     uint8_t *e = b + at;
@@ -1897,7 +1900,7 @@ static uint8_t *image(const mbi_module *m, Scope *scope, size_t *size) {
         const Types *types = types_of(x->types, x->refs, scope);
         uint32_t number = x->function ? bridge_native(x->function, types, m->name, x->name, 0) : 0;
         uint8_t *stub = b + 0x1000 + 16 * i;
-        if (bridge_narrow) { narrow_stub(stub, number ? number - 1 : 0x3FFFFFFF, types); continue; }
+        if (narrow_image()) { narrow_stub(stub, number ? number - 1 : 0x3FFFFFFF, types); continue; }
         if (bridge_arm) { arm_stub_at(stub, number ? number - 1 : 0x3FFFFFFF); continue; }
         uint32_t value = (number ? number - 1 : 0x3FFFFFFF) | NATIVE_BIT;
         memcpy(stub, "\x4c\x8b\xd1\xb8", 4);
@@ -2077,15 +2080,21 @@ uint64_t mast_bridge(uint64_t t, uint64_t what, uint64_t a, uint64_t b, uint64_t
         pthread_once(&scanned, scan);
         together = strdup((const char *)a);
         return 0;
-    case BRIDGE_FILE:
+    case BRIDGE_FILE: {
         pthread_once(&scanned, scan);
-        return (uint64_t)shown_file((const char *)a);
+        of_system32 = b != 0;
+        const char *path = shown_file((const char *)a);
+        of_system32 = 0;
+        return (uint64_t)path;
+    }
     case BRIDGE_FILES: {
         size_t size = 0;
         pthread_once(&scanned, scan);
+        of_system32 = b >> 32 != 0;
+        b &= 0xFFFFFFFF;
         for (Bridge *x = bridges; x; x = x->next) {
             if (x->state == 2) continue;
-            int all = !bridge_narrow || x->narrow;
+            int all = !narrow_image() || x->narrow;
             for (int i = 0; i < (all ? x->dll_count : x->narrow_count); i++) {
                 const char *dll = all ? x->dlls[i] : x->narrow_dlls[i];
                 size_t n = strlen(dll) + 1;
@@ -2093,6 +2102,7 @@ uint64_t mast_bridge(uint64_t t, uint64_t what, uint64_t a, uint64_t b, uint64_t
                 size += n;
             }
         }
+        of_system32 = 0;
         return size;
     }
     case BRIDGE_EXPORT:

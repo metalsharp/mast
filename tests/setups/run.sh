@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # tests/setups/run.sh: what installers of redistributables need, see program.c and tools.bat: INF files, the .NET assembly
-# cache and a program that uses it, rights, versions, media objects, a program based at 4 GB, and the small programs of
-# Windows. Both widths run side by side. `host/build.sh` comes first. MAST_FRAMEWORK names another framework than
-# build's, MAST_OUT another place for what this makes. WRITE=1 writes tools.txt from what the 64-bit one says.
+# cache and a program that uses it, rights, versions, media objects, a program based at 4 GB, the small programs of Windows,
+# and the install engine of inseng.dll, which downloads from server.py on this Mac. Both widths run side by side.
+# `host/build.sh` comes first. MAST_FRAMEWORK names another framework than build's, MAST_OUT another place for what this
+# makes. WRITE=1 writes tools.txt from what the 64-bit one says.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 here=$PWD/tests/setups base=${MAST_OUT:-$PWD/build/tests/setups}
@@ -17,12 +18,24 @@ csc() { "$mono/bin/mono" "${image%/}/lib/mono/4.5/csc.exe" -nologo -noconfig -no
 "$mono/bin/mono" "$mono/lib/mono/4.5/sn.exe" -q -k "$out/key.snk" || exit 1
 csc -target:library -keyfile:"$out/key.snk" -out:"$out/MastShared.dll" "$here/shared.cs"
 csc -target:library -out:"$out/MastPrivate.dll" "$here/shared.cs"
+# One that says it was made for .NET 1.
+csc -target:library -keyfile:"$out/key.snk" -out:"$out/MastOld.dll" "$here/shared.cs"
+python3 -c 'import sys; b = open(sys.argv[1], "rb").read(); open(sys.argv[1], "wb").write(b.replace(b"v4.0.30319", b"v1.1.4322\0"))' "$out/MastOld.dll"
 csc -r:"$out/MastShared.dll" -platform:x64 -out:"$out/uses-x86_64.exe" "$here/uses.cs"
 csc -r:"$out/MastShared.dll" -platform:x86 -out:"$out/uses-i686.exe" "$here/uses.cs"
+# Cabinets for the install engine: one that somebody changed after it was signed, and one that somebody unknown signed.
+mkdir "$out/served"
+python3 -B "$here/server.py" cabinet "$out/plain.cab"
+/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout "$out/key.pem" -out "$out/other.pem" -subj "/CN=Somebody" -days 30 2> /dev/null
+osslsigncode sign -certs "$out/other.pem" -key "$out/key.pem" -h sha256 -in "$out/plain.cab" -out "$out/served/stranger.cab" > /dev/null || exit 1
+python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[b.index(b"signedsigned") + 9] ^= 1; open(sys.argv[2], "wb").write(b)' "$out/served/stranger.cab" "$out/served/changed.cab"
+python3 -B "$here/server.py" "$out/port" "$out/served" & server=$!
+trap 'kill $server 2> /dev/null' EXIT
+for i in $(seq 50); do [ -s "$out/port" ] && break; sleep 0.1; done
 width() {
   local kind=$1 d=$out/$1 failed=0 part shell='C:\Windows\System32\cmd.exe'
   bad() { echo "$kind $1: FAILED"; failed=$((failed + 1)); }
-  mkdir -p "$d"; cp "$out/MastPrivate.dll" "$here/tools.bat" "$here/add.reg" "$d/"; mkdir -p "$d/apart"; cp "$out/MastShared.dll" "$d/"; cp "$out/uses-$kind.exe" "$d/apart/uses.exe"
+  mkdir -p "$d"; cp "$out/MastPrivate.dll" "$here/tools.bat" "$here/add.reg" "$d/"; mkdir -p "$d/apart"; cp "$out/MastShared.dll" "$out/MastOld.dll" "$d/"; cp "$out/uses-$kind.exe" "$d/apart/uses.exe"
   $kind-w64-mingw32-gcc -O1 -Wall -static "$here/program.c" -o "$d/program.exe" -ladvapi32 -lcrypt32 -lsetupapi -lole32 -luuid || return 1
   printf '1 24 "admin.manifest"\n' > "$d/admin.rc"
   printf '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false"/></requestedPrivileges></security></trustInfo></assembly>' > "$d/admin.manifest"
@@ -33,6 +46,7 @@ width() {
   cd "$d"
   one() { timeout 60 "$mast" run "$@" 2>> "$d/errors.txt" < /dev/null | tr -d '\r'; }
   for part in fusion rights versions delay media names over inf; do one program.exe $part > $part.txt; grep -q "^$part: done, 0 failed" $part.txt && echo "$kind $part: ok" || { bad $part; cat $part.txt; }; done
+  one program.exe engine "$(cat "$out/port")" > engine.txt; grep -q "^engine: done, 0 failed" engine.txt && echo "$kind engine: ok" || { bad engine; cat engine.txt; }
   for part in rights delay; do one admin.exe $part > admin-$part.txt; grep -q "^$part: done, 0 failed" admin-$part.txt && echo "$kind admin $part: ok" || { bad "admin $part"; cat admin-$part.txt; }; done
   one program.exe run 'apart\uses.exe' > uses.txt; grep -q "^from the cache, 1.2.3.4" uses.txt && echo "$kind uses: ok" || { bad uses; cat uses.txt; tail -3 errors.txt; }
   one program.exe unfusion > un.txt; grep -q "done, 0 failed" un.txt && echo "$kind unfusion: ok" || { bad unfusion; cat un.txt; }
