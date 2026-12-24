@@ -333,6 +333,7 @@ Lcall:
 Lexport:
     cmp qword ptr [rbx + CPU_NARROW], 0
     jne Lnarrow
+    call Labandoned
     cmp r14, [rip + _mast_export_limit]
     jae Lunknown
     lea r15, [rip + _mast_exports]
@@ -375,6 +376,7 @@ Lnarrow:
 
 // A function of a bridge's: the number has bit 30. mast_native lets the lock go while it runs.
 Lnative:
+    call Labandoned
     mov rdi, rbx
     mov esi, r14d
     and esi, 0x3FFFFFFF
@@ -417,10 +419,27 @@ Ltrace:
 Lstopped:
     cmp r12d, STOP_SAFEPOINT
     je _mast_returned
+    call Labandoned
     mov rdi, rbx
     mov esi, r12d
     call _mast_stopped
     jmp Lrun
+
+// Runs of 64-bit code that were left with nothing but a jump are over, see host/dispatch.s. It leaves rbx and r12 to r15 as they are.
+Labandoned:
+    mov rdx, [rbx + THREAD_FRAME]
+    mov rax, [rbx + RSP]
+    mov rcx, [rdx + RECORD_RSP]
+    add rcx, 8
+    cmp rax, rcx
+    jbe 1f
+    cmp qword ptr [rbx + CPU_NARROW], 0
+    jne 1f
+    mov ecx, 8
+    call Lleft
+    cmp rax, [rbx + THREAD_FRAME]
+    jne Lover
+1:  ret
 
 // Finds the innermost run that isn't over, if the guest goes on at the stack pointer rax: its record is the result. Those that
 // began rcx or more below it on the same stack are, and what they called with them. Runs that began on the stacks of other

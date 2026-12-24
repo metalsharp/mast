@@ -103,7 +103,8 @@ rm -rf "$version/Libraries/Bundled"
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist resources/features LICENSE "$version/Resources/"
 python3 -B tools/hive.py resources/registry.txt build/resources/system.hive
-cp -R build/resources/system build/resources/system.hive build/resources/signatures.db "$version/Resources/"
+python3 -B tools/hive.py resources/zones.txt build/resources/zones.hive
+cp -R build/resources/system build/resources/system.hive build/resources/zones.hive build/resources/signatures.db "$version/Resources/"
 rm -rf "$version/Resources/system/Windows/SysArm64"
 cp -R resources/files/. "$version/Resources/system/"
 grep -v '^#' resources/folders | while IFS= read -r folder; do mkdir -p "$version/Resources/system/$folder"; done
