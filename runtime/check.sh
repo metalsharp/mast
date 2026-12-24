@@ -17,5 +17,7 @@ for file in *.rt; do
 done
 # Rattle has no type for a parameter that is a closure over references, though rustc has, and says so only after half an hour.
 if grep -nE 'impl Fn(Mut|Once)?\(.*&|: Fn(Mut|Once)?\([^)]*&' *.rt; then echo "Rattle doesn't take these closures"; bad=1; fi
+# Nor does it compile a list made on the spot of parts of another one, or of slices that need `as`. It says so only at the very end.
+if grep -nE '&\[[A-Z_]+\[|in \[b"[^]]*as &\[u8\]' *.rt; then echo "Rattle doesn't compile these lists"; bad=1; fi
 [ $bad = 0 ] && echo "runtime: only$allowed name host"
 exit $bad
