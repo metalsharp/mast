@@ -7,7 +7,7 @@
 # goes, build/intel/mast.framework if it isn't said.
 #
 # rustc compiles the runtime here, as tools/quick.py does for tests: Rattle has no compiler for this processor on a Mac yet.
-# INPUTS is a build/ folder with third_party, blood and text.s, which this reads and leaves as they are.
+# INPUTS is a build/ folder with third_party and blood, which this reads and leaves as they are. No certificate is needed, see `sign`.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -20,6 +20,18 @@ third=${MAST_THIRD_PARTY:-$inputs/third_party}
 target=x86_64-apple-macos15.0
 compile() { clang -target $target -Wunguarded-availability "$@"; }
 
+# What has to be there, all of it asked for before anything is built.
+missing=0
+need() { echo "host/build-intel.sh needs $*" >&2; missing=1; }
+blood=${BLOOD:-$(ls -d "$inputs"/blood/*/blood 2>/dev/null | tail -1 || true)}
+xcrun -f clang > /dev/null 2>&1 || need "Xcode's command-line tools: xcode-select --install"
+arch -x86_64 /usr/bin/true 2> /dev/null || need "Rosetta 2, to run what it builds: softwareupdate --install-rosetta"
+command -v python3 > /dev/null || need "python3, which comes with the command-line tools"
+rustc --print target-libdir --target x86_64-apple-darwin 2> /dev/null | { read -r at && [ -d "$at" ]; } || need "Rust with this processor's library: rustup target add x86_64-apple-darwin"
+[ -x "$blood" ] || need "Blood, for readers/: tools/blood.sh"
+[ -f "$third/bundle.txt" ] || need "the libraries of others, in $third: third_party/build.sh"
+[ $missing = 0 ] || exit 1
+
 # A copy of the sources, with the changes of tools/intel.py.
 tree=$work/tree
 mkdir -p "$tree/build/host"
@@ -28,7 +40,7 @@ for part in api-layer app assets bridges cpu docs host include readers resources
 done
 cp LICENSE *.md "$tree/"
 python3 -B "$tree/tools/intel.py" sources "$tree"
-cp "$inputs/text.s" "$tree/build/"
+python3 -B "$tree/tools/text-tables.py" "$tree/build/text.s"
 python3 -B "$tree/tools/intel.py" signatures "$tree" "$(xcrun -f clang)" > /dev/null
 
 # The runtime, unless nothing of it changed.
@@ -42,7 +54,6 @@ fi
 # The readers in Blood: a library of their own, as Blood makes archives for arm64 only.
 readers=$tree/build/readers
 mkdir -p "$readers"
-blood=${BLOOD:-$(ls -d "$inputs"/blood/*/blood | tail -1)}
 if [ ! -e "$readers/libreaders.dylib" ] || [ -n "$(find readers -newer "$readers/libreaders.dylib" -name '*.blood' | head -1)" ]; then
   mkdir -p "$work/home"
   (cd "$tree/readers" && HOME=$work/home "$blood" build readers --release --lto full --emit cdylib --target $target --emit-header "$readers/readers.h" -o "$readers/libreaders.dylib")
