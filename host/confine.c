@@ -11,6 +11,7 @@
 // writes nowhere else, starts no other program of the Mac's, tells other apps nothing, and doesn't reach the Keychain. Its translated
 // code and its shaders are kept in its container, under a key of the container's own, not with those of other programs.
 
+#include <Security/Security.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -158,13 +159,41 @@ int64_t mast_confine(const char *container, const char *resources, const char *p
     return without && !shut() ? 1 : boxed && !closed() ? 2 : 0;
 }
 int64_t mast_offline(void) { return offline; }
-// The key for the tags of translated code in the container: 0 if this program has no sandbox and the Keychain's counts, 1 if it is in
-// `key` now, or -1. Several processes may make it at once: the first one's stays.
+// Whether this build carries no developer's certificate, as those that people build for themselves. The Keychain knows an app by its
+// certificate, or without one by its very bytes, so that it would ask the user again after every build.
+static int unsigned_build(void) {
+    SecCodeRef self = NULL;
+    SecStaticCodeRef still = NULL;
+    CFDictionaryRef facts = NULL;
+    uint32_t flags = kSecCodeSignatureAdhoc;
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &self) == errSecSuccess && SecCodeCopyStaticCode(self, kSecCSDefaultFlags, &still) == errSecSuccess &&
+        SecCodeCopySigningInformation(still, kSecCSDefaultFlags, &facts) == errSecSuccess) {
+        CFNumberRef n = CFDictionaryGetValue(facts, kSecCodeInfoFlags);
+        if (n) CFNumberGetValue(n, kCFNumberSInt32Type, &flags);
+    }
+    if (facts) CFRelease(facts);
+    if (still) CFRelease(still);
+    if (self) CFRelease(self);
+    return (flags & kSecCodeSignatureAdhoc) != 0;
+}
+// The key for the tags of translated code: 0 if the Keychain's counts, 1 if it is in `key` now, or -1. In the sandbox it is a file of
+// the container, and for a build that nobody signed one of the user's that only they can read. Several processes may make it at once:
+// the first one's stays.
 int64_t mast_own_key(uint8_t *key) {
-    if (!alone) return 0;
-    char path[PATH_MAX + 32], made[PATH_MAX + 32];
-    snprintf(path, sizeof path, "%s/key", own);
-    snprintf(made, sizeof made, "%s/key.%d", own, getpid());
+    char path[PATH_MAX + 32], made[PATH_MAX + 32], at[PATH_MAX];
+    if (alone) snprintf(at, sizeof at, "%s", own);
+    else {
+        if (!unsigned_build()) return 0;
+        const char *tests = getenv("MAST_TRANSLATIONS"), *home = getenv("HOME");
+        if (tests && *tests) snprintf(at, sizeof at, "%s", tests);
+        else {
+            if (!home || !*home) return -1;
+            snprintf(at, sizeof at, "%s/Library/Application Support/Mast", home);
+        }
+        mkdir(at, 0755);
+    }
+    snprintf(path, sizeof path, "%s/key", at);
+    snprintf(made, sizeof made, "%s/key.%d", at, getpid());
     for (int tries = 0; tries < 2; tries++) {
         int f = open(path, O_RDONLY | O_NOFOLLOW);
         ssize_t n = f < 0 ? -1 : read(f, key, 32);
