@@ -17,7 +17,7 @@ while IFS= read -r -d '' at; do
   count=$((count + 1))
   said=$(codesign -dv --entitlements - "$at" 2>&1) || fail "$name has no signature"
   # Apple's Metal Shader Converter is as Apple signed it: its licence allows no change.
-  case $at in */libmetalirconverter.dylib) codesign -dv --verbose=2 "$at" 2>&1 | grep -qx 'Authority=Software Signing' || fail "$name isn't Apple's"; continue ;; esac
+  case $at in */libmetalirconverter.dylib) grep -qx 'Authority=Software Signing' <<< "$(codesign -dv --verbose=2 "$at" 2>&1)" || fail "$name isn't Apple's"; continue ;; esac
   grep -q '^Signature=adhoc$' <<< "$said" || fail "$name has a certificate's signature"
   ! grep -q '\[Key\]\|<key>' <<< "$said" || fail "$name has entitlements"
   asks=$(nm -u "$at" 2>/dev/null | grep -E '_SecItem(Add|Copy|Update|Delete)|_SecKeychain' | tr '\n' ' ')

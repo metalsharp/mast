@@ -4,18 +4,18 @@
 
 **A second Mast, for macOS 15 and later, that anyone can build without a certificate.** The main build is arm64, translates x86 itself
 and needs macOS 27. This one is an x86-64 process that Rosetta 2 runs, and the program's code runs in it as it is, without Mast's
-translator. It is at its first stage: console programs, windows, sound, sockets and 32-bit programs work, games don't yet, as the
-graphics engines are arm64.
+translator. Console programs, windows, sound, media, sockets, 32-bit programs, Direct3D 3 to 12, Vulkan, OpenGL and OpenCL pass Mast's
+tests in it. No game was tried yet.
 
 | At a glance | |
 | --- | --- |
-| **State** | First stage, 24 December 2026 |
+| **State** | Second stage, 24 December 2026: with the graphics engines and the libraries of others |
 | **Runs on** | Meant for macOS 15 and later on Apple silicon. Tried on macOS 27.4 only |
 | **Needs to build** | No certificate, no entitlement, no provisioning profile, nothing of the Keychain |
 | **A call of the API** | About 400 ns in a 64-bit program, 60 ns with [the shared gs](#two-ways-to-cross), 110 ns in a 32-bit one. The main build: 22 and 45 ns |
 | **Compiled by** | rustc, for tests. A build for others has to be [Rattle's own](#rattles-own-compiler) |
 
-**On this page:** [Build it](#build-it) · [How it differs](#how-it-differs) · [Two ways to cross](#two-ways-to-cross) · [What a call costs](#what-a-call-costs) · [Tests](#tests) · [What Rosetta doesn't do](#what-rosetta-doesnt-do) · [Not there yet](#not-there-yet)
+**On this page:** [Build it](#build-it) · [Libraries and engines](#libraries-and-engines) · [How it differs](#how-it-differs) · [Two ways to cross](#two-ways-to-cross) · [What a call costs](#what-a-call-costs) · [Tests](#tests) · [What Rosetta doesn't do](#what-rosetta-doesnt-do) · [Not there yet](#not-there-yet) · [Rattle's own compiler](#rattles-own-compiler)
 
 ## Build it
 
@@ -34,7 +34,9 @@ The script looks for all that it needs before it begins, and says what is missin
 | Rosetta 2, `softwareupdate --install-rosetta` | Running what it makes | Nothing of it starts |
 | Rust, with `rustup target add x86_64-apple-darwin` | The runtime | Nothing builds |
 | Blood, `tools/blood.sh` | `readers/` | Nothing builds |
-| `third_party/build.sh` | Headers of GnuTLS, SDL and FFmpeg, the fonts, SDL for Windows, Mono | Nothing builds |
+| `TARGET=x86_64-apple-macos15.0 third_party/build.sh`, with nasm beside what the main build wants | GnuTLS, SDL, FFmpeg and GStreamer, the fonts, SDL for Windows | Nothing builds. With only the main build's libraries it does, and the package has no `Libraries/Bundled` |
+| Mono, `third_party/wine-mono/build.sh` | .NET Framework's libraries | Nothing builds |
+| `tools/engines-intel.sh` | [Direct3D, Vulkan, OpenGL and OpenCL](#libraries-and-engines) | The package builds, without them |
 | mingw-w64, for x86-64 and i686 | Most suites' programs | The package builds, and those suites stop at once |
 
 Every binary gets an ad-hoc signature. `MAST_SIGN_RELEASE` names a certificate for a release, and no other variable is looked at. Memory that
@@ -43,6 +45,47 @@ becomes code needs no entitlement under Rosetta, and the main build's one use of
 
 The Mac may still ask the person, as for any app: at a program's first notification, its first use of the microphone, and its first look
 into folders that macOS protects.
+
+## Libraries and engines
+
+```sh
+TARGET=x86_64-apple-macos15.0 third_party/build.sh                      # build/intel/third_party
+LLVM_INTEL=FOLDER tools/engines-intel.sh                                # build/intel/bridges, or name some: mullion, dxvk, ...
+host/build-intel.sh                                                     # takes both
+```
+
+Both scripts only read `src/`. The first uses the main build's recipes, and those of arm64 are the same text as before, so nothing of the main
+build is made again. The second copies each engine's sources to `build/intel/engines`, changes the processor and the oldest system there, puts
+the patches of `third_party/patches/engines` on it and runs the engine's own script.
+
+| Engine | Bridge | Patch |
+| --- | --- | --- |
+| Mullion | Direct3D 9 to 12, NVAPI, DLSS | Waiting without arm64's `isb` and `yield`; which place in a vtable a method has; a program's object as private data in Direct3D 9 |
+| MetalVulkan, which is MoltenVK | Vulkan | The program's two kinds of debug functions |
+| DXVK, with VKD3D-Proton and D7VK | Direct3D 3 to 12, DLSS | A method's place in a vtable; private data in Direct3D 8 and 9 |
+| WineMetalGL | OpenGL, GLU | A 64-bit number that is too large for `glGet` becomes the largest and not the smallest |
+| MetalCL | OpenCL | None |
+
+An engine may run a function of the program's that nothing told Mast of. The main build notices that. Here the function would just run, with its arguments in
+the wrong places. So an engine has to say so first, with `object_from_program` or `call_program` of `mbi.h`: that is what the patches about
+private data and debug functions do.
+
+**DLSS and Apple's shader converter work here.** NVIDIA's NGX core is a Windows DLL for x86-64, and Apple signed Metal Shader Converter for both
+processors. Both go into the package as they are, with their signatures. MetalVulkan's own converter from DXBC has an x86-64 part too.
+
+### What macOS 15 hasn't got
+
+The engines are compiled for macOS 15.0, and ask before they use what came later. On macOS 15 they do without this, by their code; nobody has seen it there:
+
+| | Missing before macOS 26 |
+| --- | --- |
+| Mullion | Tiled resources, the depth bounds test, DLSS ray reconstruction and frame generation, Metal 4's queue and counters |
+| MetalVulkan and DXVK on it | Sparse resources, the depth bounds test, the bias of samplers' levels, Metal's language 4 with ray tracing's intersection buffers, ray reconstruction |
+| WineMetalGL | Sparse textures |
+| MetalCL | Nothing that the compiler sees |
+
+`tests/intel/system.py SDK PACKAGE` compares what the package's binaries need with an SDK of macOS 15. The 80 binaries of 24 December need nothing that the
+15.5 SDK lacks, without a check. Such calls come in easily: libusb, GLib and GnuTLS had taken `pipe2` and `strchrnul` from the newer SDK by themselves.
 
 ## How it differs
 
@@ -98,16 +141,22 @@ What stays in the program's own code is faster than in the main build, and what 
 
 ## Tests
 
-On 24 December 2026, macOS 27.4, with gs changing by default. 36 of the 41 suites in the first two rows pass whole.
+On 24 December 2026, macOS 27.4, with gs changing by default, on the package with libraries and engines, but for the third row:
 
 | | Suites |
 | --- | --- |
-| **Pass** | bridge, broker, confined, crash, crt32, cxx, cxx32, ddraw, debug, display, exit, framework, launching, locale, models, msi, offline, printing, processes, readers, runtimes, sandbox, setups, sockets, threads, urls, and in 64 and 32 bits audio, drawing, gdiplus, net and services |
-| **Pass but for a part** | conformance: 2142 fields of 589 exports, 2 differ, [division by zero](#what-rosetta-doesnt-do) by x87 and by SSE. both: only `gate`, which jumps to selector 33h. ole: only `platform`, which wants FFmpeg. system: only `shown`, which looks for the graphics DLLs. gui: a letter was wrong in one of 136 checks in the one run of the suite, and all 136 were right in three runs of that program afterwards |
-| **Wait for libraries** | input: only `controllers` fails, for SDL. media, choices, engines, mods, options and shaders load or look for Direct3D |
+| **Pass** | bridge, broker, choices, confined, crash, crt32, cxx, ddraw, debug, display, engines, exit, framework, gui, input, intel, locale, mods, msi, offline, ole, options, processes, readers, runtimes, sandbox, setups, shaders, sockets, system, threads, and in 64 and 32 bits audio, drawing, media, net and services; gdiplus in 64 |
+| **Pass but for a part** | conformance: 2142 fields of 589 exports, 2 differ, [division by zero](#what-rosetta-doesnt-do) by x87 and by SSE. both: only `gate`, which jumps to selector 33h |
+| **Passed before the engines were in, not run again** | cxx32, gdiplus in 32 bits, launching, models, printing, urls |
 | **Not run** | graphics, cards, dotnet, corpus, stress, m4 and fuzz. narrow tests tables, not a package. arm and translator are about what this build hasn't got |
 
-In cxx, the part with Microsoft's own redistributables was skipped, as they weren't there. With the shared gs these passed too: audio, gdiplus, net and services in
+The engines' own programs, in `mast-tests` of each: what `calls9` to `calls12` print through Mullion is what they print in the main build, but for
+one line about a monitor, and the main build's output is two days older than that program. Through every engine, 64-bit and 32-bit programs print the same.
+Direct3D 3 to 7 draw their frames in both widths, and the triangles of Direct3D 8 to 12, Vulkan and OpenGL have the right colours. Ray tracing and OpenCL's sums are right too. DLSS makes a better picture
+than enlarging, by both engines, with the bridges' own core. With NVIDIA's signed one `dlss11` and `dlss12` stop at a check of an unknown parameter's
+name, as they do in the main build.
+
+In cxx, the part with Microsoft's own redistributables was skipped, as they weren't there. With the shared gs these passed at the first stage: audio, gdiplus, net and services in
 64 bits, broker, crash, crt32, cxx, debug, locale, msi, offline, processes, readers, setups, sockets and threads, and conformance with the same two
 differences.
 
@@ -133,27 +182,59 @@ Found by tests of its behaviour, `tests/intel/facts.c` among them:
 | | What it takes |
 | --- | --- |
 | **macOS 15** | A Mac with it. The compiler finds no function that is too new for it without a check, but nothing was run there. Files opened inside a folder only (`O_RESOLVE_BENEATH`) and the search for the Mac's thread block are the first to look at |
-| **Graphics** | DXVK, Mullion, MetalVulkan, MetalCL, WineMetalGL and D3DMetal are arm64 libraries for macOS 27. Each needs an x86-64 build for macOS 15, and its Metal features need a look, as Metal 4 isn't in macOS 15. Their objects then need the doors that Mast's own bridges have. Apple decides about D3DMetal's x86-64 part and its licence |
-| **Media** | `mfplat` and its kin load d3d11.dll, so they wait for graphics |
-| **The Mac's bundled libraries** | FFmpeg, GStreamer, GnuTLS, SDL and what they need are arm64: `third_party/build.sh` would build them again for x86-64 and macOS 15. Until then controllers by SDL, TLS through GnuTLS and those codecs are missing |
+| **Games** | None was tried. What a [call costs](#what-a-call-costs) shows most in games with many small calls, so the shared gs matters there |
+| **D3DMetal** | Not built here. Apple decides about its x86-64 part and its licence |
 | **.NET Framework** | Mono's own part for the Mac |
 | **ARM64 programs** | Never: Rosetta is for x86-64 processes only |
 | **A Mac with an Intel processor** | Not a goal, and not tried |
 
-### Rattle's own compiler
+## Rattle's own compiler
 
-rustc compiles the runtime here, which is for tests: what others get has to be built by Rattle. Read in
-`src/mast-rattle/rattle/bootstrap`, not tried:
+rustc compiles the runtime here, which is for tests: what others get has to be built by Rattle. This is the plan, from reading
+`src/mast-rattle/rattle`. Nothing of it is written.
 
-- Rattle's original backend writes x86-64, but as a whole executable for Linux: with Linux's calls, no object file, no way in from C and
-  none out. It keeps every value in memory, so its code is slow.
-- `bootstrap/arm64` writes an object for the Mac. Its `optimize.py` reads the backend's words and says what they do as LLVM's IR, which
-  clang compiles. Nearly all of that IR belongs to no processor. What is arm64's own: about ten instructions for real numbers written out in
-  assembly, the trap, the name of the stack register, and the lines with the processor and the system.
-- So the shortest way is the same IR for x86-64, with those places written a second time. The bits of a NaN and a conversion that
-  doesn't fit differ between the processors, and need the rules of Rattle's model written out. `RATTLE_OPTIMIZE=0`, which skips LLVM, would
-  stay arm64's.
-- Nothing of that is proved, as nothing of the arm64 part is.
+**The way.** `bootstrap/arm64` compiles Rattle to arm64 instructions, `optimize.py` reads those and writes what they do as LLVM's IR, and clang
+compiles that. The IR belongs to no processor but for a few places. So the arm64 instructions stay as the step in between, for this build too, and
+the same IR goes to clang for x86-64. Rattle's original backend is no shortcut: it writes x86-64, but whole programs for Linux, with no way in from C or out to it, every
+value in memory, and without `sqrt`, `mul_add` and the conversions between integers and real numbers.
+
+| File | Now | What changes | Lines, about | Days |
+| --- | --- | --- | --- | --- |
+| `bootstrap/arm64/optimize.py` | 854 lines | The table below | 90 | 2 |
+| `bootstrap/arm64/assemble.py` | 350 | The target for clang (line 299). `RATTLE_OPTIMIZE=0` (from line 311) writes arm64's own code and is refused for x86-64, so the entry stubs (from line 200) stay as they are | 15 | ½ |
+| `bootstrap/arm64/forward.py`, `src/*.antt` | 297 and 1,982 | Nothing: `forward.py` is for `RATTLE_OPTIMIZE=0` only, and the instructions are the same | 0 | 0 |
+| `reference/stage0/stage0.sh` | 226 | `TARGET=x86_64-macos` takes arm64's way at lines 38 and 204, and is handed on | 5 | ¼ |
+| `api-layer/build.sh` | main tree | `TARGET` isn't fixed to arm64, and the working folder has its name | 10 | ¼ |
+| `tools/intel.py`, `host/build-intel.sh` | main tree | `RUNTIME=rattle` builds the changed tree with that instead of `tools/quick.py`. The six functions named `$INODE64` on x86-64 are in its import list already | 25 | ½ |
+| Tests | | Each instruction of `optimize.py` for real numbers against arm64's, on chosen and random operands; the `numbers` program and conformance with rustc's build and Rattle's | 250 | 2 |
+| Finding what is wrong | | The suites of this page on the result | | 3 to 5 |
+
+So about 400 lines and two weeks, with the risk in the last two rows.
+
+**In `optimize.py`:**
+
+| Lines | What | For x86-64 |
+| --- | --- | --- |
+| 28, 818, 842 | The processor, the target, the name of the stack register | `x86-64-v2`, which every Rosetta has; `x86_64-apple-macosx15.0.0`; `rsp` |
+| 304 | `scvtf`, `ucvtf` | `sitofp`, `uitofp` |
+| 307 | `fcvtzs`, `fcvtzu`: what doesn't fit becomes the nearest limit, a NaN 0 | `llvm.fptosi.sat`, `llvm.fptoui.sat`, which say just that. x86's instruction alone gives the smallest integer: WineMetalGL had that fault |
+| 314 | `fmul`, `fdiv`, `fadd`, `fsub` | The same as SSE's instructions in assembly, with their two operands |
+| 319 | `fmov`, `fabs`, `fneg`, `fsqrt` | Masks of bits for the first three, `sqrtsd` and `sqrtss` |
+| 322, 324 | `fcvt` between the two sizes | `cvtss2sd`, `cvtsd2ss` |
+| 326 | `fcmp` and the flags | LLVM's `fcmp`, and the four flags put together from it, as `condition` reads them |
+| 330 | `fmadd`, rounded once | `llvm.fma`, which calls the Mac's `fma` where the processor has no such instruction |
+| 820 | `brk` with a number | `ud2`, with the number behind it for whoever reads a crash |
+| 755 to 813 | C's functions, all of whose results are 64 bits | Only 32 are certain: a `bool` or `u8` that comes back has to be cut to its size, by a new letter in the import list. LLVM does the rest of the calling convention |
+
+**What isn't settled:**
+
+- **The bits of a NaN.** x86 makes a negative one where arm64 makes a positive, and picks another operand's when both are NaN. A program of
+  Windows expects x86's, so here the processor is right and the main build has to imitate it. Whether Rattle's own rules leave it open has to be read
+  in its library's documentation and its tests before line 314 is written.
+- **How long it takes.** The main build's runtime takes 50 minutes, nearly all for the step before `optimize.py`. The changed sources can't share the results,
+  as their functions have other numbers. If `tools/intel.py`'s 24 changes to the runtime's sources became one constant that clang sees as `RATTLE_TARGET`, both builds could use
+  one run.
+- **Proof.** Nothing here is proved, as nothing of the arm64 part is.
 
 ---
 

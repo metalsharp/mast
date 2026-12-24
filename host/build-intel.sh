@@ -109,6 +109,10 @@ if [ "$(lipo -archs "$version/Libraries/Bundled/libSDL3.0.dylib")" != x86_64 ]; 
   rm -rf "$version/Libraries/Bundled"
 fi
 
+# The licences of others, which whoever gets the package has to get too.
+if [ -e "$root/src/mast-rattle/LICENSE" ] && [ -d "$root/src/wine-mono" ]; then bash "$root/third_party/licences.sh" "$version/Resources/Licenses"
+else echo "host/build-intel.sh: without Resources/Licenses, as src/mast-rattle or src/wine-mono isn't there: for tests only, not to be given to others"; fi
+
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist resources/features LICENSE "$version/Resources/"
 python3 -B tools/hive.py resources/registry.txt build/resources/system.hive
