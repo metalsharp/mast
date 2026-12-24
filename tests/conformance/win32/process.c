@@ -37,7 +37,7 @@ static void modules(void) {
     OSVERSIONINFOEXW v = {sizeof v}; FOR(RtlGetVersion); CASE("Windows 11 25H2"); IS("result", RtlGetVersion(&v), 0); IS("major", v.major, 10); IS("minor", v.minor, 0); IS("build", v.build, 26200); IS("platform", v.platform, 2); IS("a workstation", v.product, 1);
     u64 mask = VerSetConditionMask(VerSetConditionMask(0, 2, 3), 1, 3); FOR(VerifyVersionInfoW); CASE("at least 6.1"); v.major = 6; v.minor = 1; LAST(VerifyVersionInfoW(&v, 3, mask), 1, ANY); CASE("at least 11.0"); v.major = 11; LAST(VerifyVersionInfoW(&v, 3, mask), 0, ERROR_OLD_WIN_VERSION);
     FOR(RtlVerifyVersionInfo); CASE("at least 11.0"); IS("result", (u32)RtlVerifyVersionInfo(&v, 3, mask), 0xC0000059u); CASE("at least 6.1"); v.major = 6; IS("result", RtlVerifyVersionInfo(&v, 3, mask), 0); CASE("nothing to compare"); IS("result", (u32)RtlVerifyVersionInfo(&v, 0, mask), 0xC000000Du);
-    FOR(IsProcessorFeaturePresent); CASE("SSE2"); TRUE_("result", IsProcessorFeaturePresent(10)); CASE("compare and exchange of 16 bytes"); TRUE_("result", IsProcessorFeaturePresent(14));
+    FOR(IsProcessorFeaturePresent); CASE("SSE2, which only x64 has"); IS("result", IsProcessorFeaturePresent(10), ARCHITECTURE == 9); CASE("compare and exchange of 16 bytes"); TRUE_("result", IsProcessorFeaturePresent(14));
 }
 
 static void times(void) {

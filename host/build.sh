@@ -20,7 +20,7 @@ compile() { clang -target arm64-apple-macos27.0 "$@"; }
 
 rm -rf build/host "$framework"
 mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources,Helpers}
-for part in dispatch shims entry threads launch keychain native narrow; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
+for part in dispatch arm shims entry threads launch keychain native narrow; do compile -I . -x assembler-with-cpp -c "host/$part.s" -o "build/host/$part.o"; done
 compile -I . -x assembler-with-cpp -c build/thunks.s -o build/host/thunks.o
 compile -c cpu/host.s -o build/host/cpu-host.o
 compile -c build/tables.s -o build/host/tables.o
@@ -46,6 +46,7 @@ compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/sockets.c -o buil
 compile -Wall -Werror -O2 -c host/share.c -o build/host/share.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 compile -Wall -Werror -O2 -I . -c host/logs.c -o build/host/logs.o
+compile -Wall -Werror -O2 -I . -c host/arm.c -o build/host/arm-signals.o
 compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o
 compile -Wall -Werror -O2 -I . -c host/bridge-narrow.c -o build/host/bridge-narrow.o
 compile -Wall -Werror -O2 -I . -c host/bridge-structures.c -o build/host/bridge-structures.o
@@ -127,6 +128,13 @@ cp -R "$app" "$game"
 plutil -replace LSApplicationCategoryType -string public.app-category.games "$game/Contents/Info.plist"
 plutil -replace LSSupportsGameMode -bool true "$game/Contents/Info.plist"
 sign --entitlements "$work/entitlements.plist" "$game"
+# And both for ARM64 programs, whose code runs as it is: memory that the program itself makes code of has no signature. What
+# runs x86 programs doesn't get this right, since the translator does without it.
+plutil -insert 'com\.apple\.security\.cs\.allow-unsigned-executable-memory' -bool true "$work/entitlements.plist"
+for one in mast-host mast-host-game; do
+  cp -R "$version/Helpers/$one.app" "$version/Helpers/${one/mast-host/mast-host-arm}.app"
+  sign --entitlements "$work/entitlements.plist" "$version/Helpers/${one/mast-host/mast-host-arm}.app"
+done
 sign --identifier framework.mast.command "$version/Helpers/mast"
 sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
 sign "$framework"

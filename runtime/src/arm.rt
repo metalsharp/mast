@@ -1,0 +1,672 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! ARM64 programs, whose code the Mac's processor runs as it is, see host/arm.s: their registers and CONTEXT, the frames of
+//! their functions from Microsoft's "ARM64 exception handling", and their pages of code.
+//!
+//! A thread's registers are in its records from `A_X` on, and `A_PC` and `A_SP` say where the program stands: in a call of the
+//! API that is the stub that it called. RIP and RSP are what the functions of the API know, in the frame of x64 that host/arm.s
+//! made below the program's stack pointer.
+
+use crate::effects::*;
+use crate::exception::{self, RECORD_SIZE};
+use crate::module;
+use crate::own::{Buffer, copy, fill, scratch};
+use crate::state::*;
+use crate::status::*;
+use crate::vm;
+
+// CONTEXT.
+pub const C_PC: u64 = 0x108;
+pub const C_SP: u64 = 0x100;
+const C_FLAGS: u64 = 0x00;
+const C_CPSR: u64 = 0x04;
+const C_X: u64 = 0x08;
+const C_LR: u64 = C_X + 8 * 30;
+const C_V: u64 = 0x110;
+const C_FPCR: u64 = 0x310;
+const C_FPSR: u64 = 0x314;
+const C_SIZE: u64 = 0x390;
+const FULL: u64 = 0x400007;
+/// CONTEXT_UNWOUND_TO_CALL: the program counter is where a call returns to, and not what runs.
+const TO_CALL: u64 = 0x20000000;
+
+// How the guest goes on, as host/arm.h has them.
+const CALLED: u64 = 0;
+const BEGINS: u64 = 1;
+const WHOLE: u64 = 2;
+const SERVED: u64 = 3;
+
+/// What is between a function's stack pointer and RSP, see host/arm.h.
+const BELOW: u64 = 72;
+/// The frame of a function that Mast calls, from its stack pointer less 64 on: arguments, then where the program stood.
+pub const FRAME: u64 = 0x1F0;
+const F_PC: u64 = 0x80;
+const F_LR: u64 = 0x88;
+const F_HOW: u64 = 0x90;
+const F_SP: u64 = 0x98;
+const F_FPCR: u64 = 0xA0;
+const F_MARK: u64 = 0xA8;
+const F_KEPT: u64 = 0xB0; // x19 to x29, and the lower halves of v8 to v15
+const F_X: u64 = 0x148; // x0 to x8
+const F_V: u64 = 0x190; // the lower halves of v0 to v7
+const F_RIP: u64 = 0x1D0;
+const F_SECOND: u64 = 0x1E0; // the function's second argument
+
+/// How much the registers take that a call keeps: x19 to x29, and the lower halves of v8 to v15.
+pub const KEPT: u64 = 19 * 8;
+fn kept(i: u64) -> u64 { if i < 11 { A_X + 8 * (19 + i) } else { A_V + 16 * (i - 3) } }
+/// The same in a CONTEXT.
+fn kept_in(i: u64) -> u64 { if i < 11 { C_X + 8 * (19 + i) } else { C_V + 16 * (i - 3) } }
+
+/// Where the program stands goes into the frame at `top`, for `run` and for an unwinder that comes by.
+pub fn frame<S: Sys>(s: &S, top: u64) {
+    poke(top + F_PC, s.t(A_PC));
+    poke(top + F_LR, s.t(A_X + 8 * 30));
+    poke(top + F_HOW, s.t(ARM_HOW));
+    poke(top + F_SP, s.t(A_SP));
+    poke(top + F_FPCR, s.t(A_FPCR));
+    poke(top + F_MARK, 0);
+    let mut i = 0u64;
+    while i < 19 { poke(top + F_KEPT + 8 * i, s.t(kept(i))); i += 1; }
+    copy(top + F_X, s.thread() + A_X, 72);
+    let mut i = 0u64;
+    while i < 8 { poke(top + F_V + 8 * i, s.t(A_V + 16 * i)); i += 1; }
+    poke(top + F_RIP, s.t(RIP));
+    poke(top + F_RIP + 8, s.t(RSP));
+}
+/// Runs the function at RIP, whose frame is at `top`, and has the program stand where it did.
+pub fn run<S: Sys>(s: &S, top: u64) -> Answer {
+    poke(top + F_SECOND, s.t(RDX));
+    s.set_t(ARM_HOW, BEGINS);
+    s.run_guest();
+    let result = s.t(RAX);
+    s.set_t(A_PC, peek(top + F_PC));
+    s.set_t(A_X + 8 * 30, peek(top + F_LR));
+    s.set_t(ARM_HOW, peek(top + F_HOW));
+    s.set_t(A_SP, peek(top + F_SP));
+    s.set_t(A_FPCR, peek(top + F_FPCR));
+    let mut i = 0u64;
+    while i < 19 { s.set_t(kept(i), peek(top + F_KEPT + 8 * i)); i += 1; }
+    copy(s.thread() + A_X, top + F_X, 72);
+    let mut i = 0u64;
+    while i < 8 { s.set_t(A_V + 16 * i, peek(top + F_V + 8 * i)); i += 1; }
+    s.set_t(RIP, peek(top + F_RIP));
+    s.set_t(RSP, peek(top + F_RIP + 8));
+    Ok(result)
+}
+/// Has the program stand at the stub that functions return to which Mast calls, with a frame of one at `low`.
+pub fn stand_at<S: Sys>(s: &S, low: u64) {
+    s.set_t(A_PC, s.p(CALL_RETURN));
+    s.set_t(A_SP, low + 64);
+    s.set_t(ARM_HOW, WHOLE);
+}
+/// What `stand_at` changes: where the program stands, and how it goes on.
+pub fn standing<S: Sys>(s: &S) -> (u64, u64, u64) { (s.t(A_PC), s.t(A_SP), s.t(ARM_HOW)) }
+pub fn stand_again<S: Sys>(s: &S, from: (u64, u64, u64)) { s.set_t(A_PC, from.0); s.set_t(A_SP, from.1); s.set_t(ARM_HOW, from.2); }
+
+/// The program goes on with the registers in its records.
+pub fn whole<S: Sys>(s: &S) {
+    s.set_t(ARM_HOW, WHOLE);
+    s.set_t(RIP, s.t(A_PC));
+    s.set_t(RSP, s.t(A_SP) - BELOW);
+}
+/// A call of the API is to be made again: from its stub, or from the instruction that asked for a service.
+pub fn again<S: Sys>(s: &S) {
+    if s.t(ARM_HOW) == SERVED { s.set_t(A_PC, s.t(A_PC) - 4); }
+    whole(s);
+}
+/// An exception that a function of the API raises: who goes on with it goes on behind the call, and doesn't make it again as one
+/// whose memory was refused does. The place is a `ret` of ntdll's, which leads to the caller for the unwinder too.
+pub fn behind<S: Sys>(s: &S, code: u64, context: u64) {
+    if s.t(ARM_HOW) != CALLED || code == ACCESS_VIOLATION || code == GUARD_PAGE_VIOLATION || code == STACK_OVERFLOW { return; }
+    poke(context + C_PC, s.p(ARM_BEHIND));
+}
+/// Where a call of the API returns to, and nothing of it is left on the stack.
+pub fn returned(context: u64) { poke(context + C_PC, peek(context + C_LR)); }
+
+/// Writes a thread's state as a CONTEXT into memory that was checked.
+pub fn capture_at(t: u64, to: u64) {
+    poke32(to + C_FLAGS, FULL);
+    poke32(to + C_CPSR, peek(t + A_FLAGS));
+    copy(to + C_X, t + A_X, 31 * 8);
+    poke(to + C_X + 8 * 18, peek(t + TEB));
+    poke(to + C_SP, peek(t + A_SP));
+    poke(to + C_PC, peek(t + A_PC));
+    copy(to + C_V, t + A_V, 512);
+    poke32(to + C_FPCR, peek(t + A_FPCR));
+    poke32(to + C_FPSR, peek(t + A_FPSR));
+    fill(to + 0x318, 0, 0x78);
+}
+/// The same of another thread. One that waits in a call is about to return from it.
+pub fn capture_other(t: u64, to: u64) {
+    capture_at(t, to);
+    if peek(t + ARM_HOW) == CALLED { returned(to); }
+    if peek(t + ARM_HOW) != WHOLE { poke(to + C_X, peek(t + RAX)); }
+}
+/// Takes a thread's state from a CONTEXT, as far as its flags say.
+pub fn restore_at(t: u64, from: u64) {
+    let flags = peek32(from + C_FLAGS);
+    if flags & 1 != 0 {
+        poke(t + A_X + 8 * 29, peek(from + C_X + 8 * 29));
+        poke(t + A_X + 8 * 30, peek(from + C_LR));
+        poke(t + A_SP, peek(from + C_SP));
+        poke(t + A_PC, peek(from + C_PC));
+        poke(t + A_FLAGS, peek32(from + C_CPSR) & 0xF0000000);
+    }
+    if flags & 2 != 0 { copy(t + A_X, from + C_X, 29 * 8); }
+    if flags & 4 != 0 {
+        copy(t + A_V, from + C_V, 512);
+        poke(t + A_FPCR, peek32(from + C_FPCR));
+        poke(t + A_FPSR, peek32(from + C_FPSR));
+    }
+    poke(t + ARM_HOW, WHOLE);
+    poke(t + RIP, peek(t + A_PC));
+    poke(t + RSP, peek(t + A_SP) - BELOW);
+}
+/// The same for another thread. What the call that it waits in gives is still to come.
+pub fn restore_other(t: u64, from: u64) {
+    let how = peek(t + ARM_HOW);
+    if how == CALLED && peek32(from + C_FLAGS) & 1 == 0 { poke(t + A_PC, peek(t + A_X + 8 * 30)); }
+    let (rip, rsp) = (peek(t + RIP), peek(t + RSP));
+    restore_at(t, from);
+    if how == WHOLE { return; }
+    poke(t + ARM_HOW, SERVED);
+    // The call's own frame is still in use.
+    poke(t + RIP, rip);
+    poke(t + RSP, rsp);
+}
+
+/// The registers that a frame's function keeps, as a DISPATCHER_CONTEXT has them for its handlers.
+pub fn keep_of(context: u64, to: u64) { let mut i = 0u64; while i < 19 { poke(to + 8 * i, peek(context + kept_in(i))); i += 1; } }
+/// Changes them for those at `at`, which gets the thread's: a funclet gets to see its function's registers.
+pub fn swap<S: Sys>(s: &S, at: u64) {
+    let mut i = 0u64;
+    while i < 19 { let v = s.t(kept(i)); s.set_t(kept(i), peek(at + 8 * i)); poke(at + 8 * i, v); i += 1; }
+}
+/// The second argument of a function that Mast called, by its frame: for a catch block it is the frame of the function that it is of.
+pub fn second<S: Sys>(s: &S, frame: u64) -> Answer { s.r64(frame - 64 + F_SECOND) }
+/// Calls a funclet of the function whose DISPATCHER_CONTEXT this is.
+pub fn call_part<S: Sys>(s: &S, function: u64, arguments: &[u64], own: u64) -> Answer {
+    if !s.arm() || own == 0 { return s.call(function, arguments); }
+    let from = s.r64(own + 0x50)?;
+    if from == 0 { return s.call(function, arguments); }
+    let mine = scratch(s, KEPT);
+    copy(mine, s.span(from, KEPT, READ)?, KEPT);
+    swap(s, mine);
+    let r = s.call(function, arguments);
+    swap(s, mine);
+    r
+}
+
+// Unwinding.
+
+/// How many bytes of code an entry of `.pdata` is for, whose second word this is.
+fn length<S: Sys>(s: &S, base: u64, word: u64) -> u64 {
+    if word & 3 != 0 { return ((word >> 2) & 0x7FF) * 4; }
+    match s.r32(base + word) { Ok(v) => (v & 0x3FFFF) * 4, Err(_) => 0 }
+}
+/// The entry for an offset in a sorted table of `count` entries, which count from `base`.
+pub fn entry_in<S: Sys>(s: &S, table: u64, count: u64, base: u64, offset: u64) -> Option<u64> {
+    let (mut low, mut high) = (0u64, count);
+    while low < high {
+        let middle = (low + high) / 2;
+        if peek32(table + 8 * middle) <= offset { low = middle + 1; } else { high = middle; }
+    }
+    if low == 0 { return None; }
+    let e = table + 8 * (low - 1);
+    if offset - peek32(e) < length(s, base, peek32(e + 4)) { Some(e) } else { None }
+}
+
+/// The frame of a function that Mast called, for an unwinder that comes to where that returns to.
+fn own_frame<S: Sys>(s: &S, context: u64) -> Result<(u64, u64, u64), Fault> {
+    let sp = peek(context + C_SP);
+    let top = s.span(sp - 64, FRAME, READ)?;
+    if peek(context + C_PC) == s.p(CONSOLIDATE_RETURN) {
+        copy(context, s.span(top + FRAME, C_SIZE, READ)?, C_SIZE);
+        return Ok((0, 0, peek(context + C_SP)));
+    }
+    let mut i = 0u64;
+    while i < 19 { poke(context + kept_in(i), peek(top + F_KEPT + 8 * i)); i += 1; }
+    poke(context + C_LR, peek(top + F_LR));
+    poke(context + C_PC, peek(top + F_PC));
+    poke(context + C_SP, peek(top + F_SP));
+    poke32(context + C_FLAGS, peek32(context + C_FLAGS) & !TO_CALL);
+    Ok((0, 0, sp))
+}
+
+/// A register that a function kept, from its stack: 0 to 30 are x0 to x30, and from 32 on v0 to v31, of which `size` bytes.
+fn load<S: Sys>(s: &S, context: u64, register: u64, at: u64, size: u64) -> Result<(), Fault> {
+    let to = context + if register < 32 { C_X + 8 * register } else { C_V + 16 * (register & 31) };
+    poke(to, s.r64(at)?);
+    if size == 16 { poke(to + 8, s.r64(at + 8)?); }
+    Ok(())
+}
+/// Two of them that are next to each other, and the pairs after them that `save_next` codes stand for.
+fn load_pairs<S: Sys>(s: &S, context: u64, first: u64, at: u64, more: u64) -> Result<(), Fault> {
+    let mut i = 0u64;
+    while i < 2 + 2 * more { load(s, context, first + i, at + 8 * i, 8)?; i += 1; }
+    Ok(())
+}
+
+/// Undoes one frame, as RtlVirtualUnwind does, like `exception::unwind`: the handler's address or 0, its data, and the frame,
+/// which is the stack pointer that the function began with.
+pub fn unwind<S: Sys>(s: &S, kind: u64, base: u64, pc: u64, entry: u64, context: u64) -> Result<(u64, u64, u64), Fault> {
+    if pc == s.p(CALL_RETURN) || pc == s.p(CONSOLIDATE_RETURN) { return own_frame(s, context); }
+    let word = peek32(entry + 4);
+    // The place of a frame that waits in a call is the call. What it returns to may be the first instruction of the epilogue, where
+    // no handler counts any more, or of the next function.
+    let pc = if to_call(context) && pc == peek(context + C_PC) { pc - 4 } else { pc };
+    let offset = (pc.wrapping_sub(base).wrapping_sub(peek32(entry)) & 0xFFFFFFFF) / 4;
+    let (mut handler, mut data) = (0u64, 0u64);
+    // The return address is in x30 unless something puts it elsewhere.
+    match word & 3 {
+        0 => {
+            let info = base + word;
+            let head = s.r32(info)?;
+            if head >> 18 & 3 != 0 { return Err(Fault::Raise(BAD_STACK)); }
+            let (whole, single) = (head & 0x3FFFF, head >> 21 & 1 != 0);
+            let (mut epilogues, mut words, mut at) = (head >> 22 & 31, head >> 27, info + 4);
+            if epilogues == 0 && words == 0 { let more = s.r32(at)?; epilogues = more & 0xFFFF; words = more >> 16 & 0xFF; at += 4; }
+            let scopes = if single { 0 } else { epilogues };
+            let codes = at + 4 * scopes;
+            let size = 4 * words;
+            s.span(codes, size, READ)?;
+            // Where in the codes to begin: past those of a prologue that hasn't run yet, or of an epilogue that has.
+            let before = count(s, codes, size, 0)?;
+            let mut from = 0u64;
+            let mut in_body = true;
+            if offset < before { from = skip(s, codes, size, 0, before - offset)?; in_body = false; }
+            else {
+                let mut i = 0u64;
+                while i < if single { 1 } else { scopes } {
+                    let (start, index) = if single { (0, epilogues) } else { let v = s.r32(at + 4 * i)?; (v & 0x3FFFF, v >> 22) };
+                    // Each ends with a return, which is `end`.
+                    let long = count(s, codes, size, index)? + 1;
+                    let start = if single { whole.wrapping_sub(long) } else { start };
+                    if offset >= start && offset < start + long { from = skip(s, codes, size, index, offset - start)?; in_body = false; break; }
+                    i += 1;
+                }
+            }
+            undo(s, context, codes, size, from)?;
+            if head >> 20 & 1 != 0 && in_body && kind & 3 != 0 { handler = base + s.r32(codes + size)?; data = codes + size + 4; }
+        }
+        3 => return Err(Fault::Raise(BAD_STACK)),
+        flag => packed(s, context, word, offset, flag)?,
+    }
+    poke(context + C_PC, peek(context + C_LR));
+    poke32(context + C_FLAGS, peek32(context + C_FLAGS) | TO_CALL);
+    Ok((handler, data, peek(context + C_SP)))
+}
+
+/// How many bytes a code has, by its first.
+fn code_size(code: u64) -> u64 {
+    if code < 0xC0 { 1 } else if code < 0xE0 { 2 } else { match code { 0xE0 => 4, 0xE2 => 2, 0xE7 => 3, 0xF8 => 2, 0xF9 => 3, 0xFA => 4, 0xFB => 5, _ => 1 } }
+}
+/// How many instructions the codes from here to their end stand for.
+fn count<S: Sys>(s: &S, codes: u64, size: u64, from: u64) -> Answer {
+    let (mut i, mut n) = (from, 0u64);
+    while i < size { let c = s.r8(codes + i)?; if c == 0xE4 || c == 0xE5 { break; } n += 1; i += code_size(c); }
+    Ok(n)
+}
+fn skip<S: Sys>(s: &S, codes: u64, size: u64, from: u64, n: u64) -> Answer {
+    let (mut i, mut left) = (from, n);
+    while i < size && left != 0 { let c = s.r8(codes + i)?; if c == 0xE4 { break; } i += code_size(c); left -= 1; }
+    Ok(i)
+}
+
+fn undo<S: Sys>(s: &S, context: u64, codes: u64, size: u64, from: u64) -> Result<(), Fault> {
+    let mut i = from;
+    let mut next = 0u64;
+    while i < size {
+        let c = s.r8(codes + i)?;
+        let long = code_size(c);
+        if i + long > size { return Err(Fault::Raise(BAD_STACK)); }
+        let d = if long > 1 { s.r8(codes + i + 1)? } else { 0 };
+        let sp = peek(context + C_SP);
+        let wide = c << 8 | d;
+        i += long;
+        // Registers at 8 times the last six bits, or saved while the stack pointer went down by one more than that.
+        let (z, down) = (8 * (d & 63), 8 * (d & 63) + 8);
+        let pairs = next;
+        if c != 0xE6 { next = 0; }
+        let set_sp = |v: u64| poke(context + C_SP, v);
+        match c {
+            0x00..=0x1F => set_sp(sp + 16 * c),
+            0x20..=0x3F => { let n = 8 * (c & 31); load_pairs(s, context, 19, sp, pairs)?; set_sp(sp + n); }
+            0x40..=0x7F => load_pairs(s, context, 29, sp + 8 * (c & 63), 0)?,
+            0x80..=0xBF => { load_pairs(s, context, 29, sp, 0)?; set_sp(sp + 8 * (c & 63) + 8); }
+            0xC0..=0xC7 => set_sp(sp + 16 * (wide & 0x7FF)),
+            0xC8..=0xCB => load_pairs(s, context, 19 + (wide >> 6 & 15), sp + z, pairs)?,
+            0xCC..=0xCF => { load_pairs(s, context, 19 + (wide >> 6 & 15), sp, pairs)?; set_sp(sp + down); }
+            0xD0..=0xD3 => load(s, context, 19 + (wide >> 6 & 15), sp + z, 8)?,
+            0xD4..=0xD5 => { load(s, context, 19 + (wide >> 5 & 15), sp, 8)?; set_sp(sp + 8 * (d & 31) + 8); }
+            0xD6..=0xD7 => { load(s, context, 19 + 2 * (wide >> 6 & 7), sp + z, 8)?; load(s, context, 30, sp + z + 8, 8)?; }
+            0xD8..=0xD9 => load_pairs(s, context, 32 + 8 + (wide >> 6 & 7), sp + z, pairs)?,
+            0xDA..=0xDB => { load_pairs(s, context, 32 + 8 + (wide >> 6 & 7), sp, pairs)?; set_sp(sp + down); }
+            0xDC..=0xDD => load(s, context, 32 + 8 + (wide >> 6 & 7), sp + z, 8)?,
+            0xDE => { load(s, context, 32 + 8 + (d >> 5), sp, 8)?; set_sp(sp + 8 * (d & 31) + 8); }
+            0xE0 => set_sp(sp + 16 * (d << 16 | s.r8(codes + i - 2)? << 8 | s.r8(codes + i - 1)?)),
+            0xE1 => set_sp(peek(context + C_X + 8 * 29)),
+            0xE2 => set_sp(peek(context + C_X + 8 * 29).wrapping_sub(8 * d)),
+            0xE4 => return Ok(()),
+            0xE6 => next += 1,
+            0xE7 => {
+                // save_any_reg: a pair or one, of x, d or q registers, with the stack pointer going down or not.
+                let e = s.r8(codes + i - 1)?;
+                let (pair, before, r) = (d >> 6 & 1 != 0, d >> 5 & 1 != 0, d & 31);
+                let class = e >> 6;
+                if class == 3 { return Err(Fault::Raise(BAD_STACK)); }
+                let each = if class == 2 { 16 } else { 8 };
+                let far = (e & 63) * if pair || before || class == 2 { 16 } else { 8 };
+                let at = if before { sp } else { sp + far };
+                let first = if class == 0 { r } else { 32 + r };
+                load(s, context, first, at, each)?;
+                if pair { load(s, context, first + 1, at + each, each)?; }
+                if before { set_sp(sp + far + 16); }
+            }
+            0xE9 => {
+                // A machine frame: the stack pointer and the place.
+                poke(context + C_LR, s.r64(sp + 8)?);
+                set_sp(s.r64(sp)?);
+            }
+            // `nop`, the end of a chained part, and what signs the return address, which the Mac's processor does for no program.
+            0xE3 | 0xE5 | 0xEC | 0xFC => {}
+            _ => return Err(Fault::Raise(BAD_STACK)),
+        }
+    }
+    Ok(())
+}
+
+// What an instruction of a prologue does.
+const SUB: u64 = 1; // the stack pointer goes down by this
+const ONE: u64 = 2;
+const TWO: u64 = 3;
+const WITH_LR: u64 = 4;
+const LINK: u64 = 5; // x29 and x30 at the stack pointer, which went down by this first
+const SET: u64 = 6;
+const NOTHING: u64 = 7;
+
+/// The frame of a function whose entry says it all, in the form that Microsoft's page gives for it.
+fn packed<S: Sys>(s: &S, context: u64, word: u64, offset: u64, flag: u64) -> Result<(), Fault> {
+    let field = |at: u64, width: u64| -> u64 { word >> at & ((1 << width) - 1) };
+    let (whole, reals, generals, homes, cr, frame) = (field(2, 11), field(13, 3), field(16, 4), field(20, 1), field(21, 2), 16 * field(23, 9));
+    if generals > 10 { return Err(Fault::Raise(BAD_STACK)); }
+    let reals = if reals != 0 { reals + 1 } else { 0 };
+    let chained = cr >= 2;
+    let int_size = 8 * generals + if cr == 1 { 8 } else { 0 };
+    let saved = (int_size + 8 * reals + 64 * homes + 15) & !15;
+    let local = frame.wrapping_sub(saved);
+    if saved > frame { return Err(Fault::Raise(BAD_STACK)); }
+    // What each instruction of the prologue does, in their order: a kind, a register or two, and where.
+    let list = scratch(s, 32 * 40);
+    let mut n = 0u64;
+    let put = |n: u64, kind: u64, register: u64, at: u64, down: u64| -> u64 { let e = list + 32 * n; poke(e, kind); poke(e + 8, register); poke(e + 16, at); poke(e + 24, down); n + 1 };
+    if cr == 2 { n = put(n, NOTHING, 0, 0, 0); }
+    // The first that is stored takes the stack pointer down.
+    let mut down = saved;
+    let mut i = 0u64;
+    while i + 1 < generals { n = put(n, TWO, 19 + i, 8 * i, down); down = 0; i += 2; }
+    if i < generals {
+        if cr == 1 { n = put(n, WITH_LR, 19 + i, 8 * i, down); } else { n = put(n, ONE, 19 + i, 8 * i, down); }
+        down = 0;
+    } else if cr == 1 { n = put(n, ONE, 30, int_size - 8, down); down = 0; }
+    let mut i = 0u64;
+    while i + 1 < reals { n = put(n, TWO, 40 + i, int_size + 8 * i, down); down = 0; i += 2; }
+    if i < reals { n = put(n, ONE, 40 + i, int_size + 8 * i, down); down = 0; }
+    if homes != 0 { for i in 0..4u64 { n = put(n, NOTHING, 0, 0, if i == 0 { down } else { 0 }); down = 0; } }
+    if chained {
+        if local <= 512 { n = put(n, LINK, 0, 0, local); n = put(n, SET, 0, 0, 0); }
+        else {
+            if local > 4080 { n = put(n, SUB, 0, 0, 4080); n = put(n, SUB, 0, 0, local - 4080); } else { n = put(n, SUB, 0, 0, local); }
+            n = put(n, LINK, 0, 0, 0);
+            n = put(n, SET, 0, 0, 0);
+        }
+    } else if local > 4080 { n = put(n, SUB, 0, 0, 4080); n = put(n, SUB, 0, 0, local - 4080); }
+    else if local != 0 { n = put(n, SUB, 0, 0, local); }
+    // An epilogue is the mirror of it, without the homes of arguments and without setting x29, and with a return.
+    let mut done = n;
+    if flag == 1 {
+        if offset < n { done = offset; }
+        else {
+            let mut long = 1u64;
+            for i in 0..n { let kind = peek(list + 32 * i); if kind != SET && !(kind == NOTHING && !(cr == 2 && i == 0)) { long += 1; } }
+            if whole >= long && offset >= whole - long {
+                let mut ran = offset - (whole - long);
+                while ran != 0 && done != 0 {
+                    done -= 1;
+                    let kind = peek(list + 32 * done);
+                    if kind != SET && !(kind == NOTHING && !(cr == 2 && done == 0)) { ran -= 1; }
+                }
+            }
+        }
+    }
+    while done != 0 {
+        done -= 1;
+        let e = list + 32 * done;
+        let (kind, register, at, down) = (peek(e), peek(e + 8), peek(e + 16), peek(e + 24));
+        let sp = peek(context + C_SP);
+        match kind {
+            ONE => load(s, context, register, sp + at, 8)?,
+            TWO => load_pairs(s, context, register, sp + at, 0)?,
+            WITH_LR => { load(s, context, register, sp + at, 8)?; load(s, context, 30, sp + at + 8, 8)?; }
+            LINK => load_pairs(s, context, 29, sp, 0)?,
+            SET => poke(context + C_SP, peek(context + C_X + 8 * 29)),
+            _ => {}
+        }
+        if kind != SET { poke(context + C_SP, peek(context + C_SP) + down); }
+    }
+    Ok(())
+}
+
+/// One step from a context to its caller's: the handler, its data, the frame, the entry and the image's base.
+pub fn step<S: Sys>(s: &S, kind: u64, context: u64) -> Result<(u64, u64, u64, u64, u64), Fault> {
+    let pc = peek(context + C_PC);
+    if pc == s.p(CALL_RETURN) || pc == s.p(CONSOLIDATE_RETURN) { let (h, d, f) = own_frame(s, context)?; return Ok((h, d, f, 0, 0)); }
+    let at = pc - if to_call(context) { 4 } else { 0 };
+    match exception::function_entry(s, at) {
+        Some((entry, base)) => {
+            let (handler, data, frame) = unwind(s, kind, base, pc, entry, context)?;
+            Ok((handler, data, frame, entry, base))
+        }
+        None => {
+            // A leaf, whose return address is still in x30.
+            poke(context + C_PC, peek(context + C_LR));
+            poke32(context + C_FLAGS, peek32(context + C_FLAGS) | TO_CALL);
+            Ok((0, 0, peek(context + C_SP), 0, 0))
+        }
+    }
+}
+pub fn to_call(context: u64) -> bool { peek32(context + C_FLAGS) & TO_CALL != 0 }
+
+// Pages.
+
+/// Pages that the program changes are none of code until it runs them again.
+pub fn forget<S: Sys>(s: &S, at: u64, size: u64) {
+    if at == 0 { return; }
+    let mut here = at & !0xFFF;
+    while here < at + size {
+        let value = vm::page(s.t(PAGES), here);
+        if value & vm::CODE != 0 {
+            vm::set_page(s.t(PAGES), here, value & !vm::CODE);
+            s.guard(here, 4096, value & !vm::CODE);
+        }
+        here += 4096;
+    }
+}
+/// The program runs a page for the first time since it was changed. Those after it with the same rights come with it.
+fn run_page<S: Sys>(s: &S, at: u64) -> bool {
+    let value = vm::page(s.t(PAGES), at);
+    if value & vm::GUARD != 0 || value & vm::EXECUTE == 0 { return false; }
+    // Another thread was faster.
+    if value & vm::CODE != 0 { return true; }
+    let from = at & !0xFFF;
+    let mut end = from + 4096;
+    if value & WRITE == 0 { while end & 0xFFFF != 0 && vm::page(s.t(PAGES), end) == value { end += 4096; } }
+    if !s.make_code(from, end - from) { return false; }
+    let mut here = from;
+    while here < end { vm::set_page(s.t(PAGES), here, value | vm::CODE); here += 4096; }
+    true
+}
+
+/// What an access means that the processor refused: `kind` is 0 for reading, 1 for writing, and 8 for running.
+fn refused<S: Sys>(s: &S, at: u64, kind: u64) {
+    let value = vm::page(s.t(PAGES), at);
+    let same = s.t(A_LAST) == s.t(A_PC) && s.t(A_LAST + 8) == at;
+    s.set_t(A_LAST, s.t(A_PC));
+    s.set_t(A_LAST + 8, at);
+    let tries = if same { s.t(A_LAST + 16) + 1 } else { 0 };
+    s.set_t(A_LAST + 16, tries);
+    if tries < 1000 && value & vm::GUARD == 0 {
+        if kind == 8 && run_page(s, at) { return; }
+        if kind == 0 && at & !0xFFF == vm::SHARED { s.show_clocks(); return; }
+        if kind == 1 && value & (WRITE | vm::CODE) == WRITE | vm::CODE {
+            forget(s, at, 1);
+            // An instruction that writes to its own page can't have both at once. It runs somewhere else.
+            if at & !0xFFF == s.t(A_PC) & !0xFFF { let there = s.one_apart(s.t(A_PC)); if there != 0 { s.set_t(A_BACK, s.t(A_PC) + 4); s.set_t(A_PC, there); } }
+            return;
+        }
+        // Another thread changed the page's rights meanwhile, or the Mac has others for it than the table.
+        if kind < 2 && value & (kind + 1) != 0 { if tries != 0 { s.guard(at & !0xFFF, 4096, value); } return; }
+    }
+    exception::access(s, at, kind)
+}
+
+/// What stopped the program's code, see host/arm.c.
+pub fn stopped<S: Sys>(s: &S, stop: u64) {
+    match stop {
+        3 => { refused(s, s.t(FAULT_AT), s.t(FAULT_KIND)); return; }
+        4 => return exception::raise(s, ILLEGAL_INSTRUCTION, 0, &[]),
+        8 => return exception::raise(s, SINGLE_STEP, 0, &[]),
+        // DATATYPE_MISALIGNMENT.
+        15 => return exception::raise(s, 0x80000002, 0, &[]),
+        16 => {}
+        // The marks of the instruction are in what the processor says of it, and not in FPSR.
+        _ => return exception::raise(s, float_code(s.t(A_WHAT)), 0, &[0, s.t(A_FPSR)]),
+    }
+    // `brk`: what it means is in the instruction.
+    if s.t(A_BACK) != 0 { s.set_t(A_PC, s.t(A_BACK)); s.set_t(A_BACK, 0); s.set_t(RIP, s.t(A_PC)); return; }
+    match s.t(A_WHAT) & 0xFFFF {
+        0xF000 => exception::raise(s, BREAKPOINT, 0, &[0]),
+        // The debug service, which has nobody to talk to: the program goes on behind it.
+        0xF002 => { s.set_t(A_PC, s.t(A_PC) + 4); whole(s); }
+        0xF001 => exception::raise(s, ASSERTION_FAILURE, 0, &[]),
+        0xF003 => {
+            // __fastfail: no handler gets to see it.
+            let r = scratch(s, RECORD_SIZE);
+            fill(r, 0, RECORD_SIZE);
+            poke32(r, STACK_BUFFER_OVERRUN);
+            poke(r + 16, s.t(A_PC));
+            poke32(r + 24, 1);
+            poke(r + 32, s.t(A_X));
+            let c = scratch(s, exception::CONTEXT_SIZE);
+            capture_at(s.thread(), c);
+            exception::fatal(s, r, c)
+        }
+        0xF004 => exception::raise(s, INTEGER_DIVIDE_BY_ZERO, 0, &[]),
+        _ => exception::raise(s, ILLEGAL_INSTRUCTION, 0, &[]),
+    }
+}
+/// The first of the processor's marks for real numbers, in the order that Windows looks at them.
+fn float_code(fpsr: u64) -> u64 {
+    if fpsr & 1 != 0 { FLOAT_INVALID_OPERATION } else if fpsr & 2 != 0 { FLOAT_DIVIDE_BY_ZERO } else if fpsr & 4 != 0 { FLOAT_OVERFLOW }
+    else if fpsr & 8 != 0 { FLOAT_UNDERFLOW } else { FLOAT_INEXACT_RESULT }
+}
+
+/// How real numbers are rounded and what they ran into, as x64's MXCSR has it, which the C library's functions know. An ARM64
+/// program has it in FPCR and FPSR, in another order: x64's denormal operand is between the first two there and last here, and the
+/// ways to round up and down have each other's numbers.
+const MARKS: [(u64, u64); 6] = [(0, 0), (1, 7), (2, 1), (3, 2), (4, 3), (5, 4)];
+fn turned(way: u64) -> u64 { (way & 1) << 1 | (way >> 1 & 1) }
+pub fn float_mode<S: Sys>(s: &S) -> u64 {
+    if !s.arm() { return s.t(MXCSR); }
+    let (control, status) = (s.t(A_FPCR), s.t(A_FPSR));
+    let mut v = turned(control >> 22 & 3) << 13 | (control >> 24 & 1) << 15;
+    for (there, here) in MARKS.iter() {
+        // A mark that stops the program has its bit set here, and clear there.
+        v |= (status >> *here & 1) << *there | (control >> (*here + 8) & 1 ^ 1) << (*there + 7);
+    }
+    v
+}
+pub fn set_float_mode<S: Sys>(s: &S, v: u64) {
+    if !s.arm() { s.set_t(MXCSR, v); return; }
+    let (mut control, mut status) = (s.t(A_FPCR) & !0x1C09F00, s.t(A_FPSR) & !0x9F);
+    control |= turned(v >> 13 & 3) << 22 | (v >> 15 & 1) << 24;
+    for (there, here) in MARKS.iter() {
+        status |= (v >> *there & 1) << *here;
+        control |= (v >> (*there + 7) & 1 ^ 1) << (*here + 8);
+    }
+    s.set_t(A_FPCR, control);
+    s.set_t(A_FPSR, status);
+}
+
+/// The registers in words, for the trace and a crash's report.
+pub fn describe<S: Sys>(b: &mut Buffer<S>, context: u64) {
+    let mut i = 0u64;
+    while i < 31 {
+        b.text(if i < 10 { b" x" } else { b"x" });
+        b.number(i, false);
+        b.text(b" ");
+        b.hex(peek(context + C_X + 8 * i), 16, false);
+        b.text(if i % 4 == 3 { b"\n" } else { b"  " });
+        i += 1;
+    }
+    b.text(b" sp ");
+    b.hex(peek(context + C_SP), 16, false);
+    b.text(b"\n");
+}
+/// Whether the image is one of Mast's own for these programs.
+pub fn known<S: Sys>(s: &S, at: u64) -> bool { module::containing(s, at).is_some() }
+
+// setjmp and longjmp: _JUMP_BUFFER of winnt.h for ARM64: the frame, x19 to x28, x29, x30, the stack pointer, FPCR and FPSR,
+// and v8 to v15.
+pub fn keep_jump<S: Sys>(s: &S, to: u64, frame: u64) -> Answer {
+    let p = s.span(to, 192, WRITE)?;
+    poke(p, frame);
+    poke(p + 8, 0);
+    copy(p + 0x10, s.thread() + A_X + 8 * 19, 12 * 8);
+    poke(p + 0x70, s.t(A_SP));
+    poke32(p + 0x78, s.t(A_FPCR));
+    poke32(p + 0x7C, s.t(A_FPSR));
+    let mut i = 0u64;
+    while i < 8 { poke(p + 0x80 + 8 * i, s.t(A_V + 16 * (8 + i))); i += 1; }
+    Ok(0)
+}
+/// Where a jump goes to: what setjmp returns to.
+pub fn jump_place<S: Sys>(s: &S, from: u64) -> Answer { s.r64(from + 0x68) }
+pub fn load_jump<S: Sys>(s: &S, from: u64, value: u64) -> Result<(), Fault> {
+    let p = s.span(from, 192, READ)?;
+    copy(s.thread() + A_X + 8 * 19, p + 0x10, 12 * 8);
+    s.set_t(A_SP, peek(p + 0x70));
+    s.set_t(A_FPCR, peek32(p + 0x78));
+    let mut i = 0u64;
+    while i < 8 { s.set_t(A_V + 16 * (8 + i), peek(p + 0x80 + 8 * i)); i += 1; }
+    s.set_t(A_PC, peek(p + 0x68));
+    s.set_t(A_X, value);
+    whole(s);
+    Ok(())
+}
+
+// Fibers: x19 to x30, the stack pointer, the place, FPCR, and v8 to v15, from `at` on in the fiber's record.
+pub fn keep_fiber<S: Sys>(s: &S, at: u64) {
+    copy(at, s.thread() + A_X + 8 * 19, 12 * 8);
+    poke(at + 0x60, s.t(A_SP));
+    poke(at + 0x68, s.t(A_X + 8 * 30));
+    poke(at + 0x70, s.t(A_FPCR));
+    copy(at + 0x80, s.thread() + A_V + 16 * 8, 128);
+}
+pub fn load_fiber<S: Sys>(s: &S, at: u64) {
+    copy(s.thread() + A_X + 8 * 19, at, 12 * 8);
+    s.set_t(A_SP, peek(at + 0x60));
+    s.set_t(A_PC, peek(at + 0x68));
+    s.set_t(A_FPCR, peek(at + 0x70));
+    copy(s.thread() + A_V + 16 * 8, at + 0x80, 128);
+    whole(s);
+}
+/// The program goes on in a function with this argument, which returns to `back`.
+pub fn enter<S: Sys>(s: &S, function: u64, argument: u64, back: u64) {
+    s.set_t(A_X, argument);
+    s.set_t(A_X + 8 * 30, back);
+    s.set_t(A_PC, function);
+    whole(s);
+}

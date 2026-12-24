@@ -25,7 +25,7 @@ impl GuestMem for Mac {
             if !crate::bridge::reached(self, where_at, kind) && !vm::grow(self, where_at) { return Err(f); }
         }
         // Mast writes the guest's code itself: what was translated of it goes.
-        if need & WRITE != 0 && vm::has_code(self.t(PAGES), at, size) { host::x86_forget(self.thread, at, size); }
+        if need & WRITE != 0 && vm::has_code(self.t(PAGES), at, size) { self.forget_code(at, size); }
         Ok(at)
     }
 }
@@ -48,7 +48,16 @@ pub fn large(size: u64) -> u64 { host::mmap(0, size, READ_WRITE, PRIVATE | NORES
 impl Vm for Mac {
     fn commit(&self, at: u64, size: u64) -> bool { host::mprotect(at, size, READ_WRITE) & 0xFFFFFFFF == 0 }
     fn decommit(&self, at: u64, size: u64) { reserve(at, size); }
-    fn forget_code(&self, at: u64, size: u64) { host::x86_forget(self.thread, at, size); }
+    fn forget_code(&self, at: u64, size: u64) { if self.arm() { crate::arm::forget(self, at, size); } else { host::x86_forget(self.thread, at, size); } }
+    fn guard(&self, at: u64, size: u64, value: u64) {
+        if !self.arm() { return; }
+        // PROT_READ and PROT_WRITE. What may run is made to when it does.
+        let allowed = if value & vm::COMMITTED_PAGE == 0 || value & vm::GUARD != 0 || value & (READ | vm::EXECUTE) == 0 { 0 } else if value & WRITE != 0 { READ_WRITE } else { 1 };
+        host::mprotect(at, size, allowed);
+    }
+    fn make_code(&self, at: u64, size: u64) -> bool { host::mast_arm_code(at, size) != 0 }
+    fn show_clocks(&self) { host::mast_arm_clocks(vm::SHARED, self.p(ARM_SHARED)); }
+    fn one_apart(&self, at: u64) -> u64 { host::mast_arm_apart(self.thread + A_APART, at) }
     fn cache_full(&self) -> bool { host::x86_wants_collect() != 0 }
     fn collect_code(&self, waited: u64, last: u64) {
         let (from, before) = (self.ticks(), host::x86_cache(1));
@@ -242,6 +251,12 @@ impl Guest for Mac {
         if self.narrow() { return crate::narrow::call_guest(self, function, arguments, 0); }
         let (rip, rsp) = (self.t(RIP), self.t(RSP));
         let count = arguments.len() as u64;
+        if self.arm() {
+            let top = rsp.wrapping_sub(crate::arm::FRAME) & !15;
+            self.span(top.wrapping_sub(8), crate::arm::FRAME + 8, WRITE)?;
+            crate::arm::frame(self, top);
+            return self.call_framed(function, arguments, self.p(CALL_RETURN), top);
+        }
         // The frame that a Windows function expects: a return address above a multiple of 16, and room for
         // arguments, here sixteen. Above that is what an interrupt would push, so that an unwinder which comes to
         // the stub at the return address finds its way to the code that called, see `tools/signatures.py`.
@@ -271,11 +286,13 @@ impl Guest for Mac {
         }
         self.set_t(RSP, frame);
         self.set_t(RIP, function);
+        if self.arm() { return crate::arm::run(self, top); }
         host::run_guest(self.thread);
         self.set_t(RIP, rip);
         self.set_t(RSP, rsp);
         Ok(self.t(RAX))
     }
+    fn run_guest(&self) { host::run_guest(self.thread); }
     fn resume(&self) -> ! { host::resume_guest(self.thread); loop {} }
     fn exit(&self, code: u64) -> ! {
         crate::translations::tell_counts(self);
@@ -544,6 +561,7 @@ impl Threads for Mac {
         let scratch_at = large(crate::own::SCRATCH_SIZE);
         if scratch_at == FAILED { return 0; }
         poke(t + PROCESS, self.t(PROCESS));
+        poke(t + ARM, self.t(ARM));
         poke(t + LOCKS, 1);
         poke(t + crate::own::SCRATCH, scratch_at);
         poke(t + crate::own::SCRATCH_END, scratch_at + crate::own::SCRATCH_SIZE);
@@ -551,6 +569,7 @@ impl Threads for Mac {
         for field in [PAGES, OPCODES, FORMS].iter() { poke(t + *field, self.t(*field)); }
         t
     }
+    fn stop_now(&self, record: u64) { host::mast_arm_stop(peek(record + HOST_THREAD)); }
     fn start_thread(&self, record: u64) -> bool { host::mast_start_thread(record) & 0xFFFFFFFF == 0 }
     fn end_thread(&self) -> ! { host::mast_end_thread(); loop {} }
     fn host_thread(&self) -> u64 { host::pthread_self() }

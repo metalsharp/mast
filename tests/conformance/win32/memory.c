@@ -13,8 +13,8 @@ static void virtual_memory(void) {
     MEMORY_BASIC_INFORMATION m;
     SYSTEM_INFO s;
     GetSystemInfo(&s);
-    FOR(GetSystemInfo); CASE("an x64 system");
-    IS("page size", s.page, 4096); IS("allocation granularity", s.granularity, 65536); IS("architecture", s.architecture, 9);
+    FOR(GetSystemInfo); CASE("a 64-bit system");
+    IS("page size", s.page, 4096); IS("allocation granularity", s.granularity, 65536); IS("architecture", s.architecture, ARCHITECTURE);
 
     FOR(VirtualAlloc); CASE("reserve alone");
     u8 *p = VirtualAlloc(0, 0x23456, MEM_RESERVE, PAGE_NOACCESS);

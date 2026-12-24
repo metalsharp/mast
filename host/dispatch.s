@@ -4,6 +4,7 @@
 // The dispatcher: runs the guest, and takes each call of the API to its function.
 
 #include "host/state.h"
+#include "host/arm.h"
 #include "host/thunk.h"
 
 .text
@@ -59,8 +60,13 @@ Lrun:
     mov x0, x19
     // 0, for as long as it goes, or the number of instructions in 64-bit code of a 32-bit program.
     ldr x1, [x19, #THREAD_GATE]
+    // An ARM64 program's code runs as it is, see arm.s.
+    ldr x9, [x19, #THREAD_ARM]
+    cbnz x9, 1f
     bl _x86_run
-    mov x20, x0
+    b 2f
+1:  bl _mast_arm_run
+2:  mov x20, x0
     // 2: it runs no guest code while it waits for the lock. Whoever drops translated code need not wait until this one gets it,
     // among all that want it. To one that asks for its registers it is still on its way: what it stopped for is in them.
     mov x9, #2
@@ -279,6 +285,8 @@ _mast_bad_stack:
 // Calls the function of the Mac's library in x21, with its arguments in place, in the guest's rounding mode.
 .globl _mast_call_host
 _mast_call_host:
+    ldr x9, [x19, #THREAD_ARM]
+    cbnz x9, 3f
     ldr w9, [x19, #CPU_MXCSR]
     ands w9, w9, #0x6000
     b.ne 1f
@@ -287,7 +295,7 @@ _mast_call_host:
 1:  lsr w9, w9, #13
     rbit w9, w9
     lsr w9, w9, #30
-    mrs x24, fpcr
+2:  mrs x24, fpcr
     bfi x24, x9, #22, #2
     msr fpcr, x24
     mov x24, x30
@@ -296,6 +304,11 @@ _mast_call_host:
     and x9, x9, #~0xC00000
     msr fpcr, x9
     ret x24
+    // An ARM64 program's is in its FPCR.
+3:  ldr w9, [x19, #A_FPCR]
+    ubfx w9, w9, #22, #2
+    cbnz w9, 2b
+    br x21
 
 // Stores the real number that such a function gave. w2 is how many real numbers it took. One that isn't finite
 // may be an error.

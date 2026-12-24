@@ -187,8 +187,22 @@ def stub(f):
     return b'\x4c\x8b\xd1' + bytes.fromhex('660f1f440000') + b'\xb8' + struct.pack('<I', number) + b'\x0f\x05\xc3'
 
 
+def stub_arm(number):
+    """An export in an ARM64 program. The runtime's entry is in the TEB, see host/arm.s, and gets the stub's own address in x17:
+    ldr x16, [x18, #0x1F00]; adr x17, .-4; br x16; .word N"""
+    return struct.pack('<IIII', 0xF94F8250, 0x10FFFFF1, 0xD61F0200, number)
+
+
+def shape_arm(f):
+    """Which arguments are real numbers, for host/arm.c: Windows for ARM64 counts registers of the two kinds apart, and the
+    runtime wants them by their places. A bit for each, and how many arguments there are from bit 56 on; 0 if none is."""
+    kinds = f.kinds.lstrip('H').split('_')[0]
+    bits = sum(1 << i for i, k in enumerate(kinds) if k in 'fd')
+    return bits | len(kinds) << 56 if bits else 0
+
+
 def guest_code(clang, name='guest', target='x86_64'):
-    """The functions of guest.s, or of guest32.s, each as its bytes."""
+    """The functions of guest.s, of guest32.s, or of guest-arm.s, each as its bytes."""
     at = os.path.join(BUILD, name + '.o')
     subprocess.run([clang, '-target', target + '-pc-windows-gnu', '-c', os.path.join(TABLES, name + '.s'), '-o', at], check=True)
     b = open(at, 'rb').read()
@@ -211,7 +225,16 @@ def guest_code(clang, name='guest', target='x86_64'):
             found.append((value, name.rstrip(b'\0').decode()))
         i += 1 + more
     found.sort()
-    return {name: text[at:(found[i + 1][0] if i + 1 < len(found) else len(text))].rstrip(b'\x90') for i, (at, name) in enumerate(found)}
+    return {name: trimmed(text[at:(found[i + 1][0] if i + 1 < len(found) else len(text))], target) for i, (at, name) in enumerate(found)}
+
+
+def trimmed(code, target):
+    """Without the `nop`s that stand before the next function."""
+    if target != 'aarch64':
+        return code.rstrip(b'\x90')
+    while code.endswith(b'\x1f\x20\x03\xd5'):
+        code = code[:-4]
+    return code
 
 
 # How the guest functions with a frame undo it: version 1, no prologue, two codes of offset 0. The first gives back
@@ -271,9 +294,9 @@ def version_resource(library):
     return lambda rva: tree + struct.pack('<IIII', rva + 88, len(info), 0, 0) + info
 
 
-def image(library, code, place=None, tables32=None):
+def image(library, code, place=None, tables32=None, arm=False):
     """The stub image: a PE32+ DLL with the exports, and nothing that runs when it is loaded, or a program. With `place`
-    it is the one of 32-bit programs, PE32, whose number that is."""
+    it is the one of 32-bit programs, PE32, whose number that is, and with `arm` the one of ARM64 programs."""
     if place is not None:
         library = narrowed(library, code)
     text, data, places = bytearray(), bytearray(), {}
@@ -287,7 +310,7 @@ def image(library, code, place=None, tables32=None):
             if row is None:
                 row = extra['Zw' + name[2:]] = Function(name, 'service', 'void', [])
                 row.guest, row.service = True, number
-                code[name] = stub(row) if place is None else bytes.fromhex('b8 02 00 00 c0 c3')
+                code[name] = stub_arm(number) if arm else stub(row) if place is None else bytes.fromhex('b8 02 00 00 c0 c3')
             first.append(row)
         rows = first + rows
         library = copy.copy(library)
@@ -297,6 +320,10 @@ def image(library, code, place=None, tables32=None):
             places[row.key] = 0x1000 + len(text)
             # What the program does by itself of a function, which goes on into the stub when it has to ask the runtime.
             quick = b'' if row.guest else code.get(row.name + '@quick', b'')
+            if arm:
+                body = code[row.name] if row.guest else stub_arm(row.service if row.service is not None else 0x80000000 | row.id)
+                text += body + b'\0' * (aligned(len(body), 16) - len(body))
+                continue
             body = quick + (code[row.name] if row.guest else stub(row) if place is None else
                     narrow.stub(0x80000000 | row.id, 0 if row.narrow is None else tables32.slots(row.narrow[1][1 if row.narrow_flags & narrow.THIS else 0:]), row.narrow_flags & narrow.CDECL, row.narrow_flags & narrow.EAX))
             text += body + b'\xcc' * (aligned(len(body), 32) - len(body))
@@ -345,7 +372,7 @@ def image(library, code, place=None, tables32=None):
     if data:
         sections.append((b'.data', data_at, bytes(data), 0xC0000040))
         end = data_at + aligned(len(data), 4096)
-    unwound = [(places[row.key], len(code[name])) for name, row in library.exports.items() if name in UNWIND and place is None]
+    unwound = [(places[row.key], len(code[name])) for name, row in library.exports.items() if name in UNWIND and place is None and not arm]
     if unwound:
         infos = [UNWIND[name] for name, row in library.exports.items() if name in UNWIND]
         info, offsets = b'', []
@@ -355,6 +382,13 @@ def image(library, code, place=None, tables32=None):
         table = b''.join(struct.pack('<III', at, at + n, end + 12 * len(unwound) + offsets[i]) for i, (at, n) in enumerate(unwound))
         sections.append((b'.pdata', end, table + info, 0x40000040))
         pdata, end = (end, len(table)), end + 4096
+    elif arm and places:
+        # Each function of an ARM64 DLL has an entry, which programs' own unwinders look for: packed, and of one that keeps nothing
+        # and needs no stack.
+        starts = sorted(at for key, at in places.items() if not str(key).startswith('data ')) + [0x1000 + len(text)]
+        table = b''.join(struct.pack('<II', at, 1 | (after - at) // 4 << 2) for at, after in zip(starts, starts[1:]) if after > at)
+        sections.append((b'.pdata', end, table, 0x40000040))
+        pdata, end = (end, len(table)), end + aligned(len(table), 4096)
     else:
         pdata = (0, 0)
     resources = version_resource(library)(end)
@@ -367,7 +401,7 @@ def image(library, code, place=None, tables32=None):
     entry = places[next(iter(library.exports.values())).key] if program else 0
     if place is not None:
         return finished(narrow.headers(library, place, aligned(len(text), 512), sections, directories, size, entry, program), sections)
-    head += struct.pack('<HHIIIHH', 0x8664, len(sections), 0, 0, 0, 240, 0x0022 if program else 0x2022)
+    head += struct.pack('<HHIIIHH', 0xAA64 if arm else 0x8664, len(sections), 0, 0, 0, 240, 0x0022 if program else 0x2022)
     head += struct.pack('<HBBIIIII', 0x20B, 14, 0, aligned(len(text), 512), 0, 0, entry, 0x1000)
     # Windows' own DLLs say that they move: DYNAMIC_BASE, NX_COMPAT and HIGH_ENTROPY_VA.
     head += struct.pack('<QIIHHHHHHIIIIHHQQQQII', library.base, 4096, 512, 10, 0, 10, 0, 10, 0, 0, size, 1024, 0, subsystem(library.name), 0x160,
@@ -491,6 +525,9 @@ def assembly(functions):
             # real numbers, double or single, and SwitchToThread. No error of a missing function looks like it.
             free = 1 if f.kinds in ('Hd_d', 'Hdd_d') else 2 if f.kinds in ('Hf_f', 'Hff_f') else 3 if f.name == 'SwitchToThread' else 0
             out.append('    .quad _mast_thunk_%s, _%s, Ln%d, 0x%X\n' % (f.kinds, f.host or 'mast_' + f.key, f.id, free and 1 << 62 | free))
+    # Of an ARM64 program, see shape_arm.
+    out.append('.globl _mast_arm_shapes\n_mast_arm_shapes:\n    .quad 0\n')
+    out += ['    .quad 0x%X\n' % (0 if f.guest or f.only32 else shape_arm(f)) for f in functions]
     out.append('.globl _mast_export_limit\n_mast_export_limit:\n    .quad %d\n' % (len(functions) + 1))
     services = {f.service: f for f in functions if f.service is not None}
     limit = max(services) + 1
@@ -592,6 +629,11 @@ def build(clang):
     code32.update(thin.code)
     for place, library in enumerate(libraries.values()):
         write(os.path.join(BUILD, 'resources/system/Windows/SysWOW64', library.name), image(library, code32, place, thin))
+    # An ARM64 program's System32 has these in the place of the others, see runtime/src/path.rt.
+    code_arm = guest_code(clang, 'guest-arm', 'aarch64')
+    for library in libraries.values():
+        if not library.name.endswith('.exe'):
+            write(os.path.join(BUILD, 'resources/system/Windows/SysArm64', library.name), image(library, code_arm, arm=True))
     # Its files are the Mac's fonts, see runtime/src/file.rt.
     os.makedirs(os.path.join(BUILD, 'resources/system/Windows/Fonts'), exist_ok=True)
     write(os.path.join(ROOT, 'runtime/src/narrow_tables.rt'), HOLDER + '\n//! What messages carry, for 32-bit programs, from signatures/messages.\n\n' + messages)

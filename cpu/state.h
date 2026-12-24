@@ -46,6 +46,9 @@
 #define STOP_LACKING 12
 #define STOP_X87 13
 #define STOP_SAFEPOINT 14
+// Of ARM64 code, see host/arm.c: an address or a stack pointer that must be a multiple of 4 or 16, and `brk`.
+#define STOP_MISALIGNED 15
+#define STOP_ARM_BREAK 16
 
 #define PAGE_READ 1
 #define PAGE_WRITE 2
