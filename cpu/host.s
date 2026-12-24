@@ -290,15 +290,6 @@ _x86_host_counter:
     ldp x10, x11, [x28, #0x50]
     ldp x23, x24, [x28, #0x60]
     ldp x25, x26, [x28, #0x70]
-    // 32-bit code has no r13 to r15. There the translator keeps the bits that a page must have or lack to be written
-    // and to be read, and the table of the pages below 4 GB, see `check` in `src/translate.rt`.
-    ldr x9, [x28, #0xE0]
-    cbz x9, 2f
-    ldr x26, [x28, #0xC0]
-    ldr x26, [x26]
-    mov x24, #0x9B
-    mov x25, #0x19
-2:
     ldp q0, q1, [x28, #0x100]
     ldp q2, q3, [x28, #0x120]
     ldp q4, q5, [x28, #0x140]
@@ -395,6 +386,9 @@ _x86_host_enter:
     stp d14, d15, [sp, #144]
     mov x28, x0
     mov x16, x1
+    // Translated code has the table of the pages that need no further look here, see `check_bytes` in `src/translate.rt`. It has
+    // no frame, and what it calls keeps x29.
+    ldr x29, [x28, #0xE8]
     FILL
     br x16
 
@@ -482,6 +476,12 @@ _x86_host_unlock:
     adrp x0, _x86_translator_lock@PAGE
     add x0, x0, _x86_translator_lock@PAGEOFF
     b _pthread_mutex_unlock
+
+.globl _x86_host_plain
+_x86_host_plain:
+    adrp x0, _x86_plains@PAGE
+    add x0, x0, _x86_plains@PAGEOFF
+    ret
 
 .globl _x86_host_global
 _x86_host_global:
@@ -587,6 +587,7 @@ Lplain: .asciz "MAST_NO_AFP"
 .data
 .p2align 3
 _x86_translator: .quad 0
+_x86_plains: .quad 0
 // PTHREAD_MUTEX_INITIALIZER
 _x86_translator_lock: .quad 0x32AAABA7
     .space 56

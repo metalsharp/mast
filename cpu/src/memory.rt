@@ -36,6 +36,65 @@ pub fn allowed(pages: u64, address: u64) -> u64 {
     unsafe { load(pointer(part.wrapping_add((address >> 12) & 0xFFFFF)) as *const u8) as u64 }
 }
 
+// Translated code would have to look at two tables for each access. So a third says it at once, for all processors of the
+// process: a byte for each page below 2^47, at its number, with READ if that page and the next may be read, and WRITE if
+// they may be written, and neither is a guard page or the clocks', nor has translated code to drop first. An access that such
+// a byte allows can be of any bytes that start in the page, up to a page of them. 0 only says that the table of pages has
+// to be asked. It takes 32 GB of addresses, and memory for what is used.
+const PLAIN_SIZE: u64 = 1 << 35;
+
+/// The table, made by the first who asks. Not with the translator's lock held.
+pub fn plain_table() -> u64 {
+    let place = crate::host::plain() as usize as *mut u64;
+    let table = unsafe { load(place) };
+    if table != 0 { return table; }
+    crate::host::lock();
+    let mut table = unsafe { load(place) };
+    if table == 0 {
+        table = crate::host::memory(PLAIN_SIZE);
+        unsafe { store(place, table) }
+    }
+    crate::host::unlock();
+    table
+}
+
+fn plain_bits(may: u64) -> u64 {
+    if may & READ == 0 || may & (GUARD | CLOCKS) != 0 { 0 } else if may & WRITE != 0 && may & CODE == 0 { READ | WRITE } else { READ }
+}
+
+/// Brings `table` up to date after the table of pages has changed for these bytes. Others may change it at the same time: whoever
+/// is last to write a byte here has looked again since, and found that it is right.
+pub fn renew(pages: u64, table: u64, at: u64, size: u64) {
+    if size == 0 || at >> 47 != 0 { return; }
+    let last = at.wrapping_add(size.wrapping_sub(1));
+    let last = if last < at || last >> 47 != 0 { PLAIN_SIZE - 1 } else { last >> 12 };
+    let first = at >> 12;
+    let first = if first == 0 { 0 } else { first - 1 };
+    loop {
+        crate::host::fence();
+        let mut changed = false;
+        let mut page = first;
+        let mut mine = plain_bits(allowed(pages, page << 12));
+        while page <= last {
+            let next = plain_bits(allowed(pages, (page + 1) << 12));
+            let slot = pointer(table.wrapping_add(page));
+            if unsafe { load(slot as *const u8) } as u64 != mine & next {
+                unsafe { store(slot, (mine & next) as u8) }
+                changed = true;
+            }
+            mine = next;
+            page = page.wrapping_add(1);
+        }
+        if !changed { return; }
+    }
+}
+
+/// x86_plain(state, address, size): what the runtime says after it changed the table of pages.
+pub fn plain(state: u64, address: u64, size: u64) -> u64 {
+    renew(Cpu { at: state }.get(PAGES), plain_table(), address, size);
+    0
+}
+
 /// Whether `size` bytes allow what `need` says. The fault is at the first byte that doesn't.
 pub fn check(cpu: Cpu, address: u64, size: u64, need: u64) -> Result<u64, Stop> {
     let last = address.wrapping_add(size).wrapping_sub(1);

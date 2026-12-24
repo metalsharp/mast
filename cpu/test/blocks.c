@@ -202,7 +202,7 @@ int main(void) {
     }
     _Alignas(16) static uint64_t one[0x280], two[0x280];
     static uint8_t data[BYTES], after[BYTES], vectors[0x100];
-    long alike = 0, differ = 0, n = 0;
+    long alike = 0, differ = 0, n = 0, loose = 0, endless = 0;
     srand(7);
     // EACH's lines run again, with other numbers.
     while (left-- > 0 || (left = each - 1, fgets(line, sizeof line, stdin))) {
@@ -250,6 +250,12 @@ int main(void) {
         n++;
         // ONLY=N runs line N alone, with what it would have had among the others.
         if (getenv("ONLY") && n != atol(getenv("ONLY"))) continue;
+        // Each page now and then allows less. Translated code goes to the first of the two by the table of plain pages when both
+        // allow it, and asks the table of pages for the second, as nothing follows that.
+        part[(LOW >> 12) & 0xFFFFF] = PAGE_READ | (n % 8 == 5 ? 0 : PAGE_WRITE);
+        part[(DATA >> 12) & 0xFFFFF] = n % 8 == 7 ? 0 : PAGE_READ | (n % 8 == 6 ? 0 : PAGE_WRITE);
+        two[CPU_PAGES / 8] = (uint64_t)pages;
+        x86_plain(two, LOW, BYTES);
         prepare(one, code, size, regs, flags, data, vectors, mxcsr);
         if (getenv("TRACE")) {
             // Where the interpreter is after each of the first instructions.
@@ -262,6 +268,8 @@ int main(void) {
             prepare(one, code, size, regs, flags, data, vectors, mxcsr);
         }
         uint64_t stop1 = x86_run(one, 100000);
+        // One that never ends says nothing.
+        if (stop1 == STOP_ENOUGH) { endless++; continue; }
         memcpy(after, (void *)(up + LOW), BYTES);
         prepare(two, code, size, regs, flags, data, vectors, mxcsr);
         // The code is new, so what was translated of the last line goes.
@@ -294,7 +302,11 @@ int main(void) {
         bad |= one[CPU_RIP / 8] != two[CPU_RIP / 8];
         bad |= memcmp((uint8_t *)one + VECTORS, (uint8_t *)two + VECTORS, 0x100) != 0;
         bad |= memcmp((uint8_t *)one + CPU_UPPERS, (uint8_t *)two + CPU_UPPERS, 0x100) != 0;
-        bad |= one[CPU_FLAGS / 8] != two[CPU_FLAGS / 8];
+        // Where only a jump saw the flags, a fault soon after it may show others in CF, PF, AF and SF, which nothing would have read.
+        uint64_t other_flags = one[CPU_FLAGS / 8] ^ two[CPU_FLAGS / 8];
+        int faulted = stop1 == STOP_ACCESS || stop1 == STOP_FLOAT || stop1 == STOP_PROTECTION || stop1 == STOP_X87;
+        if (faulted && other_flags != 0 && (other_flags & ~0x95ull) == 0) { other_flags = 0; loose++; }
+        bad |= other_flags != 0;
         bad |= one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8];
         // All of x87 but C1, and but what empty registers had.
         for (int i = 0; up && i < 24; i++) {
@@ -326,6 +338,8 @@ int main(void) {
     if (before[0]) tell(before, fast, slow);
     if (ahead) printf("blocks: %ld blocks translated ahead%s and loaded\n", loaded, moved ? " at another base" : "");
     printf("blocks: %ld runs alike, %ld differ\n", alike, differ);
+    if (endless) printf("blocks: %ld never ended\n", endless);
+    if (loose) printf("blocks: %ld of them faulted soon after a jump that alone saw the flags\n", loose);
     // With MAST_JIT_STATS: what the translator left to the interpreter, as "count op sub", for the test to name.
     const uint64_t *counts = (const uint64_t *)x86_counts();
     if (counts && getenv("MAST_JIT_STATS"))

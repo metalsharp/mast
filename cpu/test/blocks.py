@@ -6,7 +6,7 @@
 # jumps skip ahead within a run, and some instructions are ones that the translator leaves to the interpreter. With
 # `each`, every line has one instruction and its name, COUNT for each form that FORMS and WHOLE have, and now and then
 # others after it that show what it did. `frames` instead of it, for 32-bit code, makes functions' prologues, accesses at
-# small offsets from registers that move, and epilogues, near the ends of pages. With NARROW set in the environment the code is 32-bit code.
+# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps. With NARROW set in the environment the code is 32-bit code.
 import os
 import random
 import sys
@@ -855,8 +855,74 @@ def frames(r, regs):
     return code, []
 
 
+CONSTANTS = [0, 1, 2, 4, 5, 7, 8, 0x10, 0x18, 0x7F, 0x80, 0xFF, 0x100, 0xFFF, 0x1000, 0x1001, 0x7000, 0xFFFF, 0x10000, 0xFFF000, 0x1000000, 0x55555555, 0x0F0F0F0F, 0x3C3C3C3C,
+             0x00FF00FF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFF0, 0xFFFFFFE8, 0xFFFFF000, 0xFFFFE000, 0xFFFFEFFF, 0xFF000000, 0x80000001, 0xFFFF0001]
+
+
+def with_constant(r, op, size, reg, memory=False):
+    """add to cmp, or test with 8 for `op`, of a register or memory and a constant, mostly one that arm64 has or nearly has."""
+    reg = 3 if memory else not_bh(reg, size)
+    value = r.choice(CONSTANTS) if r.random() < 0.8 else r.getrandbits(32)
+    tail = at_data(op & 7 if op < 8 else 0, r.randrange(0, 0x70)) if memory else direct(op & 7 if op < 8 else 0, reg)
+    start = size_prefix(size) + rex(size == 3, 0, reg, size == 0 and not memory and 4 <= reg <= 7 and r.random() < 0.7)
+    if op < 8 and size and (value < 0x80 or value >= 0xFFFFFF80) and r.random() < 0.8:
+        return start + [0x83] + tail + [value & 0xFF]
+    return start + ([0xF6 if size == 0 else 0xF7] if op == 8 else [0x80 if size == 0 else 0x81]) + tail + list(value.to_bytes(4, "little"))[:[1, 2, 4, 4][size]]
+
+
+def compared(r, regs=None):
+    """An instruction that sets the flags, a conditional jump on them, mostly at once, and on both of its ways moves and one that sets
+    them again, mostly: then nothing but the jump sees them."""
+    def sets():
+        size, k, d = pick_size(r) if r.random() < 0.8 else 0, r.random(), r.choice(FREE)
+        if k < 0.35:
+            return with_constant(r, r.choice([0, 1, 4, 5, 6, 7, 7, 7, 8]), size, d, r.random() < 0.2)
+        if k < 0.5:
+            s = d if r.random() < 0.6 else r.choice(FREE)
+            s, d = not_bh(s, size), not_bh(d, size)
+            return size_prefix(size) + rex(size == 3, s, d, size == 0 and r.random() < 0.7) + [0x84 if size == 0 else 0x85] + direct(s, d)
+        if k < 0.6:
+            size = max(size, 2)
+            return rex(size == 3, 0, d) + ([0xFF] + direct(r.randrange(2), d) if r.random() < 0.8 else [0xF7] + direct(3, d))
+        if k < 0.65:
+            return size_prefix(size) + rex(size == 3, 0, 3) + [0xFE if size == 0 else 0xFF] + at_data(r.randrange(2), r.randrange(0, 0x70))
+        return operand(r, size, r.choice(FREE), [r.choice([0, 1, 4, 5, 6, 7, 7, 7]) * 8 + (0 if size == 0 else 1) + (2 if r.random() < 0.3 else 0)])
+
+    def moves(most, memory):
+        code = []
+        for _ in range(r.randrange(most)):
+            a, b = r.choice(FREE), r.choice(FREE)
+            k = r.randrange(7 if memory else 4)
+            code += rex(True, a, b) + [0x89] + direct(a, b) if k == 0 else rex(False, a, b) + [0x8B] + direct(a, b) if k == 1 \
+                else rex(False, a, b, True) + [0x0F, 0xB6] + direct(a, b if not NARROW else b & 3) if k == 2 else rex(True, a, b) + [0x8D] + ([0x40 | (a & 7) << 3 | (b & 7), 9] if b & 7 != 4 else [0x44 | (a & 7) << 3, 0x24, 9]) if k == 3 \
+                else rex(True, a, 3) + [0x8B] + at_data(a, r.randrange(0, 0x70)) if k == 4 else rex(True, a, 3) + [0x89] + at_data(a, r.randrange(0, 0x70)) if k == 5 else [0x50 | a & 7, 0x58 | b & 3 & ~1]
+        return code
+
+    def way():
+        # Or one that sees them.
+        return moves(4, True) + (scalar_float(r) if r.random() < 0.2 else []) + (sets() if r.random() < 0.85 else rex(False, 0, 0) + [0x0F, 0x90 + r.randrange(16)] + direct(0, r.randrange(3)) if r.random() < 0.7 else [0x9C, 0x58])
+    if regs is not None and r.random() < 0.5:
+        for i in FREE:
+            regs[i] = r.choice([0, 1, 2, 0xFF, 0x80, 0x7FFFFFFF, 0x80000000, (1 << 63) - 1, 1 << 63, (1 << 64) - 1, r.getrandbits(8)])
+    one, two = way(), way()
+    return sets() + (moves(3, False) if r.random() < 0.3 else []) + [0x70 + r.randrange(16), len(one)] + one + two
+
+
+def shuffles():
+    """Every constant of shufps, shufpd, pshufd, pshuflw and pshufhw and of their forms with three registers, with the registers alike and not."""
+    for d, a, b in ((0, 0, 1), (0, 0, 0), (2, 3, 4), (2, 3, 2), (2, 2, 3), (2, 3, 3)):
+        for how in range(256):
+            code = [] if d != a else rex(False, d, b) + [0x0F, 0xC6] + direct(d, b) + [how]
+            code += [0xC5, 0x80 | (~a & 15) << 3, 0xC6] + direct(d, b) + [how] + [0xC5, 0x80 | (~a & 15) << 3 | 4, 0xC6] + direct(d, b) + [how]
+            if a == 0 or d != a:
+                code += [0xC5, 0x80 | (~a & 15) << 3 | 1, 0xC6] + direct(d, b) + [how & 3]
+                for prefix in (0x66, 0xF2, 0xF3):
+                    code += [prefix, 0x0F, 0x70] + direct(d, b) + [how] + [prefix, 0x0F, 0x70] + direct(5, d) + [how ^ 0x1B]
+            yield code
+
+
 def run(r):
-    parts = [x87_run(r) if NARROW and r.random() < 0.2 else mmx_run(r) if NARROW and r.random() < 0.1 else (narrow_only(r) if NARROW else addressing(r)) if r.random() < (0.3 if NARROW else 0.1) else vex(r, r.choice(VEX)) if r.random() < 0.2 else beside(r, r.choice(BESIDE)) if r.random() < 0.03 else instruction(r) for _ in range(r.randrange(4, 40))]
+    parts = [compared(r) if r.random() < 0.12 else x87_run(r) if NARROW and r.random() < 0.2 else mmx_run(r) if NARROW and r.random() < 0.1 else (narrow_only(r) if NARROW else addressing(r)) if r.random() < (0.3 if NARROW else 0.1) else vex(r, r.choice(VEX)) if r.random() < 0.2 else beside(r, r.choice(BESIDE)) if r.random() < 0.03 else instruction(r) for _ in range(r.randrange(4, 40))]
     size = lambda part: len(part(0)) if callable(part) else len(part)
     code = []
     sites = []
@@ -874,9 +940,14 @@ def main():
         WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
     WHOLE.update({"vex%d.%d.%02x%s.%s" % (it[0], it[1], it[5], "" if it[6] is None else "/%d" % it[6], it[2]): lambda r, regs, it=it: vex(r, it) for it in VEX})
     WHOLE.update({"beside%x.%s" % (it[0] or 0, bytes(it[1]).hex()): lambda r, regs, it=it: beside(r, it) for it in BESIDE})
+    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r)})
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
-    each = [None] * count if len(sys.argv) < 4 else [["frames"]] * count if sys.argv[3] == "frames" else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
+    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
+    if sys.argv[3:] == ["shuffles"]:
+        for code in shuffles():
+            print("".join("%02x" % b for b in code + [0xCC]), " ".join("%x" % v for v in [0, 0, 0, DATA, DATA + 0xF00] + [0] * 11), "202")
+        return
     for name in each:
         regs = [r.choice([r.getrandbits(64), r.getrandbits(8), r.getrandbits(32), 0, 1, (1 << 63), (1 << 64) - 1]) for _ in range(16)]
         regs[3] = DATA
@@ -886,6 +957,8 @@ def main():
         elif name[0] == "frames":
             code, sites = frames(r, regs)
             code, name = code + [0xCC], None
+        elif name[0] == "compared" and sys.argv[3] == "compared":
+            code, sites, name = WHOLE["compared"](r, regs) + [0xCC], [], None
         else:
             code, sites = (WHOLE[name[0]](r, regs) if name[0] in WHOLE else form(r, *name[1:])) + [0xCC], []
         flags = 0x202 | (r.getrandbits(12) & 0x8D5) | (0x400 if r.random() < 0.02 else 0)

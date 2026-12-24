@@ -91,6 +91,7 @@ tests/locale/run.sh               # the user's locale and languages, and the key
 tests/exit/m5.sh                  # M5's exit test, with a game of your own
 tests/exit/m4.sh                  # M4's exit test: Notepad++, PuTTY and 7-Zip through Mast.app
 tests/speed/budgets.sh            # the speed budgets, measured
+tests/speed/kernels.sh            # translated code beside native code of the same C file
 api-layer/build.sh api-layer/m0   # a Windows API function in Rattle, to build/m0.o
 api-layer/build.sh api-layer/numbers
 api-layer/test/run.sh             # calls both from assembly, from C and from many threads

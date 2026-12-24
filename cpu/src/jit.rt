@@ -6,8 +6,11 @@
 //!
 //! A block in the cache has a record before its code: where its guest code starts and ends, and the jumps of other
 //! blocks that were made to go straight to it. An exit to EXIT_BRANCH is a `bl` with the guest's address after it;
-//! once the block that it leads to is translated, the `bl` becomes a `b` to it. Dropping a block puts the `bl`
-//! back. Memory of the cache is never used again, so a thread that is still in a dropped block finishes it.
+//! once the block that it leads to is translated, the `bl` becomes a `b` to it. That of a call, an exit to EXIT_CALL, stays
+//! a `bl`, whose return is the processor's own too. A jump onward, to a higher address, goes past the words at the block's
+//! start that look whether the thread is asked to stop: no loop is without a jump back. A conditional branch that is taken
+//! goes to an exit too, and straight to the block once that exit does. Dropping a block puts the exit's
+//! `bl` back. Memory of the cache is never used again, so a thread that is still in a dropped block finishes it.
 //!
 //! Writing a page that has translated code stops the writer with CODE_WRITTEN, see `memory`. The blocks of that
 //! page are dropped, and the write goes on.
@@ -26,7 +29,7 @@ use crate::host;
 use crate::decode::{Insn, decode_at, point};
 use crate::memory::{EXECUTE, GUARD, allowed, peek};
 use crate::state::{Cpu, FAULT_AT, PAGES, RIP, Stop};
-use crate::translate::{self, CHECK_KINDS, WIDE_KINDS, EXIT_BRANCH, EXIT_INTERPRET, EXIT_SAFEPOINT, EXIT_STOP, T};
+use crate::translate::{self, PAST_SAFEPOINT, TAKEN_BACK, CHECK_KINDS, WIDE_KINDS, EXIT_BRANCH, EXIT_CALL, EXIT_CALL_ONWARD, EXIT_INDIRECT, EXIT_INTERPRET, EXIT_ONWARD, EXIT_RETURN, EXIT_SAFEPOINT, EXIT_TAKEN, EXIT_TAKEN_ONWARD, EXIT_STOP, LAST_EXIT, T, exit_slot};
 
 const ENTRY_BITS: u64 = 22;
 const ENTRIES: u64 = 1 << ENTRY_BITS;
@@ -55,8 +58,9 @@ const END: u64 = 16;
 const EXITS: u64 = 24;
 const EXIT_TABLE: u64 = 1024;
 const EXIT_ROOM: u64 = 8192;
-const STOP_PLACE: u64 = 80;
+/// In a table of exits, the ones for a block that is too far for a branch, and for a call of one.
 const FAR_PLACE: u64 = 88;
+const FAR_CALL_PLACE: u64 = 128;
 /// Code that goes to the interpreter with the guest at x9. The table has it for an address whose first
 /// instruction can't be translated.
 pub const HERE: u64 = 56;
@@ -301,11 +305,17 @@ fn put_exits(r: u64, at: u64, exits: u64, table: u64) {
     let mut c = Code { at, end: at.wrapping_add(EXIT_ROOM) };
     let leave = host::leave();
     // EXIT_BRANCH: the guest's address follows the `bl`, which is the jump to make straight later.
-    set(exits, c.here());
-    c.put(memory(3, LOAD, 9, 30, 0));
-    c.put(add_sub_imm(true, true, false, 13, 30, 4, false));
-    c.put(movz(true, false, 12, 0, 0));
-    jump(&mut c, leave);
+    // Each kind has its own code, as what a jump goes to says of which kind it is.
+    let mut kind = EXIT_BRANCH;
+    while kind != EXIT_INTERPRET {
+        set(exits.wrapping_add(exit_slot(kind)), c.here());
+        c.put(add_sub_imm(true, true, false, 13, 30, 4, false));
+        // After the `bl` of a call is an exit of 12 bytes for the return, and then the address.
+        c.put(if is_call(kind) { memory(3, LOAD, 9, 13, 16) } else { memory(3, LOAD, 9, 30, 0) });
+        c.put(movz(true, false, 12, EXIT_BRANCH, 0));
+        jump(&mut c, leave);
+        kind = match kind { EXIT_BRANCH => EXIT_ONWARD, EXIT_ONWARD => EXIT_CALL, EXIT_CALL => EXIT_CALL_ONWARD, EXIT_CALL_ONWARD => EXIT_RETURN, EXIT_RETURN => EXIT_TAKEN, EXIT_TAKEN => EXIT_TAKEN_ONWARD, _ => EXIT_INTERPRET };
+    }
     // EXIT_INTERPRET and EXIT_SAFEPOINT: the same, with no jump to make straight.
     set(exits.wrapping_add(8), c.here());
     c.put(memory(3, LOAD, 9, 30, 0));
@@ -318,7 +328,7 @@ fn put_exits(r: u64, at: u64, exits: u64, table: u64) {
     c.put(movz(true, false, 12, EXIT_SAFEPOINT, 0));
     jump(&mut c, leave);
     // EXIT_STOP: an instruction that stops the guest, syscall or int3, is done. x13 says which.
-    set(exits.wrapping_add(STOP_PLACE), c.here());
+    set(exits.wrapping_add(exit_slot(EXIT_STOP)), c.here());
     c.put(memory(3, LOAD, 9, 30, 0));
     c.put(memory(3, LOAD, 13, 30, 8));
     c.put(movz(true, false, 12, EXIT_STOP, 0));
@@ -328,7 +338,12 @@ fn put_exits(r: u64, at: u64, exits: u64, table: u64) {
     c.put(movz(true, false, 13, 0, 0));
     c.put(movz(true, false, 12, EXIT_INTERPRET, 0));
     jump(&mut c, leave);
-    // The same as EXIT_BRANCH for a block that is too far away to go straight to: it is looked for as below.
+    // The same as EXIT_CALL and EXIT_BRANCH for a block that is too far away to go straight to: it is looked for as below.
+    set(exits.wrapping_add(FAR_CALL_PLACE), c.here());
+    c.put(add_sub_imm(true, true, false, 16, 30, 4, false));
+    c.put(memory(3, LOAD, 9, 16, 16));
+    let from = c.here();
+    c.put(branch(from, from + 8, false));
     set(exits.wrapping_add(FAR_PLACE), c.here());
     c.put(memory(3, LOAD, 9, 30, 0));
     // EXIT_INDIRECT: the guest is at x9. A block that one of the first places of the table has goes on at once.
@@ -514,28 +529,32 @@ fn take_bench(r: u64) -> u64 {
 fn fake_exits(at: u64) {
     let table = at.wrapping_add(FAKE_EXITS);
     let mut kind = 0u64;
-    while kind < 4 { set(table.wrapping_add(kind << 3), at.wrapping_add(FAKE_BASE).wrapping_add(kind << 2)); kind = kind.wrapping_add(1); }
-    set(table.wrapping_add(STOP_PLACE), at.wrapping_add(FAKE_BASE).wrapping_add(EXIT_STOP << 2));
+    while kind <= LAST_EXIT { set(table.wrapping_add(exit_slot(kind)), at.wrapping_add(FAKE_BASE).wrapping_add(kind << 2)); kind = kind.wrapping_add(1); }
     kind = 0;
     while kind < CHECK_KINDS + WIDE_KINDS {
-        set(table.wrapping_add(translate::CHECKS + (kind << 3)), at.wrapping_add(FAKE_BASE).wrapping_add((EXIT_STOP + 1 + kind) << 2));
+        set(table.wrapping_add(translate::CHECKS + (kind << 3)), at.wrapping_add(FAKE_BASE).wrapping_add((LAST_EXIT + 1 + kind) << 2));
         kind = kind.wrapping_add(1);
     }
 }
 /// The exit that the word `w` at `at` branches to, of those of `fake_exits(base)`: its kind, and 256 if it is a `bl`.
-/// The checks and the routines for wide numbers are the kinds after EXIT_STOP.
+/// The checks and the routines for wide numbers are the kinds after LAST_EXIT.
 /// All ones if it does nothing like that.
 fn exit_of(base: u64, at: u64, w: u64) -> u64 {
     if w & 0x7C000000 != 0x14000000 { return 0xFFFFFFFFFFFFFFFF; }
     let offset = (w & 0x3FFFFFF) << 2;
     let signed = if offset & 0x8000000 != 0 { offset | 0xFFFFFFFFF0000000 } else { offset };
     let kind = at.wrapping_add(signed).wrapping_sub(base.wrapping_add(FAKE_BASE)) >> 2;
-    if kind > EXIT_STOP + CHECK_KINDS + WIDE_KINDS { 0xFFFFFFFFFFFFFFFF } else { kind | ((w >> 31) << 8) }
+    if kind > LAST_EXIT + CHECK_KINDS + WIDE_KINDS { 0xFFFFFFFFFFFFFFFF } else { kind | ((w >> 31) << 8) }
 }
-/// How many bytes such an exit has: the guest's address follows a `bl`, and for EXIT_STOP the stop too.
-fn exit_size(exit: u64) -> u64 { if exit >> 8 == 0 || exit & 0xFF > EXIT_STOP { 4 } else if exit & 0xFF == EXIT_STOP { 20 } else { 12 } }
+/// How many bytes such an exit has: the guest's address follows most `bl`, and for EXIT_STOP the stop too, and for
+/// EXIT_RETURN what the call before it goes to.
+fn exit_size(exit: u64) -> u64 {
+    let kind = exit & 0xFF;
+    if exit >> 8 == 0 || kind > LAST_EXIT || is_call(kind) || kind == EXIT_INDIRECT { 4 } else if kind == EXIT_STOP || kind == EXIT_RETURN { 20 } else { 12 }
+}
+fn is_call(kind: u64) -> bool { kind == EXIT_CALL || kind == EXIT_CALL_ONWARD }
 fn exit_place(exits: u64, kind: u64) -> u64 {
-    get(exits.wrapping_add(if kind > EXIT_STOP { translate::CHECKS + ((kind - EXIT_STOP - 1) << 3) } else if kind == EXIT_STOP { STOP_PLACE } else { kind << 3 }))
+    get(exits.wrapping_add(if kind > LAST_EXIT { translate::CHECKS + ((kind - LAST_EXIT - 1) << 3) } else { exit_slot(kind) }))
 }
 
 /// Puts the block that ends at `end` on the bench into the code cache. 0 if it doesn't fit now. The lock is held.
@@ -685,6 +704,7 @@ fn translate(cpu: Cpu, r: u64, rip: u64) -> u64 {
 fn mark(cpu: Cpu, low: u64, high: u64, on: bool) {
     let pages = cpu.get(PAGES);
     let mut page = low & !0xFFF;
+    let mut changed = false;
     while page < high {
         if page >> 47 == 0 {
             let part = get(pages.wrapping_add((page >> 32) << 3));
@@ -692,11 +712,13 @@ fn mark(cpu: Cpu, low: u64, high: u64, on: bool) {
                 let at = part.wrapping_add((page >> 12) & 0xFFFFF);
                 let old = unsafe { load(at as usize as *const u8) } as u64;
                 let new = if on { old | translate::CODE } else { old & !translate::CODE };
-                if new != old { unsafe { store(at as usize as *mut u8, new as u8) } }
+                if new != old { unsafe { store(at as usize as *mut u8, new as u8) } changed = true; }
             }
         }
         page = page.wrapping_add(0x1000);
     }
+    let table = get(host::plain());
+    if changed && table != 0 { crate::memory::renew(pages, table, low, high.wrapping_sub(low)); }
 }
 
 /// After an exit to EXIT_BRANCH from the jump at `site`: makes it go straight to the next block.
@@ -709,7 +731,7 @@ pub fn chain(cpu: Cpu, r: u64, site: u64, rip: u64) {
         host::writable(1);
         let done = straighten(r, site, target);
         host::writable(0);
-        if done { host::flush(site, 4); } else { set(r.wrapping_add(WANT), 1); }
+        if done { host::flush(site.wrapping_sub(TAKEN_BACK), TAKEN_BACK + 4); } else { set(r.wrapping_add(WANT), 1); }
     }
     host::unlock();
 }
@@ -833,10 +855,18 @@ fn loosen(r: u64, record: u64, low: u64, high: u64) {
     if c == 0 { return; }
     set(record.wrapping_add(BLOCK_CHAINS), 0);
     while c != 0 {
-        let site = get(c) & 0xFFFFFFFFFFFF;
+        let (site, taken) = (get(c) & 0xFFFFFFFFFFFC, get(c) & 1 != 0);
         if (site < low || site >= high) && serial(r, site) == get(c) >> 48 {
-            put_word(site, branch(site, get(exits_near(r, site).wrapping_add(EXIT_BRANCH * 8)), true));
+            let word = word_at(site);
+            let (call, onward) = (word >> 31 != 0, word != branch(site, record.wrapping_add(BLOCK_RECORD), word >> 31 != 0));
+            let kind = if call { if onward { EXIT_CALL_ONWARD } else { EXIT_CALL } } else if taken { if onward { EXIT_TAKEN_ONWARD } else { EXIT_TAKEN } } else if onward { EXIT_ONWARD } else { EXIT_BRANCH };
+            put_word(site, branch(site, exit_place(exits_near(r, site), kind), true));
             host::flush(site, 4);
+            if taken {
+                let before = site.wrapping_sub(TAKEN_BACK);
+                put_word(before, retarget(word_at(before), before, site));
+                host::flush(before, 4);
+            }
         }
         let next = get(c.wrapping_add(8));
         set(c.wrapping_add(8), get(r.wrapping_add(CHAIN_FREE)));
@@ -1141,19 +1171,19 @@ pub fn template(state: u64, to: u64, size: u64) -> u64 {
     t.c.at.wrapping_sub(to)
 }
 
-/// Empties the thread's shadow stack of returns, see `translate::SHADOW`, unless it is from the cache as it is now:
+/// Forgets where the thread's calls return to, see `translate::SHADOW`, unless it is from the cache as it is now:
 /// a collection may have dropped the code its pairs name. Collections happen only while no thread runs translated
 /// code, so a look as a thread starts to is enough. `always` empties it anyway.
 pub fn fresh_shadow(cpu: Cpu, r: u64, always: bool) {
     let epoch = get(r.wrapping_add(COLLECTIONS)).wrapping_add(1);
     if !always && cpu.get(translate::SHADOW_EPOCH) == epoch { return; }
     let mut i = 0u64;
-    while i < translate::SHADOW_BYTES { cpu.set(translate::SHADOW.wrapping_add(i), 0); i = i.wrapping_add(8); }
-    cpu.set(translate::SHADOW_TOP, 0);
+    // No return goes to this address: it isn't canonical, and has more bits than 32.
+    while i < translate::SHADOW_BYTES { cpu.set(translate::SHADOW.wrapping_add(i), 1 << 62); i = i.wrapping_add(8); }
     cpu.set(translate::SHADOW_EPOCH, epoch);
 }
 
-/// x86_shadow_reset(state): empties the thread's shadow stack, after a collection that the thread didn't see.
+/// x86_shadow_reset(state): forgets where the thread's calls return to, after a collection that the thread didn't see.
 pub fn shadow_reset(state: u64) -> u64 {
     let r = get(host::global());
     if r != 0 { fresh_shadow(Cpu { at: state }, r, true); }
@@ -1176,6 +1206,7 @@ pub fn translated(state: u64, count: u64) -> u64 {
     host::flush(at, t.c.at.wrapping_sub(at));
     host::unlock();
     if stop == 0 { return 0; }
+    cpu.set(crate::state::PLAIN, crate::memory::plain_table());
     // The test area is used again, so no pair may name it later.
     fresh_shadow(cpu, r, true);
     if cpu.narrow() { crate::x87::gather(cpu); }
@@ -1686,12 +1717,17 @@ fn take_some(cpu: Cpu, r: u64, shelf: u64, i: u64, rip: u64) -> u64 {
 /// Makes the jump at `site` go to the block at `target`, which remembers it, if there is room for that. One that is too
 /// far away is looked for in the table each time, and needn't remember. The cache is writable, and the lock held.
 fn straighten(r: u64, site: u64, target: u64) -> bool {
-    if !reaches(site, target) {
-        put_word(site, branch(site, get(exits_near(r, site).wrapping_add(FAR_PLACE)), true));
+    let (word, exits) = (word_at(site), exits_near(r, site));
+    let to = |kind: u64| word == branch(site, exit_place(exits, kind), true);
+    let onward = to(EXIT_ONWARD) || to(EXIT_CALL_ONWARD) || to(EXIT_RETURN) || to(EXIT_TAKEN_ONWARD);
+    let taken = to(EXIT_TAKEN) || to(EXIT_TAKEN_ONWARD);
+    let call = to(EXIT_CALL) || to(EXIT_CALL_ONWARD);
+    // Another thread may have come this way.
+    if !onward && !call && !taken && !to(EXIT_BRANCH) { return true; }
+    if !reaches(site, target) || !reaches(site, target.wrapping_add(PAST_SAFEPOINT)) {
+        put_word(site, branch(site, get(exits.wrapping_add(if call { FAR_CALL_PLACE } else { FAR_PLACE })), true));
         return true;
     }
-    // Another thread may have come this way.
-    if word_at(site) == branch(site, target, false) { return true; }
     let mut c = get(r.wrapping_add(CHAIN_FREE));
     if c != 0 { set(r.wrapping_add(CHAIN_FREE), get(c.wrapping_add(8))); } else {
         c = get(r.wrapping_add(CHAIN_AT));
@@ -1699,10 +1735,14 @@ fn straighten(r: u64, site: u64, target: u64) -> bool {
         set(r.wrapping_add(CHAIN_AT), c.wrapping_add(16));
     }
     let record = target.wrapping_sub(BLOCK_RECORD);
-    set(c, site | (serial(r, site) << 48));
+    set(c, site | (taken as u64) | (serial(r, site) << 48));
     set(c.wrapping_add(8), get(record.wrapping_add(BLOCK_CHAINS)));
     set(record.wrapping_add(BLOCK_CHAINS), c);
-    put_word(site, branch(site, target, false));
+    let to = if onward { target.wrapping_add(PAST_SAFEPOINT) } else { target };
+    put_word(site, branch(site, to, call));
+    // The conditional branch goes there without this one, if it reaches that far.
+    let before = site.wrapping_sub(TAKEN_BACK);
+    if taken && reaches_near(before, to) { put_word(before, retarget(word_at(before), before, to)); }
     true
 }
 
@@ -1775,7 +1815,7 @@ fn take(r: u64, shelf: u64, e: u64, rip: u64, sites: u64, jumps: &mut u64) -> u6
     while f < fixed {
         let w = word_at(fixups.wrapping_add(f << 2));
         let (site, exit) = (w & 0xFFFF, w >> 16);
-        let to = if exit & 0xFF > EXIT_STOP + CHECK_KINDS + WIDE_KINDS { 0 } else { exit_place(exits, exit & 0xFF) };
+        let to = if exit & 0xFF > LAST_EXIT + CHECK_KINDS + WIDE_KINDS { 0 } else { exit_place(exits, exit & 0xFF) };
         let from = block.wrapping_add(site);
         if site >= length || site & 3 != 0 || to == 0 || !reaches(from, to) { good = false; break; }
         put_word(copy.wrapping_add(site), branch(from, to, exit >> 8 == 1));
@@ -1807,10 +1847,13 @@ fn take(r: u64, shelf: u64, e: u64, rip: u64, sites: u64, jumps: &mut u64) -> u6
         let w = word_at(fixups.wrapping_add(f << 2));
         f = f.wrapping_add(1);
         let site = w & 0xFFFF;
-        if w >> 16 != EXIT_BRANCH | 256 || site.wrapping_add(12) > length { continue; }
+        let kind = (w >> 16) ^ 256;
+        if kind != EXIT_BRANCH && kind != EXIT_ONWARD && kind != EXIT_RETURN && kind != EXIT_TAKEN && kind != EXIT_TAKEN_ONWARD && !is_call(kind) { continue; }
+        let address = site.wrapping_add(if is_call(kind) { 16 } else { 4 });
+        if address.wrapping_add(8) > length { continue; }
         let at = sites.wrapping_add(*jumps << 4);
         set(at, block.wrapping_add(site));
-        set(at.wrapping_add(8), word_at(copy.wrapping_add(site).wrapping_add(4)) | (word_at(copy.wrapping_add(site).wrapping_add(8)) << 32));
+        set(at.wrapping_add(8), word_at(copy.wrapping_add(address)) | (word_at(copy.wrapping_add(address).wrapping_add(4)) << 32));
         *jumps = (*jumps).wrapping_add(1);
     }
     host::copy(block, copy, length);

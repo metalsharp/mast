@@ -19,6 +19,7 @@
 // 1 for a 32-bit program, 0 for a 64-bit one, in every thread as x86_mode was told. The upper halves of the registers
 // and of RIP have to be 0 then.
 #define CPU_NARROW 0xE0
+// 0xE8 to 0x100 are the translator's own.
 #define CPU_VECTORS 0x100
 #define CPU_X87_CONTROL 0x200
 #define CPU_X87_STATUS 0x208
@@ -92,6 +93,9 @@ extern uint64_t (*x86_unpacker)(uint8_t *to, uint64_t size, const uint8_t *from,
 uint64_t x86_template(uint64_t *state, uint32_t *to, uint64_t size);
 // Drops the translations of guest code from `address` on, before its pages change or the host writes them.
 uint64_t x86_forget(uint64_t *state, uint64_t address, uint64_t size);
+// Has to follow every change of the table of pages from `address` on, but for a new page that nothing reached yet: tells
+// translated code what it may go to without a further look.
+uint64_t x86_plain(uint64_t *state, uint64_t address, uint64_t size);
 extern const uint16_t x86_opcodes[];
 extern const uint64_t x86_forms[];
 #endif

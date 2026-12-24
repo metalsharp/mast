@@ -6,7 +6,7 @@
 //!
 //! A register number 31 is the zero register in all of these: none of them uses the stack pointer.
 
-use core::operations::store;
+use core::operations::{load, store};
 
 pub const ZR: u64 = 31;
 
@@ -35,6 +35,8 @@ pub const ASR: u64 = 2;
 pub struct Code { pub at: u64, pub end: u64 }
 
 impl Code {
+    /// The word put last.
+    pub fn last(&self) -> u64 { let w: u32 = unsafe { load(self.at.wrapping_sub(4) as usize as *const u32) }; w as u64 }
     pub fn room(&self, words: u64) -> bool { self.at.wrapping_add(words << 2) <= self.end }
     pub fn put(&mut self, word: u64) {
         if self.at.wrapping_add(4) <= self.end {
@@ -72,6 +74,33 @@ pub const ANDS: u64 = 3;
 pub fn logic(wide: bool, op: u64, invert: bool, d: u64, n: u64, m: u64, shift: u64, amount: u64) -> u64 {
     sf(wide) | (op << 29) | (0x0A << 24) | (shift << 22) | ((invert as u64) << 21) | (m << 16) | ((amount & 63) << 10) | (n << 5) | d
 }
+
+/// The bits of and, orr, eor and ands with the constant `value`, or 0 if they can't have it: it has to be a run of ones,
+/// turned by any number of places, in 2, 4, 8, 16, 32 or 64 bits that repeat.
+pub fn mask(wide: bool, value: u64) -> u64 {
+    let v = if wide { value } else { (value & 0xFFFFFFFF) | (value << 32) };
+    if v == 0 || v == 0xFFFFFFFFFFFFFFFF { return 0; }
+    let mut size = 64u64;
+    while size > 2 {
+        let half = size >> 1;
+        let low = (1u64 << (half as u32)).wrapping_sub(1);
+        if (v & low) != ((v >> (half as u32)) & low) { break; }
+        size = half;
+    }
+    let all = 0xFFFFFFFFFFFFFFFFu64 >> ((64 - size) as u32);
+    let one = v & all;
+    let ones = one.count_ones() as u64;
+    // Where the run starts: it may go on from the top at the bottom.
+    let start = if one & 1 == 0 { one.trailing_zeros() as u64 } else { ((!one & all).trailing_zeros() as u64).wrapping_add(size.wrapping_sub(ones)) & (size - 1) };
+    let run = 0xFFFFFFFFFFFFFFFFu64 >> ((64 - ones) as u32);
+    let turned = if start == 0 { run } else { ((run << (start as u32)) | (run >> ((size - start) as u32))) & all };
+    if turned != one { return 0; }
+    let turn = size.wrapping_sub(start) & (size - 1);
+    let count = (!(size << 1).wrapping_sub(1) & 0x3F) | (ones - 1);
+    0x12000000 | (((size == 64) as u64) << 22) | (turn << 16) | (count << 10)
+}
+/// and, orr, eor, ands with what `mask` gave.
+pub fn logic_mask(wide: bool, op: u64, d: u64, n: u64, mask: u64) -> u64 { sf(wide) | (op << 29) | mask | (n << 5) | d }
 
 pub fn mov(wide: bool, d: u64, m: u64) -> u64 { logic(wide, ORR, false, d, ZR, m, 0, 0) }
 
@@ -123,8 +152,29 @@ pub const LOAD: u64 = 1;
 pub const LOAD_SIGNED: u64 = 2;
 pub const LOAD_SIGNED_32: u64 = 3;
 
+/// ldr of 64 bits from `from`, within 1 MB of `at`.
+pub fn load_near(t: u64, at: u64, from: u64) -> u64 { 0x58000000 | (((from.wrapping_sub(at) >> 2) & 0x7FFFF) << 5) | t }
+
 pub fn memory(size: u64, kind: u64, t: u64, n: u64, offset: u64) -> u64 {
     (size << 30) | (0x39 << 24) | (kind << 22) | (((offset >> (size as u32)) & 0xFFF) << 10) | (n << 5) | t
+}
+/// `word`, a load or store at x9 as `memory` and `fp_memory` make it with no offset, at what `before` puts into x9 instead: another
+/// register, or one plus or minus a constant below 4096. It is 0 if `before` is something else, or it doesn't fit.
+pub fn folded(before: u64, word: u64) -> u64 {
+    if word & 0x3BBFFFE0 != 0x39000120 && word & 0x3BBFFFE0 != 0x39800120 { return 0; }
+    let register = before & 0xFFE0FFFF == 0xAA0003E9;
+    let minus = before & 0xFFC0001F == 0xD1000009;
+    if !register && !minus && before & 0xFFC0001F != 0x91000009 { return 0; }
+    let n = if register { (before >> 16) & 31 } else { (before >> 5) & 31 };
+    if n == 31 { return 0; }
+    let offset = if register { 0 } else { (before >> 10) & 0xFFF };
+    let simd = (word >> 26) & 1 != 0;
+    let size = if simd && word >> 30 == 0 { 4 } else { word >> 30 };
+    let bare = (word & !(31u64 << 5)) | (n << 5);
+    if !minus && offset & ((1u64 << (size as u32)) - 1) == 0 { return bare | ((offset >> (size as u32)) << 10); }
+    if offset > if minus { 256 } else { 255 } { return 0; }
+    let signed = if minus { 0u64.wrapping_sub(offset) } else { offset };
+    (bare & !(1u64 << 24)) | ((signed & 0x1FF) << 12)
 }
 /// The same at `n` plus `m` shifted by the size.
 pub fn memory_indexed(size: u64, kind: u64, t: u64, n: u64, m: u64) -> u64 {
@@ -133,6 +183,8 @@ pub fn memory_indexed(size: u64, kind: u64, t: u64, n: u64, m: u64) -> u64 {
 
 /// ldp of two registers of 8 bytes at `n` plus `offset`, below 512: at once, if that is a multiple of 16.
 pub fn load_pair(t: u64, u: u64, n: u64, offset: u64) -> u64 { 0xA9400000 | ((offset >> 3) << 15) | (u << 10) | (n << 5) | t }
+/// ldp or stp of two such registers.
+pub fn pair(load: bool, t: u64, u: u64, n: u64, offset: u64) -> u64 { 0xA9000000 | ((load as u64) << 22) | (((offset >> 3) & 127) << 15) | (u << 10) | (n << 5) | t }
 
 /// b and bl, from `at` to `to`.
 pub fn branch(at: u64, to: u64, link: bool) -> u64 {
