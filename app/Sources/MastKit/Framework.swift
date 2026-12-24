@@ -28,6 +28,8 @@ public struct Framework: Sendable, Equatable {
     public var readsEngines: Bool { features["engines"] == 1 }
     /// The words for what a game is told and how it is shown.
     public var readsOptions: Bool { features["options"] == 1 }
+    /// Mast's own rules for games, and the apps that are made when a person asks for them.
+    public var hasRules: Bool { features["rules"] == 1 }
     public var tellsLastGame: Bool { features["last-game"] == 1 }
 
     public init?(_ folder: URL) {

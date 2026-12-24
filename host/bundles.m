@@ -294,6 +294,20 @@ static void log_app(NSString *what, NSString *app) {
     if (f) { fprintf(f, "%s %s\n", [what UTF8String], [app fileSystemRepresentation]); fclose(f); }
 }
 
+// Whether apps are made by themselves: a line `apps off` at the head of the person's choices, see app/CORE.md, says no. Those that are there stay.
+static BOOL by_itself(void) {
+    const char *given = getenv("MAST_CHOICES");
+    if (given && !strcmp(given, "none")) return YES;
+    NSString *file = given && *given ? [NSString stringWithUTF8String:given] : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Mast/choices.conf"];
+    for (NSString *line in [[NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
+        if ([line isEqual:@"game"] || [line hasPrefix:@"game "]) break;
+        if ([line isEqual:@"apps off"]) return NO;
+    }
+    return YES;
+}
+// The game or program that a person wants an app for now, whatever was before, by its key.
+static NSString *wanted;
+
 uint64_t mast_apps_set(NSString *place, NSString *kind, entry *entries, uint64_t count, BOOL all, NSDictionary *(^more_of)(uint64_t), void (^icon_of)(uint64_t, entry *)) {
     NSString *folder = mast_apps_folder(), *framework = framework_folder(), *container_id = [place lastPathComponent];
     if (!folder || !framework) return 0;
@@ -304,8 +318,22 @@ uint64_t mast_apps_set(NSString *place, NSString *kind, entry *entries, uint64_t
     for (NSArray *line in lines) if (is_app(line)) [listed addObject:line[1]];
     if (count) [files createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
     uint64_t made = 0;
+    BOOL all_get_one = by_itself();
     for (uint64_t i = 0; i < count; i++) {
         entry *e = &entries[i];
+        if (wanted && e->key && [wanted isEqual:[NSString stringWithUTF8String:e->key]]) {
+            NSString *own = identifier_of(e, container_id);
+            for (NSArray *line in [[lines copy] autorelease]) if (line.count >= 3 && ([line[0] isEqual:@"gone"] ? [line[1] isEqual:own] : is_app(line) && [line[2] isEqual:own] && ![files fileExistsAtPath:line[1]])) [lines removeObject:line];
+        } else if (!all_get_one) {
+            // Without a mark that it was taken away: they all come once the person wants them again.
+            NSString *own = identifier_of(e, container_id);
+            BOOL has = NO;
+            for (NSArray *line in [[lines copy] autorelease]) {
+                if (!is_app(line) || line.count < 5 || ![line[2] isEqual:own]) continue;
+                if ([files fileExistsAtPath:line[1]]) has = YES; else [lines removeObject:line];
+            }
+            if (!has) continue;
+        }
         NSMutableDictionary *more = [NSMutableDictionary dictionaryWithDictionary:more_of ? more_of(i) : @{}];
         more[@"MastKind"] = kind;
         NSString *identifier = identifier_of(e, container_id);
@@ -409,8 +437,27 @@ static BOOL installs(NSString *program, const mast_image_info *info) {
     return NO;
 }
 
+// The app of a launcher's game, by its key as `mast apps` tells it: `steam:620`.
+static mast_status add_game(NSString *key) {
+    mast_container **list = NULL;
+    size_t count = 0;
+    mast_status status = mast_container_list(&list, &count);
+    if (status != MAST_OK) return status;
+    status = MAST_NOT_FOUND;
+    wanted = key;
+    for (size_t i = 0; i < count; i++) @autoreleasepool {
+        NSString *place = [NSString stringWithUTF8String:mast_container_path(list[i])];
+        mast_launchers_update(place);
+        for (NSDictionary *one in mast_apps_listed(place)) if ([one[@"info"][@"MastShortcut"] isEqual:key]) status = MAST_OK;
+    }
+    wanted = nil;
+    mast_container_list_free(list, count);
+    return status;
+}
+
 mast_status mast_app_add(const char *exe_path, mast_container *container) {
-    if (!exe_path || !container) return MAST_INVALID_ARGUMENT;
+    if (!exe_path) return MAST_INVALID_ARGUMENT;
+    if (!container) @autoreleasepool { return mast_apps_folder() ? add_game([NSString stringWithUTF8String:exe_path]) : MAST_UNSUPPORTED; }
     @autoreleasepool {
         char real[4096];
         if (!realpath(exe_path, real)) return MAST_NOT_FOUND;

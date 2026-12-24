@@ -4,10 +4,10 @@
 
 **Four things to try, from quick to thorough.**
 
-<a href="../assets/docs/trouble-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/trouble-dark.svg">
   <img src="../assets/docs/trouble-light.svg" width="100%" alt="What to do when a program fails, in four steps. Look, before it runs: mast check lists what the program needs and Mast lacks. Read, after it stopped: a crash report is in ~/Library/Logs/Mast, and says where it stopped, the calls that led there and what was missing. Watch, while it runs: mast trace writes every call to Windows to a file, mast debug has the Mac's lldb on the program, mast record keeps a run to play again. Try something else: another engine, or the options of a game.">
-</picture></a>
+</picture>
 
 **The command `mast`** is inside the app. Paste this into Terminal once, and the commands below work in that window:
 
@@ -19,7 +19,7 @@ alias mast=/Applications/Mast.app/Contents/Frameworks/mast.framework/Helpers/mas
 
 1. Start it **through its launcher**, with the launcher open and signed in. Many games end at once without it.
 2. See whether it is on the [list of games](games.md).
-3. Try another graphics engine for one start:
+3. Try another graphics engine for one start, here VKD3D / DXVK / D7VK:
 
    ```sh
    MAST_BRIDGES=DXVK mast run game.exe

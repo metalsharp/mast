@@ -4,10 +4,10 @@
 
 **Mast sees what a program is and runs it the right way.** You don't choose anything.
 
-<a href="../assets/docs/runtimes-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/runtimes-dark.svg">
   <img src="../assets/docs/runtimes-light.svg" width="100%" alt="What runs which kind of program. x86 programs of 64 and 32 bits: Mast's translator, part of Mast. ARM64: the processor itself, nothing is translated. .NET Framework: Mono, part of Mast. .NET 5 or later: Microsoft's runtime, which the program brings or its installer does. Visual C++: Mast's C runtime, or an installed one. A page of WebView2: Microsoft's Edge engine, by its own installer.">
-</picture></a>
+</picture>
 
 | Kind | State | What to know |
 | --- | :-: | --- |
@@ -23,10 +23,10 @@
 
 It uses the same Windows functions as a 64-bit one. All that it can reach lies below 4 GB, as on Windows.
 
-<a href="../assets/docs/narrow-space-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-space-dark.svg">
   <img src="../assets/docs/narrow-space-light.svg" width="100%" alt="Where things lie in a 32-bit process. Below 4 GB is what the program can reach: its image and DLLs, heaps, stacks, 32-bit thread and process blocks, stand-ins for objects, and windows onto native memory. Above 4 GB is what it never sees: the runtime's own memory, the 64-bit blocks, converted structures, the bridges and their objects. The limit is 0x7FFE0000, or 0xFFFF0000 for a program marked large address aware.">
-</picture></a>
+</picture>
 
 More, in the Full Mast Specification: [32-bit programs](specification.md#8-32-bit-programs), [ARM64 programs](specification.md#9-arm64-programs) and [.NET](specification.md#net-framework).
 

@@ -10,6 +10,7 @@ public enum Choices {
 
     public static func file(for settings: Preferences, logs: URL) -> LineFile {
         var lines = [LineFile.Line("choices", "1")]
+        if !settings.makesApps { lines.append(.init("apps", "off")) }
         for library in settings.knownLibraries where canName(library) { lines.append(.init("library", library + "/steamapps/common")) }
         func set(_ all: [String: String]) { for (name, value) in all.sorted(by: { $0.key < $1.key }) { lines.append(.init("set", "\(name)=\(value)")) } }
         // A program's own variables, and those that are taken from it. The engines' are `set` and `unset`.
@@ -22,6 +23,7 @@ public enum Choices {
         let general = variables(settings, nil, logs: logs)
         lines.append(.init("game"))
         lines.append(.init("bridges", settings.engine.bridges))
+        if !settings.rules { lines.append(.init("rules", "off")) }
         set(general)
         own(settings.more)
         lines += settings.more.options.lines()
@@ -29,6 +31,7 @@ public enum Choices {
             guard !choice.isEmpty, let folder = choice.folder, canName(folder) else { continue }
             lines.append(.init("game", folder))
             if let engine = choice.engine { lines.append(.init("bridges", engine.bridges)) }
+            if let rules = choice.rules { lines.append(.init("rules", rules ? "on" : "off")) }
             // Only what is other than for all games: this file is written anew whenever something is chosen.
             let mine = variables(settings, choice, logs: logs)
             set(mine.filter { general[$0.key] != $0.value })
@@ -50,8 +53,10 @@ public enum Choices {
     static func variables(_ settings: Preferences, _ choice: GameChoice?, logs: URL) -> [String: String] {
         let more = choice?.more.over(settings.more) ?? settings.more
         let switches = [hud: choice?.metalHUD ?? settings.metalHUD, rayTracing: choice?.rayTracing ?? settings.rayTracing].mapValues { $0 ? "1" : "0" }
+        // What a runtime for headsets needs of Mullion: textures that programs share.
+        let vr = settings.vr.on ? ["MULLION_METALVR": "1"] : [:]
         // A variable that the person typed says more than a switch.
-        return more.environment(logs: logs).merging(switches) { typed, _ in typed }.filter { !more.without.contains($0.key) }
+        return more.environment(logs: logs).merging(switches.merging(vr) { a, _ in a }) { typed, _ in typed }.filter { !more.without.contains($0.key) }
     }
 
     static func canName(_ path: String) -> Bool { path.hasPrefix("/") && path != "/" && LineFile.canHold(path) }

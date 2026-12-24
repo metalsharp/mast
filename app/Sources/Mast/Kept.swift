@@ -15,13 +15,14 @@ struct ChoiceRow<Value: Equatable>: View {
     let set: (Value?) -> Void
 
     private func name(_ value: Value) -> String { values.first { $0.value == value }?.name ?? "" }
+    private func id(_ value: Value) -> String? { values.firstIndex { $0.value == value }.map(String.init) }
     var body: some View {
-        Row(title: title, text: text) {
-            PickerButton(label: title, options: (forGame ? [.init(id: "", title: L("as.all", name(general)))] : []) + values.enumerated().map { .init(id: String($0.offset), title: $0.element.name) },
-                         selected: value.flatMap { chosen in values.firstIndex { $0.value == chosen }.map(String.init) } ?? (forGame ? "" : values.firstIndex { $0.value == general }.map(String.init) ?? ""),
-                         soft: forGame && value == nil) { id in set(Int(id).map { values[$0].value }) }
-                .frame(width: 264)
+        VStack(alignment: .leading, spacing: 10) {
+            Words(title: title, text: text)
+            Chips(label: title, options: (forGame ? [.init(id: "", title: L("as.all", name(general)))] : []) + values.enumerated().map { .init(id: String($0.offset), title: $0.element.name) },
+                  selected: value.flatMap(id) ?? (forGame ? "" : id(general) ?? "")) { id in set(Int(id).map { values[$0].value }) }
         }
+        .padding(.horizontal, 14).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -59,28 +60,6 @@ struct MullionRows: View {
         ChoiceRow(title: L("saver.title"), text: L("saver.text"), values: MoreRows.onOff, value: more.saver, general: general?.saver ?? false, forGame: one) { v in set { $0.saver = v } }
         ChoiceRow(title: L("ready.title"), text: L("ready.text"), values: MoreRows.onOff, value: more.ready, general: general?.ready ?? true, forGame: one) { v in set { $0.ready = v } }
         ChoiceRow(title: L("log.title"), text: L("log.text"), values: MoreRows.onOff, value: more.log, general: general?.log ?? false, forGame: one) { v in set { $0.log = v } }
-    }
-}
-
-/// What few people need, behind a line of text.
-struct Fold<Content: View>: View {
-    let title: String
-    @Held private var open: Bool
-    let content: Content
-    /// It opens by itself when something in it gets a value, and never closes by itself.
-    private let filled: Bool
-    init(title: String, open: Bool = false, @ViewBuilder content: () -> Content) { self.title = title; filled = open; _open = Held(wrappedValue: open); self.content = content() }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Button { open.toggle() } label: {
-                HStack(spacing: 10) { Chevron(open: open); Text(verbatim: title) }
-            }
-            .buttonStyle(SkeletonButton(kind: .quiet))
-            .accessibilityValue(Text(verbatim: L(open ? "on" : "off")))
-            if open { content }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: filled) { if filled { open = true } }
     }
 }
 
@@ -133,7 +112,7 @@ struct CacheTable: View {
     private func size(_ bytes: Int64) -> some View { Text(verbatim: bytes.asSize).font(Face.mono).foregroundStyle(paint.soft).fixedSize() }
 
     static func name(_ kind: ShaderCaches.Kind) -> String {
-        switch kind { case .mullion: "Mullion"; case .d3dmetal: "D3DMetal"; case .vulkan: "DXVK, Vulkan"; case .opengl: "OpenGL"; case .opencl: "OpenCL"; case .metal: "Metal" }
+        switch kind { case .mullion: "Mullion"; case .d3dmetal: "D3DMetal"; case .vulkan: "VKD3D / DXVK / D7VK"; case .opengl: "OpenGL"; case .opencl: "OpenCL"; case .metal: "Metal" }
     }
 }
 

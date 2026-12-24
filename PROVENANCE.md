@@ -5,10 +5,10 @@
 **Where each Windows function in Mast's core comes from.** One row for each Windows function in the core. "Review" is that of a person against the pages, and "scan" the
 comparison with Wine and ReactOS, as [CLEANROOM.md](CLEANROOM.md) asks.
 
-<a href="assets/docs/provenance-row-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/docs/provenance-row-dark.svg">
   <img src="assets/docs/provenance-row-light.svg" width="100%" alt="What a row says. The public page that the function was written from, or the pages around it if it has none: done for every function. The function, written by a language model in Rattle: done for every function. Tests that compare fields with the page: done for some. The review by a person against the page, and the scan that compares it with Wine and ReactOS: both wait until the project is finished, as the owner decided.">
-</picture></a>
+</picture>
 
 > [!IMPORTANT]
 > **Neither the review nor the scan is done.** The owner decided on 20 December 2026 that the review and the scan happen when the project is

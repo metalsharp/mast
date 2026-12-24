@@ -4,10 +4,10 @@
 
 **A Windows program looks like a Mac app.** Each of its windows is a Mac window, and it uses the Mac's dialogs, clipboard, menu bar and Dock.
 
-<a href="../assets/docs/window-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/window-dark.svg">
   <img src="../assets/docs/window-light.svg" width="100%" alt="How a window works, in four parts. Input: an AppKit event on the process's main thread becomes a message, such as WM_KEYDOWN, in Windows' order, in the queue of the thread that made the window. Program: on a thread of its own GetMessage takes the next message, the window procedure is x86 code of the program, and DefWindowProc and the controls are Mast's. Picture: GDI draws lines, text and bitmaps to a surface in memory, which an NSWindow shows, one for each top-level window, with children drawn inside it. Mac: panels, the clipboard and dragging both ways, notification icons in the menu bar, and the program's icon and name in the Dock.">
-</picture></a>
+</picture>
 
 ## What becomes what
 

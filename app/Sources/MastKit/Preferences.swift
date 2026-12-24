@@ -5,7 +5,7 @@ import Foundation
 
 /// What draws a game: one of Mast's engines, or one of the person's own.
 public enum Engine: Hashable, Sendable, Codable {
-    case mullion, dxvk, d3dMetal
+    case mullion, dxvk, d3dMetal, openGL
     case own(String)
 
     public init?(id: String) {
@@ -13,6 +13,7 @@ public enum Engine: Hashable, Sendable, Codable {
         case "mullion": self = .mullion
         case "dxvk": self = .dxvk
         case "d3dmetal": self = .d3dMetal
+        case "opengl": self = .openGL
         default:
             guard id.hasPrefix("user/"), OwnEngine.isID(String(id.dropFirst(5))) else { return nil }
             self = .own(String(id.dropFirst(5)))
@@ -24,6 +25,7 @@ public enum Engine: Hashable, Sendable, Codable {
         case .mullion: "mullion"
         case .dxvk: "dxvk"
         case .d3dMetal: "d3dmetal"
+        case .openGL: "opengl"
         case .own(let id): "user/\(id)"
         }
     }
@@ -34,6 +36,7 @@ public enum Engine: Hashable, Sendable, Codable {
         case .mullion: "Mullion"
         case .dxvk: "DXVK,MetalVulkan"
         case .d3dMetal: "D3DMetal"
+        case .openGL: "WineMetalGL"
         case .own(let id): "user/\(id)"
         }
     }
@@ -62,6 +65,8 @@ public struct GameChoice: Sendable, Equatable, Codable {
     public var arguments: String?
     /// Another program than the one that Steam starts, a path from the game's folder on.
     public var start: String?
+    /// Whether Mast's own rule for the game counts, see docs/games.md.
+    public var rules: Bool?
     /// Where the game was last. Its drive may be away while the choices are written.
     public var folder: String?
 
@@ -74,7 +79,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
         self.folder = folder
     }
 
-    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty && overrides.isEmpty && arguments == nil && start == nil }
+    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty && overrides.isEmpty && arguments == nil && start == nil && rules == nil }
 
     /// Arguments as they can be kept, or nil if there are none or too many.
     public static func arguments(_ text: String) -> String? {
@@ -93,6 +98,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
         }
         arguments = (try? c.decodeIfPresent(String.self, forKey: .arguments)).flatMap(Self.arguments)
         start = (try? c.decodeIfPresent(String.self, forKey: .start)).flatMap { GameFiles.canStart($0) ? $0 : nil }
+        rules = try? c.decodeIfPresent(Bool.self, forKey: .rules)
         folder = try? c.decodeIfPresent(String.self, forKey: .folder)
     }
 }
@@ -143,6 +149,13 @@ public struct Preferences: Sendable, Equatable, Codable {
     public var automaticUpdates = true
     public var openingAnimation = true
     public var started = false
+    /// Mast's own rules for games, for all of them.
+    public var rules = true
+    /// Whether Windows programs get apps of the Mac's by themselves.
+    public var makesApps = true
+    /// The launcher whose games were shown last.
+    public var shelf = "steam"
+    public var vr = VRSettings()
 
     public init() {}
 
@@ -172,6 +185,10 @@ public struct Preferences: Sendable, Equatable, Codable {
         get(.automaticUpdates, &automaticUpdates)
         get(.openingAnimation, &openingAnimation)
         get(.started, &started)
+        get(.rules, &rules)
+        get(.makesApps, &makesApps)
+        get(.shelf, &shelf)
+        get(.vr, &vr)
     }
 }
 
@@ -200,5 +217,5 @@ public struct PreferencesFile: Sendable {
 
 extension Preferences {
     static let names = ["engine", "metalHUD", "rayTracing", "more", "next", "games", "own", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
-                        "automaticUpdates", "openingAnimation", "started"]
+                        "automaticUpdates", "openingAnimation", "started", "rules", "makesApps", "shelf", "vr"]
 }

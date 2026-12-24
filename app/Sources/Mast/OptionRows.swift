@@ -69,11 +69,6 @@ struct SystemRows: View {
     }
 }
 
-extension Options {
-    var hasScreen: Bool { screen != nil || display != nil || retina != nil || log != nil }
-    var hasSystem: Bool { windows != nil || cores != nil || low != nil }
-}
-
 /// Which program of a game's starts, and with what.
 struct StartRows: View {
     @Environment(\.paint) private var paint
@@ -98,9 +93,11 @@ struct StartRows: View {
 
     var body: some View {
         Table {
-            Row(title: L("launch.program"), text: L("launch.program.text")) {
-                PickerButton(label: L("launch.program"), options: programs, selected: choice.start ?? "", soft: choice.start == nil) { path in set { $0.start = path.isEmpty ? nil : path } }.frame(width: 264)
+            VStack(alignment: .leading, spacing: 10) {
+                Words(title: L("launch.program"), text: L("launch.program.text"))
+                Cells(options: programs, selected: choice.start ?? "", least: 200) { path in set { $0.start = path.isEmpty ? nil : path } }
             }
+            .padding(14)
             VStack(alignment: .leading, spacing: 10) {
                 Words(title: L("launch.arguments"), text: L("launch.arguments.text"))
                 HStack(spacing: 12) {

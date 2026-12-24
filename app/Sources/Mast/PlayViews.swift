@@ -35,31 +35,50 @@ struct Triangle: Shape {
     }
 }
 
-/// Starts a game. The small one has only the drawing, for a row or a picture.
+/// Starts a game. The small one has only the drawing, for a row. It fills when the pointer is on it.
 struct PlayButton: View {
-    @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
     let game: Game
     var small = false
+    var wide = false
     var body: some View {
-        let can = model.canPlay(game)
-        Group {
-            if small {
-                Button { model.play(game) } label: {
-                    Triangle().fill(can ? paint.path : paint.line).frame(width: 9, height: 11).padding(.leading, 2).neverMirrored()
-                        .frame(width: 30, height: 30).background(paint.paper).framed(can ? paint.path : paint.line)
-                }
-                .buttonStyle(PlainPress())
-            } else {
-                Button { model.play(game) } label: {
-                    HStack(spacing: 9) { Triangle().frame(width: 8, height: 10).neverMirrored(); Text(verbatim: L("play")) }.padding(.horizontal, 8)
-                }
-                .buttonStyle(SkeletonButton(kind: .main))
+        Button { model.play(game) } label: {
+            HStack(spacing: 9) {
+                Triangle().frame(width: 9, height: 11).neverMirrored()
+                if !small { Text(verbatim: L("play")) }
             }
+            .frame(maxWidth: wide ? .infinity : nil)
         }
-        .disabled(!can)
+        .buttonStyle(PlayLook(small: small))
+        .disabled(!model.canPlay(game))
         .help(Text(verbatim: L("play.game", game.name)))
         .accessibilityLabel(Text(verbatim: L("play.game", game.name)))
+    }
+}
+
+private struct PlayLook: ButtonStyle {
+    let small: Bool
+    func makeBody(configuration: Configuration) -> some View { Look(configuration: configuration, small: small) }
+    private struct Look: View {
+        @Environment(\.paint) private var paint
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var still
+        let configuration: Configuration
+        let small: Bool
+        @Held private var over = false
+        var body: some View {
+            let lit = enabled && (over || !small)
+            configuration.label
+                .font(Face.title).foregroundStyle(!enabled ? paint.line : lit ? paint.paper : paint.path)
+                .padding(.horizontal, small ? 0 : 20).frame(width: small ? 34 : nil, height: small ? 34 : 33)
+                .background(lit ? paint.path : paint.paper)
+                .framed(enabled ? paint.path : paint.line)
+                // A second frame around it, in the free room, and never over a neighbour.
+                .overlay { if over, enabled { Rectangle().strokeBorder(paint.path, lineWidth: 1.5).padding(-4) } }
+                .scaleEffect(configuration.isPressed ? 0.94 : 1)
+                .contentShape(Rectangle())
+                .onHover { inside in withAnimation(still ? nil : .easeOut(duration: 0.12)) { over = inside } }
+        }
     }
 }
 
@@ -75,30 +94,6 @@ struct Running: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-/// A button for each launcher in Mast, and the way to those that aren't.
-struct Launchers: View {
-    @Environment(\.paint) private var paint
-    @Environment(Model.self) private var model
-    var body: some View {
-        let there = model.launchers, missing = Launcher.allCases.filter { model.launcher($0) == nil }
-        VStack(alignment: .leading, spacing: 14) {
-            if !there.isEmpty {
-                Flow { ForEach(there) { launcher in Button(L("launchers.start", launcher.launcher.name)) { model.launch(launcher) }.buttonStyle(SkeletonButton()) } }
-                    .disabled(model.framework == nil)
-            }
-            if !missing.isEmpty {
-                Fold(title: L("launchers.more"), open: there.isEmpty) {
-                    Text(verbatim: L("launchers.more.text")).font(Face.text).foregroundStyle(paint.soft).fixedSize(horizontal: false, vertical: true)
-                    Flow {
-                        ForEach(missing) { launcher in Button(L("launchers.get", launcher.name)) { model.getInstaller(launcher) }.buttonStyle(SkeletonButton()) }
-                    }
-                    Button(L("launchers.open")) { model.openInstaller() }.buttonStyle(SkeletonButton()).disabled(model.framework == nil)
-                }
-            }
-        }
     }
 }
 

@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# Copyright 2026 MetalSharp
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Draws the app's pages into PNG files with a made-up library, without showing a window: a look at each page, theme and language while
+the Mac is used for something else. The app must be a debug build (CONFIG=debug bash app/build.sh).
+
+  app/pictures.py FOLDER [PAGE...] [--dark] [--theme blue] [--language de] [--size 1020x720]"""
+import argparse, concurrent.futures, json, os, pathlib, shutil, subprocess, sys
+
+APP = pathlib.Path(__file__).resolve().parent.parent / "build/app/Mast.app/Contents/MacOS/Mast"
+GAMES = [("9000101", "Frostline"), ("9000102", "Kitebound"), ("1245620", "ELDEN RING"), ("9000104", "Low Orbit"), ("9000105", "The Quiet Harbour"), ("9000106", "Paper Lanterns")]
+LAUNCHERS = {"steam": "Program Files (x86)/Steam/steam.exe", "epic": "Program Files/Epic Games/Launcher/Portal/Binaries/Win64/EpicGamesLauncher.exe"}
+# A page's name, the section it is in, and what is done there: a game to open, or another state of Main.swift's.
+PAGES = {"welcome": ("games", ""), "games": ("games", ""), "grid": ("games", ""), "epic": ("games", ""), "ubisoft": ("games", ""), "other": ("games", ""),
+         **{"game-" + g: ("games", "1245620") for g in ("game", "graphics", "screen", "system", "start", "dlls", "variables", "caches")},
+         "graphics": ("graphics", ""), "engines": ("engines", ""), "toolkit": ("toolkit", ""), "vr": ("vr", ""), "updates": ("updates", ""), "storage": ("storage", ""), "settings": ("settings", "")}
+
+def put(path, text=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+def stand(root, page, o):
+    """The folders of a person who has Steam and Epic, and a drive with games."""
+    shutil.rmtree(root, ignore_errors=True)
+    drive = root / "Volumes/Games/SteamLibrary/steamapps"
+    put(drive.parent / "libraryfolder.vdf", '"libraryfolder"\n{\n}\n')
+    for number, name in GAMES:
+        put(drive / f"appmanifest_{number}.acf", f'"AppState"\n{{\n"appid" "{number}"\n"name" "{name}"\n"StateFlags" "4"\n"installdir" "{name}"\n"SizeOnDisk" "{(int(number) % 97 + 3) << 29}"\n}}\n')
+        put(drive / f"common/{name}/{name}.exe", "MZ")
+    support = root / "Support"
+    if page != "welcome":
+        for path in LAUNCHERS.values(): put(support / "Containers/made-up" / path, "MZ")
+        put(support / "Containers/made-up-too/Users/User/AppData/Local/Notes/notes.ini", "x")
+        put(support / "Containers/empty/.mast.registry")
+        for name, folder in (("Notes", "made-up-too"), ("setup.exe", "empty")): subprocess.run(["/usr/bin/xattr", "-w", "framework.mast.name", name, support / "Containers" / folder], check=True)
+    settings = {"started": page != "welcome", "openingAnimation": False, "automaticUpdates": False, "loadPictures": False, "appearance": "dark" if o.dark else "light", "theme": o.theme,
+                "language": o.language, "layout": "grid" if page == "grid" else "list", "shelf": page if page in ("epic", "ubisoft", "other") else "steam", "vr": {"on": False, "headset": o.headset, "client": ""}}
+    put(support / "App/settings.json", json.dumps(settings))
+    return support
+
+def draw(page, o):
+    section, script = PAGES[page]
+    root = pathlib.Path(o.folder).resolve() / ".stands" / page
+    support, picture = stand(root, page, o), pathlib.Path(o.folder).resolve() / f"{page}.png"
+    environment = dict(os.environ, MAST_BUNDLES=str(root / "Applications"), MAST_CONTAINERS=str(support / "Containers"), MAST_APP_SUPPORT=str(support), MAST_APP_VOLUMES=str(root / "Volumes"), MAST_APP_SECTION=section, MAST_APP_SCRIPT=script, MAST_APP_PICTURE=str(picture),
+                       MAST_APP_WAIT=str(o.wait), MAST_APP_SIZE=o.size)
+    if page.startswith("game-"): environment["MAST_APP_GROUP"] = page[5:]
+    result = subprocess.run([APP], env=environment, capture_output=True, text=True, timeout=90)
+    return page, result.returncode == 0 and picture.exists(), result.stderr[-300:]
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+p.add_argument("folder"); p.add_argument("pages", nargs="*", metavar="PAGE", help=" ".join(PAGES))
+p.add_argument("--dark", action="store_true"); p.add_argument("--theme", default="mast"); p.add_argument("--language", default="en")
+p.add_argument("--size", default="1180x800"); p.add_argument("--wait", type=float, default=5); p.add_argument("--headset", default="quest-3")
+o = p.parse_args()
+os.makedirs(o.folder, exist_ok=True)
+with concurrent.futures.ThreadPoolExecutor(3) as pool:
+    results = list(pool.map(lambda page: draw(page, o), o.pages or PAGES))
+shutil.rmtree(pathlib.Path(o.folder).resolve() / ".stands", ignore_errors=True)
+for page, good, error in results: print(page if good else f"{page}: failed {error}")
+sys.exit(not all(r[1] for r in results))

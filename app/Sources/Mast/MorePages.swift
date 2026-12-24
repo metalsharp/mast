@@ -156,7 +156,8 @@ struct OwnEngineView: View {
 struct ToolkitPage: View {
     @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
-    @Held private var sure = false
+    /// The person wants another version beside the one that is there.
+    @Held private var adds = false
 
     private var version: String? { if case .ready(let version) = model.toolkit { version } else { nil } }
 
@@ -164,7 +165,7 @@ struct ToolkitPage: View {
         Page(title: L("toolkit.title"), text: L("toolkit.text")) {
             Trouble()
             state
-            if version == nil || model.toolkitStep != .idle && model.toolkitStep != .done {
+            if version == nil || adds || model.toolkitStep != .idle && model.toolkitStep != .done {
                 VStack(spacing: 0) {
                     Step(number: 1, title: L("toolkit.get"), text: L("toolkit.get.text"), mark: past(1) ? .full : .empty) {
                         if !past(1) {
@@ -196,6 +197,7 @@ struct ToolkitPage: View {
                     }
                 }
             }
+            if model.toolkitStep == .done, adds { Button(L("toolkit.close")) { adds = false; model.toolkitStep = .idle }.buttonStyle(SkeletonButton()) }
             Part(title: L("toolkit.keeps")) { Note(title: L("toolkit.keeps.title"), text: L("toolkit.keeps.text")) }
         }
     }
@@ -213,11 +215,16 @@ struct ToolkitPage: View {
     @ViewBuilder private var state: some View {
         Table {
             switch model.toolkit {
-            case .ready(let version):
-                Row(title: L("toolkit.ready"), text: "\(L("toolkit.version", version))\n\(model.places.toolkit.path)", mark: .full) {
-                    Button(L(sure ? "toolkit.sure" : "remove")) { if sure { model.removeToolkit() } else { sure = true } }
-                        .buttonStyle(SkeletonButton(kind: sure ? .main : .normal)).onHover { if !$0 { sure = false } }
+            case .ready:
+                ForEach(model.toolkits) { copy in
+                    Row(title: "D3DMetal \(copy.version)", text: copy.used ? model.places.toolkit.path : nil, mark: copy.used ? .full : .empty) {
+                        if copy.used { Text(verbatim: L("toolkit.used")).font(Face.small).foregroundStyle(paint.path) } else {
+                            Button(L("engines.use")) { model.use(copy) }.buttonStyle(SkeletonButton(kind: .main))
+                        }
+                        SureButton(title: L("remove"), sure: L("toolkit.sure")) { model.remove(copy) }
+                    }
                 }
+                Row(title: L("toolkit.another"), text: L("toolkit.versions.text")) { Button(L("toolkit.add")) { adds = true }.buttonStyle(SkeletonButton()).disabled(adds) }
                 if model.settings.engine != .d3dMetal {
                     Row(title: L("toolkit.use"), text: L("engine.d3dmetal")) {
                         Button(L("engines.use")) { model.settings.engine = .d3dMetal }.buttonStyle(SkeletonButton(kind: .main))
@@ -303,6 +310,10 @@ struct SettingsPage: View {
             Part(title: L("section.games")) {
                 Table {
                     Toggle(isOn: $model.settings.showHidden) { Words(title: L("settings.hidden"), text: L("settings.hidden.text", model.settings.hidden.count.asNumber)) }.padding(14)
+                    if model.framework?.hasRules == true {
+                        Toggle(isOn: $model.settings.makesApps) { Words(title: L("apps.auto"), text: L("apps.auto.text")) }.padding(14)
+                        Toggle(isOn: $model.settings.rules) { Words(title: L("rules.all"), text: L("rules.all.text")) }.padding(14)
+                    }
                     Toggle(isOn: $model.settings.loadPictures) { Words(title: L("settings.pictures"), text: L("settings.pictures.text")) }.padding(14)
                 }
                 .toggleStyle(SkeletonToggle())
@@ -323,6 +334,7 @@ struct SettingsPage: View {
             Part(title: L("settings.start")) {
                 Table {
                     Toggle(isOn: $model.settings.openingAnimation) { Words(title: L("settings.opening"), text: L("settings.opening.text")) }.toggleStyle(SkeletonToggle()).padding(14)
+                    Row(title: L("settings.welcome"), text: L("settings.welcome.text")) { Button(L("show")) { model.welcomes = true }.buttonStyle(SkeletonButton()) }
                 }
             }
             VStack(alignment: .leading, spacing: 4) {

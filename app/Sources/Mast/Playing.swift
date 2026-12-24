@@ -48,6 +48,17 @@ extension Model {
             }
             return
         }
+        startInSteam(game)
+    }
+
+    /// By way of the program's own entry for headsets, as SteamVR's library does it.
+    func playInVR(_ game: Game) {
+        guard let framework, let steam = launcher(.steam) else { return }
+        run(framework.process(for: Start(steam, arguments: ["steam://launch/\(game.app)/VR"]), settings: settings, places: places), name: game.name, launcher: .steam)
+    }
+
+    private func startInSteam(_ game: Game) {
+        guard let framework else { return }
         guard let steam = launcher(.steam) else { return explain(game, L("play.nosteam")) }
         guard let library = libraries?.first(where: { $0.games.contains(game) }), known.contains(library.folder.path) else { return explain(game, L("library.unknown")) }
         Task {

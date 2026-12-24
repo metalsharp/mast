@@ -7,7 +7,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum Section: String, CaseIterable, Identifiable {
-    case start, games, graphics, engines, toolkit, updates, storage, settings
+    case games, graphics, engines, toolkit, vr, updates, storage, settings
     var id: String { rawValue }
     @MainActor var title: String { L("section.\(rawValue)") }
 }
@@ -31,13 +31,20 @@ final class Model {
     let places: Places
     private let file: PreferencesFile
     var settings: Preferences { didSet { if settings != oldValue { settingsChanged(from: oldValue) } } }
-    var section = Section.start
+    var section = Section.games
     var opened = false
+    /// The first steps, over everything else.
+    var welcomes = false
 
     private(set) var framework: Framework?
     private(set) var version: String?
     private(set) var libraries: [SteamLibrary]?
     private(set) var own: [OwnEngine] = []
+    /// What Mast knows of single games, and the Mac's apps of Windows programs.
+    private(set) var rules: [GameRule] = []
+    var apps: MacApps?
+    private(set) var toolkits: [Toolkit.Copy] = []
+    var vr = Headsets()
     private(set) var toolkit = Toolkit.State.absent
     private(set) var lastGame: LastGame?
     /// Where Steam is installed.
@@ -72,6 +79,8 @@ final class Model {
 
     /// The engines' caches, counted when a page shows them. `nil` while they are.
     private(set) var caches: [ShaderCaches.Program]?
+    /// nil while they are counted.
+    private(set) var containers: [Container]?
     private(set) var translations: Int64 = 0
     private(set) var picturesSize: Int64 = 0
     /// What the last clearing did.
@@ -98,7 +107,7 @@ final class Model {
         setup = ToolkitSetup(places: places)
         installer = InstalledApp(running: .main).map { Installer(places: places, app: $0) }
         Language.use(settings.language)
-        section = settings.started ? .games : .start
+        welcomes = !settings.started
         if let given = ProcessInfo.processInfo.environment["MAST_APP_SECTION"].flatMap(Section.init) { section = given }
     }
 
@@ -139,6 +148,7 @@ final class Model {
             }
         }
         afterUpdate()
+        lookForServer()
     }
 
     func findFramework() {
@@ -146,8 +156,9 @@ final class Model {
         version = nil
         guard let framework else { return }
         Task {
-            let version = try? await Command.aside { framework.version() }
-            self.version = version ?? nil
+            let (version, rules) = (try? await Command.aside { (framework.version(), GameRule.all(in: framework.folder)) }) ?? (nil, [])
+            self.version = version
+            self.rules = rules
         }
     }
 
@@ -158,8 +169,8 @@ final class Model {
         let steam = Steam(places: places, added: settings.libraries.map { URL(filePath: $0) })
         let places = places, engines = engines
         Task {
-            let result = try? await Command.aside { (steam.find(), engines.list(), Toolkit.state(in: places.toolkit), LastGame(places.lastGame), Choices.used(places.nextUsed)) }
-            if let (found, own, toolkit, last, used) = result {
+            let result = try? await Command.aside { (steam.find(), engines.list(), Toolkit.state(in: places.toolkit), LastGame(places.lastGame), Choices.used(places.nextUsed), Toolkit.copies(places)) }
+            if let (found, own, toolkit, last, used, toolkits) = result {
                 if libraries != found.libraries { libraries = found.libraries }
                 if steams != found.installs { steams = found.installs }
                 if launchers != found.launchers { launchers = found.launchers }
@@ -168,6 +179,7 @@ final class Model {
                 if self.own != own { self.own = own }
                 if self.toolkit != toolkit { self.toolkit = toolkit }
                 if lastGame != last { lastGame = last }
+                if self.toolkits != toolkits { self.toolkits = toolkits }
                 watcher?.watch(found.watched + [places.support, places.engines].filter(Files.isFolder))
                 var changed = settings
                 Choices.remember(found.libraries, in: &changed, volumes: places.volumes)
@@ -176,6 +188,7 @@ final class Model {
                 if changed != settings { settings = changed } else { writeChoices() }
             }
             looking = false
+            lookForApps()
             if lookAgain { lookAgain = false; look() }
         }
     }
@@ -217,12 +230,13 @@ final class Model {
     // Engines.
 
     /// The engines that can be chosen, Mast's first.
-    var choices: [Engine] { [.mullion, .dxvk, .d3dMetal] + own.map { .own($0.id) } }
+    var choices: [Engine] { [.mullion, .dxvk, .d3dMetal, .openGL] + own.map { .own($0.id) } }
 
     func name(_ engine: Engine) -> String {
         switch engine {
         case .mullion: "Mullion"
-        case .dxvk: "DXVK"
+        case .dxvk: "VKD3D / DXVK / D7VK"
+        case .openGL: "OpenGL"
         case .d3dMetal: "D3DMetal"
         case .own(let id): own.first { $0.id == id }?.name ?? id
         }
@@ -410,6 +424,30 @@ final class Model {
         }
     }
 
+    // Containers.
+
+    func countContainers() async {
+        let places = places
+        let all = try? await Command.aside { Container.all(in: places) }
+        if !Task.isCancelled { containers = all ?? [] }
+    }
+    func remove(_ some: [Container]) {
+        guard !clearing else { return }
+        (clearing, said) = (true, nil)
+        Task {
+            let results = (try? await Command.aside { some.map { ($0.name, $0.remove()) } }) ?? []
+            var words: [String] = []
+            let done = results.filter { $0.1 == .done }.count, busy = results.filter { $0.1 == .inUse }.map(\.0)
+            if done > 0 { words.append(L("containers.done", done.asNumber)) }
+            if !busy.isEmpty { words.append(L("containers.busy", busy.joined(separator: ", "))) }
+            if results.contains(where: { $0.1 == .failed }) { words.append(L("containers.failed")) }
+            said = words.joined(separator: " ")
+            clearing = false
+            await countContainers()
+            look()
+        }
+    }
+
     // Help.
 
     func stopPrograms() {
@@ -523,10 +561,13 @@ final class Model {
         Task { try? await Command.aside { setup.close() } }
     }
 
-    func removeToolkit() {
+    /// Which of the versions games get from their next start on.
+    func use(_ copy: Toolkit.Copy) { change(copy) { try Toolkit.use($0, $1) } }
+    func remove(_ copy: Toolkit.Copy) { change(copy) { try Toolkit.remove($0, $1) } }
+    private func change(_ copy: Toolkit.Copy, _ work: @escaping @Sendable (Toolkit.Copy, Places) throws -> Void) {
         let places = places
         Task {
-            try? await Command.aside { try ToolkitSetup.remove(places) }
+            do { try await Command.aside { try work(copy, places) }; trouble = nil } catch { trouble = L("trouble.save") }
             toolkitStep = .idle
             look()
         }

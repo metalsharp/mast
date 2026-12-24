@@ -4,10 +4,10 @@
 
 **Double-click a setup, and it runs.** What it installs becomes a Mac app. Steam and its games need nothing else.
 
-<a href="../assets/docs/installer-app-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/installer-app-dark.svg">
   <img src="../assets/docs/installer-app-light.svg" width="100%" alt="Setup.exe is opened from Finder by Mast.app, in a new container. A shortcut that it puts in the Start menu or on the desktop becomes a Mac app in ~/Applications/Mast with the program's icon. Started, it runs in the same container. Moved to the Trash, it asks whether to uninstall.">
-</picture></a>
+</picture>
 
 ## Launchers
 
@@ -30,10 +30,10 @@ Before a game's first start, Steam runs the setups that the game needs. These ru
 
 ## How setups are run
 
-<a href="../assets/docs/installer-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/installer-dark.svg">
   <img src="../assets/docs/installer-light.svg" width="100%" alt="From a setup to an installed program. A .msi is run by msiexec.exe, Mast's own, with tables, dialogs, custom actions, cabinets, services and rollback. A .exe with .msi inside runs itself and then msiexec, and the signatures of Microsoft's packages are checked. An .inf is run by rundll32 and setupapi, with file queues, registry and services. A .NET one by Mono through mscoree.dll, with the assembly cache. When Steam starts a game it runs the game's redistributables first; all end with 0, and the game starts.">
-</picture></a>
+</picture>
 
 ## Not there
 

@@ -16,10 +16,10 @@ commands, short answers, and an exit code that is 0 only if all went well.
 
 ## The way of a change
 
-<a href="../assets/docs/agents-change-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/agents-change-dark.svg">
   <img src="../assets/docs/agents-change-light.svg" width="100%" alt="The way of a change. Edit, then tools/dev check in 12 seconds, build quick in 1 to 3 minutes, and test --changed. For a change that is finished: build full, about 50 minutes as a job with Rattle, and test --all --with main, every suite in about 7 minutes. Nothing is published by any of this.">
-</picture></a>
+</picture>
 
 ```sh
 tools/dev status              # is the package up to date?

@@ -196,7 +196,9 @@ mast_status mast_container_grant(mast_container *container, const char *host_pat
 
 /* An app of the Mac's for a program that was opened where it lies, in ~/Applications/Mast: with the program's name and icon, and gone
    when the program is. MAST_UNSUPPORTED if it gets none: an installer, a program that a launcher installed, which has one already, or one
-   whose app the user took away. That holds until the program is downloaded again. */
+   whose app the user took away. That holds until the program is downloaded again. Without a container `exe_path` is a launcher's game,
+   `steam:620` as `mast apps` lists it, which gets its app whatever was before; MAST_NOT_FOUND if no launcher has installed it.
+   A line `apps off` in the person's choices keeps all others from being made, see app/CORE.md. */
 mast_status mast_app_add(const char *exe_path, mast_container *container);
 /* Looks at all containers: makes apps for the games that launchers have installed, and takes away those whose programs are gone. launchd
    does this by itself as those folders change. */

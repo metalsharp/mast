@@ -4,10 +4,10 @@
 
 **VoiceOver can read Windows programs and use them.** There is nothing to turn on. It was tested by program, not yet with VoiceOver itself.
 
-<a href="../assets/docs/voiceover-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/voiceover-dark.svg">
   <img src="../assets/docs/voiceover-light.svg" width="100%" alt="How VoiceOver learns what is in a window. It asks in the Mac's own way, with nothing to turn on; the window's thread is asked in the program; the answer has names, roles, values, places and actions. Who answers, the first that knows: UI Automation of the program, an IAccessible, or Mast's own controls. Changes of the focus, values, selections and menus are told as they change.">
-</picture></a>
+</picture>
 
 ## What it can read and do
 

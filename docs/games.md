@@ -5,10 +5,10 @@
 **What was started with Mast, and how far it came.** As of 24 December 2026, on one Mac: an M6 with 16 GB and macOS 27.4. The games were started
 through Steam. Nothing here is a promise for another Mac or a later version of a game.
 
-<a href="../assets/docs/games-state-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/games-state-dark.svg">
   <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far eighteen games came. Played: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM, Dead Cells, Rain World, Nidhogg 2. Start: CONTROL Resonant, BeamNG.drive, PEAK, Ori, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste. Don't start: Portal with RTX, God of War Ragnarök.">
-</picture></a>
+</picture>
 
 | Sign | Means |
 | --- | --- |
@@ -58,6 +58,42 @@ Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that ki
 | Clang, zstd | ● | The same results as the Mac's own |
 | Setups of Visual C++ 2008 to 2022, DirectX, XNA and PhysX | ● | Run through, silently: [Installers](installers.md#what-games-bring-along) |
 | dgVoodoo 2.87.6 | ◐ | Its control panel works. No game has been tried with its DLLs |
+
+## Rules for single games
+
+Some games need something of their own to start or to run well: another engine, an argument, another program than the one the launcher starts. Mast has
+a list of these, taken from what MetalSharp learnt, and follows it by itself. It is `Resources/games.conf` in the framework,
+[`resources/games.conf`](../resources/games.conf) here.
+
+- **Your own choice always comes first.** What you set for a game in the app or in `choices.conf` counts more than its rule.
+- **You can switch rules off**, for one game on its page and for all in Settings, or with `rules off` in [`choices.conf`](launching.md#options-of-a-game-and-which-engine-draws-it).
+- A game that isn't in the list needs nothing.
+
+> [!IMPORTANT]
+> **ELDEN RING, ARMORED CORE VI, GTA V Enhanced and Dune: Awakening run offline only.** Their protection against cheating needs Windows' kernel. Mast starts the
+> game's own program without it and pretends nothing, so the companies' servers turn you away. Play alone and offline. The app says so on the game's page.
+
+### Adding a game
+
+```text
+game ELDEN RING
+steam 1245620
+instead start_protected_game.exe Game/eldenring.exe
+offline yes
+```
+
+| Line | Means |
+| --- | --- |
+| `game NAME` | A new rule begins. The name is for people |
+| `steam NUMBER` | It is for the game with this number at Steam |
+| `program NAME.exe` | It is for a program with this name, wherever it is |
+| `instead NAME.exe PATH` | When NAME.exe is started, PATH is started in its place, from the game's folder on |
+| `offline yes` | It runs only without its servers, and the app says so |
+| `anticheat yes` | It can't run, because of its protection, and the app says so |
+| `bridges`, `arguments`, `variable`, `set`, `override` | As in [`choices.conf`](launching.md#options-of-a-game-and-which-engine-draws-it) |
+| `edit FILE OLD NEW WHOLE` | Changes OLD to NEW in a settings file of the game's before it starts, with tabs between the four |
+
+Test: `tools/dev test rules`.
 
 ## When a game doesn't start
 

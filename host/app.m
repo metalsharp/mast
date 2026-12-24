@@ -314,12 +314,13 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
     }
 }
 
+// Before macOS hands over the documents that the app was opened with, which comes ahead of applicationDidFinishLaunching.
+- (void)applicationWillFinishLaunching:(NSNotification *)n {
+    if (load_framework()) return;
+    [self complain:@"Mast isn't installed." about:[[NSBundle mainBundle] bundlePath] because:@"mast.framework can't be found."];
+    exit(1);
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    if (!load_framework()) {
-        [self complain:@"Mast isn't installed." about:[[NSBundle mainBundle] bundlePath] because:@"mast.framework can't be found."];
-        [NSApp terminate:nil];
-        return;
-    }
     [self askAboutTrash];
     // Documents given at the launch arrive before this goes on; with none, the program starts, or Mast asks for one.
     const char *given = getenv("MAST_APP_OPEN");

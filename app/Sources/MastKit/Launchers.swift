@@ -20,6 +20,11 @@ public enum Launcher: String, Sendable, Codable, CaseIterable, Identifiable {
         }
     }
 
+    /// For a tab.
+    public var shortName: String {
+        switch self { case .steam: "Steam"; case .ubisoft: "Ubisoft"; case .ea: "EA"; case .epic: "Epic"; case .battlenet: "Battle.net"; case .rockstar: "Rockstar"; case .gog: "GOG" }
+    }
+
     /// Where its program is on C:, the likeliest first.
     var programs: [String] {
         switch self {

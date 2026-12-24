@@ -25,49 +25,6 @@ struct Honest: View {
     }
 }
 
-struct StartPage: View {
-    @Environment(\.paint) private var paint
-    @Environment(Model.self) private var model
-    private var count: Int { model.libraries?.reduce(0) { $0 + $1.games.count } ?? 0 }
-    private var hasToolkit: Bool { if case .ready = model.toolkit { true } else { false } }
-
-    var body: some View {
-        Page(title: L("start.title"), text: L("start.text")) {
-            Trouble()
-            VStack(spacing: 0) {
-                Step(number: 1, title: L("start.games"), text: count > 0 ? L("start.games.found", count.asNumber) : L("start.games.text"), mark: count > 0 ? .full : .empty) {
-                    if model.libraries == nil { Loading(text: L("games.looking")) } else {
-                        Buttons {
-                            if count > 0 { Button(L("start.games.show")) { model.section = .games }.buttonStyle(SkeletonButton()) }
-                            Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
-                        }
-                    }
-                }
-                Step(number: 2, title: L("start.graphics"), text: L("start.graphics.text", model.name(model.settings.engine)), mark: .full) {
-                    Button(L("start.graphics.show")) { model.section = .graphics }.buttonStyle(SkeletonButton())
-                }
-                Step(number: 3, title: L("start.toolkit"), text: L(hasToolkit ? "start.toolkit.done" : "start.toolkit.text"), mark: hasToolkit ? .full : .empty) {
-                    if !hasToolkit { Button(L("start.toolkit.show")) { model.section = .toolkit }.buttonStyle(SkeletonButton()) }
-                }
-                Step(number: 4, title: L("start.play"), text: L("start.play.text"), mark: .empty, last: true) {
-                    Buttons {
-                        Button(L("run.button")) { model.runProgram() }.buttonStyle(SkeletonButton(kind: .main)).disabled(model.framework == nil)
-                    }
-                }
-            }
-            Honest()
-            Part(title: L("tips.title")) {
-                Table {
-                    ForEach(["engine", "hud", "game", "drive", "update"], id: \.self) { tip in
-                        Row(title: L("tips.\(tip)"), text: L("tips.\(tip).text")) {}
-                    }
-                }
-            }
-        }
-        .onAppear { if !model.settings.started { model.settings.started = true } }
-    }
-}
-
 /// Buttons side by side that go to the next line where they have no room.
 struct Buttons<Content: View>: View {
     @ViewBuilder let content: Content
@@ -75,78 +32,6 @@ struct Buttons<Content: View>: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) { content }
             VStack(alignment: .leading, spacing: 10) { content }
-        }
-    }
-}
-
-struct GamesPage: View {
-    @Environment(\.paint) private var paint
-    @Environment(Model.self) private var model
-    @Held private var search = ""
-
-    var body: some View {
-        Page(title: L("games.title"), text: L("games.text")) {
-            Trouble()
-            Said()
-            Honest()
-            if let libraries = model.libraries {
-                Launchers()
-                let others = model.others
-                if !others.isEmpty || libraries.contains(where: { !$0.games.isEmpty }) {
-                    HStack(spacing: 12) { Field(title: L("games.search"), text: $search); LayoutSwitch() }
-                }
-                ForEach(libraries) { library in
-                    let games = model.listed(library.games, search)
-                    if search.isEmpty || !games.isEmpty { shelf(games) { head(library, games.count) } }
-                }
-                let shown = model.listed(others, search)
-                if !shown.isEmpty { shelf(shown) { head(L("others.title"), nil, shown.count) } }
-                if libraries.isEmpty { Note(title: L("games.none"), text: L("games.none.text")) }
-                Buttons {
-                    Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
-                    Button(L("others.add")) { model.addGame() }.buttonStyle(SkeletonButton())
-                }
-            } else {
-                Loading(text: L("games.looking"))
-                Ghosts()
-            }
-        }
-    }
-
-    /// Games below their head. Rows and pictures are made as they come into view.
-    @ViewBuilder private func shelf(_ games: [Game], @ViewBuilder head: () -> some View) -> some View {
-        if model.settings.layout == .list {
-            LazyVStack(spacing: 0) {
-                head().padding(.horizontal, 14).padding(.vertical, 11)
-                ForEach(games) { game in
-                    Line()
-                    GameRow(game: game)
-                }
-            }
-            .framed(paint.line)
-        } else {
-            head()
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 16, alignment: .topLeading)], alignment: .leading, spacing: 20) {
-                ForEach(games) { GameTile(game: $0) }
-            }
-        }
-    }
-
-    private func head(_ library: SteamLibrary, _ count: Int) -> some View {
-        head(L(library.onOtherDrive ? "games.drive" : "games.mac"), library.folder, count, unknown: model.launcher(.steam) != nil && !model.steamHas(library.id))
-    }
-    private func head(_ title: String, _ folder: URL?, _ count: Int, unknown: Bool = false) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: title).font(Face.title).foregroundStyle(paint.ink)
-                if let folder {
-                    Text(verbatim: folder.path).font(Face.mono).foregroundStyle(paint.soft).lineLimit(1).truncationMode(.middle)
-                        .environment(\.layoutDirection, .leftToRight)
-                }
-            }
-            Spacer(minLength: 8)
-            if unknown, let folder { Button(L("library.add")) { model.addToSteam(folder) }.buttonStyle(SkeletonButton()) }
-            Text(verbatim: L("games.count", count.asNumber)).font(Face.small).foregroundStyle(paint.soft)
         }
     }
 }
@@ -176,7 +61,7 @@ struct LayoutSwitch: View {
 }
 
 /// What a row and a picture say below the game's name.
-private struct GameLine: View {
+struct GameLine: View {
     @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
     let game: Game
@@ -184,53 +69,6 @@ private struct GameLine: View {
     var body: some View {
         let words = [model.isFavourite(game) ? L("games.favourite") : nil, model.isHidden(game) ? L("games.hidden") : nil, engine ? model.choice(game).engine.map(model.name) : nil, game.stateText]
         Text(verbatim: words.compactMap { $0 }.joined(separator: " · ")).font(Face.small).foregroundStyle(paint.soft).lineLimit(engine ? 2 : 1)
-    }
-}
-
-struct GameRow: View {
-    @Environment(\.paint) private var paint
-    @Environment(Model.self) private var model
-    let game: Game
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button { model.game = game.id } label: {
-                HStack(spacing: 12) {
-                    ArtView(game: game, width: 28, height: 42)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: game.name).font(Face.title).foregroundStyle(paint.ink).lineLimit(1)
-                        GameLine(game: game)
-                    }
-                    Spacer(minLength: 0)
-                    Chevron()
-                }
-                .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 7)
-            }
-            .buttonStyle(PlainPress())
-            .accessibilityHint(Text(verbatim: L("games.more")))
-            EnginePicker(engine: model.choice(game).engine, general: model.settings.engine, label: L("games.engine", game.name)) { engine in model.set(game) { $0.engine = engine } }
-                .frame(width: 212)
-            PlayButton(game: game, small: true).padding(.trailing, 14)
-        }
-    }
-}
-
-struct GameTile: View {
-    @Environment(\.paint) private var paint
-    @Environment(Model.self) private var model
-    let game: Game
-    var body: some View {
-        Button { model.game = game.id } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                ArtView(game: game, width: 132, height: 198).padding(.bottom, 5)
-                Text(verbatim: game.name).font(Face.title).foregroundStyle(paint.ink).lineLimit(1)
-                GameLine(game: game, engine: true)
-            }
-            .frame(width: 132, alignment: .leading)
-        }
-        .buttonStyle(PlainPress())
-        .accessibilityHint(Text(verbatim: L("games.more")))
-        .overlay(alignment: .topTrailing) { PlayButton(game: game, small: true).padding(.top, 160).padding(.trailing, 8) }
     }
 }
 
@@ -255,6 +93,7 @@ extension Engine {
         case .mullion: "engine.mullion"
         case .dxvk: "engine.dxvk"
         case .d3dMetal: "engine.d3dmetal"
+        case .openGL: "engine.opengl"
         case .own: "engine.own"
         }
     }
@@ -280,14 +119,11 @@ struct GraphicsPage: View {
                     Note(title: L("honest.engine"), text: L("honest.engine.text"))
                 }
                 Honest()
+                Note(title: L("graphics.auto"), text: L("graphics.auto.text"))
             }
             Part(title: L("once.title"), text: L("once.text")) {
-                PickerButton(label: L("once.title"), options: [.init(id: "", title: L("once.none"))] + model.choices.map {
-                    .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text), enabled: model.problem($0) == nil)
-                }, selected: model.settings.next?.engine.id ?? "", soft: model.settings.next == nil) { id in
-                    model.settings.next = Engine(id: id).map { NextGame(engine: $0) }
-                }
-                .frame(width: 280)
+                Chips(label: L("once.title"), options: [.init(id: "", title: L("once.none"))] + model.choices.map { .init(id: $0.id, title: model.name($0), enabled: model.problem($0) == nil) },
+                      selected: model.settings.next?.engine.id ?? "") { id in model.settings.next = Engine(id: id).map { NextGame(engine: $0) } }
             }
             Part(title: L("graphics.switches")) {
                 Table {
@@ -296,9 +132,11 @@ struct GraphicsPage: View {
                     Toggle(isOn: $model.settings.rayTracing) { Words(title: L("rt.title"), text: L("rt.text")) }.padding(14)
                 }
                 .toggleStyle(SkeletonToggle())
-                Fold(title: L("more.mullion")) { Table { MullionRows(general: nil, more: model.settings.more, set: change) } }
-                Fold(title: L("options.screen"), open: options.hasScreen) { ScreenRows(general: nil, options: options, set: option) }
-                Fold(title: L("options.system"), open: options.hasSystem) { SystemRows(general: nil, options: options, set: option) }
+            }
+            Part(title: L("more.mullion")) { Table { MullionRows(general: nil, more: model.settings.more, set: change) } }
+            Part(title: L("options.screen")) { ScreenRows(general: nil, options: options, set: option) }
+            Part(title: L("options.system")) {
+                SystemRows(general: nil, options: options, set: option)
                 if let framework = model.framework, !framework.readsOptions, options != Options() { Note(title: L("honest.engine"), text: L("honest.options.text")) }
             }
             if let last = model.lastGame, model.framework?.tellsLastGame == true { lastPart(last) }
@@ -312,9 +150,9 @@ struct GraphicsPage: View {
     /// The way of the next game's graphics, as Mast's drawings have it.
     private var chain: some View {
         HStack(spacing: 6) {
-            box(L("graphics.game"), "Direct3D")
+            box(L("graphics.game"), drawing == .openGL ? "OpenGL" : "Direct3D")
             ArrowView()
-            box(model.name(drawing), L("graphics.engine"), chosen: true)
+            box(drawing == .openGL ? "WineMetalGL" : model.name(drawing), L("graphics.engine"), chosen: true)
             ArrowView()
             box("Metal", L("graphics.mac"))
         }

@@ -151,9 +151,10 @@ fn look<S: Sys>(s: &S, text: Piece, program: u64, game: bool) -> Found {
 /// What a game starts with: the engines, and the variables as the addresses of `NAME=value`, 0 for one that was taken out.
 /// `options` has the variables for the runtime itself in the same form, `arguments` what the command line gets, and `start` the
 /// program to start in place of the one that was named, a path from the game's folder on.
-struct Chosen<'a, S> { bridges: Piece, set: Buffer<'a, S>, options: Buffer<'a, S>, arguments: Piece, start: Piece }
+/// `later` has the engines' texts of settings from Mast's own rules, which are joined with a person's rather than lost to them.
+struct Chosen<'a, S> { bridges: Piece, set: Buffer<'a, S>, options: Buffer<'a, S>, arguments: Piece, start: Piece, later: Buffer<'a, S>, ruling: bool }
 impl<'a, S: Sys> Chosen<'a, S> {
-    fn new(s: &'a S) -> Chosen<'a, S> { Chosen { bridges: NOTHING, set: Buffer::new(s), options: Buffer::new(s), arguments: NOTHING, start: NOTHING } }
+    fn new(s: &'a S) -> Chosen<'a, S> { Chosen { bridges: NOTHING, set: Buffer::new(s), options: Buffer::new(s), arguments: NOTHING, start: NOTHING, later: Buffer::new(s), ruling: false } }
     fn option(&mut self, s: &'a S, name: &[u8], v: Piece, one: bool) {
         if v.size > LONGEST_VALUE { return; }
         if one {
@@ -203,6 +204,13 @@ impl<'a, S: Sys> Chosen<'a, S> {
             if let Some(v) = value(l, b"set") {
                 let n = name_size(v.at, v.size);
                 if n == v.size || !settable(v.at, n) || v.size - n - 1 > LONGEST_VALUE { continue; }
+                if self.ruling && n > 7 && starts(v.at + n - 7, b"_CONFIG") {
+                    let mut b = Buffer::new(s);
+                    b.bytes(v.at, v.size);
+                    let kept = b.ended();
+                    self.later.u64(kept);
+                    continue;
+                }
                 self.take_out(Piece { at: v.at, size: n });
                 let mut b = Buffer::new(s);
                 b.bytes(v.at, v.size);
@@ -211,6 +219,174 @@ impl<'a, S: Sys> Chosen<'a, S> {
             }
         }
     }
+}
+
+// Mast's own rules for games, `Resources/games.conf` in the framework, see docs/games.md. They have the form of the choices, but a
+// section's `game` has the game's name, and the lines `steam` and `program` say which game it is.
+
+const RULES: &[u8] = b"/games.conf";
+const COMMON: &[u8] = b"/steamapps/common/";
+/// Mast's rule for a program: the file, the part of it, and how many bytes of the program's path are the game's folder.
+struct Rule { text: Piece, part: u64, name: Piece, folder: u64 }
+const NO_RULE: Rule = Rule { text: NOTHING, part: HEAD, name: NOTHING, folder: 0 };
+
+/// The bytes of the path up to the game's folder in a library of Steam's, or 0.
+fn in_common(program: u64) -> u64 {
+    let mut i = 0u64;
+    while peek8(program + i) != 0 {
+        if starts(program + i, COMMON) {
+            let mut n = i + COMMON.len() as u64;
+            while peek8(program + n) != 0 && peek8(program + n) != 47 { n += 1; }
+            return if peek8(program + n) == 47 { n } else { 0 };
+        }
+        i += 1;
+    }
+    0
+}
+/// The bytes of the path before the file's name, without the `/`.
+fn folder_size(program: u64) -> u64 { let mut n = size_of_text(program); while n > 0 && peek8(program + n - 1) != 47 { n -= 1; } if n > 0 { n - 1 } else { 0 } }
+fn small(c: u64) -> u64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+/// Whether the text up to its end is this piece, whatever the letters' size.
+fn alike(at: u64, p: Piece) -> bool {
+    if size_of_text(at) != p.size { return false; }
+    let mut i = 0u64;
+    while i < p.size { if small(peek8(at + i)) != small(peek8(p.at + i)) { return false; } i += 1; }
+    true
+}
+/// Whether a person has turned Mast's rules off, for this game or for all.
+fn unruled(text: Piece, part: u64) -> bool {
+    let (mut from, mut at, mut games) = (0u64, HEAD, 0u64);
+    let (mut all, mut own) = (NOTHING, NOTHING);
+    while from < text.size {
+        let (l, after) = line(text, from);
+        from = after;
+        if l.size == 0 || peek8(l.at) == 35 { continue; }
+        if let Some(v) = value(l, b"game") { at = if v.size == 0 { ALL } else { games += 1; FIRST_GAME + games - 1 }; continue; }
+        if value(l, b"next").is_some() { at = NEXT; continue; }
+        if let Some(v) = value(l, b"rules") { if at == ALL { all = v; } else if at == part { own = v; } }
+    }
+    is(if own.size != 0 { own } else { all }, b"off")
+}
+/// The rule for the program at `program`, which Steam started as the application `steam`, or 0 if it isn't Steam's.
+fn rule<S: Sys>(s: &S, given: u64, resources: u64, program: u64, steam: u64) -> Rule {
+    if is_setup(program) { return NO_RULE; }
+    let other = variable(given, b"MAST_RULES");
+    let path = if other != 0 && peek8(other) != 0 { other } else {
+        if resources == 0 { return NO_RULE; }
+        let mut b = Buffer::new(s);
+        b.bytes(resources, size_of_text(resources));
+        b.text(RULES);
+        b.ended()
+    };
+    let text = read_file(s, path);
+    if !is_version_one(text, b"games") { return NO_RULE; }
+    let common = in_common(program);
+    let folder = folder_size(program);
+    let file = program + folder + 1;
+    let mut r = Rule { text, part: HEAD, name: NOTHING, folder: if common != 0 { common } else { folder } };
+    let (mut from, mut games, mut name) = (0u64, 0u64, NOTHING);
+    while from < text.size {
+        let (l, after) = line(text, from);
+        from = after;
+        if l.size == 0 || peek8(l.at) == 35 { continue; }
+        if let Some(v) = value(l, b"game") { games += 1; name = v; continue; }
+        if games == 0 { continue; }
+        // What a game's own shop starts, as a launcher in Program Files, is told Steam's number too.
+        if let Some(v) = value(l, b"steam") { if steam != 0 && common != 0 && alike(steam, v) { r.part = FIRST_GAME + games - 1; r.name = name; return r; } continue; }
+        if let Some(v) = value(l, b"program") { if r.part == HEAD && alike(file, v) { r.part = FIRST_GAME + games - 1; r.name = name; } }
+    }
+    r
+}
+/// The next part of a value whose parts have tabs between them.
+fn cut(p: Piece) -> (Piece, Piece) {
+    let mut n = 0u64;
+    while n < p.size && peek8(p.at + n) != 9 { n += 1; }
+    (Piece { at: p.at, size: n }, if n < p.size { Piece { at: p.at + n + 1, size: p.size - n - 1 } } else { NOTHING })
+}
+/// Whether a rule may name this path: within the game's folder only.
+fn inside(p: Piece) -> bool {
+    if p.size == 0 || p.size > 512 || peek8(p.at) == 47 { return false; }
+    let mut i = 0u64;
+    while i + 1 < p.size { if peek8(p.at + i) == 46 && peek8(p.at + i + 1) == 46 { return false; } i += 1; }
+    true
+}
+/// Changes one setting in a file of the game's, which a line `edit FILE, OLD, NEW, WHOLE` asks for: OLD is replaced once, and a file
+/// that isn't there gets WHOLE, with `|` for the ends of its lines. All else in the file stays.
+fn edit<S: Sys>(s: &S, folder: Piece, v: Piece) {
+    let (name, rest) = cut(v);
+    let (old, rest) = cut(rest);
+    let (new, whole) = cut(rest);
+    if !inside(name) || old.size == 0 { return; }
+    let mut b = Buffer::new(s);
+    b.bytes(folder.at, folder.size);
+    b.byte(47);
+    b.bytes(name.at, name.size);
+    let path = b.ended();
+    let mut out = Buffer::new(s);
+    match s.open_granted(path, O_READ) {
+        Ok(f) => {
+            s.close(f);
+            let text = read_file(s, path);
+            let mut i = 0u64;
+            while i + old.size <= text.size && !same(text.at + i, old.at, old.size) { i += 1; }
+            if i + old.size > text.size { return; }
+            out.bytes(text.at, i);
+            out.bytes(new.at, new.size);
+            out.bytes(text.at + i + old.size, text.size - i - old.size);
+        }
+        Err(2) => {
+            let mut i = 0u64;
+            while i < whole.size { let c = peek8(whole.at + i); if c == 124 { out.byte(13); out.byte(10); } else { out.byte(c); } i += 1; }
+        }
+        Err(_) => return,
+    }
+    if out.size == 0 { return; }
+    let mut b = Buffer::new(s);
+    b.bytes(path, size_of_text(path));
+    b.text(b".mast-new");
+    let fresh = b.ended();
+    let Ok(f) = s.open_granted(fresh, O_WRITE | O_CREATE) else { return; };
+    let done = s.set_mode(f, true).is_ok() && s.resize(f, 0).is_ok() && s.write(f, out.at, out.size, Some(0)).is_ok();
+    s.close(f);
+    if done { let _ = s.rename(0, fresh, 0, path); }
+}
+/// The files that a rule has changed before the game starts.
+fn prepare<S: Sys>(s: &S, r: &Rule, program: u64) {
+    let (mut from, mut games) = (0u64, 0u64);
+    while from < r.text.size {
+        let (l, after) = line(r.text, from);
+        from = after;
+        if l.size == 0 || peek8(l.at) == 35 { continue; }
+        if value(l, b"game").is_some() { games += 1; continue; }
+        if games == 0 || FIRST_GAME + games - 1 != r.part { continue; }
+        if let Some(v) = value(l, b"edit") { edit(s, Piece { at: program, size: r.folder }, v); }
+    }
+}
+/// The program that a rule names in place of this one, by a line `instead OLD.exe PATH`.
+fn ruled<S: Sys>(s: &S, r: &Rule, program: u64) -> Piece {
+    let file = program + folder_size(program) + 1;
+    let (mut from, mut games) = (0u64, 0u64);
+    while from < r.text.size {
+        let (l, after) = line(r.text, from);
+        from = after;
+        if l.size == 0 || peek8(l.at) == 35 { continue; }
+        if value(l, b"game").is_some() { games += 1; continue; }
+        if games == 0 || FIRST_GAME + games - 1 != r.part { continue; }
+        if let Some(v) = value(l, b"instead") {
+            let mut n = 0u64;
+            while n < v.size && peek8(v.at + n) != 32 { n += 1; }
+            if n + 1 >= v.size || !alike(file, Piece { at: v.at, size: n }) { continue; }
+            let to = Piece { at: v.at + n + 1, size: v.size - n - 1 };
+            if !inside(to) { continue; }
+            // A game whose files are laid out otherwise by now starts as it would without the rule.
+            let mut b = Buffer::new(s);
+            b.bytes(program, r.folder);
+            b.byte(47);
+            b.bytes(to.at, to.size);
+            if let Ok(f) = s.open_granted(b.ended(), O_READ) { s.close(f); return to; }
+        }
+    }
+    NOTHING
 }
 
 /// The name of another file in the folder of the one at `path`.
@@ -277,19 +453,25 @@ fn file_of<S: Sys>(s: &S, given: u64) -> u64 {
 fn read_choices<S: Sys>(s: &S, file: u64) -> Piece { let t = read_file(s, file); if is_version_one(t, b"choices") { t } else { NOTHING } }
 
 /// The program that a person wants a game to start with in place of the one at `image`, whose path on the Mac is `program`. Only
-/// what starts the game, as Steam does, is led there, and not what the game starts itself.
-pub fn instead<S: Sys>(s: &S, given: u64, program: u64, image: Wide) -> Option<Wide> {
+/// what starts the game, as Steam does, is led there, and not what the game starts itself. Without such a choice Mast's own rule
+/// counts, as for a program that would start another company's protection before the game. `steam` and `resources` as for `environment`.
+pub fn instead<S: Sys>(s: &S, given: u64, program: u64, image: Wide, steam: u64, resources: u64) -> Option<Wide> {
     let chosen = variable(given, b"MAST_CHOICES");
-    if (chosen != 0 && starts(chosen, b"none\0")) || variable(given, b"MAST_GAME") != 0 { return None; }
+    if chosen != 0 && starts(chosen, b"none\0") { return None; }
     let file = file_of(s, given);
     if file == 0 { return None; }
     let real = scratch(s, 1032);
     let program = if s.real_path(program, real) { real } else { program };
     let text = read_choices(s, file);
-    let found = look(s, text, program, false);
-    if !found.game || found.part == HEAD { return None; }
+    let mut found = look(s, text, program, false);
     let mut c = Chosen::new(s);
-    c.add(s, text, found.part);
+    if found.game && found.part != HEAD && variable(given, b"MAST_GAME") == 0 { c.add(s, text, found.part); }
+    if c.start.size == 0 {
+        let r = rule(s, given, resources, program, steam);
+        if r.part == HEAD || unruled(text, found.part) { return None; }
+        c.start = ruled(s, &r, program);
+        found.folder = r.folder;
+    }
     if c.start.size == 0 || c.start.size > 1024 || peek8(c.start.at) == 47 { return None; }
     // The game's folder is as many parts of the path up from the program for Windows as for the Mac.
     let mut up = 0u64;
@@ -316,8 +498,9 @@ pub fn instead<S: Sys>(s: &S, given: u64, program: u64, image: Wide) -> Option<W
 }
 
 /// The environment of the host's process for a program that is about to start, from the one at `given`. `program` is its path
-/// on the Mac. `first` says that nothing of Mast runs it yet, and `game` that it looks like a game then.
-pub fn environment<S: Sys>(s: &S, given: u64, program: u64, first: bool, game: bool) -> u64 {
+/// on the Mac. `first` says that nothing of Mast runs it yet, and `game` that it looks like a game then. `steam` is the text of
+/// Steam's number for what it starts, or 0, and `resources` the path of the framework's folder of that name.
+pub fn environment<S: Sys>(s: &S, given: u64, program: u64, first: bool, game: bool, steam: u64, resources: u64) -> u64 {
     let chosen = variable(given, b"MAST_CHOICES");
     if chosen != 0 && starts(chosen, b"none\0") { return given; }
     let mut e = Buffer::new(s);
@@ -351,10 +534,24 @@ pub fn environment<S: Sys>(s: &S, given: u64, program: u64, first: bool, game: b
     let program = if s.real_path(program, real) { real } else { program };
     let text = read_choices(s, file);
     let found = look(s, text, program, game);
-    if !found.game { e.u64(0); return e.at; }
+    let mut own = rule(s, given, resources, program, steam);
+    if own.part != HEAD && unruled(text, found.part) { own = NO_RULE; }
+    if !found.game && own.part == HEAD { e.u64(0); return e.at; }
 
     let mut c = Chosen::new(s);
     c.add(s, text, ALL);
+    let mut before = NOTHING;
+    if own.part != HEAD {
+        let kept = c.arguments;
+        c.arguments = NOTHING;
+        c.ruling = true;
+        c.add(s, own.text, own.part);
+        c.ruling = false;
+        c.option(s, b"MAST_GAME_RULE", own.name, true);
+        before = c.arguments;
+        c.arguments = kept;
+        prepare(s, &own, program);
+    }
     if found.part != HEAD { c.add(s, text, found.part); }
     // The choice for one game goes on to what that game starts: many begin with a program that starts the real one.
     let handed = variable(given, b"MAST_NEXT");
@@ -375,6 +572,23 @@ pub fn environment<S: Sys>(s: &S, given: u64, program: u64, first: bool, game: b
         e.u64(bridges);
     }
     let mut i = 0u64;
+    while i < c.later.size {
+        let at = peek(c.later.at + i);
+        let n = name_size(at, size_of_text(at));
+        let mut b = Buffer::new(s);
+        b.bytes(at, size_of_text(at));
+        let mut k = 0u64;
+        while k < c.set.size {
+            let old = peek(c.set.at + k);
+            if old != 0 && same(old, at, n + 1) && peek8(old + n + 1) != 0 { b.byte(59); b.bytes(old + n + 1, size_of_text(old) - n - 1); }
+            k += 8;
+        }
+        c.take_out(Piece { at, size: n });
+        let both = b.ended();
+        c.set.u64(both);
+        i += 8;
+    }
+    i = 0;
     while i < c.set.size { if peek(c.set.at + i) != 0 { e.u64(peek(c.set.at + i)); } i += 8; }
     // An engine of the person's own reads its variables as a Windows program does.
     let own = c.bridges.size > 5 && has(c.bridges, b"user/");
@@ -387,9 +601,11 @@ pub fn environment<S: Sys>(s: &S, given: u64, program: u64, first: bool, game: b
     i = 0;
     while i < c.options.size { if peek(c.options.at + i) != 0 { e.u64(peek(c.options.at + i)); } i += 8; }
     // What a game starts gets its arguments from the game.
-    if c.arguments.size != 0 && variable(given, b"MAST_GAME") == 0 {
+    if (c.arguments.size != 0 || before.size != 0) && variable(given, b"MAST_GAME") == 0 {
         let mut b = Buffer::new(s);
         b.text(b"MAST_GAME_ARGUMENTS=");
+        b.bytes(before.at, before.size);
+        if before.size != 0 && c.arguments.size != 0 { b.byte(32); }
         b.bytes(c.arguments.at, c.arguments.size);
         let kept = b.ended();
         e.u64(kept);

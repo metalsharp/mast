@@ -7,10 +7,10 @@ and needs macOS 27. This one is an x86-64 process that Rosetta 2 runs, and the p
 translator. Console programs, windows, sound, media, sockets, 32-bit programs, Direct3D 3 to 12, Vulkan, OpenGL and OpenCL pass Mast's
 tests in it. No game was tried yet.
 
-<a href="../assets/docs/rosetta-two-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/rosetta-two-dark.svg">
   <img src="../assets/docs/rosetta-two-light.svg" width="100%" alt="The two builds of Mast beside each other: the main one, which is arm64, translates x86 code itself and needs macOS 27 and a certificate; and the one for Rosetta 2, which is x86-64, runs the program's code as it is, and needs macOS 15 and no certificate.">
-</picture></a>
+</picture>
 
 | At a glance | |
 | --- | --- |
@@ -67,7 +67,7 @@ the patches of `third_party/patches/engines` on it and runs the engine's own scr
 | --- | --- | --- |
 | Mullion | Direct3D 9 to 12, NVAPI, DLSS | Waiting without arm64's `isb` and `yield`; which place in a vtable a method has; a program's object as private data in Direct3D 9 |
 | MetalVulkan, which is MoltenVK | Vulkan | The program's two kinds of debug functions |
-| DXVK, with VKD3D-Proton and D7VK | Direct3D 3 to 12, DLSS | A method's place in a vtable; private data in Direct3D 8 and 9 |
+| VKD3D / DXVK / D7VK | Direct3D 3 to 12, DLSS | A method's place in a vtable; private data in Direct3D 8 and 9 |
 | WineMetalGL | OpenGL, GLU | A 64-bit number that is too large for `glGet` becomes the largest and not the smallest |
 | MetalCL | OpenCL | None |
 
@@ -84,8 +84,8 @@ The engines are compiled for macOS 15.0, and ask before they use what came later
 
 | | Missing before macOS 26 |
 | --- | --- |
-| Mullion | Tiled resources, the depth bounds test, DLSS ray reconstruction and frame generation, Metal 4's queue and counters |
-| MetalVulkan and DXVK on it | Sparse resources, the depth bounds test, the bias of samplers' levels, Metal's language 4 with ray tracing's intersection buffers, ray reconstruction |
+| Mullion | Tiled resources, the depth bounds test, DLSS ray reconstruction and frame generation, Metal 4's queue and counters. It uses Metal 3 by itself |
+| MetalVulkan and VKD3D / DXVK / D7VK on it | Sparse resources, the depth bounds test, the bias of samplers' levels, Metal's language 4 with ray tracing's intersection buffers, ray reconstruction |
 | WineMetalGL | Sparse textures |
 | MetalCL | Nothing that the compiler sees |
 

@@ -19,10 +19,10 @@ runtime to install by hand, and no settings page that has to be visited.
 | **Games** | [Those that were tried](games.md), with how far each came |
 | **Licence** | AGPL-3.0 only. Nothing is published before the [first alpha](#the-first-alpha) |
 
-<a href="../assets/docs/spec-state-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/spec-state-dark.svg">
   <img src="../assets/docs/spec-state-light.svg" width="100%" alt="Where each part of Mast stands. Loader: programs of 64 and 32 bits, containers and processes are built; ARM64 programs are partly there. Translator: translation while a program runs and ahead of time is built; AVX2 and AES are translated, AVX-512 is not; the proof covers register arithmetic. Windows API, 10,827 functions: system, windows and games are built; installers, launchers and the modern desktop are partly there. Bridges: graphics with six engines, sound, controllers, network and services are built, though no real controller has been tried; video plays but there is no capture. Around it: Mac apps for programs and games are built; the sandbox is there by a switch; a run is recorded up to its first call of an engine; a notarised release comes before the first alpha.">
-</picture></a>
+</picture>
 
 Throughout this page: **●** built · **◐** partly there · **○** not there yet. "Built" means that it works in its tests.
 
@@ -82,10 +82,10 @@ Wine has three decades of the Windows API behind it, so it runs more programs th
 
 ## 2. A program's start
 
-<a href="../assets/docs/spec-launch-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/spec-launch-dark.svg">
   <img src="../assets/docs/spec-launch-light.svg" width="100%" alt="From a double click to a running program, in four steps. First, find its place, in the process that asks: the program's identity, its container, which takes 0.2 ms to make, and the session, a folder in which the container's processes meet. Second, start mast-host, one Mac process for each Windows process, with pages of 4 KB and x86's memory order, which loads the program, its DLLs and a stub for each of Mast's DLLs. Third, run at once: code saved from earlier runs is checked and taken, new code is translated as it is reached, and another mast-host translates ahead in the background. Fourth, end: the exit code goes to whoever started it, an installer's shortcuts become Mac apps, and the container keeps what the program wrote.">
-</picture></a>
+</picture>
 
 | Process | How many | What it does |
 | --- | --- | --- |
@@ -104,10 +104,10 @@ Wine has three decades of the Windows API behind it, so it runs more programs th
 
 A program sees a whole `C:` and a whole registry. Both are put together from two layers.
 
-<a href="../assets/docs/layers-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/layers-dark.svg">
   <img src="../assets/docs/layers-light.svg" width="100%" alt="C: is made of two layers. The container has the program's installs, settings, saves and registry changes and is read and written. The system layer has C:\Windows, stub DLLs, fonts and the first registry, and is only read. Reading asks the container first; writing always goes to it; a deletion leaves a mark; each registry change is a record at the end of a log. D: is the program's folder, E: the folder it was started in, and F: to Y: are folders that the user picked.">
-</picture></a>
+</picture>
 
 | Part | How it works | Today |
 | --- | --- | :-: |
@@ -117,7 +117,7 @@ A program sees a whole `C:` and a whole registry. Both are put together from two
 | **Registry** | A log of records with a size and a checksum. A torn one is skipped, and those after it still count | ● |
 | **Updates** | A new framework has a new system layer. Containers stay as they are, so nothing is migrated | ● |
 | **Mac apps** | Shortcuts become bundles in `~/Applications/Mast`, with icon, document types and link schemes. In the Trash, one asks whether to uninstall | ● |
-| **Exceptions for single programs** | A signed table, each entry tied to the gap that needs it | ○ |
+| **Exceptions for single programs** | [Rules](games.md#rules-for-single-games) in the framework, which a person can overrule. Not signed by themselves, and not updated apart from it | ◐ |
 
 ### Drives
 
@@ -158,10 +158,10 @@ system's first registry.
 
 One Windows process is one Mac process. The loader puts the program into it.
 
-<a href="../assets/docs/loader-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/loader-dark.svg">
   <img src="../assets/docs/loader-light.svg" width="100%" alt="How a Windows program gets into memory. The file is a PE image with headers, code, constants and imports, variables, unwind tables and relocations; every size and place in it is checked before it is used. Copy: each section goes to its place. Relocate: addresses change if the place is taken. Import: by name, number or forwarder, and API sets lead to DLLs. Prepare: process and thread blocks, TLS and callbacks. Enter: the translator takes over. An import has one of two targets: the program's own DLL, which is x86 code, or a stub of Mast's, a real PE image whose functions do syscall with a number of Mast's and so reach arm64 code.">
-</picture></a>
+</picture>
 
 | Part | How it works | Today |
 | --- | --- | :-: |
@@ -209,10 +209,10 @@ showed before or what the change makes, and the program is told which.
 
 It takes x86 code block by block and writes arm64 code for it.
 
-<a href="../assets/docs/translator-block-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/translator-block-dark.svg">
   <img src="../assets/docs/translator-block-light.svg" width="100%" alt="What happens to a block of x86 code. Look up the address in the table of blocks, decode to the jump that ends the block, emit a template for each instruction, chain it to the blocks around it, and run it with x86's registers in arm64's. Then look up again for the next jump whose target isn't chained yet. When something is in the way: an instruction without a template goes to the interpreter; a page that isn't allowed fails the check before the access, and the interpreter raises the fault; blocks of a page that was written are forgotten and made again; and each block looks at a flag where a thread can be stopped safely.">
-</picture></a>
+</picture>
 
 | Part | How it works | Today |
 | --- | --- | :-: |
@@ -262,10 +262,10 @@ instruction has done anything, and the interpreter runs that instruction again f
 
 ### The code cache
 
-<a href="../assets/docs/code-cache-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/code-cache-dark.svg">
   <img src="../assets/docs/code-cache-light.svg" width="100%" alt="The code cache has four generations: the oldest goes next, two are full, and the newest is being filled. When the newest has no room, every thread is held where a block begins, the oldest generation's blocks and the jumps into them are dropped, and what is needed again is translated again.">
-</picture></a>
+</picture>
 
 The memory for translated code is 512 MB, or what `MAST_CODE_CACHE` says, in four generations that fill in turn. Several threads translate side by side into
 memory of their own, and only putting a block into the cache takes the lock.
@@ -351,10 +351,10 @@ syscall                ; into Mast
 ret
 ```
 
-<a href="../assets/docs/call-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/call-dark.svg">
   <img src="../assets/docs/call-light.svg" width="100%" alt="A call from translated code into the API. Translated code reaches the syscall of a stub. _mast_direct saves the registers and takes the lock. A thunk turns registers and stack into arguments. The function does the work, in Rattle. _mast_returned looks at the stop flag. Then the lock is given back, the registers are filled, and the program goes on after the syscall.">
-</picture></a>
+</picture>
 
 | Part | How it works | Today |
 | --- | --- | :-: |
@@ -406,10 +406,10 @@ go while it runs the program's code and while it sleeps.
 
 ### How a thread waits
 
-<a href="../assets/docs/wait-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/wait-dark.svg">
   <img src="../assets/docs/wait-light.svg" width="100%" alt="The thread that waits puts itself into the list of each object, up to 64, for any or all of them, lets the lock go and sleeps on one address of its own. The thread that signals changes the object, goes through its list, and wakes the threads whose whole wait is satisfied. If nobody else wants the object, the Mac's kernel is asked nothing: 0 sleeps and 0 wakes in 3 million operations. When two threads hand over, there is one sleep and one wake each time. An object of another process has its state on a page that both map, which is looked at again within milliseconds.">
-</picture></a>
+</picture>
 
 - **A lock without a rival** makes no system call. With one, a thread looks 128 times before it sleeps.
 - **Windows that a thread leaves behind** go with it, and so does its message queue. Who waits for an answer from one gets 0.
@@ -449,10 +449,10 @@ an installer does.
 A process is 32-bit or 64-bit for its whole life. A 32-bit one uses the same Windows functions, which are 64-bit; what lies between is a description of
 what differs. *Guest* here means the Windows program, and *narrow* a 32-bit process.
 
-<a href="../assets/docs/narrow-space-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-space-dark.svg">
   <img src="../assets/docs/narrow-space-light.svg" width="100%" alt="Where things lie in a 32-bit process. Below 4 GB is what the program can reach: its image and DLLs, heaps, stacks, 32-bit thread and process blocks, stand-ins for objects, and windows onto native memory. Above 4 GB is what it never sees: the runtime's own memory, the 64-bit blocks, converted structures, the bridges and their objects. The limit is 0x7FFE0000, or 0xFFFF0000 for a program marked large address aware.">
-</picture></a>
+</picture>
 
 ### The process
 
@@ -471,10 +471,10 @@ what differs. *Guest* here means the Windows program, and *narrow* a 32-bit proc
 
 ### The boundary
 
-<a href="../assets/docs/narrow-call-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-call-dark.svg">
   <img src="../assets/docs/narrow-call-light.svg" width="100%" alt="A 32-bit call into the 64-bit API. The program pushes its arguments in slots of 4 bytes. The stub does mov eax, number and syscall. narrow.rt reads the slots by the function's description. Structures with pointers in them are copied to the 64-bit layout. The function is the same one that 64-bit programs call. Then the structures are copied back, and the result goes to eax, edx:eax or st(0). A u32, ptr, handle and size take one slot, a u64 and f64 two.">
-</picture></a>
+</picture>
 
 The API stays one: 64-bit Rattle. A 32-bit stub enters it with an ordinary export number.
 
@@ -576,10 +576,10 @@ Code: `runtime/src/arm.rt`, `host/arm.c`, `host/arm.s`, `host/native.s`, `signat
 
 ## 10. The Windows API
 
-<a href="../assets/docs/signatures-row-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/signatures-row-dark.svg">
   <img src="../assets/docs/signatures-row-light.svg" width="100%" alt="One row of the signature table has a name, a result, arguments and a status. tools/signatures.py build checks it against its function and makes from it a stub, a thunk, a wrapper, an entry in the database for mast check and a row in the provenance table. 32-bit programs use the same rows.">
-</picture></a>
+</picture>
 
 | Status | Functions | Means |
 | --- | --: | --- |
@@ -653,10 +653,10 @@ through one interface, `Sys`, so tests can run it on a Mac that isn't there: wit
 
 ## 11. Windows and the desktop
 
-<a href="../assets/docs/window-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/window-dark.svg">
   <img src="../assets/docs/window-light.svg" width="100%" alt="How a window works, in four parts. Input: an AppKit event on the process's main thread becomes a message, such as WM_KEYDOWN, in Windows' order, in the queue of the thread that made the window. Program: on a thread of its own GetMessage takes the next message, the window procedure is x86 code of the program, and DefWindowProc and the controls are Mast's. Picture: GDI draws lines, text and bitmaps to a surface in memory, which an NSWindow shows, one for each top-level window, with children drawn inside it. Mac: panels, the clipboard and dragging both ways, notification icons in the menu bar, and the program's icon and name in the Dock.">
-</picture></a>
+</picture>
 
 | Part | Where |
 | --- | --- |
@@ -759,10 +759,10 @@ monitor's, also for one thread or window (`look.rt`, `k_actctx.rt`). `tests/gui/
 
 ### Windows of several processes
 
-<a href="../assets/docs/shared-window-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/shared-window-dark.svg">
   <img src="../assets/docs/shared-window-light.svg" width="100%" alt="One window, two processes. Process A has the Mac's window. Process B draws a page or a game into it. The picture goes from B to A; keys, mouse and messages from A to B. Both processes map three things in the session's folder: the table of windows, with place, style, class, title and owner, where a window's handle is its place; rings of messages, one for each process with windows; and surfaces, where GDI draws into shared memory and each frame of an engine is copied into an IOSurface.">
-</picture></a>
+</picture>
 
 The processes of a container's session see each other's windows (`runtime/src/foreign.rt`). A table in the session folder
 has each window's place, style, class, title and owner, and a window's handle is its place there, so it means the same window
@@ -924,10 +924,10 @@ System.Speech of .NET finds the voices and writes a wave with them in both width
 own loopback; speech is measured, and nothing is heard. The part `layout` compares each interface with mingw-w64's headers. Speech
 through real speakers hasn't been listened to.
 
-<a href="../assets/docs/runtimes-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/runtimes-dark.svg">
   <img src="../assets/docs/runtimes-light.svg" width="100%" alt="What runs which kind of program. x86 programs of 64 and 32 bits: Mast's translator, part of Mast. ARM64: the processor itself, nothing is translated. .NET Framework: Mono, part of Mast. .NET 5 or later: Microsoft's runtime, which the program brings or its installer does. Visual C++: Mast's C runtime, or an installed one. A page of WebView2: Microsoft's Edge engine, by its own installer.">
-</picture></a>
+</picture>
 
 ### .NET Framework
 
@@ -1063,10 +1063,10 @@ take several with commas between them. A run with `MAST_INPUT_SCRIPT` has the US
 
 ## 13. Installers
 
-<a href="../assets/docs/installer-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/installer-dark.svg">
   <img src="../assets/docs/installer-light.svg" width="100%" alt="From a setup to an installed program. A .msi is run by msiexec.exe, Mast's own, with tables, dialogs, custom actions, cabinets, services and rollback. A .exe with .msi inside runs itself and then msiexec, and the signatures of Microsoft's packages are checked. An .inf is run by rundll32 and setupapi, with file queues, registry and services. A .NET one by Mono through mscoree.dll, with the assembly cache. When Steam starts a game it runs the game's redistributables first; all end with 0, and the game starts.">
-</picture></a>
+</picture>
 
 ### Windows Installer
 
@@ -1142,10 +1142,10 @@ What the small programs say and end with was written from Microsoft's pages, and
 
 ### From an installer to a Mac app
 
-<a href="../assets/docs/installer-app-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/installer-app-dark.svg">
   <img src="../assets/docs/installer-app-light.svg" width="100%" alt="Setup.exe is opened from Finder by Mast.app, in a new container. A shortcut that it puts in the Start menu or on the desktop becomes a Mac app in ~/Applications/Mast with the program's icon. Started, it runs in the same container. Moved to the Trash, it asks whether to uninstall.">
-</picture></a>
+</picture>
 
 How apps come, follow their program and go is in [Starting programs](launching.md).
 
@@ -1187,10 +1187,10 @@ they needed, and what else gains from it:
 
 ## 14. Bridges and engines
 
-<a href="../assets/docs/graphics-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/graphics-dark.svg">
-  <img src="../assets/docs/graphics-light.svg" width="100%" alt="Which engine draws what. Direct3D 9 to 12 go to Mullion, whose shaders become AIR, Metal's own code. Direct3D 8 goes to DXVK and then MetalVulkan, by SPIR-V and Metal's language. Vulkan goes to MetalVulkan, OpenGL to WineMetalGL, OpenCL to MetalCL. All end in Metal. If an engine can't start, the next one with the same DLL is tried. MAST_BRIDGES=DXVK chooses DXVK for Direct3D 9 to 11. D3DMetal is for Direct3D 11 and 12 with a person's own copy of Apple's toolkit. All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.">
-</picture></a>
+  <img src="../assets/docs/graphics-light.svg" width="100%" alt="Which engine draws what. Direct3D 9 to 12 go to Mullion, whose shaders become AIR, Metal's own code. Direct3D 3 to 8 go to VKD3D / DXVK / D7VK, by SPIR-V and Metal's language. Vulkan goes to MetalVulkan, OpenGL to WineMetalGL, OpenCL to MetalCL. All end in Metal. If an engine can't start, the next one with the same DLL is tried. MAST_BRIDGES=DXVK chooses VKD3D / DXVK / D7VK for Direct3D 9 to 12 too. D3DMetal is for Direct3D 11 and 12 with a person's own copy of Apple's toolkit. All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.">
+</picture>
 
 A bridge is a native library that implements DLLs of Windows. `include/mbi.h` is the interface: a bridge describes the
 types of its functions and COM methods, and Mast makes the calls between the program's convention and the Mac's, in both
@@ -1201,7 +1201,7 @@ implement it. A bridge that can't start is passed over, and the next one with th
 | --- | --- | --- |
 | Mullion | d3d9, d3d10, d3d10_1, d3d10core, d3d11, d3d12, dxgi, and NVIDIA's nvapi64 and nvngx | `src/mullion` |
 | MetalVulkan | vulkan-1, and NVIDIA's nvngx for Vulkan | `src/metalvulkan` |
-| DXVK, with VKD3D-Proton and D7VK | d3d8, d3d9, d3d10, d3d10_1, d3d10core, d3d11, d3d12, dxgi, and Direct3D 3 to 7, on MetalVulkan | `src/metalvulkan` |
+| VKD3D / DXVK / D7VK | d3d8, d3d9, d3d10, d3d10_1, d3d10core, d3d11, d3d12, dxgi, and Direct3D 3 to 7, on MetalVulkan | `src/metalvulkan` |
 | WineMetalGL | opengl32, glu32 | `src/winemetalgl` |
 | MetalCL | OpenCL | `src/metalcl` |
 | D3DMetal | d3d11, d3d12, dxgi, with a person's own copy of Apple's Game Porting Toolkit 4 | `src/d3dmetal-native` |
@@ -1220,7 +1220,7 @@ repositories are public, so nothing of Mast's is ever pushed to them.
 
 Nothing of Apple's toolkit is in Mast or its repository. Without a person's own copy the D3DMetal bridge steps aside.
 
-Mullion comes first for Direct3D 9 to 12, and DXVK by itself only for Direct3D 8; `MAST_BRIDGES=DXVK` chooses it for the others.
+Mullion comes first for Direct3D 9 to 12, and VKD3D / DXVK / D7VK by itself only for Direct3D 8 and older; `MAST_BRIDGES=DXVK` chooses it for the others.
 Direct3D 12 on MetalVulkan is VKD3D-Proton, chosen the same way; its shaders go through Apple's Metal Shader Converter.
 All of them show an NVIDIA GeForce RTX 4080 with driver 999.99, and DLSS Super Resolution runs on MetalFX: Direct3D 11 and 12
 in Mullion, D3DMetal and DXVK's bridge, and Vulkan in MetalVulkan. Test programs of our own prove it, which compare the enlarged
@@ -1229,10 +1229,10 @@ Deadlock uses NVIDIA's Reflex but doesn't offer DLSS yet.
 
 ### Sound
 
-<a href="../assets/docs/sound-video-controllers-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/sound-video-controllers-dark.svg">
   <img src="../assets/docs/sound-video-controllers-light.svg" width="100%" alt="Sound, video and controllers. Sound: WASAPI, XAudio2, DirectSound, wave and MIDI functions go to one audio engine with a period of 10 ms, heard 32 ms after it is written, and from there to Core Audio. Video: Media Foundation and DirectShow use FFmpeg to read files, VideoToolbox decodes H.264 and HEVC where it can, and picture and sound go to a window or texture and to the audio engine. Controllers, up to four pads: Game Controller, SDL 3 for those that it leaves out, and IOKit for other devices feed XInput, DirectInput, raw input and hid.dll.">
-</picture></a>
+</picture>
 
 One Core Audio engine serves WASAPI, and XAudio2, DirectSound and winmm's wave functions play through it. The engine holds its
 lock while it calls a client, so nobody may open or drop a stream with a lock that the client takes: `waveOutReset` did, and
@@ -1319,10 +1319,10 @@ among the effects. Action maps (`actions.cpp`) match a genre's semantics to a pa
 
 ### Shaders
 
-<a href="../assets/docs/shader-compiler-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/shader-compiler-dark.svg">
   <img src="../assets/docs/shader-compiler-light.svg" width="100%" alt="How Mast compiles a shader. The text, HLSL with its macros and includes, becomes a tree of names, types and functions. A walk goes through the entry point with functions put in place. A cleaning step leaves out and joins, and gives registers. Then the bytecode and its parts are written: for shader models 1.1 to 3 the bytecode of Direct3D 9 with its table of constants, for 4 to 5.1 DXBC for every stage. It was checked by giving the same source to Microsoft's compiler and to this one, and running what both made with the same inputs.">
-</picture></a>
+</picture>
 
 `d3dcompiler_47.dll` is Mast's own. All 29 functions are there, with Windows' ordinals. The compiler has a section of its own below; the rest is this:
 
@@ -1401,10 +1401,10 @@ A copy of `d3dcompiler_47.dll` that a program has beside itself is used instead 
 
 ### Bridges in 32-bit programs
 
-<a href="../assets/docs/narrow-objects-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/narrow-objects-dark.svg">
   <img src="../assets/docs/narrow-objects-light.svg" width="100%" alt="Two stand-ins for objects between program and bridge. A proxy, when the program calls a native object: the program has a 32-bit pointer to 16 bytes below 4 GB with a table of 32-bit stubs, and the native object's method is looked up at each call. A face, when native code calls an object of the program's: the bridge has a 64-bit pointer to a table of 64-bit thunks, one for all interfaces, and the program's object's table is read at each call. There is one stand-in for each address, so comparing pointers works as on Windows.">
-</picture></a>
+</picture>
 
 A bridge is one arm64 library for both kinds of process. `bridge.conf` says with `narrow yes`, or `narrow` and names of
 DLLs, that 32-bit programs can use it; without such a line it is skipped for them. All conversion is in C on the host's
@@ -1562,10 +1562,10 @@ crashed, function missing.
 
 ### VoiceOver
 
-<a href="../assets/docs/voiceover-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/voiceover-dark.svg">
   <img src="../assets/docs/voiceover-light.svg" width="100%" alt="How VoiceOver learns what is in a window. It asks in the Mac's own way, with nothing to turn on; the window's thread is asked in the program; the answer has names, roles, values, places and actions. Who answers, the first that knows: UI Automation of the program, an IAccessible, or Mast's own controls. Changes of the focus, values, selections and menus are told as they change.">
-</picture></a>
+</picture>
 
 VoiceOver, and any other app that uses macOS's accessibility, finds a program's windows with what is in them, hears what changes, and can
 act: press, set the focus, write into a field, pick, go up and down with a slider, open a branch of a tree. There is nothing to turn on, and
@@ -1658,10 +1658,10 @@ Code: `mast_confine` in `host/confine.c`.
 
 ### A program in a sandbox
 
-<a href="../assets/docs/sandbox-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/sandbox-dark.svg">
   <img src="../assets/docs/sandbox-light.svg" width="100%" alt="What a program may reach, by default and with the sandbox. Its container and folder: both times. Folders the user picked: in the sandbox those picked before it started. Other files of the user: refused by Mast, and in the sandbox by macOS too. Keychain, other apps and Apple events: refused by macOS in the sandbox. Network, windows, sound, controllers and Metal: allowed in both.">
-</picture></a>
+</picture>
 
 `mast run --sandbox`, `MAST_FLAG_SANDBOX` in the C API, or `sandbox on` among a game's options. Without it, Mast itself keeps a program
 from the user's files. With it macOS does too, so that a program that breaks out of Mast finds them closed.
@@ -1702,10 +1702,10 @@ its questions are right.
 
 ## 17. When something fails
 
-<a href="../assets/docs/trouble-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/trouble-dark.svg">
   <img src="../assets/docs/trouble-light.svg" width="100%" alt="What to do when a program fails, in four steps. Look, before it runs: mast check lists what the program needs and Mast lacks. Read, after it stopped: a crash report is in ~/Library/Logs/Mast. Watch, while it runs: mast trace, mast debug and mast record. Try something else: another engine, or the options of a game.">
-</picture></a>
+</picture>
 
 | Tool | What it says | Today |
 | --- | --- | :-: |
@@ -1808,10 +1808,10 @@ sends the event through the debugger's *door* (the socket by which processes of 
 threads), and waits for `ContinueDebugEvent`. Meanwhile the process's own door answers as ever, so the debugger reads and writes
 its memory and its threads' registers. Nothing of the Mac's own debugging is used, so no entitlement is needed.
 
-<a href="../assets/docs/debug-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/debug-dark.svg">
   <img src="../assets/docs/debug-light.svg" width="100%" alt="A program that debugs another. Something happens in the program, all of its threads stop at a safe place, the event goes through the debugger's door, a socket, and the debugger reads and writes memory and registers. ContinueDebugEvent lets the threads go on. The Mac's own debugging isn't used.">
-</picture></a>
+</picture>
 
 | Part | What is there | Code |
 | --- | --- | --- |
@@ -1850,10 +1850,10 @@ Measured on an M6 with macOS 27.4, the only Mac at hand.
 
 ### Translated code beside native code
 
-<a href="../assets/docs/speed-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/speed-dark.svg">
   <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.90, doubles, branches and locked additions 0.99, following pointers 1.11, floats in vectors 1.56, writing memory 1.59, reading memory 1.90, a call and its return 3.00.">
-</picture></a>
+</picture>
 
 `tests/speed/kernels.sh` compiles one C file for x86-64 and for arm64, runs the one in Mast and the other by itself, and compares both the times and the
 results. Medians of five; the smallest numbers vary by a third from run to run.
@@ -1898,10 +1898,10 @@ A lock without a rival makes no system call. A hand-over between two threads tak
 
 ### Steam
 
-<a href="../assets/docs/steam-start-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/steam-start-dark.svg">
   <img src="../assets/docs/steam-start-light.svg" width="100%" alt="Steam's start in seconds. Until the first window: 12 to 13 with saved code in order of use, 12 to 13 with a code cache of 256 MB, 6 to 8 with the translator optimized, 6 to 7 with the Windows API optimized too. Until the library page: 27 to 28, 18 to 21, 10 to 11, and 8 to 10.">
-</picture></a>
+</picture>
 
 A signed-in Steam, from its start to the picture of the library page, with what earlier runs taught the translation cache. Each row has what is above it too.
 
@@ -1947,10 +1947,10 @@ There is no Windows PC in the project, so nothing was compared with Windows side
 
 ### The model of the processor
 
-<a href="../assets/docs/proof-model-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/proof-model-dark.svg">
   <img src="../assets/docs/proof-model-light.svg" width="100%" alt="The arm64 model has 906 instructions, written in Lean by hand. It was compared with four sources: an M6 with 30 million random instructions, LLVM's disassembler with 2.4 million random words, Arm's specification with all instruction words, and the Sail model with 20 million random instructions. All agreed where they were compared. These are tests: nothing of the backend is proved, and only an M6 was tried.">
-</picture></a>
+</picture>
 
 The translator writes arm64 code, and Rattle's compiler does too. What an arm64 instruction means is written down in Lean, `src/mast-rattle/arm64-model`:
 906 instructions, from public knowledge of the architecture. It was compared with four others:
@@ -1968,17 +1968,17 @@ the processor ignores, and hints such as `paciasp` that may change a register.
 
 ### How Rattle code reaches memory
 
-<a href="../assets/docs/api-handler-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/api-handler-dark.svg">
   <img src="../assets/docs/api-handler-light.svg" width="100%" alt="Assembly calls a Rattle function with C's convention on a thread that Rattle never made. The function asks for memory through GuestMemory and has no other way to it. A handler checks the range, then reads the program's memory. In a test another handler takes its place and fails after as many accesses as the test says.">
-</picture></a>
+</picture>
 
 ### The simulation theorem
 
-<a href="../assets/docs/proof-theorem-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/proof-theorem-dark.svg">
   <img src="../assets/docs/proof-theorem-light.svg" width="100%" alt="What the theorem says. Given an x86 state and an arm64 state that are related, with the same registers and flags in their homes: running the instructions by the x86 model, and running their templates by the arm64 model, ends in states that are related again. Proved for add, or, and, sub, xor, cmp, mov, test and xchg between registers, neg and not, in 32 and 64 bits, and any straight run of them; all 4,672 forms that the translator writes are decoded and compared. Tested only: memory and its checks, constants, 8 and 16 bits, adc, sbb, inc, dec, shifts, multiplication, SSE, x87, jumps, chaining and the cache.">
-</picture></a>
+</picture>
 
 `cpu/proof`, in Lean, against Rattle's two models. `cpu/proof/check.sh` checks it.
 
@@ -2005,10 +2005,10 @@ formula that its compiled LRAT checker verified.
 
 ### Conformance
 
-<a href="../assets/docs/conformance-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/conformance-dark.svg">
   <img src="../assets/docs/conformance-light.svg" width="100%" alt="How a function is compared with its page. Microsoft's page says what each flag, result and error should be. The expected fields are written down from it. A test program in C, built for Windows, calls the function under Mast and writes what it got. A runner in Lean compares the two field by field. The result is the same, or it is listed as a deviation with its reason.">
-</picture></a>
+</picture>
 
 The conformance tests are C programs built for Windows by mingw-w64. Each case calls an export and writes what it
 got. The runner compares that with what Microsoft's page for the function says, field by field. There is no PC with Windows to compare with, so the pages

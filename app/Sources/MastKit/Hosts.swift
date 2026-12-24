@@ -26,6 +26,16 @@ public enum Hosts {
         }
     }
 
+    /// Whether a program runs in a container: one with a file open in it, or started from it.
+    static func use(_ container: URL, id: String) -> Bool {
+        let root = Files.real(container).path + "/"
+        return running().contains { host in
+            // Where macOS doesn't say what a process has open, it may be this container's.
+            guard let files = host.files else { return true }
+            return files.contains { $0.hasPrefix(root) } || arguments(of: host.id).contains { $0.hasPrefix(root) || $0 == id }
+        }
+    }
+
     static func path(of id: pid_t) -> String? {
         var path = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let n = proc_pidpath(id, &path, UInt32(path.count))

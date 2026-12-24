@@ -87,7 +87,7 @@ bash bridges/build.sh "$version/Bridges"
 bash third_party/bundle.sh "$third" "$version"
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
-cp resources/Info.plist resources/features LICENSE "$version/Resources/"
+cp resources/Info.plist resources/features resources/games.conf LICENSE "$version/Resources/"
 bash third_party/licences.sh "$version/Resources/Licenses"
 python3 tools/hive.py resources/registry.txt build/resources/system.hive
 python3 tools/hive.py resources/zones.txt build/resources/zones.hive

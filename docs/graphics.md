@@ -4,21 +4,28 @@
 
 **A game's Direct3D, Vulkan or OpenGL is drawn by Metal.** An engine translates between them. Mast picks one by itself, and you can choose another.
 
-<a href="../assets/docs/graphics-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/graphics-dark.svg">
-  <img src="../assets/docs/graphics-light.svg" width="100%" alt="Which engine draws what. Direct3D 9 to 12 go to Mullion, whose shaders become AIR, Metal's own code. Direct3D 8 goes to DXVK and then MetalVulkan, by SPIR-V and Metal's language. Vulkan goes to MetalVulkan, OpenGL to WineMetalGL, OpenCL to MetalCL. All end in Metal. If an engine can't start, the next one with the same DLL is tried. MAST_BRIDGES=DXVK chooses DXVK for Direct3D 9 to 11. D3DMetal is for Direct3D 11 and 12 with a person's own copy of Apple's toolkit. All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.">
-</picture></a>
+  <img src="../assets/docs/graphics-light.svg" width="100%" alt="Which engine draws what. Direct3D 9 to 12 go to Mullion, whose shaders become AIR, Metal's own code. Direct3D 3 to 8 go to VKD3D / DXVK / D7VK, by SPIR-V and Metal's language. Vulkan goes to MetalVulkan, OpenGL to WineMetalGL, OpenCL to MetalCL. All end in Metal. If an engine can't start, the next one with the same DLL is tried. MAST_BRIDGES=DXVK chooses VKD3D / DXVK / D7VK for Direct3D 9 to 12 too. D3DMetal is for Direct3D 11 and 12 with a person's own copy of Apple's toolkit. All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.">
+</picture>
 
 ## The engines
 
 | Engine | Draws | When to use it |
 | --- | --- | --- |
-| **Mullion** | Direct3D 9, 10, 11, 12 | The default |
-| **DXVK** on **MetalVulkan** | Direct3D 3 to 11, and 12 with VKD3D-Proton | When a game has trouble with Mullion. The default for Direct3D 8 and older |
+| **Mullion** | Direct3D 9 to 12, for x86 and x64 games | The default |
+| **VKD3D / DXVK / D7VK** | Direct3D 3 to 12, by Vulkan | When a game has trouble with Mullion. The default for Direct3D 8 and older |
 | **MetalVulkan** | Vulkan | By itself |
-| **WineMetalGL** | OpenGL | By itself |
+| **WineMetalGL** | OpenGL, for x86 and x64 games | By itself |
 | **MetalCL** | OpenCL | By itself |
 | **D3DMetal** | Direct3D 11 and 12, 64-bit games | Optional, with your own copy of Apple's Game Porting Toolkit 4 |
+
+**VKD3D / DXVK / D7VK is one engine.** D7VK draws Direct3D 3 to 7, DXVK 8 to 11 and VKD3D-Proton 12, all on MetalVulkan. Its name in commands and files is `DXVK`.
+
+**Several versions of D3DMetal** can be kept, and the app's page **D3DMetal** says which one games use. Mast takes 4.0 beta 4 and later: Apple's
+earlier ones have no code for Apple silicon.
+
+**Mullion uses Metal 4 for Direct3D 12 from macOS 26 on**, and Metal 3 below it. `MULLION_D3D12_METAL4=0` chooses Metal 3 there too.
 
 ## Choose an engine
 
@@ -50,4 +57,4 @@ More: [Full Mast Specification, Bridges and engines](specification.md#14-bridges
 
 ---
 
-← [VoiceOver](voiceover.md) · [Docs](../README.md#docs) · Next: [Sound, video and controllers](sound-and-controllers.md) →
+← [VoiceOver](voiceover.md) · [Docs](../README.md#docs) · Next: [VR headsets](vr.md) →

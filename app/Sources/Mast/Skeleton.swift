@@ -91,6 +91,11 @@ struct SkeletonButton: ButtonStyle {
     }
 }
 
+/// A button that only acts: neither it nor what is behind it changes below the pointer.
+struct BarePress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label.contentShape(Rectangle()) }
+}
+
 /// A row or a cell that is a button: its look is its own, and only the paper behind it changes.
 struct PlainPress: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { Look(configuration: configuration) }

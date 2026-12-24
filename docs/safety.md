@@ -4,10 +4,10 @@
 
 **A Windows program sees its own files and those you give it, and nothing else.** Two switches limit it further.
 
-<a href="../assets/docs/sandbox-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/sandbox-dark.svg">
   <img src="../assets/docs/sandbox-light.svg" width="100%" alt="What a program may reach, by default and with the sandbox. Its container and folder: both times. Folders the user picked: in the sandbox those picked before it started. Other files of the user: refused by Mast, and in the sandbox by macOS too. Keychain, other apps and Apple events: refused by macOS in the sandbox. Network, windows, sound, controllers and Metal: allowed in both.">
-</picture></a>
+</picture>
 
 ## The first start
 

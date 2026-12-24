@@ -34,6 +34,7 @@ The same for all of them, and as close to `bridge.conf` as paths with spaces all
 
 ```
 choices 1
+apps off
 library /Volumes/Games/SteamLibrary/steamapps/common
 
 game
@@ -56,12 +57,14 @@ bridges D3DMetal
 | Word | Value |
 | --- | --- |
 | `choices` | The format's version, 1. A reader that has another version leaves the file alone |
+| `apps` | `off`: no Mac apps for what installers put into the Start menu. Before the first `game` |
 | `library` | A folder whose programs are all games. The line may come more than once, and comes before the first `game` |
 | `game` | Without a value, what follows is for every game. With a folder, it is for the programs below that folder |
 | `bridges` | As `MAST_BRIDGES` has it. `user/ID` is an engine of the person's own |
 | `set` | `NAME=value`, a variable of the host's process, not of the guest's |
 | `unset` | `NAME`, a variable that all games have and this one hasn't |
 | `variable` and [eleven more](#what-a-game-is-told-and-how-it-is-shown) | What the program is told, and how it is shown |
+| `rules` | `off`: [Mast's own rule](../docs/games.md#rules-for-single-games) for the game is left out. `on` in a game's section, when it is off for all |
 | `next` | A number. What follows is for [one game alone](#the-next-game). It comes last |
 
 **Which section counts.** From the weakest to the strongest: the one without a folder, then, line by line over it, the one whose
@@ -85,6 +88,7 @@ for its own switches, and lets a person add others to a game:
 | MetalFX | `MULLION_METALFX_SPATIAL_SWAPCHAIN`, `MULLION_CONFIG` with `d3d11.metalSpatialUpscaleFactor`, `DXVK_CONFIG` with `d3d11.metalSpatialUpscale`, `VKD3D_METALFX_SPATIAL`, `WINEMETALGL_METALFX` |
 | Metal Reflex | `METALSHARP_REFLEX` |
 | Memory saver, keep memory ready | `MULLION_LOSSY_TEXTURES`, `MULLION_RESIDENCY_HEARTBEAT` |
+| VR, while a headset is on | `MULLION_METALVR` |
 | Detailed log | `MULLION_TRACE_GPU`, `_MEMORY`, `_SHADER` and `_PRESENT`, and `MULLION_LOG_PATH`, which is `~/Library/Logs/Mast` |
 
 With an engine `user/ID` these variables also go into the program's own environment, as a Windows build of DXVK reads them there.
@@ -229,10 +233,11 @@ choices 1
 engines 1
 last-game 1
 options 1
+rules 1
 ```
 
 `choices 1` stands for all of [Choices](#choices), `next` and `unset` included. Nothing has read the file before these were added, so the
-version stayed. `options 1` stands for the twelve words that tell a game something or show it differently.
+version stayed. `options 1` stands for the twelve words that tell a game something or show it differently. `rules 1` stands for `Resources/games.conf` and the words `rules` and `apps`.
 
 A framework without the file does none of it. The app looks here and shows "kept, and not used yet" beside what the framework
 in use can't do. The line is added in the same change that makes it true.

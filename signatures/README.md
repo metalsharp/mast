@@ -4,10 +4,10 @@
 
 **One row for each function that Mast's DLLs export, and all that is made from it.**
 
-<a href="../assets/docs/signatures-row-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/signatures-row-dark.svg">
   <img src="../assets/docs/signatures-row-light.svg" width="100%" alt="One row of the table has a name, a result, arguments and a status, such as CreateFileW, handle, (wstr,u32,u32,ptr,...), implemented. tools/signatures.py build stops if the row and its function in runtime/src have different arguments. It makes five things from the row: a stub, which is an export in the DLL's PE image with a number; a thunk, one for all functions of the same shape; a wrapper in runtime/src/api.rt; an entry in the database for mast check; and the row in the provenance table. 32-bit programs use the same rows, and what differs is in structures, narrow and messages.">
-</picture></a>
+</picture>
 
 One file for each DLL. `tools/signatures.py build` makes from them the stub images under
 `build/resources/system/Windows/System32`, the thunks in `build/thunks.s`, the API's wrappers in

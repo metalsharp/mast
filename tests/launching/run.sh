@@ -51,6 +51,16 @@ opens "$game"
 ! grep -q "signed" "$MAST_APP_LOG" || fail "asked again"
 grep -q "Downloads" "$MAST_AGENTS/framework.mast.apps.plist" || fail "the folder isn't watched"
 
+# As the Finder does it: the file comes as an event, ahead of the app's own start.
+if launchctl print "gui/$(id -u)" > /dev/null 2>&1; then
+  for f in "$game"; do
+    rm -f "$MAST_APP_LOG"
+    set --; for v in MAST_CONTAINERS MAST_BUNDLES MAST_AGENTS MAST_TRANSLATIONS MAST_CACHES MAST_AUDIO MAST_LOGS MAST_CHOICES MAST_APP_LOG MAST_NO_TRASH MAST_TRASH MAST_BUNDLES_LOG; do set -- "$@" --env "$v=${!v}"; done
+    perl -e 'alarm 60; exec @ARGV' open -n -g -W "$@" --env MAST_OPEN_ANSWER=open -a "${app%/Contents/*}" "$f"
+    grep -q "^started" "$MAST_APP_LOG" && grep -q "^ended 0" "$MAST_APP_LOG" || fail "opened as the Finder does it: $(cat "$MAST_APP_LOG" 2> /dev/null)"
+  done
+fi
+
 # The app starts it.
 rm -f "$game.log" "$MAST_APP_LOG"; perl -e 'alarm 60; exec { $ARGV[0] } @ARGV' "$MAST_BUNDLES/Test Game.app/Contents/MacOS/mast-stub"
 [ "$(tr -d '\r' < "$game.log")" = "[]" ] || fail "the app didn't start the program: $(cat "$MAST_APP_LOG")"
@@ -91,6 +101,14 @@ rm -f "$MAST_APP_LOG"; perl -e 'alarm 60; exec { $ARGV[0] } @ARGV' "$MAST_BUNDLE
 [ "$(tr -d '\r' < "$steam/steam.exe.log")" = "[-silent -applaunch 20]" ] || fail "Steam got: $(cat "$steam/steam.exe.log" "$MAST_APP_LOG")"
 manifest "$library" 20 "Second Game" 1026 "Second Game"; "$mast" apps update; says "during an update" "Second Game"
 rm -r "$MAST_BUNDLES/Second Game.app"; manifest "$library" 20 "Second Game" 4 "Second Game"; "$mast" apps update; none "a game's app taken away" "Second Game"
+"$mast" apps add steam:20 || fail "apps add steam:20"; says "asked for" "Second Game"
+! "$mast" apps add steam:99 2> /dev/null || fail "an app of a game that isn't there"
+# Not by themselves, but when asked for; and by themselves again later.
+printf 'choices 1\napps off\ngame\n' > "$out/off.conf"
+rm -r "$MAST_BUNDLES/Second Game.app"; MAST_CHOICES="$out/off.conf" "$mast" apps update; none "turned off" "Second Game"; says "turned off, those there stay" 'First- The "Game"'
+MAST_CHOICES="$out/off.conf" "$mast" apps add steam:20; says "turned off, asked for" "Second Game"
+rm -r "$MAST_BUNDLES/Second Game.app"; MAST_CHOICES="$out/off.conf" "$mast" apps update; "$mast" apps update; says "turned on again" "Second Game"
+rm -r "$MAST_BUNDLES/Second Game.app"; "$mast" apps update; none "taken away again" "Second Game"
 rm -r "$library/steamapps/common/Second Game"; rm "$library/steamapps/appmanifest_20.acf"; "$mast" apps update
 sleep 1; mkdir -p "$library/steamapps/common/Second Game"; manifest "$library" 20 "Second Game" 4 "Second Game"; "$mast" apps update; says "installed again" "Second Game"
 rm -r "$library/steamapps/common/Second Game"; rm "$library/steamapps/appmanifest_20.acf"; "$mast" apps update; none uninstalled "Second Game"

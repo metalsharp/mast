@@ -50,10 +50,14 @@ struct Root: View {
     var body: some View {
         let paint = Paint(palette: .of(model.settings.theme, dark: scheme == .dark))
         ZStack {
-            HStack(spacing: 0) {
-                Sidebar()
-                Line(vertical: true)
-                page.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if model.welcomes {
+                WelcomePage().transition(.opacity)
+            } else {
+                HStack(spacing: 0) {
+                    Sidebar()
+                    Line(vertical: true)
+                    page.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             if let request = model.picker { PickerLayer(request: request) }
             if !model.opened {
@@ -84,11 +88,11 @@ struct Root: View {
 
     @ViewBuilder private var page: some View {
         switch model.section {
-        case .start: StartPage()
         case .games: if let game = model.openGame { GamePage(game: game).id(game.id) } else { GamesPage() }
         case .graphics: GraphicsPage()
         case .engines: EnginesPage()
         case .toolkit: ToolkitPage()
+        case .vr: HeadsetPage()
         case .updates: UpdatesPage()
         case .storage: StoragePage()
         case .settings: if let old = model.old { OldPage(app: old) } else { SettingsPage() }
@@ -137,7 +141,7 @@ struct Sidebar: View {
         return Button { model.open(section) } label: {
             HStack(spacing: 12) {
                 Glyph(section: section).stroke(chosen ? paint.path : paint.soft, lineWidth: 1.2).frame(width: 16, height: 16)
-                    .flipsForRightToLeftLayoutDirection(section == .start || section == .settings).accessibilityHidden(true)
+                    .flipsForRightToLeftLayoutDirection(section == .settings).accessibilityHidden(true)
                 Text(verbatim: section.title).font(chosen ? Face.title : Face.text).foregroundStyle(chosen ? paint.ink : paint.soft)
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)

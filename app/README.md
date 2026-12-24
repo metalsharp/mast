@@ -3,12 +3,17 @@
 # The app
 
 **A window for Mast.** It finds the games that are installed and starts them, lets a person choose the engine that draws them, sets up Apple's
-D3DMetal and keeps itself up to date. It is written in SwiftUI, has no packages from others, and looks like Mast's drawings.
+D3DMetal and a VR headset, and keeps itself up to date. It is written in SwiftUI, has no packages from others, and looks like Mast's drawings.
 
-<a href="pictures/graphics-light.png"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="pictures/graphics-dark.png">
   <img src="pictures/graphics-light.png" width="100%" alt="The app's Graphics page: a game's Direct3D goes through the engine Mullion to Metal, below it are the engines to choose from, then the one for the next game alone, and then the switches.">
-</picture></a>
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="pictures/game-dark.png">
+  <img src="pictures/game-light.png" width="100%" alt="A game's page in the app: Play, what Mast's rule for the game changes, and boxes for its graphics, screen, Windows and processor, start, DLLs, variables and shader caches.">
+</picture>
 
 | At a glance | |
 | --- | --- |
@@ -44,6 +49,11 @@ the build finds `build/mast.framework` by itself.
 | Play, on each game's row, picture and page | ◐ Starts Steam, waits until somebody is signed in, then asks it for the game. A game that isn't Steam's is started by its launcher or by itself. [Tried with a stand-in for `mast`](CORE.md#playing-and-steams-libraries), not with a real Steam yet |
 | A button for each launcher in Mast: Steam, Ubisoft Connect, EA app, Epic Games, Battle.net, Rockstar Games, GOG Galaxy | ◐ The same. One that isn't there is offered as its store's own Windows installer, which the browser loads |
 | Migrating from MetalSharp-Wine, CrossOver or any folder with `drive_c` | ◐ [Works on made-up folders](#migrating) |
+| Rules for single games, from the framework | ● Shown on the game's page, and can be switched off for one or for all |
+| A Mac app for a game, on its page, and a switch against automatic ones | ● Works with the core's own list |
+| Containers, with sizes, and into the Trash | ● Works. One in which something runs stays |
+| MetalVR: its install, its server, SteamVR's set-up, and this app as the headset's home | ◐ [Tried with MetalVR's made-up headset](../docs/vr.md), not with a real one |
+| Several versions of D3DMetal | ● One is in use, the others stay beside it |
 | Pictures of games | ● From Steam's cache on the Mac, else from its public server by the game's number, or the person's own |
 | Clearing shader caches, of one game or of all, by engine | ● Works, tried on made-up folders. A game that runs keeps its own. D3DMetal's is [shared with MetalSharp](CORE.md#the-caches-that-the-app-clears) |
 | Engine and switches for a program started in the app | ● Works, by the variables that Mast has now |
@@ -64,7 +74,7 @@ do. Until then the pages say "Kept, but not used yet", and the drawing on the Gr
 | Folder | What it has |
 | --- | --- |
 | `Sources/MastKit` | Everything that the app does, without a window: Steam's files, preferences, engines, caches, pictures, disk images, updates |
-| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Theme.swift` its colours, `Emblem.swift` its drawings, `Pages.swift`, `GamePage.swift` and `MorePages.swift` its pages, `Kept.swift` and `OptionRows.swift` the rows for settings and caches |
+| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Theme.swift` its colours, `Emblem.swift` its drawings, `Games.swift`, `GamePage.swift`, `Pages.swift`, `MorePages.swift` and `HeadsetPage.swift` its pages, `HeadsetPanel.swift` the window in the headset, `Kept.swift` and `OptionRows.swift` the rows for settings and caches |
 | `Resources` | `Info.plist`, and a folder of texts for each language |
 | `Tests` | `MastKitTests` for the first and `MastTests` for texts and colours. All data in them is made up |
 
@@ -83,6 +93,7 @@ In `~/Library/Application Support/Mast`, outside the app, so that an update or a
 | `Games` | Games that were copied from another app and aren't Steam's |
 | `Engines` | The person's own engines |
 | `D3DMetal` | Apple's framework, its licence and its acknowledgements |
+| `MetalVR` | MetalVR, if the person installed it |
 
 In `~/Library/Caches/Mast`, where all of it can be made again:
 
@@ -173,8 +184,11 @@ Each of these is a variable for the app's environment. With the first two it lea
 | `MAST_APP_VOLUMES` | Another folder instead of `/Volumes` |
 | `MAST_APP_FEED` | Another address for the list of releases |
 | `MAST_APP_PICTURES` | Another address for pictures of games |
-| `MAST_APP_SECTION` | The page to begin with: `start`, `games`, `graphics`, `engines`, `toolkit`, `updates`, `storage` or `settings` |
+| `MAST_APP_SECTION` | The page to begin with: `games`, `graphics`, `engines`, `toolkit`, `vr`, `updates`, `storage` or `settings` |
 | `MAST_APP_PICTURE` | Debug builds only: draws the window into this PNG file without showing it. `MAST_APP_SIZE` and `MAST_APP_SCRIPT` go with it |
+| `MAST_APP_GROUP` | Debug builds only: the group that a game's page begins with, as `graphics` |
+
+`python3 app/pictures.py FOLDER [PAGE…]` draws every page with a made-up library that way, with `--dark`, `--theme`, `--language` and `--size`.
 
 One test needs a real certificate and is skipped without `MAST_IDENTITY`: it makes sure that an app of the same team is taken and one
 of another isn't.

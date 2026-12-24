@@ -33,10 +33,10 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, che
 
 ## How it is built
 
-<a href="../assets/docs/technical-build-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/technical-build-dark.svg">
   <img src="../assets/docs/technical-build-light.svg" width="100%" alt="How build.sh makes mast.framework, in four parts. Tables: tools/signatures.py checks the rows in signatures/ against their functions and makes stub DLLs, thunks, wrappers and the list for mast check. Rattle: the sources in cpu/ and runtime/ go through AnTT, Rattle's checker, and through Mast's arm64 backend and clang, to objects that need no runtime of their own. Native code: host/, bridges/, the engines in src/ and third_party/. Framework: host/build.sh links, gathers and signs, and build/ has mast.framework.">
-</picture></a>
+</picture>
 
 ## Building and testing
 

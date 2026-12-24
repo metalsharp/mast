@@ -1866,7 +1866,7 @@ static void tell_game(const Bridge *b) {
     if (asked && *asked) fprintf(f, "asked %s\n", asked);
     // The person's options have the words here that they have in choices.conf, but for the program's own variables: one can be a secret.
     for (char **e = *_NSGetEnviron(); *e; e++) {
-        static const char *const words[] = { "WINDOWS", "CORES", "PRIORITY", "SCREEN", "DISPLAY", "RETINA", "LOG", "OVERRIDE", "ARGUMENTS" };
+        static const char *const words[] = { "WINDOWS", "CORES", "PRIORITY", "SCREEN", "DISPLAY", "RETINA", "LOG", "OVERRIDE", "ARGUMENTS", "RULE" };
         for (size_t i = 0; !strncmp(*e, "MAST_GAME_", 10) && i < sizeof words / sizeof *words; i++) {
             size_t n = strlen(words[i]);
             if (strncmp(*e + 10, words[i], n) || (*e)[10 + n] != '=') continue;

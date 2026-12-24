@@ -54,6 +54,53 @@ public struct Toolkit: Sendable {
     }
 }
 
+extension Toolkit {
+    /// One of the versions that are there. `folder` is where it is now.
+    public struct Copy: Sendable, Equatable, Identifiable {
+        public let version: String
+        public let folder: URL
+        public let used: Bool
+        public var id: String { version }
+    }
+
+    static func version(in folder: URL) -> String? {
+        switch state(in: folder) { case .absent: nil; case .ready(let version), .tooOld(let version), .noArm(let version): version }
+    }
+
+    /// Those that games can use, the newest first.
+    public static func copies(_ places: Places) -> [Copy] {
+        var all: [Copy] = []
+        if case .ready(let version) = state(in: places.toolkit) { all.append(Copy(version: version, folder: places.toolkit, used: true)) }
+        for name in Files.names(in: places.toolkits) {
+            let folder = places.toolkits.appending(path: name)
+            if case .ready(let version) = state(in: folder), !all.contains(where: { $0.version == version }) { all.append(Copy(version: version, folder: folder, used: false)) }
+        }
+        return all.sorted { $0.version.compare($1.version, options: .numeric) == .orderedDescending }
+    }
+
+    /// Puts the one that games get aside, so that another can take its place.
+    static func setAside(_ places: Places) throws {
+        guard let version = version(in: places.toolkit) else { return }
+        let to = places.toolkits.appending(path: version.replacingOccurrences(of: "/", with: "-"))
+        try FileManager.default.createDirectory(at: places.toolkits, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: to)
+        try FileManager.default.moveItem(at: places.toolkit, to: to)
+    }
+
+    /// Makes one of the kept versions the one that games get. A game that runs keeps the files that it has open.
+    public static func use(_ copy: Copy, _ places: Places) throws {
+        guard !copy.used else { return }
+        try setAside(places)
+        try FileManager.default.moveItem(at: copy.folder, to: places.toolkit)
+    }
+
+    /// Takes one away. If games had it, they get the newest of the others.
+    public static func remove(_ copy: Copy, _ places: Places) throws {
+        try FileManager.default.removeItem(at: copy.folder)
+        if copy.used, let next = copies(places).first { try use(next, places) }
+    }
+}
+
 /// The steps from Apple's disk image to a D3DMetal that games use.
 public final class ToolkitSetup: @unchecked Sendable {
     public enum Problem: Error, Equatable, Sendable {
@@ -160,6 +207,8 @@ public final class ToolkitSetup: @unchecked Sendable {
             }
             guard try Files.digest(ofFolder: framework) == Files.digest(ofFolder: copy) else { throw Problem.notCopied }
             try Signature.check(copy, requirement: requirement)
+            // Another version than this one stays beside it.
+            if Toolkit.version(in: places.toolkit) != Toolkit.version(in: copy.deletingLastPathComponent()) { try Toolkit.setAside(places) }
             try Files.exchange(new, with: places.toolkit)
         } catch {
             try? FileManager.default.removeItem(at: new)
@@ -192,7 +241,4 @@ public final class ToolkitSetup: @unchecked Sendable {
             try? FileManager.default.removeItem(at: places.support.appending(path: name))
         }
     }
-
-    /// Takes D3DMetal away again.
-    public static func remove(_ places: Places) throws { try FileManager.default.removeItem(at: places.toolkit) }
 }

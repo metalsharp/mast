@@ -4,10 +4,10 @@
 
 **Double-click a Windows program, and it runs.** It then has an app of its own, like any other on your Mac.
 
-<a href="../assets/docs/launching-app-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/launching-app-dark.svg">
   <img src="../assets/docs/launching-app-light.svg" width="100%" alt="From a downloaded program to a Mac app. Open: a double click asks once who signed it, takes the container of its folder or its launcher, and runs it with the DLLs of mods beside it. App: in Applications, Mast, with its own name and icon; a game of a launcher starts through the launcher. Later: when the program is deleted its app goes and saved games stay, an app that is deleted stays away, a new download brings it back, and an app follows a program that is moved.">
-</picture></a>
+</picture>
 
 ## A program from the internet
 
@@ -44,6 +44,9 @@ The icon is the one of the game's program, or the launcher's picture where that 
 | Its disk isn't connected | Nothing: the app stays |
 | You delete the app | It stays away, also when you start the program again |
 | You download the program again, or install the game again | It gets an app again |
+
+**No Mac apps, please:** Settings in Mast's app has a switch for it, which writes `apps off` below the first line of `choices.conf`. A game's page can still make
+one for that game.
 
 Nothing of Mast runs in between. macOS watches the folders and starts Mast.app for a moment, without a window, when one changes. That is why
 **Mast is listed in System Settings under Login Items**.
@@ -87,8 +90,10 @@ game starts, so a running Steam needs no new start. `last-game.conf` beside it s
 | `bridges` | Draws |
 | --- | --- |
 | `Mullion` | Direct3D 9 to 12, the default |
-| `DXVK` | Direct3D 3 to 12, by Vulkan |
+| `DXVK` | VKD3D / DXVK / D7VK: Direct3D 3 to 12, by Vulkan |
 | `D3DMetal` | Direct3D 11 and 12 of 64-bit games, with the person's own copy of Apple's Game Porting Toolkit 4 |
+
+Some games come with [a rule of Mast's](games.md#rules-for-single-games). What is in this file counts more, and `rules off` leaves the rule out.
 
 Other lines: `arguments -windowed`, `variable NAME=value` for the game's environment, `override dxgi=n` for a DLL of the game's before Mast's, `network off`,
 `sandbox on`, `keys windows`, and `set` for the engines' own switches. In Terminal, `MAST_BRIDGES=DXVK mast run game.exe` does it for one start.

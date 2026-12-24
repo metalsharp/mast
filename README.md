@@ -25,10 +25,10 @@ ___
 
 ## How it works
 
-<a href="assets/how-it-works-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg">
   <img src="assets/how-it-works-light.svg" width="100%" alt="How a Windows program runs in Mast, in five steps. Load: mast-host maps, relocates and binds the program and its DLLs and starts its first thread. Translate: x86 code becomes arm64 code block by block, with x86's registers kept in arm64's. Call: a call of Windows goes through a stub DLL and a thunk to Mast's own function, and its result comes back in rax. Answer: files, the registry, threads, windows and processes are built on what macOS has. Bridge: native libraries pass graphics to Metal, sound to Core Audio, controllers to Game Controller, text to Core Text and network to Network.">
-</picture></a>
+</picture>
 
 ## Docs
 
@@ -39,6 +39,7 @@ Every page is short and has pictures. **Click a picture to see it at full size.*
 - **[Start a program](docs/launching.md)**: double-click it, games from Steam, mods, choosing options for a game
 - **[Mast's app](app/README.md)**: your games in one window
 - **[Where a program's files are](docs/containers.md)**: saved games, Steam's folder, drives
+- **[VR headsets](docs/vr.md)**: MetalVR and SteamVR
 - **[Games that were tried](docs/games.md)**: what works, and how well
 - **[When something doesn't work](docs/trouble.md)**: what to try, and where the reports are
 - **[What a program may do](docs/safety.md)**: files, network and the sandbox

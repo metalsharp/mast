@@ -334,13 +334,12 @@ def installer_app(p):
 def graphics(p):
     p.table(('Program uses', 'Mast takes', 'Its shaders become', 'On the Mac'), [
         ('Direct3D 9, 10, 11, 12', 'Mullion', 'AIR, Metal\u2019s own code', 'Metal'),
-        ('Direct3D 8', 'DXVK, then MetalVulkan', 'SPIR-V, then Metal\u2019s language', 'Metal'),
-        ('Direct3D 3 to 7', 'D7VK, then MetalVulkan', 'SPIR-V, then Metal\u2019s language', 'Metal'),
+        ('Direct3D 3 to 8', 'VKD3D / DXVK / D7VK', 'SPIR-V, then Metal\u2019s language', 'Metal'),
         ('Vulkan', 'MetalVulkan', 'Metal\u2019s language', 'Metal'), ('OpenGL', 'WineMetalGL', 'SPIR-V, then Metal\u2019s language', 'Metal'),
         ('OpenCL', 'MetalCL', 'LLVM\u2019s code, then AIR', 'Metal')], (24, 25, 33, 18), path=(1,), arrow=3)
     p.gap(18)
     p.cells([('If an engine can\u2019t start', 'the next one with the same DLL is tried'),
-             ('MAST_BRIDGES=DXVK', 'chooses DXVK for Direct3D 9 to 11, and VKD3D-Proton for 12'),
+             ('MAST_BRIDGES=DXVK', 'chooses VKD3D / DXVK / D7VK for Direct3D 9 to 12 too'),
              ('D3DMetal', 'for Direct3D 11 and 12, with a person\u2019s own copy of Apple\u2019s toolkit')], False)
     p.gap(12)
     p.bar('GPU', 'All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.')
@@ -599,7 +598,7 @@ def licensing_map(p):
     p.table(('In mast.framework', 'What it is', 'Licence'), [
         ('libmast.dylib, helpers', 'Mast\u2019s own code, with Rattle\u2019s library in it', 'AGPL-3.0, Apache-2.0'),
         ('Bridges, Mast\u2019s own', 'sound, input, network, drawing, media, services', 'AGPL-3.0'),
-        ('Bridges, engines', 'Mullion, DXVK, MetalVulkan, WineMetalGL, MetalCL', 'LGPL, Zlib, Apache-2.0'),
+        ('Bridges, engines', 'Mullion, VKD3D, DXVK, D7VK, MetalVulkan, WineMetalGL, MetalCL', 'LGPL, Zlib, Apache-2.0'),
         ('Libraries/Bundled', 'FFmpeg, GStreamer, GnuTLS, SDL, libusb', 'LGPL, Zlib, BSD'),
         ('Resources/system', 'Mono for .NET Framework programs', 'MIT, Ms-PL, Zlib and others'),
         ('Resources/Fonts', 'free fonts as wide as Windows\u2019', 'OFL, Apache-2.0, Bitstream Vera'),
@@ -623,7 +622,7 @@ def trouble(p):
     p.cells([('mast trace', 'every call to Windows, in a file'), ('mast debug', 'the Mac\u2019s lldb on the program'), ('mast record', 'the same run, again and again')], False)
     p.gap(28)
     p.part('Try', 'something else')
-    p.cells([('Another engine', 'DXVK in place of Mullion'), ('Game options', 'arguments, DLL overrides, variables')], False)
+    p.cells([('Another engine', 'VKD3D / DXVK / D7VK in place of Mullion'), ('Game options', 'arguments, DLL overrides, variables')], False)
 
 
 @picture('How VoiceOver learns what is in a window')

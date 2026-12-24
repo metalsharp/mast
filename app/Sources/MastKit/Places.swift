@@ -56,7 +56,9 @@ public struct Places: Sendable, Equatable {
     public var engines: URL { support.appending(path: "Engines") }
     /// Games that were taken over from another app and belong to no launcher in Mast.
     public var games: URL { support.appending(path: "Games") }
+    /// The D3DMetal that games get, and the others that the person keeps, each in a folder with its version's name.
     public var toolkit: URL { support.appending(path: "D3DMetal") }
+    public var toolkits: URL { support.appending(path: "D3DMetal Versions") }
     /// MAST_CONTAINERS names another folder for the core, and so here.
     public var containers: URL {
         if let given = ProcessInfo.processInfo.environment["MAST_CONTAINERS"], !given.isEmpty { return URL(filePath: given) }

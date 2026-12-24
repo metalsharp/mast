@@ -59,7 +59,7 @@ struct PickerLayer: View {
     var body: some View {
         GeometryReader { window in
             // A button, as a tap gesture gets no clicks below a view that can have the focus.
-            Button(action: close) { Color.clear.contentShape(Rectangle()) }.buttonStyle(PlainPress()).accessibilityHidden(true)
+            Button(action: close) { Color.clear.contentShape(Rectangle()) }.buttonStyle(BarePress()).accessibilityHidden(true)
             ViewThatFits(in: .vertical) {
                 list
                 ScrollViewReader { reader in
@@ -124,6 +124,47 @@ struct PickerLayer: View {
         guard !ids.isEmpty else { return }
         let now = at.flatMap { ids.firstIndex(of: $0) } ?? 0
         at = ids[min(max(now + by, 0), ids.count - 1)]
+    }
+}
+
+/// Short options in one or more lines, all in sight. The chosen one is filled.
+struct Chips: View {
+    let label: String
+    let options: [PickerRequest.Option]
+    let selected: String
+    let choose: (String) -> Void
+    var body: some View {
+        Flow(gap: 8) {
+            ForEach(options) { option in
+                Button { if option.id != selected { choose(option.id) } } label: { Text(verbatim: option.title) }
+                    .buttonStyle(ChipLook(chosen: option.id == selected))
+                    .disabled(!option.enabled)
+                    .accessibilityLabel(Text(verbatim: "\(label): \(option.title)"))
+                    .accessibilityAddTraits(option.id == selected ? .isSelected : [])
+            }
+        }
+    }
+}
+
+private struct ChipLook: ButtonStyle {
+    let chosen: Bool
+    func makeBody(configuration: Configuration) -> some View { Look(configuration: configuration, chosen: chosen) }
+    private struct Look: View {
+        @Environment(\.paint) private var paint
+        @Environment(\.isEnabled) private var enabled
+        let configuration: Configuration
+        let chosen: Bool
+        @Held private var over = false
+        var body: some View {
+            configuration.label
+                .font(chosen ? Face.title : Face.text).foregroundStyle(chosen ? paint.paper : over ? paint.path : paint.ink)
+                .padding(.horizontal, 11).padding(.vertical, 6)
+                .background(chosen ? paint.path : over ? paint.shade : .clear)
+                .framed(chosen || over ? paint.path : paint.line)
+                .opacity(enabled ? 1 : 0.45)
+                .contentShape(Rectangle())
+                .onHover { over = $0 }
+        }
     }
 }
 

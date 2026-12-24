@@ -69,6 +69,26 @@ extension Stand {
         #expect(Toolkit.state(in: stand.root.appending(path: "intel")) == .noArm(version: "4.0b9"))
     }
 
+    @Test func keepsSeveralVersions() throws {
+        let stand = try Stand(), places = stand.places
+        for version in ["4.0b4", "4.0", "4.1"] {
+            _ = try stand.framework(in: "x", version: version)
+            try Toolkit.setAside(places)
+            _ = try stand.folder("Support")
+            try FileManager.default.moveItem(at: stand.root.appending(path: "x"), to: places.toolkit)
+        }
+        func shown() -> [String] { Toolkit.copies(places).map { $0.version + ($0.used ? "*" : "") } }
+        #expect(Set(shown()) == ["4.1*", "4.0", "4.0b4"])
+        try Toolkit.use(#require(Toolkit.copies(places).first { $0.version == "4.0b4" }), places)
+        #expect(Toolkit.state(in: places.toolkit) == .ready(version: "4.0b4"))
+        #expect(Set(shown()) == ["4.1", "4.0", "4.0b4*"])
+        // The newest of the others follows one that is removed.
+        try Toolkit.remove(#require(Toolkit.copies(places).first { $0.used }), places)
+        #expect(shown() == ["4.1*", "4.0"])
+        try Toolkit.remove(#require(Toolkit.copies(places).last), places)
+        #expect(shown() == ["4.1*"])
+    }
+
     @Test func knowsApplesFileNames() {
         for name in ["Game_Porting_Toolkit_4.0_beta_4.dmg", "Evaluation environment for Windows games 4.0 beta 4.dmg"] { #expect(ToolkitSetup.looksRight(URL(filePath: "/" + name))) }
         for name in ["Game_Porting_Toolkit_4.0.dmg.download", "Other.dmg"] { #expect(!ToolkitSetup.looksRight(URL(filePath: "/" + name))) }
@@ -97,7 +117,7 @@ extension Stand {
         #expect(Files.names(in: stand.places.toolkit) == ["Acknowledgements.rtf", "D3DMetal.framework", "License.rtf"])
         #expect(try Files.digest(ofFolder: original) == Files.digest(ofFolder: stand.places.toolkit.appending(path: "D3DMetal.framework")))
         #expect(try FileManager.default.contentsOfDirectory(atPath: stand.places.support.path) == ["D3DMetal"])
-        try ToolkitSetup.remove(stand.places)
+        try Toolkit.remove(#require(Toolkit.copies(stand.places).first), stand.places)
         #expect(Toolkit.state(in: stand.places.toolkit) == .absent)
     }
 
@@ -138,6 +158,7 @@ extension Stand {
         _ = try stand.folder("Support/.D3DMetal-cut-short/D3DMetal.framework")
         try install("second")
         #expect(Toolkit.state(in: stand.places.toolkit) == .ready(version: "4.1"))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: stand.places.support.path) == ["D3DMetal"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: stand.places.support.path).sorted() == ["D3DMetal", "D3DMetal Versions"])
+        #expect(Toolkit.copies(stand.places).map(\.version) == ["4.1", "4.0b4"])
     }
 }

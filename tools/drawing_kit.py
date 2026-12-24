@@ -6,12 +6,24 @@ import math
 from html import escape
 
 THEMES = {
-    'light': dict(ink='#16181d', soft='#5b606c', line='#a9aeba', path='#1a1fb8'),
-    'dark': dict(ink='#e8eaf0', soft='#9ba1af', line='#4d5361', path='#8f9bff'),
+    'light': dict(ink='#16181d', soft='#5b606c', line='#a9aeba', path='#1a1fb8', ground='#ffffff'),
+    'dark': dict(ink='#e8eaf0', soft='#9ba1af', line='#4d5361', path='#8f9bff', ground='#0d1117'),
 }
 SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace"
 WIDTH = 860
+
+
+def grounded(svg, colors):
+    """With a ground of its own, so that a picture can be read on any page. A light one takes the dark colours where the browser is dark: a
+    click on a picture opens that file, whatever the page around it looked like."""
+    style = ''
+    if colors == THEMES['light']:
+        other = THEMES['dark']
+        style = '<style>@media (prefers-color-scheme:dark){%s}</style>\n' % ''.join(
+            '[%s="%s"]{%s:%s}' % (a, colors[c], a, other[c]) for c in colors for a in ('fill', 'stroke'))
+    return svg.replace('<defs>', '%s<rect width="100%%" height="100%%" fill="%s"/>\n<defs>' % (style, colors['ground']), 1)
+
 
 # How wide Helvetica's characters are, in thousandths of the size, from the space on.
 WIDE = [278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278] + [556] * 10 + [278, 278, 584, 584, 584, 556, 1015,
@@ -244,7 +256,7 @@ class Page:
             for a, b in zip(self.stops, self.stops[1:]):
                 self.line([(30, a + 14), (30, b - 14)], 'path', thick=1.5)
         h = math.ceil(self.y + 8)
-        return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d" font-family="%s" role="img">\n<title>%s</title>\n'
+        return grounded('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d" font-family="%s" role="img">\n<title>%s</title>\n'
                 '<defs><marker id="tip" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">'
                 '<path d="M1,1 L8,5 L1,9" fill="none" stroke="%s" stroke-width="1.6"/></marker></defs>\n%s\n</svg>\n' % (
-                    WIDTH, h, WIDTH, h, SANS, escape(self.title), self.c['path'], '\n'.join(self.out)))
+                    WIDTH, h, WIDTH, h, SANS, escape(self.title), self.c['path'], '\n'.join(self.out)), self.c)

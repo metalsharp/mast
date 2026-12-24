@@ -4,13 +4,13 @@
 """Draws README.md's picture of how Mast works: assets/how-it-works-light.svg and -dark.svg. What it says is from
 docs/specification.md, cpu/src/translate.rt, host/dispatch.s and include/mbi.h: change it when they do."""
 import os
+import sys
 from html import escape
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from drawing_kit import THEMES, grounded
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-THEMES = {
-    'light': dict(ink='#16181d', soft='#5b606c', line='#a9aeba', path='#1a1fb8'),
-    'dark': dict(ink='#e8eaf0', soft='#9ba1af', line='#4d5361', path='#8f9bff'),
-}
 SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace"
 W, LEFT, RIGHT, SPINE = 1000, 76, 984, 30
@@ -19,7 +19,7 @@ REGISTERS = [('rax', 'x8'), ('rcx', 'x0'), ('rdx', 'x1'), ('rbx', 'x19'), ('rsp'
              ('rdi', 'x22'), ('r8', 'x2'), ('r9', 'x3'), ('xmm0\u201315', 'v0\u201315'), ('flags', 'NZCV')]
 BRIDGES = [
     ('Direct3D 9 to 12', 'Mullion', 'shader bytecode compiled to AIR', 'Metal'),
-    ('Direct3D 8', 'DXVK', 'turned into Vulkan, then as below', 'Metal'),
+    ('Direct3D 3 to 8', 'VKD3D / DXVK / D7VK', 'turned into Vulkan, then as below', 'Metal'),
     ('Vulkan', 'MetalVulkan', 'SPIR-V to Metal\u2019s shading language', 'Metal'),
     ('OpenGL', 'WineMetalGL', 'GLSL to SPIR-V to Metal\u2019s language', 'Metal'),
     ('OpenCL', 'MetalCL', 'OpenCL C to LLVM IR to AIR', 'Metal'),
@@ -166,4 +166,4 @@ def draw(c):
 
 for name, colors in THEMES.items():
     with open(os.path.join(ROOT, f'assets/how-it-works-{name}.svg'), 'w') as f:
-        f.write(draw(colors))
+        f.write(grounded(draw(colors), colors))

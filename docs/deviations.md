@@ -24,10 +24,10 @@ Most have one of three reasons:
 
 ## Dialogs and the shell
 
-<a href="../assets/docs/deviations-dialog-light.svg"><picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/deviations-dialog-dark.svg">
   <img src="../assets/docs/deviations-dialog-light.svg" width="100%" alt="A file dialog with IFileDialogEvents. On Windows: Show, the user looks, the choice changes, OK, Show returns, and the program hears of the change and of OK as they happen. In Mast: Show, the Mac's own panel, the user is done, then the events in order, then Show returns. The program can still refuse the choice at OK, and the panel opens again.">
-</picture></a>
+</picture>
 
 | What | What the page says | What Mast does | Why |
 | --- | --- | --- | --- |
