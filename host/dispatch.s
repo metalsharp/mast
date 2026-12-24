@@ -56,7 +56,7 @@ Lrun:
     // Guest code runs without the runtime's lock.
     mov x9, #1
     str x9, [x19, #THREAD_IN_GUEST]
-    bl _mast_runtime_unlock
+    bl _mast_guest_unlock
     mov x0, x19
     // 0, for as long as it goes, or the number of instructions in 64-bit code of a 32-bit program.
     ldr x1, [x19, #THREAD_GATE]
@@ -72,7 +72,7 @@ Lrun:
     mov x9, #2
     add x10, x19, #THREAD_IN_GUEST
     stlr x9, [x10]
-    bl _mast_runtime_lock
+    bl _mast_guest_lock
     str xzr, [x19, #THREAD_IN_GUEST]
     mov x0, x20
     cmp x0, #STOP_SYSCALL
@@ -175,7 +175,7 @@ Ltrace:
     cmp x9, x10
     b.hs Lcall
 1:  mov x0, x19
-    bl _mast_trace
+    bl _mast_tape_trace
     b Lcall
 
 Lstopped:
@@ -452,7 +452,7 @@ Llocked:
     mov x9, #2
     add x10, x19, #THREAD_IN_GUEST
     stlr x9, [x10]
-    bl _mast_runtime_lock
+    bl _mast_guest_lock
     str xzr, [x19, #THREAD_IN_GUEST]
     ldr w22, [x19, #RAX]
     str x22, [x19, #THREAD_EXPORT]
@@ -485,6 +485,12 @@ Lfree:
     ldr x9, [x19, #THREAD_PROCESS]
     ldr x9, [x9, #PROCESS_TRACE]
     cbnz x9, Llocked
+    // With a tape the thread has the lock already.
+    adrp x9, _mast_tape@PAGE
+    ldr w9, [x9, _mast_tape@PAGEOFF]
+    sub w9, w9, #1
+    cmp w9, #1
+    b.ls Llocked
     ldr w22, [x19, #RAX]
     str x22, [x19, #THREAD_EXPORT]
     // All of the thread's registers are there for who sees that it isn't in guest code.
@@ -567,7 +573,7 @@ Ldirect_back:
     ldr x10, [sp, #DIRECT_NEXT]
     cmp x9, x10
     b.ne Ldirect_leave
-    bl _mast_runtime_unlock
+    bl _mast_guest_unlock
     ldr x28, [sp, #DIRECT_THREAD]
     bl _x86_host_fill
     mov x16, #0
@@ -578,7 +584,7 @@ Ldirect_gone:
     mov x0, x19
     bl _x86_shadow_reset
 Ldirect_leave:
-    bl _mast_runtime_unlock
+    bl _mast_guest_unlock
     ldr x28, [sp, #DIRECT_THREAD]
     bl _x86_host_fill
     // Out of the translated code as by a branch that isn't chained, to where the guest goes on: the stack is the

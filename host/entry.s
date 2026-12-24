@@ -57,6 +57,9 @@ Lguest:
     cmp w0, #0
     adr x0, Lorder
     b.ne Lsay
+    // It may give the program other arguments, those of a tape.
+    mov x0, x19
+    bl _mast_tape_start
     bl _mast_runtime_lock
     ldp x0, x1, [x19]
     ldr x2, [x19, #16]

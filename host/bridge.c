@@ -41,6 +41,7 @@
 
 #include "host/arm.h"
 #include "host/bridge-parts.h"
+#include "host/tape.h"
 
 extern void mast_runtime_lock(void);
 extern void mast_runtime_unlock(void);
@@ -1031,6 +1032,7 @@ static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Na
 uint64_t mast_native(uint64_t t, uint32_t number) {
     Native *n = native(number);
     if (!n) { FIELD(t, RAX) = 0; return 0; }
+    if (__builtin_expect(mast_tape, 0)) mast_tape_engine(n->name);
     if (__builtin_expect(bridge_narrow, 0)) return mast_native_narrow(t, n);
     return call_native(t, n, 1);
 }
@@ -1131,6 +1133,7 @@ static void see_newer_ones(uint64_t object, uint64_t vtable, uint32_t count) {
 
 static uint64_t fetch(uint64_t t, uint64_t at) {
     if (guests(at)) return 0;
+    if (mast_tape) mast_tape_engine(NULL);
     os_unfair_lock_lock(&tables);
     uint64_t *there = table_find(&by_function, at);
     uint32_t number = there ? (uint32_t)*there : 0;

@@ -253,6 +253,30 @@ _x86_host_counter:
     mrs x0, cntvct_el0
     ret
 
+// With a tape, see host/tape.c: the function at x86_tape gets 0 for the counter, and 1 with the address of the thread's word that stops
+// its code for `pause`.
+.globl _x86_host_stamp
+_x86_host_stamp:
+    adrp x9, _x86_tape@PAGE
+    ldr x9, [x9, _x86_tape@PAGEOFF]
+    cbz x9, _x86_host_counter
+    mov x0, #0
+    br x9
+.globl _x86_host_pause
+_x86_host_pause:
+    adrp x9, _x86_tape@PAGE
+    ldr x9, [x9, _x86_tape@PAGEOFF]
+    cbz x9, 1f
+    mov x1, x0
+    mov x0, #1
+    br x9
+1:  ret
+.globl _x86_host_taped
+_x86_host_taped:
+    adrp x9, _x86_tape@PAGE
+    ldr x0, [x9, _x86_tape@PAGEOFF]
+    ret
+
 // The guest's registers from the state into the host's, and back. FILL uses x9, x10 and x12 on the way; SPILL
 // takes RIP from x9 and uses x14 to x16.
 .macro FILL
@@ -596,6 +620,8 @@ _x86_split_lock: .quad 0x32AAABA7
 _x86_alternate: .quad -1
 .globl _x86_unpacker
 _x86_unpacker: .quad 0
+.globl _x86_tape
+_x86_tape: .quad 0
 
 .text
 .p2align 2

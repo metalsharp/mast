@@ -426,8 +426,7 @@ crashed, function missing.
 
 ### The command
 
-`mast run`, `inspect`, `check`, `trace`, `debug`, `apps`, `containers`, `doctor` and `version`: see the [technical guide](technical.md#the-command). No user needs it.
-Planned: `record` and `replay`.
+`mast run`, `inspect`, `check`, `trace`, `debug`, `record`, `replay`, `apps`, `containers`, `doctor` and `version`: see the [technical guide](technical.md#the-command). No user needs it.
 
 ### What macOS asks for
 
@@ -461,7 +460,7 @@ Planned: `record` and `replay`.
 The answer to that is to run `mast-host` in the App Sandbox. It works: the 4 KB pages, the memory order, JIT and Metal do inside it, and
 [`tests/sandbox`](../tests/sandbox) runs programs so.
 
-- **A sandbox by a switch:** ● [`mast run --sandbox`](m7.md#a-program-in-a-sandbox), or `sandbox = on` for a game. macOS itself then keeps the
+- **A sandbox by a switch:** ● [`mast run --sandbox`](m7.md#a-program-in-a-sandbox), or `sandbox on` for a game. macOS itself then keeps the
   program, and all that it starts, from everything but its container, its own folder and what the user granted. Every graphics engine
   runs in it.
 - **As the default:** ○ M7's.
@@ -480,7 +479,7 @@ The answer to that is to run `mast-host` in the App Sandbox. It works: the 4 KB 
 | Minidumps | Written for a program that asks | ◐ |
 | [Crash reports](m7.md#crash-reports) in `~/Library/Logs/Mast` | The exception, registers, calls, threads and DLLs, without the user's name | ● |
 | [`mast trace`](m7.md#traces) | The calls of each process in a file of its own | ● |
-| Record and replay | Each result that a program got is stored, so a failure happens again on any Mac | ○ |
+| [Record and replay](m7.md#record-and-replay) | Each answer of the Mac and the order of threads on a tape, so a failure happens again. Up to the first call of an engine, such as graphics | ◐ |
 | Debug server, with x86's registers | [`mast debug`](m7.md#a-debugger-for-a-program), for the Mac's `lldb` | ● |
 
 ---
@@ -594,7 +593,6 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 | --- | --- |
 | WinRT's own classes, programs with WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
 | Sandbox as the default | M7 |
-| Record and replay | M7 |
 | Compatibility table, updates, notarised release | M7 |
 | Dark mode, sleep and wake, alternate data streams, composition by programs | No milestone yet |
 | Macs or builds without the entitlement | After the alpha |

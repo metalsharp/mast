@@ -17,6 +17,7 @@
 #include "host/dock.h"
 #include "host/input.h"
 #include "host/panel.h"
+#include "host/tape.h"
 #include "host/tray.h"
 #include "host/layout.h"
 #import <QuartzCore/QuartzCore.h>
@@ -33,8 +34,6 @@
 
 extern void mast_runtime_lock(void);
 extern void mast_runtime_unlock(void);
-// In the runtime: an event of AppKit's for a window, see `runtime/src/window.rt`.
-extern uint64_t mast_ui_event(uint64_t record, uint64_t kind, uint64_t id, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
 // What mast_ui does, by its first argument. `runtime/src/window.rt` has the same numbers.
 enum {
@@ -142,7 +141,7 @@ static void to_runtime(uint64_t kind, uint64_t id, uint64_t a, uint64_t b, uint6
     if (!ui_record) return;
     if (((kind == EV_MOUSE || kind == EV_WHEEL) && mast_input_kept(0)) || (kind == EV_KEY && mast_input_kept(1))) return;
     mast_runtime_lock();
-    mast_ui_event(ui_record, kind, id, a, b, c, d);
+    mast_tape_event(ui_record, kind, id, a, b, c, d);
     mast_runtime_unlock();
 }
 

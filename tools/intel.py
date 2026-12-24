@@ -11,10 +11,8 @@ The main build's sources stay as they are, and each change here names the text t
 once, the build stops, and this file has to follow."""
 import os, re, struct, sys
 
-# Functions of C whose names have more to them in x86-64's macOS, or that host/intel has its own of.
-SYMBOLS = {n: n + '$INODE64' for n in ('fstat', 'fstatat', 'fstatfs', 'fdopendir', 'readdir', 'rewinddir')}
-SYMBOLS['posix_spawn'] = 'mast_intel_spawn'
-SYMBOLS['posix_spawnattr_set_4k_page_size_np'] = 'mast_intel_4k'
+# Functions of C that host/intel has its own of.
+SYMBOLS = {'posix_spawnattr_set_4k_page_size_np': 'mast_intel_4k'}
 
 CHANGES = [
     # The addresses that programs have: from 0x7FF700000000 on they are the Mac's own libraries.

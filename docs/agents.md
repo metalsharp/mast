@@ -78,6 +78,7 @@ tools/dev run build/dev/programs/try-x86_64.exe one two
 tools/dev run --trace 'Reg*,CreateFileW' game.exe      # which calls it makes, and what they gave
 tools/dev look game.exe                      # the same, with a picture of each window after two seconds
 tools/dev crash                              # where mast-host itself crashed last
+mast record --to b.tape game.exe              # a run that can be replayed: mast replay [--trace] b.tape
 mast debug game.exe                          # the Mac's lldb on the Windows program, see m7.md
 ```
 

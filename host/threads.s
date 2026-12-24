@@ -21,7 +21,12 @@ _mast_runtime_lock:
     ldr w1, [x0]
     cbnz w1, 1f
     b _os_unfair_lock_lock
-1:  stp x29, x30, [sp, #-32]!
+    // With a tape the lock is always taken here, and who comes gets the tape's.
+1:  adrp x1, _mast_tape@PAGE
+    ldr w1, [x1, _mast_tape@PAGEOFF]
+    cbz w1, 5f
+    b _mast_tape_lock
+5:  stp x29, x30, [sp, #-32]!
     mov x29, sp
     stp x19, x20, [sp, #16]
     mov x19, x0
@@ -42,13 +47,37 @@ _mast_runtime_lock:
     ldp x29, x30, [sp], #32
     ret
 
+// Where the program's code begins and ends: the lock goes, and comes back. With a tape the thread keeps it, see host/tape.c.
+.globl _mast_guest_lock
+_mast_guest_lock:
+    adrp x0, Lruntime@PAGE
+    add x0, x0, Lruntime@PAGEOFF
+    ldr w1, [x0]
+    cbnz w1, 1f
+    b _os_unfair_lock_lock
+1:  adrp x1, _mast_tape@PAGE
+    ldr w1, [x1, _mast_tape@PAGEOFF]
+    cbz w1, 5b
+    b _mast_tape_guest_lock
+.globl _mast_guest_unlock
+_mast_guest_unlock:
+    adrp x8, _mast_tape@PAGE
+    add x8, x8, _mast_tape@PAGEOFF
+    ldr w9, [x8]
+    cbz w9, 6f
+    b _mast_tape_guest_unlock
+
 // Whom the holder woke is really woken here, once it has let go: a thread that wakes wants the lock first of all, and the
 // Mac takes longer to wake it than most calls take. See `mast_wake` in host/share.c.
 .globl _mast_runtime_unlock
 _mast_runtime_unlock:
-    adrp x8, _mast_waking@PAGE
-    ldr w8, [x8, _mast_waking@PAGEOFF]
-    cbz w8, Lplain
+    adrp x8, _mast_tape@PAGE
+    add x8, x8, _mast_tape@PAGEOFF
+    ldr w9, [x8]
+    cbz w9, 6f
+    b _mast_tape_unlock
+6:  ldr w9, [x8, #4]
+    cbz w9, Lplain
     b _mast_unlock_waking
 .globl _mast_plain_unlock
 _mast_plain_unlock:
@@ -56,6 +85,13 @@ Lplain:
     adrp x0, Lruntime@PAGE
     add x0, x0, Lruntime@PAGEOFF
     b _os_unfair_lock_unlock
+
+// mast_keep_lock(): a tape is there. The lock that costs nothing when nobody has it is taken for good.
+.globl _mast_keep_lock
+_mast_keep_lock:
+    adrp x0, Lruntime@PAGE
+    add x0, x0, Lruntime@PAGEOFF
+    b _os_unfair_lock_lock
 
 // mast_try_lock(word, value): sets the 64-bit word in memory that processes share from 0 to value, and gives 1, or
 // gives 0 if it wasn't 0. It acquires, so what the holder reads comes after.
@@ -135,6 +171,8 @@ Lbegin:
     mov x29, sp
     str x19, [sp, #16]
     mov x19, x0
+    mov x1, #0
+    bl _mast_tape_begin
     mov w0, #1
     bl _thread_set_x86_64_compat
     cbnz w0, Lunordered
@@ -182,11 +220,16 @@ _mast_start_watcher:
     ret
 
 Lwatch:
-    stp x29, x30, [sp, #-16]!
+    stp x29, x30, [sp, #-32]!
     mov x29, sp
+    str x0, [sp, #16]
+    mov x1, #1
+    bl _mast_tape_begin
+    ldr x0, [sp, #16]
     bl _mast_watch
+    bl _mast_tape_done
     mov x0, #0
-    ldp x29, x30, [sp], #16
+    ldp x29, x30, [sp], #32
     ret
 
 // mast_end_thread(): lets go of the lock and ends the thread of the host. Its stacks stay with the process.
@@ -204,6 +247,14 @@ Lorder:
 Lorder_end:
 
 .data
-.p2align 2
-// OS_UNFAIR_LOCK_INIT.
+// OS_UNFAIR_LOCK_INIT, alone in its line of the cache.
+.p2align 7
 Lruntime: .long 0
+.p2align 7
+// Whether a tape records or plays, see host/tape.c: then its lock is the runtime's.
+.globl _mast_tape
+_mast_tape: .long 0
+// How many threads the holder of the lock wakes when it lets go, see host/share.c.
+.globl _mast_waking
+_mast_waking: .long 0
+.p2align 7

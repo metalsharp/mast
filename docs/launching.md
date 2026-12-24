@@ -92,6 +92,29 @@ key is what it is.
 
 With Shift they select, as on the Mac. `keys windows` among a game's options turns this off.
 
+## Options of a game, and which engine draws it
+
+Until Mast's app has a page for it, a text file does it: `~/Library/Application Support/Mast/choices.conf`.
+
+```text
+choices 1
+game /Users/me/steamapps/common/The Game
+bridges DXVK
+set MTL_HUD_ENABLED=1
+```
+
+`game` has the game's folder on the Mac, without quotes, and the lines below it are for that game. `game` alone is for all games. The file is read as each
+game starts, so a running Steam needs no new start. `last-game.conf` beside it says which engine a game asked for and got.
+
+| `bridges` | Draws |
+| --- | --- |
+| `Mullion` | Direct3D 9 to 12, the default |
+| `DXVK` | Direct3D 3 to 12, by Vulkan |
+| `D3DMetal` | Direct3D 11 and 12 of 64-bit games, with the person's own copy of Apple's Game Porting Toolkit 4 |
+
+Other lines: `arguments -windowed`, `variable NAME=value` for the game's environment, `override dxgi=n` for a DLL of the game's before Mast's, `network off`,
+`sandbox on`, `keys windows`, and `set` for the engines' own switches. In Terminal, `MAST_BRIDGES=DXVK mast run game.exe` does it for one start.
+
 ## ReShade and other mod loaders
 
 Most of them are a DLL with the name of one of Windows' own, put beside the game. **Put it there, and start the
