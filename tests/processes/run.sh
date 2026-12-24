@@ -18,7 +18,7 @@ echo "translated:"
 echo "interpreted:"
 (cd "$out" && MAST_INTERPRET=1 "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))
 if [ $# = 0 ]; then
-  for part in peers folders; do echo "32 bits, $part:"; (cd "$out/32" && "$mast" run procs.exe $part) || failed=$((failed + 1)); done
+  for part in peers folders suspended; do echo "32 bits, $part:"; (cd "$out/32" && "$mast" run procs.exe $part) || failed=$((failed + 1)); done
   for c in x86_64 i686; do
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/pseudo.c -o "$out/pseudo-$c.exe"
     (cd "$out" && "$mast" run "pseudo-$c.exe") || failed=$((failed + 1))
