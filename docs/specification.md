@@ -16,7 +16,7 @@ runtime to install by hand, and no settings page that has to be visited.
 | **Runs on** | Apple silicon, macOS 27 or later. Tried on an M6 only |
 | **Runs** | 64-bit and 32-bit x86 programs, and ARM64 programs with some gaps |
 | **Windows API** | 10,746 functions in 145 DLLs; 8,679 of them answer, 2,067 only fail as documented |
-| **Size** | 439 MB, 172 MB zipped, of which Mono is about 227 MB unzipped |
+| **Size** | 515 MB, 103 MB as the download (tar.xz), of which Mono is about 227 MB unzipped |
 | **Licence** | AGPL-3.0 only. Nothing is published before the [first alpha](#the-first-alpha) |
 
 <picture>
