@@ -13,6 +13,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -61,7 +62,10 @@ static uint64_t segment(uint64_t base) {
 
 // A thread's block has the address of its records, then the image for FXRSTOR, and behind a page its stack for signals.
 static void done_with(void *stack) {
+    // Another key's function may still run the program on this thread, as host/bridge.c does when a native thread ends: this waits for the
+    // last round of them.
     uint64_t selector = ((uint64_t *)stack)[1];
+    if (++((uint64_t *)stack)[2] < PTHREAD_DESTRUCTOR_ITERATIONS) { pthread_setspecific(key, stack); return; }
     if (selector) {
         __asm__ volatile("movl %0, %%fs" : : "r"(0));
         pthread_mutex_lock(&table);
@@ -220,6 +224,14 @@ static void of_native_code(int number, ucontext_t *u) {
     int n = snprintf(line, sizeof line, "mast: native code ended with signal %d: address 0x%llx, at %s+0x%llx of %s\n", number, u->uc_mcontext->__es.__faultvaddr,
                      at.dli_sname ? at.dli_sname : "?", at.dli_saddr ? pc - (uint64_t)at.dli_saddr : pc, at.dli_fname ? at.dli_fname : "no image");
     write(2, line, n < (int)sizeof line ? n : (int)sizeof line);
+    // It may be a function of the program's that native code called as if it were its own: then whose call it was helps.
+    if (pc < 0x200000000 || pc >> 40 == 1)
+        for (uint64_t *s = (uint64_t *)(u->uc_mcontext->__ss.__rsp & ~7ull), i = 0, k = 0; i < 64 && k < 4; i++)
+            if (s[i] > 0x200000000 && dladdr((void *)s[i], &at) && at.dli_sname) {
+                n = snprintf(line, sizeof line, "mast:   from %s+0x%llx\n", at.dli_sname, s[i] - (uint64_t)at.dli_saddr);
+                write(2, line, n < (int)sizeof line ? n : (int)sizeof line);
+                k++;
+            }
     signal(number, SIG_DFL);
 }
 

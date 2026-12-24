@@ -635,6 +635,17 @@ static uint64_t door_out(uint64_t at) {
 #else
 #define INTO "\x0f\x05\xc3\xcc\xcc\xcc\xcc\xcc"
 #endif
+#if defined(__x86_64__)
+uint64_t bridge_door_in(uint64_t function) {
+    if (!guests(function)) return function;
+    os_unfair_lock_lock(&tables);
+    doors_in = 1;
+    uint64_t at = door(function, (uint64_t)mast_guest_entry, function);
+    os_unfair_lock_unlock(&tables);
+    return at;
+}
+uint64_t bridge_door_out(uint64_t at) { return door_out(at); }
+#endif
 // The stubs of native functions, 4096 in each block, whose numbers are known before the functions are: the program never
 // finds one half written.
 static uint64_t stub_blocks[CHUNKS];
@@ -1551,18 +1562,26 @@ static void called(void *at) {
         if (types->result == 'O') see_guest_object(c->result, types->result_ref, types->scope);
         return;
     }
-    mast_runtime_lock();
 #if defined(__x86_64__)
-    c->function = door_out(c->function);
+    const Types *given = c->types && *c->types ? types_of_copy(c->types, c->scope) : NULL;
+    for (int i = 0; given && i < given->count; i++) if (given->a[i].kind == 'O') see_object(c->arguments[i], given->a[i].ref, given->scope);
 #endif
+    mast_runtime_lock();
     for (uint64_t i = 0; i < 4 && i < count; i++) { FIELD(t, XMM0 + 16 * i) = c->arguments[i]; FIELD(t, XMM0 + 16 * i + 8) = 0; }
     c->result = mast_bridge_ask(t, ASK_CALL, c->function, (uint64_t)c->arguments, count, 0);
     if (c->types && (*c->types == 'f' || *c->types == 'd')) c->result = FIELD(t, XMM0);
     mast_runtime_unlock();
     bridge_current = t;
+#if defined(__x86_64__)
+    // As for an ARM64 program.
+    if (given) {
+        see_given(given, c->arguments, c->result);
+        if (given->result == 'O') see_guest_object(c->result, given->result_ref, given->scope);
+    }
+#endif
 }
 static uint64_t host_call_program(mbi_addr function, const char *types, const uint64_t *arguments) {
-    Calling c = { function, types, arguments, 0, bridge_narrow || bridge_arm ? CALLERS_SCOPE() : NULL };
+    Calling c = { bridge_door_out(function), types, arguments, 0, bridge_narrow || DOORED ? CALLERS_SCOPE() : NULL };
     return bridge_enter(called, &c) ? c.result : 0;
 }
 // For 32-bit programs, where in a 64-bit process nothing has to be done.

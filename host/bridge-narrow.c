@@ -260,6 +260,7 @@ uint32_t narrow_text_out(uint64_t at, int unit) {
 }
 
 uint32_t narrow_function_out(uint64_t function, const char *text, const void *const *refs, Scope *scope) {
+    function = bridge_door_out(function);
     if (function >> 32 == 0) return (uint32_t)function;
     bridge_lock();
     uint64_t *there = table_find(&functions, function), stub = there ? *there : 0;
@@ -377,6 +378,7 @@ void *narrow_low(const void *address, size_t size) {
     return (void *)(low + (at - from));
 }
 uint32_t narrow_pointer_out(uint64_t at) {
+    at = bridge_door_out(at);
     // A pointer of all ones, such as INVALID_HANDLE_VALUE, is a number.
     if (at >> 32 == 0 || at >> 31 == 0x1FFFFFFFF) return (uint32_t)at;
     void *low = narrow_low((void *)at, 0);
@@ -525,7 +527,7 @@ uint64_t mast_native_narrow(uint64_t t, const Native *n) {
         case 'z': v = (uint64_t)(int64_t)(int32_t)v; break;
         case 'k': v = narrow_handle_in((uint32_t)v); break;
         case 'O': v = narrow_object_in((uint32_t)v, a->ref, scope); break;
-        case 'c': if (v) bridge_see_function(v, a->ref, NULL, scope); break;
+        case 'c': if (v) { bridge_see_function(v, a->ref, NULL, scope); v = bridge_door_in(v); } break;
         case 'q': iid = v < 0x10000 ? NULL : (const uint8_t *)v; break;
         case 'o': case 'Q':
             if (v < 0x10000) break;

@@ -73,7 +73,12 @@ extern int bridge_arm;                      // or an ARM64 program's
 // Whether both sides could run the other's functions, with nothing to tell of it: then what each calls the other's by are doors.
 #if defined(__x86_64__)
 #define DOORED (!bridge_narrow)
+// A 32-bit program's functions need one too, and what comes back may be one.
+uint64_t bridge_door_in(uint64_t function);
+uint64_t bridge_door_out(uint64_t at);
 #else
+#define bridge_door_in(function) (function)
+#define bridge_door_out(at) (at)
 #define DOORED bridge_arm
 #endif
 extern uint8_t **bridge_pages;              // the guest's page table
