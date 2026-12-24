@@ -42,9 +42,10 @@ compile -Wall -Werror -O2 -c host/changes.c -o build/host/changes.o
 # The readers in Blood: a library with nothing to be seen from outside.
 bash readers/build.sh
 compile -Wall -Werror -O2 -I . -c host/readers.c -o build/host/readers.o
-compile -Wall -Werror -O2 -c host/sockets.c -o build/host/sockets.o
+compile -Wall -Werror -Wno-deprecated-declarations -O2 -c host/sockets.c -o build/host/sockets.o
 compile -Wall -Werror -O2 -c host/share.c -o build/host/share.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
+compile -Wall -Werror -O2 -I . -c host/logs.c -o build/host/logs.o
 compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o
 compile -Wall -Werror -O2 -I . -c host/bridge-narrow.c -o build/host/bridge-narrow.o
 compile -Wall -Werror -O2 -I . -c host/bridge-structures.c -o build/host/bridge-structures.o

@@ -50,6 +50,7 @@ typedef enum mast_stdio {
 
 enum {
     MAST_FLAG_TRACE = 1,         /* the program's calls to Windows go to standard error */
+    MAST_FLAG_NO_NETWORK = 2,    /* the program, and what it starts, reaches nothing beyond this Mac */
 };
 
 /* Where the program's windows go. */

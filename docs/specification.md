@@ -422,7 +422,7 @@ crashed, function missing.
 ### The command
 
 `mast run`, `inspect`, `check`, `containers`, `doctor` and `version`: see the [technical guide](technical.md#the-command). No user needs it.
-Planned: `mast trace` into a file, `record`, `replay` and `debug`.
+`mast trace` writes the calls into files. Planned: `record`, `replay` and `debug`.
 
 ### What macOS asks for
 
@@ -440,7 +440,7 @@ Planned: `mast trace` into a file, `record`, `replay` and `debug`.
 | Its container, and its own folder | Read and write | – |
 | Other folders of the Mac | Not visible | The user picks one in a file panel. That is remembered |
 | Other containers, the Mac's processes | Not visible | Never |
-| Network | Allowed | A switch to deny it is planned: ○ |
+| Network | Allowed | [A switch](m7.md#a-program-without-a-network) keeps a program and all that it starts from it |
 | Microphone | The Mac asks | |
 | MIDI instruments | None | `MAST_MIDI` |
 
@@ -468,7 +468,8 @@ first start of a downloaded program, and the name of its signer in it: ○.
 | `MAST_TRACE` | Calls as they happen, all or those named | ● |
 | `MAST_JIT_STATS` | What the translator did, and what went to the interpreter | ● |
 | Minidumps | Written for a program that asks | ◐ |
-| Crash reports in `~/Library/Logs/Mast` | | ○ |
+| [Crash reports](m7.md#crash-reports) in `~/Library/Logs/Mast` | The exception, registers, calls, threads and DLLs, without the user's name | ● |
+| [`mast trace`](m7.md#traces) | The calls of each process in a file of its own | ● |
 | Record and replay | Each result that a program got is stored, so a failure happens again on any Mac | ○ |
 | Debug server, with x86's registers | | ○ |
 
@@ -540,7 +541,7 @@ There is no Windows PC in the project, by the owner's decision, so nothing was c
 | [M4](m4.md) | Tier 1, panels, Mac apps, C++ exceptions | Notepad++, PuTTY and 7-Zip open, edit and save from Finder | ● 21 December 2026 |
 | [M5](m5.md) | Tier 2, bridges, sound, controllers, [32-bit](m5-32bit.md), launchers, media, Mono | A Direct3D 11 game renders, plays sound and takes a controller; Steam's 32-bit installer runs through | ◐ In progress |
 | [M6](m6.md) | Rest of Tier 3, ARM64 images, printing, debugging by programs | Installers and launchers of the corpus complete, and their programs are Mac apps | ◐ In progress |
-| M7 | Tier 4, sandbox, record and replay, fuzzing that never stops, notarised release | The corpus starts with no setup on a clean Mac | ○ |
+| [M7](m7.md) | Tier 4, sandbox, record and replay, fuzzing that never stops, notarised release | The corpus starts with no setup on a clean Mac | ◐ In progress |
 
 ### M5 today
 
@@ -582,8 +583,8 @@ How each program's API was found is in the [platform facts](platform-facts.md#th
 | --- | --- |
 | ARM64 programs | M6 |
 | WinRT's own classes, WebView2, UI Automation for VoiceOver, fetching .NET 5 and later | M7, Tier 4 |
-| Sandbox as the default, network switch, question before a first start, signer's name | M7 |
-| Record and replay, traces in files, crash reports, debug server | M7 |
+| Sandbox as the default, question before a first start, signer's name | M7 |
+| Record and replay, debug server | M7 |
 | Compatibility table, updates, notarised release | M7 |
 | AVX and the instructions around it | No milestone yet |
 | Dark mode, sleep and wake, alternate data streams, composition by programs | No milestone yet |

@@ -516,6 +516,9 @@ void to_pool(std::shared_ptr<Wire> w) {
 void close_idle() { std::multimap<std::string, Resting> all; std::lock_guard g(pool_lock); all.swap(pool); }
 
 bool connected() {
+    // A program that the user keeps from the network, see host/sockets.c.
+    static const char *wanted = getenv("MAST_NETWORK");
+    if (wanted && !strcmp(wanted, "off")) return false;
     static std::mutex lock;
     static std::condition_variable first;
     static int state = -1;
