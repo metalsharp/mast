@@ -20,6 +20,7 @@
 #include <string.h>
 #include <string>
 #include <vector>
+#include "roots.h"
 
 static int failures;
 #define CHECK(x) do { SetLastError(0); if (!(x)) { printf("  line %d: %s (%lx)\n", __LINE__, #x, GetLastError()); failures++; } } while (0)
@@ -561,10 +562,26 @@ static void signatures(const char *file) {
     DeleteFileW(L"changed.bin");
 }
 
+// A root that Windows trusts and macOS dropped: right for a certificate that is for signing programs, and for no other.
+static DWORD chain_errors(const unsigned char *der, DWORD n) {
+    PCCERT_CONTEXT c = CertCreateCertificateContext(X509_ASN_ENCODING, der, n);
+    CERT_CHAIN_PARA para = { sizeof para };
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    CHECK(c && CertGetCertificateChain(NULL, c, NULL, NULL, &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL, &chain));
+    DWORD errors = chain ? chain->TrustStatus.dwErrorStatus : ~0u;
+    if (chain) CertFreeCertificateChain(chain);
+    CertFreeCertificateContext(c);
+    return errors;
+}
+static void signers() {
+    IS(chain_errors(signing_authority, sizeof signing_authority), 0);
+    IS(chain_errors(its_root, sizeof its_root), CERT_TRUST_IS_UNTRUSTED_ROOT);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     std::string what = argc > 1 ? argv[1] : "";
-    if (what == "keys") keys(); else if (what == "tls") tls(atoi(argv[2])); else if (what == "both") both(); else if (what == "serve") serve(atoi(argv[2])); else if (what == "signatures") signatures(argc > 2 ? argv[2] : NULL); else return 2;
+    if (what == "keys") { keys(); signers(); } else if (what == "tls") tls(atoi(argv[2])); else if (what == "both") both(); else if (what == "serve") serve(atoi(argv[2])); else if (what == "signatures") signatures(argc > 2 ? argv[2] : NULL); else return 2;
     printf("%s: done, %d failed\n", what.c_str(), failures);
     return failures != 0;
 }

@@ -7,6 +7,7 @@ UiaReturnRawElementProvider i64(handle,u64,i64,ptr) partial
 UiaGetReservedMixedAttributeValue i32(ptr) implemented
 UiaGetReservedNotSupportedValue i32(ptr) implemented
 UiaClientsAreListening bool() implemented
+UiaLookupId i32(i32,ptr) partial
 UiaRaiseAutomationEvent i32(ptr,i32) implemented
 UiaRaiseAutomationPropertyChangedEvent i32(ptr,i32,ptr,ptr) implemented
 UiaRaiseStructureChangedEvent i32(ptr,i32,ptr,i32) implemented

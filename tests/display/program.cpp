@@ -125,6 +125,32 @@ static void full() {
     DestroyWindow(w);
 }
 
+// As the Source engine does it: the window has the screen only while the program is in front.
+static int comings, goings;
+static void take_screen(HWND w) {
+    DEVMODEW m = {}; m.dmSize = sizeof m; m.dmPelsWidth = 1280; m.dmPelsHeight = 720; m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    IS(ChangeDisplaySettingsW(&m, CDS_FULLSCREEN), DISP_CHANGE_SUCCESSFUL);
+    SetWindowPos(w, HWND_TOP, 0, 0, 1280, 720, SWP_FRAMECHANGED);
+}
+static WNDPROC before_switched;
+static LRESULT CALLBACK switched_procedure(HWND w, UINT m, WPARAM a, LPARAM b) {
+    if (m == WM_ACTIVATEAPP && !a) { goings++; ChangeDisplaySettingsW(NULL, 0); ShowWindow(w, SW_MINIMIZE); }
+    if (m == WM_ACTIVATEAPP && a) { comings++; ShowWindow(w, SW_RESTORE); take_screen(w); }
+    return CallWindowProcW(before_switched, w, m, a, b);
+}
+static void switched() {
+    HWND w = window(L"Switched", 0, WS_POPUP | WS_VISIBLE, 0, 0, 500, 400, RGB(255, 0, 0));
+    pump(300);
+    take_screen(w);
+    before_switched = (WNDPROC)SetWindowLongPtrW(w, GWLP_WNDPROC, (LONG_PTR)switched_procedure);
+    SetWindowTextW(w, L"In front");
+    pump(5500);
+    RECT r; GetWindowRect(w, &r);
+    IS(goings, 1); IS(comings, 1); CHECK(!IsIconic(w)); IS(r.left, 0); IS(r.right, 1280); IS(r.bottom, 720);
+    ChangeDisplaySettingsW(NULL, 0);
+    DestroyWindow(w);
+}
+
 // Green behind; in front a layered window whose left half is half see-through red, and whose right half isn't there.
 static void layered() {
     HWND back = window(L"Behind", 0, WS_POPUP | WS_VISIBLE, 200, 200, 400, 300, RGB(0, 255, 0));
@@ -204,7 +230,7 @@ static void pipes() {
 }
 
 int main(int count, char **a) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "modes", modes }, { "full", full }, { "layered", layered }, { "adapter", adapter }, { "pipes", pipes } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "modes", modes }, { "full", full }, { "switched", switched }, { "layered", layered }, { "adapter", adapter }, { "pipes", pipes } };
     for (auto &t : all) if (count > 1 && !strcmp(a[1], t.name)) { t.run(); printf("%s: done, %d failed\n", t.name, failures); }
     return failures != 0;
 }

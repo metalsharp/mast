@@ -11,7 +11,7 @@
 use crate::effects::*;
 use crate::file::{self, ACCESS, DEVICE, FD, SEEKS, STATE};
 use crate::mac::Mac;
-use crate::object::{self, COUNT, EVENT, FILE, MUTANT, NUMBER, PROCESS_OBJECT, SECTION, SEMAPHORE, SIGNAL, TOKEN, TYPE};
+use crate::object::{self, COUNT, EVENT, FILE, KEY, MUTANT, NUMBER, PROCESS_OBJECT, SECTION, SEMAPHORE, SIGNAL, THREAD_OBJECT, TOKEN, TYPE};
 use crate::own::{Buffer, Wide, copy, fill, keep, scratch};
 use crate::path::{CONSOLE_IN, CONSOLE_OUT, NULL_DEVICE, PIPE_DEVICE, SOCKET_DEVICE};
 use crate::state::*;
@@ -37,7 +37,7 @@ const D_COUNT: u64 = 80;
 const D_NAME: u64 = 88;
 
 /// Adds the description of an object to `b`, and gives the descriptor that goes with it, or NO_FD. None for one that only
-/// its own process can have: a thread, a folder, a completion port, a key of the registry, a timer or a job.
+/// its own process can have: a completion port, a timer or a job.
 pub fn describe<S: Sys>(s: &S, o: u64, b: &mut Buffer<S>) -> Option<u64> {
     let kind = peek(o + TYPE);
     let mut w = [0u64; 5];
@@ -46,15 +46,17 @@ pub fn describe<S: Sys>(s: &S, o: u64, b: &mut Buffer<S>) -> Option<u64> {
     let mut fd = NO_FD;
     if kind == FILE {
         let (device, state) = (peek(o + DEVICE), peek(o + STATE));
-        if state & file::IS_FOLDER != 0 { return None; }
-        if device != NULL_DEVICE {
+        let folder = state & file::IS_FOLDER != 0;
+        if folder && (device != 0 || peek(o + file::FULL + 8) == 0) { return None; }
+        if folder { w[1] = peek(o + ACCESS); w[2] = file::IS_FOLDER; name = Wide { at: peek(o + file::FULL), count: peek(o + file::FULL + 8) }; }
+        else if device != NULL_DEVICE {
             if device != 0 && device != CONSOLE_IN && device != CONSOLE_OUT && device != PIPE_DEVICE && device != SOCKET_DEVICE { return None; }
             fd = peek(o + FD);
             if device == PIPE_DEVICE && fd >= NO_FD { fd = crate::named_pipe::listening(o); if fd < NO_FD { crate::named_pipe::shared(o); } }
             if fd >= NO_FD { return None; }
         }
-        if device == 0 { share_place(s, o); }
-        w = [device, peek(o + ACCESS), peek(o + STATE) & (SEEKS | file::STANDARD_STREAM), 0, 0];
+        if device == 0 && !folder { share_place(s, o); }
+        if !folder { w = [device, peek(o + ACCESS), peek(o + STATE) & (SEEKS | file::STANDARD_STREAM), 0, 0]; }
         if device == PIPE_DEVICE { let (how, left) = crate::named_pipe::given(o); w[3] = how; w[4] = left; }
         if device == 0 || device == PIPE_DEVICE { name = Wide { at: peek(o + file::FULL), count: peek(o + file::FULL + 8) }; }
     } else if kind == EVENT || kind == MUTANT || kind == SEMAPHORE {
@@ -70,6 +72,14 @@ pub fn describe<S: Sys>(s: &S, o: u64, b: &mut Buffer<S>) -> Option<u64> {
         name = Wide { at: peek(o + object::NAME), count: peek(o + object::NAME + 8) };
     } else if kind == PROCESS_OBJECT {
         w[0] = if crate::child::other(o) { peek(o + NUMBER) } else { s.id() & !3 };
+    } else if kind == THREAD_OBJECT {
+        // By its number, and its process's. One of this process that has ended has none any more.
+        let t = crate::threads::records_of(o);
+        let p = peek(o + crate::child::PROCESS_OF);
+        w = if p != 0 { [peek(o + NUMBER), peek(p + NUMBER), 0, 0, 0] } else if t != 0 { [peek(t + THREAD_ID), s.id() & !3, 0, 0, 0] } else { return None };
+    } else if kind == KEY {
+        w[0] = peek(o + crate::registry::RIGHTS);
+        name = crate::registry::path_of(s, peek(o + crate::registry::NODE));
     } else if kind == TOKEN {
         let mut more = Buffer::new(s);
         crate::token::pack(o, &mut more);
@@ -104,12 +114,13 @@ pub fn build<S: Sys>(s: &S, d: u64, fd: u64) -> u64 {
     let kind = peek(d + D_TYPE) & 0xFFFFFFFF;
     let name = Wide { at: d + D_NAME, count: peek(d + D_COUNT) };
     // One by this name that the process has already is the same.
-    if name.count != 0 && kind != FILE && kind != TOKEN {
+    if name.count != 0 && kind != FILE && kind != TOKEN && kind != KEY {
         if let Some(o) = object::named(s, name) { if peek(o + TYPE) == kind { if fd != NO_FD { s.close(fd); } return o; } }
     }
     let own = if peek8(d + D_HOST) != 0 { d + D_HOST } else { 0 };
     if kind == FILE {
         let device = peek(d + D_A);
+        if device == 0 && peek(d + D_C) & file::IS_FOLDER != 0 { return folder_again(s, name, peek(d + D_B)); }
         if device != NULL_DEVICE && fd == NO_FD { return 0; }
         if device == SOCKET_DEVICE { return crate::winsock::adopted(s, fd, 2); }
         let o = if device == PIPE_DEVICE { crate::named_pipe::taken(s, fd, peek(d + D_B), peek(d + D_D), peek(d + D_E), name) } else {
@@ -150,8 +161,35 @@ pub fn build<S: Sys>(s: &S, d: u64, fd: u64) -> u64 {
         if child != 0 { return child; }
         return match crate::peers::open(s, number) { Some(o) => o, None => 0 };
     }
+    if kind == THREAD_OBJECT {
+        let (number, process) = (peek(d + D_A), peek(d + D_B));
+        if process == s.id() & !3 {
+            let mut t = s.p(THREADS);
+            while t != 0 && peek(t + THREAD_ID) != number { t = peek(t + NEXT_THREAD); }
+            return if t == 0 { 0 } else { peek(t + OWN_OBJECT) };
+        }
+        let p = crate::k_base::process_by_number(s, process);
+        return if p == 0 { 0 } else { crate::far::thread(s, p, number) };
+    }
+    if kind == KEY {
+        let Ok(node) = crate::registry::open(s, 0, name) else { return 0; };
+        let o = object::new(KEY);
+        poke(o + crate::registry::NODE, node);
+        poke(o + crate::registry::RIGHTS, peek(d + D_A));
+        return o;
+    }
     if kind == TOKEN { return crate::token::unpack(name.at, 2 * name.count); }
     0
+}
+/// A folder by its path, opened anew. The handle that this makes goes, and the object is left for another.
+fn folder_again<S: Sys>(s: &S, name: Wide, access: u64) -> u64 {
+    let Ok(spot) = crate::path::resolve(s, name) else { return 0; };
+    let Ok((h, _)) = file::create(s, spot, access, 0, 7, file::OPEN, 1) else { return 0; };
+    let o = match object::any(s, h) { Ok(o) => o, Err(_) => return 0 };
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    object::close(s, h);
+    poke(o + COUNT, peek(o + COUNT) - 1);
+    o
 }
 /// A handle for an object that `build` made, which goes if there can't be one.
 fn hold<S: Sys>(s: &S, o: u64, inherit: bool) -> Result<u64, u64> {

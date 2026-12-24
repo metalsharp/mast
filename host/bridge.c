@@ -1171,12 +1171,19 @@ static uint64_t fetch(uint64_t t, uint64_t at) {
 
 static const void *own_image, *main_image;
 static void mark(uint64_t at, uint64_t end, uint8_t rights) {
+    uint64_t from = at & ~0xFFFull;
     for (at &= ~0xFFFull; at < end; at += 4096) {
         if (guests(at) || at >> 47) continue;
         if (!bridge_pages[at >> 32]) bridge_pages[at >> 32] = calloc(1, 0x100000);
         uint8_t *p = &bridge_pages[at >> 32][at >> 12 & 0xFFFFF];
         *p = rights ? *p | rights : 0;
     }
+#if !defined(__x86_64__)
+    // Translated code looks at a table of its own first, which is made from this one. The call wants nothing else of a thread's.
+    static uint8_t like_a_thread[CPU_PAGES + 8];
+    FIELD(like_a_thread, CPU_PAGES) = (uint64_t)bridge_pages;
+    if (!bridge_arm && end > from) x86_plain((uint64_t *)like_a_thread, from, end - from);
+#endif
 }
 
 // Whether the guest may use memory of the Mac's: what malloc and Metal gave, stacks, and what images hold. Mast's own
@@ -1739,7 +1746,8 @@ static size_t host_setting(const char *name, char *to, size_t room) {
     return b ? ask(ASK_SETTING, (uint64_t)b->name, (uint64_t)name, (uint64_t)to, room) : 0;
 }
 static size_t host_mac_path(const uint16_t *path, char *to, size_t room) { return ask(ASK_PATH, (uint64_t)path, (uint64_t)to, room, 0); }
-static mbi_addr host_program_export(const char *module, const char *name) { return ask(ASK_EXPORT, (uint64_t)module, (uint64_t)name, 0, 0); }
+// The DLL may have to be loaded, and its start is the program's own code: that needs a thread's own records, not borrowed ones.
+static mbi_addr host_program_export(const char *module, const char *name) { attach(); return ask(ASK_EXPORT, (uint64_t)module, (uint64_t)name, 0, 0); }
 // Engines have Metal keep its own cache of a program in com.apple.metal, in the program's folder. Metal packs an archive of
 // pipelines there with a helper process, which can only write to the Mac's own disk: with the caches on another, no archive
 // was ever kept, and thousands of pipelines were compiled again at every start. The folder is a link then to one in the

@@ -28,6 +28,7 @@ for name in echo broken; do cp "$here/$name/bridge.conf" LICENSE "$out/bridges/$
 printf 'LIBRARY mbiother.dll\nEXPORTS\nAdded\n' > "$out/mbiother.def"
 for name in mbiecho mbiother; do x86_64-w64-mingw32-dlltool -d "$out/$name.def" -l "$out/lib$name.a"; done
 x86_64-w64-mingw32-gcc -O2 -Wall -static "$here/program.c" -L"$out" -lmbiecho -o "$out/program/program.exe"
+x86_64-w64-mingw32-gcc -shared -x c - -o "$out/program/brokendep.dll" <<< 'int __stdcall DllMain(void *m, unsigned long why, void *r) { return why != 1; }'
 x86_64-w64-mingw32-gcc -O2 -Wall "$here/shipped.c" -L"$out" -lmbiother -o "$out/program/shipped.exe"
 cp "$out/program/shipped.exe" "$out/own/"
 x86_64-w64-mingw32-gcc -municode -O2 -Wall "$here/file.c" -o "$out/program/file.exe" -lwintrust

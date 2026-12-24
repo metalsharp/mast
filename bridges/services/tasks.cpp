@@ -409,8 +409,11 @@ static bool alive(DWORD process) {
 }
 State state(const std::u16string &path) {
     State s;
+    auto ended = [](const Instance &i) { return i.process && !alive(i.process); };
     { Lock l; s = read_state(path); }
-    std::erase_if(s.running, [](const Instance &i) { return i.process && !alive(i.process); });
+    // Whoever started it writes down what it gave, a moment after its end. Unless that one is gone too.
+    for (int i = 0; i < 50 && std::any_of(s.running.begin(), s.running.end(), ended); i++) { usleep(10000); Lock l; s = read_state(path); }
+    if (std::any_of(s.running.begin(), s.running.end(), ended)) { change(path, [&](State &now) { std::erase_if(now.running, ended); s = now; }); }
     return s;
 }
 

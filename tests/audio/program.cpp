@@ -43,6 +43,15 @@ static void wasapi() {
     OK(c->GetMixFormat(&mix));
     CHECK(mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->wBitsPerSample == 32);
     HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    // As Godot 3 opens its streams: another rate than the mixer's, with RATEADJUST and without a conversion of the format.
+    {
+        IAudioClient *g; WAVEFORMATEXTENSIBLE other = *(WAVEFORMATEXTENSIBLE *)mix;
+        other.Format.nSamplesPerSec = mix->nSamplesPerSec == 44100 ? 48000 : 44100; other.Format.nAvgBytesPerSec = other.Format.nSamplesPerSec * mix->nBlockAlign;
+        OK(d->Activate(IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&g));
+        CHECK(g->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, &other.Format, NULL) == AUDCLNT_E_UNSUPPORTED_FORMAT);
+        OK(g->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_RATEADJUST, 200000, 0, &other.Format, NULL));
+        g->Release();
+    }
     OK(c->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, mix, NULL));
     OK(c->SetEventHandle(event));
     OK(c->GetService(IID_IAudioRenderClient, (void **)&r));

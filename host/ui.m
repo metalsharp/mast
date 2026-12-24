@@ -72,6 +72,7 @@ typedef struct {
     // Full screen, see `full_step`: the size that the program thinks the screen has, or 0, and where the window goes
     // after it, on the program's screen.
     int64_t full_width, full_height;
+    int dropped;                    // it let go of the screen while another program was in front, see `let_go`
     int64_t x, y, width, height;
     int full, moving, leaving, left, low;   // it is so; the Mac is changing it, for the program out of it; the person left it; the program minimized it
 } Slot;
@@ -352,12 +353,14 @@ static BOOL shortcut(NSEvent *e, BOOL down, void (^send)(uint64_t, uint64_t, uin
 static int scripted;
 static int script_key_slot = -1;
 static uint64_t script_ignored;
+static void in_front_again(int i);
 static void script_make_key(int i) {
     if (i == script_key_slot) return;
     int old = script_key_slot;
     script_key_slot = i;
     if (old >= 0 && slots[old].used) to_runtime(EV_ACTIVATE, slots[old].id, 0, 0, 0, 0);
-    if (i >= 0 && slots[i].used) to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0);
+    if (i < 0 && old >= 0 && slots[old].used) to_runtime(EV_ACTIVATE, slots[old].id, 2, 0, 0, 0);
+    if (i >= 0 && slots[i].used) { in_front_again(i); to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0); }
 }
 // The active window has gone from the screen: the frontmost one left that can have the keys.
 static void script_key_gone(int i) {
@@ -767,6 +770,27 @@ static void full_step(int i) {
     [w toggleFullScreen:nil];
 }
 
+// A game that fills the screen gives back the display's mode and minimizes its window as another program comes to the front.
+// It would leave its space then, and lie over the other program with nothing in it. It stays there instead, as it is, until the
+// person comes back; most take the screen again at once, and one that doesn't gets its window after all.
+static void let_go(int i) {
+    Slot *s = &slots[i];
+    if (!s->dropped) return;
+    mast_log_display("window %d doesn't fill the screen any more", i + 1);
+    s->dropped = 0;
+    s->full_width = s->full_height = 0;
+    s->low = 0;
+    full_step(i);
+}
+static void in_front_again(int i) {
+    if (slots[i].low) { slots[i].low = 0; to_runtime(EV_MINIMIZE, slots[i].id, 0, 0, 0, 0); }
+    if (!slots[i].dropped) return;
+    uint64_t id = slots[i].id;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        // Gone again meanwhile: then it is for the next time.
+        if (slots[i].used && slots[i].id == id && (scripted ? script_key_slot >= 0 : [NSApp isActive])) let_go(i);
+    });
+}
 @interface MastDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate> @end
 // The program's icon, as the Dock and the app switcher show it. See UI_IDENTITY.
 static NSImage *shown_icon;
@@ -784,6 +808,7 @@ static BOOL open_logged(const char *what, uint64_t how) {
     return YES;
 }
 extern char mast_own_container[];
+static int last_key = -1;              // the slot whose window had the keys last
 @implementation MastDelegate
 // The folder with what this program and those that share its container installed and wrote: their C: drive.
 - (void)showFiles:(id)sender {
@@ -791,7 +816,10 @@ extern char mast_own_container[];
     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:mast_own_container] isDirectory:YES]];
 }
 - (void)applicationDidBecomeActive:(NSNotification *)n { mast_log_display("the program is in front"); show_icon(); hold_pointer(); tell_front(); }
-- (void)applicationDidResignActive:(NSNotification *)n { mast_log_display("another program is in front"); hold_pointer(); mast_dock_front(0); }
+- (void)applicationDidResignActive:(NSNotification *)n { mast_log_display("another program is in front"); hold_pointer(); mast_dock_front(0);
+    // The key window has heard already that it isn't active, see windowDidResignKey.
+    if (!scripted && last_key >= 0 && slots[last_key].used) to_runtime(EV_ACTIVATE, slots[last_key].id, 2, 0, 0, 0);
+}
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }
 static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return i; return -1; }
 - (BOOL)windowShouldClose:(NSWindow *)w { if (not_the_script(YES)) return NO; int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
@@ -850,7 +878,8 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     hold_pointer();
     int i = slot_of([n object]);
     if (i < 0) return;
-    if (slots[i].low) { slots[i].low = 0; to_runtime(EV_MINIMIZE, slots[i].id, 0, 0, 0, 0); }
+    last_key = i;
+    in_front_again(i);
     to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0);
 }
 - (void)windowDidResignKey:(NSNotification *)n { if (scripted) return; hold_pointer(); int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 0, 0, 0, 0); }
@@ -1856,7 +1885,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             NSWindow *w = slots[i].window;
             if (!w) return;
             switch (how) {
-            case 0: [w orderOut:nil]; script_key_gone(i); break;
+            case 0: let_go(i); [w orderOut:nil]; script_key_gone(i); break;
             case 1: take_key(i); full_step(i); break;
             case 2: [w orderFront:nil]; full_step(i); break;
             // One that fills the screen has a space of its own to be left in; the program's window comes back when
@@ -1922,7 +1951,14 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         on_main(^{
             Slot *s = &slots[i];
             int64_t w = (int64_t)(b & 0xFFFFFFFF), h = (int64_t)(b >> 32);
-            if (!s->window || (s->full_width == w && s->full_height == h)) return;
+            if (!s->window) return;
+            if (!w && s->full && (scripted ? script_key_slot < 0 : ![NSApp isActive])) {
+                if (!s->dropped) mast_log_display("window %d let go of the screen behind another program, and stays", i + 1);
+                s->dropped = 1;
+                return;
+            }
+            s->dropped = 0;
+            if (s->full_width == w && s->full_height == h) return;
             if (!s->full_width) s->left = 0;
             mast_log_display(w ? "window %d fills the screen, %lld x %lld" : "window %d doesn't fill the screen any more", i + 1, w, h);
             BOOL was_left = s->left && w == 0;

@@ -11,6 +11,7 @@ NtQueryInformationFile      status(handle,ptr,ptr,u32,u32) partial
 NtSetInformationFile        status(handle,ptr,ptr,u32,u32) partial
 NtQueryDirectoryFile        status(handle,handle,ptr,ptr,ptr,ptr,u32,u32,u32,ptr,u32) partial
 NtFlushBuffersFile          status(handle,ptr) implemented
+NtCancelIoFileEx            status(handle,ptr,ptr) implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/nt-cancel-io-file-ex
 NtQueryVolumeInformationFile status(handle,ptr,ptr,u32,u32) implemented
 NtDeviceIoControlFile       status(handle,handle,ptr,ptr,ptr,u32,ptr,u32,ptr,u32) partial
 NtFsControlFile             status(handle,handle,ptr,ptr,ptr,u32,ptr,u32,ptr,u32) partial

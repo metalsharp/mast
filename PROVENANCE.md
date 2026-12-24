@@ -29,31 +29,31 @@ The functions by their first letter. `Other` has the names that begin with a sig
 | [**A**](docs/provenance/a.md) | 253 | 0 | 88 | 40 | 125 | 16 |
 | [**B**](docs/provenance/b.md) | 138 | 0 | 69 | 29 | 40 | 3 |
 | [**C**](docs/provenance/c.md) | 953 | 0 | 614 | 201 | 138 | 47 |
-| [**D**](docs/provenance/d.md) | 483 | 0 | 272 | 98 | 113 | 5 |
+| [**D**](docs/provenance/d.md) | 494 | 0 | 272 | 98 | 124 | 5 |
 | [**E**](docs/provenance/e.md) | 246 | 0 | 175 | 45 | 26 | 11 |
 | [**F**](docs/provenance/f.md) | 234 | 0 | 132 | 41 | 61 | 48 |
 | [**G**](docs/provenance/g.md) | 996 | 0 | 722 | 140 | 134 | 77 |
 | [**H**](docs/provenance/h.md) | 35 | 2 | 12 | 12 | 9 | 7 |
-| [**I**](docs/provenance/i.md) | 459 | 2 | 323 | 38 | 96 | 29 |
+| [**I**](docs/provenance/i.md) | 461 | 2 | 325 | 38 | 96 | 29 |
 | [**J**](docs/provenance/j.md) | 12 | 0 | 3 | 4 | 5 | 0 |
 | [**K**](docs/provenance/k.md) | 29 | 0 | 15 | 7 | 7 | 0 |
 | [**L**](docs/provenance/l.md) | 414 | 0 | 104 | 62 | 248 | 27 |
 | [**M**](docs/provenance/m.md) | 1,688 | 0 | 1,419 | 228 | 41 | 18 |
-| [**N**](docs/provenance/n.md) | 366 | 2 | 104 | 75 | 185 | 16 |
+| [**N**](docs/provenance/n.md) | 367 | 2 | 105 | 75 | 185 | 16 |
 | [**O**](docs/provenance/o.md) | 177 | 0 | 86 | 36 | 55 | 3 |
 | [**P**](docs/provenance/p.md) | 568 | 0 | 314 | 68 | 186 | 4 |
 | [**Q**](docs/provenance/q.md) | 63 | 0 | 34 | 13 | 16 | 3 |
 | [**R**](docs/provenance/r.md) | 588 | 0 | 426 | 107 | 55 | 54 |
 | [**S**](docs/provenance/s.md) | 1,246 | 0 | 690 | 224 | 332 | 56 |
 | [**T**](docs/provenance/t.md) | 104 | 0 | 67 | 15 | 22 | 15 |
-| [**U**](docs/provenance/u.md) | 124 | 0 | 88 | 18 | 18 | 2 |
+| [**U**](docs/provenance/u.md) | 125 | 0 | 88 | 19 | 18 | 2 |
 | [**V**](docs/provenance/v.md) | 409 | 0 | 370 | 37 | 2 | 6 |
-| [**W**](docs/provenance/w.md) | 427 | 7 | 204 | 58 | 158 | 29 |
+| [**W**](docs/provenance/w.md) | 433 | 7 | 204 | 58 | 164 | 29 |
 | [**X**](docs/provenance/x.md) | 1 | 0 | 0 | 1 | 0 | 0 |
 | [**Y**](docs/provenance/y.md) | 1 | 0 | 1 | 0 | 0 | 0 |
 | [**Z**](docs/provenance/z.md) | 1 | 0 | 1 | 0 | 0 | 0 |
-| [**Other**](docs/provenance/other.md) | 812 | 1 | 493 | 318 | 0 | 96 |
-| **All** | **10,827** | **14** | **6,826** | **1,915** | **2,072** | **572** |
+| [**Other**](docs/provenance/other.md) | 835 | 1 | 495 | 339 | 0 | 96 |
+| **All** | **10,871** | **14** | **6,831** | **1,937** | **2,089** | **572** |
 
 <!-- rows end -->
 
@@ -72,8 +72,11 @@ the C standard defines; the thunk checks errno and the rounding mode as Microsof
   [j00ru/windows-syscalls](https://github.com/j00ru/windows-syscalls), as facts. See `docs/platform-facts.md`.
 - The tables of code pages and of character kinds are made by `tools/text-tables.py` from the Unicode Consortium's
   mapping tables and UnicodeData.txt, as Python has them.
-- The four root certificates in `host/microsoft-roots.h` are Microsoft's own files from its
-  [PKI repository](https://www.microsoft.com/pkiops/Docs/Repository.htm).
+- Five of the root certificates in `host/microsoft-roots.h` are Microsoft's own files from its
+  [PKI repository](https://www.microsoft.com/pkiops/Docs/Repository.htm). The other two, DigiCert Assured ID Root CA and VeriSign
+  Universal Root Certification Authority, are DigiCert's files from its
+  [list of roots](https://knowledge.digicert.com/general-information/digicert-trusted-root-authority-certificates), checked against
+  the fingerprints there. Mast trusts those two for signed programs and time stamps only.
 - `RtlInitUnicodeString` in `api-layer/m0` is M0's demonstration. No program gets it.
 
 ### Orders, ordinals and layouts

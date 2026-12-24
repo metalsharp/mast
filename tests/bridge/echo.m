@@ -118,6 +118,16 @@ static int64_t call_on_thread(Plain f, void *context) {
     for (int i = 0; i < 4; i++) { pthread_join(t[i], NULL); sum += w[i].result; }
     return sum;
 }
+// A function of a DLL that the program hasn't loaded, or that isn't there, asked for on a thread that Mast didn't start.
+typedef struct { const char *dll, *name; uint64_t found; } Wanted;
+static void *look_up(void *at) { Wanted *w = at; w->found = host->program_export(w->dll, w->name); return NULL; }
+static uint64_t export_on_thread(const char *dll, const char *name) {
+    Wanted w = { dll, name, 0 };
+    pthread_t t;
+    pthread_create(&t, NULL, look_up, &w);
+    pthread_join(t, NULL);
+    return w.found;
+}
 static uint64_t call_later(Plain f, void *context, mbi_handle done) {
     mbi_object *event;
     if (host->object_open(done, &event)) return 0;
@@ -394,7 +404,7 @@ static const mbi_export exports[] = {
     { "Small", small, "bi", 0, 0 }, { "Nothing", nothing, "v", 0, 5 },
     { "MakeThing", make_thing, "iiqQ", 0, 0 }, { "GiveThing", give_thing, "Oi", to_thing, 0 }, { "MakeNewer", make_newer, "iio", to_thing, 0 },
     { "CallTyped", call_typed, "dci", typed, 0 }, { "CallPlain", call_plain, "lppl", 0, 0 }, { "CallOnThread", call_on_thread, "lpp", 0, 0 },
-    { "CallLater", call_later, "LppL", 0, 0 }, { "MakeEvent", make_event, "L", 0, 0 }, { "WaitFor", wait_for, "iLI", 0, 0 },
+    { "ExportOnThread", export_on_thread, "Lpp", 0, 0 }, { "CallLater", call_later, "LppL", 0, 0 }, { "MakeEvent", make_event, "L", 0, 0 }, { "WaitFor", wait_for, "iLI", 0, 0 },
     { "SignalAny", signal_any, "iL", 0, 0 },
     { "MetalMemory", metal_memory, "pI", 0, 0 }, { "OwnMemory", own_memory, "pi", 0, 0 }, { "Text", text, "p", 0, 0 },
     { "GetFunction", get_function, "Lp", 0, 0 }, { "Facts", facts, "ipI", 0, 0 }, { "CallBackThrough", call_back_through, "Lpp", 0, 0 },

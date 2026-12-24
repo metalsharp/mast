@@ -14,13 +14,13 @@ One file for each DLL. `tools/signatures.py build` makes from them the stub imag
 `runtime/src/api.rt`, the API-set schema in `runtime/src/sets.rt`, and the database `build/signatures.json`. It
 stops when a row and its function in `runtime/src` don't have the same arguments.
 
-| On 23 December 2026 | Functions |
+| On 24 December 2026 | Functions |
 | --- | --- |
-| In the table | 10,827, in nearly 150 DLLs |
+| In the table | 10,871, in about 150 DLLs |
 | `conformant` | 14 |
-| `implemented` | 6,755 |
-| `partial` | 1,910 |
-| `stub` | 2,067 |
+| `implemented` | 6,831 |
+| `partial` | 1,937 |
+| `stub` | 2,089 |
 
 **On this page:** [Lines](#lines) · [Types and statuses](#types-and-statuses) · [32-bit programs](#32-bit-programs): [kinds](#kinds), [structures](#structures), [narrow](#narrow), [messages](#messages)
 

@@ -35,7 +35,7 @@ def spec_state(p):
             ('Translator', 'turns x86 code into arm64 code', [
                 ('While it runs', 2, 'blocks, chained'), ('Ahead of time', 2, 'saved, up to 1 GB'),
                 ('AVX2, AES', 2, 'translated; no AVX-512'), ('Proof', 1, 'register arithmetic')]),
-            ('Windows API', '10,827 functions', [
+            ('Windows API', '10,871 functions', [
                 ('System, windows', 2, 'tiers 0 and 1'), ('Games', 2, 'tier 2'),
                 ('Installers, launchers', 1, 'tier 3'), ('Modern desktop', 1, 'tier 4: .NET, WinRT')]),
             ('Bridges', 'lead to the Mac\u2019s own frameworks', [

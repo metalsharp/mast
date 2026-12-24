@@ -144,6 +144,7 @@ Software of the FFmpeg project is used under the LGPL 2.1. This software is base
 | Unicode Character Database 13.0 and the consortium's mapping tables, from which `tools/text-tables.py` makes the tables of characters and code pages | Unicode-3.0, text in `Licenses/rattle/rattle/library/core/src/third_party/unicode/LICENSE` | Unicode, Inc. |
 | Which of Windows' time zones each zone of the Mac's is, from the consortium's CLDR, in `resources/zones.txt` and `runtime/src/zone_names.rt`, which `tools/zones.py` makes | Unicode-3.0, the same text | Unicode, Inc. |
 | Microsoft's root certificates, in `host/microsoft-roots.h`, against which signatures of cabinets and packages are checked, and two of them the certificates of Microsoft's servers. They are the files that Microsoft publishes at `www.microsoft.com/pki/certs` | No licence text comes with them | Microsoft Corporation |
+| DigiCert Assured ID Root CA and VeriSign Universal Root Certification Authority, in the same file, for the signatures of older programs. They are the files that DigiCert publishes at `cacerts.digicert.com` | No licence text comes with them | DigiCert, Inc. |
 
 ## Used to build and test, and not in the framework
 

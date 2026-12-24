@@ -46,6 +46,7 @@ IMPORT int32_t MakeNewer(int32_t, Thing **);
 IMPORT double CallTyped(Typed, int32_t);
 IMPORT int64_t CallPlain(Plain, void *, int64_t);
 IMPORT int64_t CallOnThread(Plain, void *);
+IMPORT uint64_t ExportOnThread(const char *, const char *);
 IMPORT uint64_t CallLater(Plain, void *, HANDLE);
 IMPORT HANDLE MakeEvent(void);
 IMPORT int32_t WaitFor(HANDLE, uint32_t);
@@ -175,6 +176,9 @@ int main(void) {
     CHECK(own_count == 0, "threads share their storage");
     for (int i = 0; i < 100 && detached < 4; i++) Sleep(10);
     CHECK(attached == 4 && detached == 4, "%ld %ld", (long)attached, (long)detached);
+    CHECK(ExportOnThread("mast-none.dll", "Nothing") == 0, "a DLL that isn't there");
+    CHECK(ExportOnThread("brokendep.dll", "Nothing") == 0, "a DLL whose start fails");
+    CHECK(ExportOnThread("version.dll", "GetFileVersionInfoSizeA") == (uint64_t)GetProcAddress(LoadLibraryA("version.dll"), "GetFileVersionInfoSizeA"), "version.dll");
     HANDLE done = CreateEventA(0, 0, 0, 0);
     int64_t from_later = 0;
     CHECK(CallLater(later, &from_later, done) == 1);

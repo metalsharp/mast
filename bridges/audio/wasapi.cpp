@@ -252,7 +252,10 @@ public:
         auto f = audio::read(w);
         if (f.sample == Sample::none) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         if (how == SHARED) {
-            if (!same_as_mix(f) && !(with & AUTOCONVERTPCM)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+            // With RATEADJUST it may have a rate of its own: Godot 3 opens its streams so.
+            auto g = f;
+            if (with & RATEADJUST && f.rate >= 8000 && f.rate <= 384000) g.rate = device.shown();
+            if (!same_as_mix(g) && !(with & AUTOCONVERTPCM)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
             uint32_t each = to_frames(100000, f.rate), count = to_frames(duration, f.rate);
             count = std::max(count, 2 * each + each / 5);       // Windows gives 22 ms at the least
             if (count > f.rate * 10) return AUDCLNT_E_BUFFER_SIZE_ERROR;
@@ -758,7 +761,9 @@ static HRESULT ActivateAudioInterfaceAsync(const WCHAR *path, const GUID &iid, m
     return S_OK;
 }
 
-const mbi_export wasapi_exports[] = { MBI_EXPORT(ActivateAudioInterfaceAsync, ActivateAudioInterfaceAsync), MBI_EXPORT(DllCanUnloadNow, DllCanUnloadNow), MBI_EXPORT(DllGetClassObject, DllGetClassObject) };
+// Microsoft's xaudio2_9redist.dll imports it by this number, and nothing else.
+static constexpr mbi_export numbered(uint32_t n, mbi_export e) { e.ordinal = n; return e; }
+const mbi_export wasapi_exports[] = { numbered(17, MBI_EXPORT(ActivateAudioInterfaceAsync, ActivateAudioInterfaceAsync)), MBI_EXPORT(DllCanUnloadNow, DllCanUnloadNow), MBI_EXPORT(DllGetClassObject, DllGetClassObject) };
 const size_t wasapi_export_count = std::size(wasapi_exports);
 template <class... T> static std::vector<mbi_interface> all() { return { mbi::interface<T>... }; }
 std::vector<mbi_interface> wasapi_interfaces() {

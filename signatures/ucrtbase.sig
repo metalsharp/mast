@@ -620,6 +620,8 @@ _dsign i32(f64) implemented
 _ldsign i32(f64) implemented
 _finite i32(f64) implemented
 _isnan i32(f64) implemented
+_finitef i32(f32) implemented
+_isnanf i32(f32) implemented
 _fpclass i32(f64) implemented
 # What the functions of the compiler's own math library end with. Partial: no exception is raised and errno stays.
 _except1 f64(u32,i32,f64,f64,u64) partial -
@@ -627,6 +629,28 @@ _fdsign i32(f32) implemented
 _chgsign f64(f64) implemented
 _chgsignf f32(f32) implemented
 __fpe_flt_rounds i32() implemented
+# What 64-bit programs of newer compilers and .NET's own runtime call for these; 32-bit ones have them in SSE2's registers, see `narrow`.
+__libm_sse2_acos f64(f64) host:acos partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_asin f64(f64) host:asin partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_atan f64(f64) host:atan partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_atan2 f64(f64,f64) host:atan2 partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_cos f64(f64) host:cos partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_exp f64(f64) host:exp partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_log f64(f64) host:log partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_log10 f64(f64) host:log10 partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_pow f64(f64,f64) host:pow partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_sin f64(f64) host:sin partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_tan f64(f64) host:tan partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_acosf f32(f32) host:acosf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_asinf f32(f32) host:asinf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_atanf f32(f32) host:atanf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_cosf f32(f32) host:cosf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_expf f32(f32) host:expf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_log10f f32(f32) host:log10f partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_logf f32(f32) host:logf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_powf f32(f32,f32) host:powf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_sinf f32(f32) host:sinf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
+__libm_sse2_tanf f32(f32) host:tanf partial https://learn.microsoft.com/en-us/cpp/c-runtime-library/internal-crt-globals-and-functions
 sin f64(f64) host partial
 sinf f32(f32) host partial
 cos f64(f64) host partial

@@ -8,6 +8,13 @@ WinUsb_GetAssociatedInterface bool(ptr,u8,ptr) stub 0 6
 WinUsb_SetCurrentAlternateSetting bool(ptr,u8) stub 0 6
 WinUsb_ControlTransfer bool(ptr,u64,ptr,u32,ptr,ptr) stub 0 6
 WinUsb_ReadPipe bool(ptr,u8,ptr,u32,ptr,ptr) stub 0 6
+# USBD_ISO_PACKET_DESCRIPTORs, and a buffer that was registered.
+WinUsb_RegisterIsochBuffer bool(ptr,u8,ptr,u32,ptr) stub 0 6
+WinUsb_UnregisterIsochBuffer bool(ptr) stub 0 6
+WinUsb_ReadIsochPipe bool(ptr,u32,u32,ptr,u32,ptr,ptr) stub 0 6
+WinUsb_ReadIsochPipeAsap bool(ptr,u32,u32,bool,u32,ptr,ptr) stub 0 6
+WinUsb_WriteIsochPipe bool(ptr,u32,u32,ptr,ptr) stub 0 6
+WinUsb_WriteIsochPipeAsap bool(ptr,u32,u32,bool,ptr) stub 0 6
 WinUsb_WritePipe bool(ptr,u8,ptr,u32,ptr,ptr) stub 0 6
 WinUsb_ResetPipe bool(ptr,u8) stub 0 6
 WinUsb_GetOverlappedResult bool(ptr,ptr,ptr,bool) stub 0 6

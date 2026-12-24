@@ -24,7 +24,7 @@ namespace {
 constexpr GUID HID_INTERFACE = mbi::guid_of("4D1E55B2-F16F-11CF-88CB-001111000030"), HID_CLASS = mbi::guid_of("745A17A0-74D3-11D0-B6FE-00A0C90F57DA"), DISPLAY_CLASS = mbi::guid_of("4D36E968-E325-11CE-BFC1-08002BE10318"),
     MONITOR_CLASS = mbi::guid_of("4D36E96E-E325-11CE-BFC1-08002BE10318"), MONITOR_INTERFACE = mbi::guid_of("E6F07B5F-EE97-4A90-B076-33F57BF4EAA7"),
     DISPLAY_INTERFACE = mbi::guid_of("5B45201D-F2F2-4F3B-85BB-30FF1F953599"), PCI_BUS = mbi::guid_of("C8EBDFB0-B510-11D0-80E5-00A0C92542E3"), USB_BUS = mbi::guid_of("9D7DEBBC-C85D-11D1-9EB4-006008C3A19A");
-constexpr DWORD BAD_HANDLE = 6, BAD_DATA = 13, BAD_PARAMETER = 87, SMALL = 122, NO_MORE = 259, NO_SUCH = 1168, NO_SUCH_DEVINST = 0xE000020B, INVALID_CLASS = 0xE0000206;
+constexpr DWORD BAD_HANDLE = 6, BAD_DATA = 13, BAD_PARAMETER = 87, SMALL = 122, NO_MORE = 259, NO_SUCH = 1168, NO_SUCH_DEVINST = 0xE000020B, NO_SUCH_INTERFACE = 0xE0000225, INVALID_CLASS = 0xE0000206;
 
 // A device node, by its number, which stays: 1 is the root, and what goes away keeps its number.
 struct Node {
@@ -282,6 +282,32 @@ BOOL property_of(DWORD number, const PROPKEY *k, DWORD *type, uint8_t *out, DWOR
     return 1;
 }
 BOOL SetupDiGetDevicePropertyW(HANDLE, const DEVINFO *d, const PROPKEY *k, DWORD *t, uint8_t *o, DWORD n, DWORD *need, DWORD) { return d ? property_of(d->instance, k, t, o, n, need) : no(BAD_PARAMETER); }
+// Those that `property` has, asked for one by one.
+BOOL SetupDiGetDevicePropertyKeys(HANDLE, const DEVINFO *d, PROPKEY *out, DWORD room, DWORD *need, DWORD flags) {
+    static const std::vector<PROPKEY> all = [] {
+        std::vector<PROPKEY> k = { { mbi::guid_of("78C34FC8-104A-4ACA-9EA4-524D52996E57"), 256 }, { mbi::guid_of("4340A6C5-93FA-4706-972C-7B648008A5A7"), 8 },
+            { mbi::guid_of("540B947E-8B40-45BC-A8A2-6A0B894CBDA2"), 4 }, { mbi::guid_of("8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C"), 2 } };
+        for (DWORD i : { 3, 4, 9 }) k.push_back({ mbi::guid_of("A8B865DD-2E3D-4094-AD97-E593A70C75D6"), i });
+        for (DWORD i : { 2, 3, 4, 6, 9, 10, 11, 13, 14, 15, 16, 21, 24 }) k.push_back({ mbi::guid_of("A45C254E-DF1C-4EFD-8020-67D146A850E0"), i });
+        return k;
+    }();
+    Node n;
+    if (!d || flags || (!out && room)) return no(BAD_PARAMETER);
+    if (!node(d->instance, n)) return no(NO_SUCH_DEVINST);
+    std::vector<PROPKEY> has;
+    for (auto &k : all) { Value v; DWORD t = 0; if (property(n, k, v, t)) has.push_back(k); }
+    if (need) *need = static_cast<DWORD>(has.size());
+    if (room < has.size()) return no(SMALL);
+    if (!has.empty()) memcpy(out, has.data(), has.size() * sizeof(PROPKEY));
+    return 1;
+}
+// An interface has one name here, which is its alias of the same class. Of another class there is none.
+BOOL SetupDiGetDeviceInterfaceAlias(HANDLE, const INTERFACE *i, const GUID *of, mbi::io<INTERFACE> out) {
+    if (!i || !of || !out || out->size != i->size) return no(BAD_PARAMETER);
+    if (!(*of == i->kind)) return no(NO_SUCH_INTERFACE);
+    *out = *i;
+    return 1;
+}
 BOOL SetupDiGetDeviceInterfacePropertyW(HANDLE, const INTERFACE *i, const PROPKEY *k, DWORD *t, uint8_t *o, DWORD n, DWORD *need, DWORD) { return i ? property_of(static_cast<DWORD>(i->reserved), k, t, o, n, need) : no(BAD_PARAMETER); }
 template <class T> BOOL instance_id(const DEVINFO *d, T *out, DWORD room, DWORD *need) {
     Node n;
@@ -743,7 +769,7 @@ DWORD CM_MapCrToWin32Err(DWORD r, DWORD other) {
     E(CM_Get_DevNode_Registry_PropertyA), E(CM_Get_DevNode_Registry_PropertyW), E(CM_Get_Device_Interface_List_SizeA), E(CM_Get_Device_Interface_List_SizeW), E(CM_Get_Device_Interface_ListA), E(CM_Get_Device_Interface_ListW), \
     E(CM_Get_Device_ID_List_SizeA), E(CM_Get_Device_ID_List_SizeW), E(CM_Get_Device_ID_ListA), E(CM_Get_Device_ID_ListW), E(CM_Open_DevNode_Key), E(CM_Enable_DevNode), E(CM_Disable_DevNode), E(CM_MapCrToWin32Err), E(CMP_WaitNoPendingInstallEvents)
 const mbi_export setupapi[] = { E(SetupDiGetClassDevsA), E(SetupDiGetClassDevsW), E(SetupDiGetClassDevsExA), E(SetupDiGetClassDevsExW), E(SetupDiCreateDeviceInfoList), E(SetupDiDestroyDeviceInfoList), E(SetupDiEnumDeviceInfo), E(SetupDiEnumDeviceInterfaces),
-    E(SetupDiGetDeviceInterfaceDetailA), E(SetupDiGetDeviceInterfaceDetailW), E(SetupDiGetDeviceRegistryPropertyA), E(SetupDiGetDeviceRegistryPropertyW), E(SetupDiSetDeviceRegistryPropertyA), E(SetupDiSetDeviceRegistryPropertyW), E(SetupDiGetDevicePropertyW), E(SetupDiGetDeviceInterfacePropertyW), E(SetupDiGetDeviceInstanceIdA),
+    E(SetupDiGetDevicePropertyKeys), E(SetupDiGetDeviceInterfaceAlias), E(SetupDiGetDeviceInterfaceDetailA), E(SetupDiGetDeviceInterfaceDetailW), E(SetupDiGetDeviceRegistryPropertyA), E(SetupDiGetDeviceRegistryPropertyW), E(SetupDiSetDeviceRegistryPropertyA), E(SetupDiSetDeviceRegistryPropertyW), E(SetupDiGetDevicePropertyW), E(SetupDiGetDeviceInterfacePropertyW), E(SetupDiGetDeviceInstanceIdA),
     E(SetupDiGetDeviceInstanceIdW), E(SetupDiOpenDevRegKey), E(SetupDiOpenDeviceInterfaceRegKey), E(SetupDiOpenDeviceInterfaceA), E(SetupDiOpenDeviceInterfaceW), E(SetupDiClassNameFromGuidA), E(SetupDiClassNameFromGuidW), E(SetupDiClassGuidsFromNameA),
     E(SetupDiClassGuidsFromNameW), E(SetupDiOpenDeviceInfoA), E(SetupDiOpenDeviceInfoW), E(SetupCopyOEMInfA),
     E(SetupDiBuildDriverInfoList), E(SetupDiDestroyDriverInfoList), E(SetupDiEnumDriverInfoA), E(SetupDiEnumDriverInfoW), E(SetupDiGetDeviceInstallParamsA), E(SetupDiGetDeviceInstallParamsW), E(SetupDiSetDeviceInstallParamsA),
