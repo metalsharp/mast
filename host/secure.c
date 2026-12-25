@@ -170,6 +170,29 @@ static int signed_by(SecCertificateRef c, SecCertificateRef root) {
     CFRelease(d);
     return good;
 }
+// The same for a chain of host/signer.c's, whose anchors it sets. Whether that root is above it.
+int mast_below_oldest(SecTrustRef trust) {
+    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+    CFIndex n = chain ? CFArrayGetCount(chain) : 0;
+    CFDataRef d = CFDataCreate(NULL, root_3, sizeof root_3);
+    SecCertificateRef root = SecCertificateCreateWithData(NULL, d);
+    CFRelease(d);
+    int good = 0;
+    // The first is the signer's own, which is never what stands for the root.
+    if (n > 1 && root) {
+        SecCertificateRef top = (SecCertificateRef)CFArrayGetValueAtIndex(chain, n - 1);
+        if (!CFEqual(top, root) && signed_by(top, root)) {
+            CFArrayRef one = CFArrayCreate(NULL, (const void **)&top, 1, &kCFTypeArrayCallBacks);
+            SecTrustSetAnchorCertificates(trust, one);
+            SecTrustSetAnchorCertificatesOnly(trust, true);
+            CFRelease(one);
+            good = 1;
+        }
+    }
+    if (root) CFRelease(root);
+    if (chain) CFRelease(chain);
+    return good;
+}
 static void join(verdict *v, int trusted) {
     CFArrayRef chain = SecTrustCopyCertificateChain(v->trust);
     CFIndex n = chain ? CFArrayGetCount(chain) : 0;

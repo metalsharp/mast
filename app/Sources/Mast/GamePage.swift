@@ -256,11 +256,11 @@ struct ContainerTable: View {
             if all.isEmpty { Note(title: L("containers.none")) } else {
                 Table {
                     ForEach(all) { one in
-                        Row(title: one.name, text: one.isEmpty ? L("containers.empty") : nil, mark: one.isEmpty ? .empty : .full) {
+                        Row(title: one.isShared ? L("containers.shared") : one.name, text: one.isEmpty ? L("containers.empty") : one.isShared ? L("containers.sharing") : nil, mark: one.isEmpty ? .empty : .full) {
                             Text(verbatim: one.size.asSize).font(Face.mono).foregroundStyle(paint.soft).fixedSize()
                             Button(L("folder.open")) { model.show(one.folder) }.buttonStyle(SkeletonButton())
                             SureButton(title: L("containers.remove"), sure: L("containers.sure")) { model.remove([one]) }
-                                .accessibilityLabel(Text(verbatim: L("containers.remove") + ", " + one.name)).disabled(model.clearing)
+                                .accessibilityLabel(Text(verbatim: L("containers.remove") + ", " + (one.isShared ? L("containers.shared") : one.name))).disabled(model.clearing)
                         }
                     }
                 }

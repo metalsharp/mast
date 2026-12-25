@@ -222,8 +222,66 @@ fn container_for_package(s: &Mac, path: u64) -> Result<u64, u64> {
     while n > 0 && peek8(path + n - 1) != 47 { n -= 1; }
     make_container(s, id, path + n, length(path) - n - 4)
 }
+
+// Add-ons: what Microsoft and others give out for every program of a PC. Opened by itself, such an installer works in the container
+// `shared`, and every other sees what it installed there, see `file::shows`. A setup that a program or a launcher runs stays in that one's.
+
+pub const SHARED: &[u8] = b"shared";
+const SHARED_NAME: &[u8] = b"Shared add-ons";
+/// Whether an installer says that it is one, by its version resource, and who has to have signed it then: names apart by `|`.
+fn says_addon(facts: &Facts, program: u64) -> &'static [u8] {
+    let (maker, product, original) = (facts.company, facts.product, facts.original);
+    let has = |part: &[u8]| -> bool { crate::bundles::has(product, part) };
+    if maker.starts(b"Microsoft") {
+        if (product.starts(b"Microsoft Visual C++ ") && has(b"redistributable")) || product.starts(b"Microsoft Windows Desktop Runtime") || product.starts(b"Microsoft .NET Runtime")
+            || product.starts(b"Microsoft .NET Core Runtime") || original.is(b"dxwebsetup.exe") || original.is(b"dxsetup.exe") { return b"Microsoft Corporation|.NET|"; }
+    }
+    // NVIDIA's launcher of packages is for its drivers too: the name says which.
+    if maker.starts(b"NVIDIA") && original.is(b"PackageLauncher.exe") {
+        let mut n = length(program);
+        while n > 0 && peek8(program + n - 1) != 47 { n -= 1; }
+        let mut physx = true;
+        for (i, c) in b"physx".iter().enumerate() { if peek8(program + n + i as u64) | 32 != *c as u64 { physx = false; break; } }
+        if physx { return b"NVIDIA Corporation|"; }
+    }
+    if maker.starts(b"Creative Labs") && product.starts(b"OpenAL Installer") { return b"Creative Labs Inc|Creative Labs Inc.|"; }
+    b""
+}
+/// 1 for an add-on whose signature is its maker's, 2 for one that says it is one and whose signature can't be checked, else 0. What is in
+/// that container every program loads, so none gets there by its word alone.
+fn is_addon(s: &Mac, program: u64, facts: &Facts) -> u64 {
+    let makers = says_addon(facts, program);
+    if makers.len() == 0 { return 0; }
+    let name = scratch(s, 256);
+    poke8(name, 0);
+    if host::mast_signer(program, name, 256) & 0xFFFFFFFF != 1 { return 2; }
+    let (n, mut i) = (length(name), 0usize);
+    while i < makers.len() {
+        let mut k = 0u64;
+        while makers[i + k as usize] != 124 && k < n && peek8(name + k) == makers[i + k as usize] as u64 { k += 1; }
+        if k == n && makers[i + k as usize] == 124 { return 1; }
+        while makers[i] != 124 { i += 1; }
+        i += 1;
+    }
+    2
+}
+/// mast_is_addon.
+pub fn addon(path: u64) -> u64 {
+    if path == 0 { return 0; }
+    let s = enter();
+    let mut is = 0u64;
+    let r = match real(&s, path) {
+        Ok(p) => match around(&s, p) { Ok(None) => match look(&s, p) { Ok(f) => { is = is_addon(&s, p, &f); Ok(()) } Err(e) => Err(e) }, Ok(_) => Ok(()), Err(e) => Err(e) },
+        Err(e) => Err(e),
+    };
+    let _ = finish(s, r);
+    is
+}
+fn shared_id(s: &Mac) -> u64 { let mut b = Buffer::new(s); b.text(SHARED); b.ended() }
+
 fn identity(s: &Mac, program: u64, facts: &Facts, make: bool) -> Result<Option<u64>, u64> {
     if let Some(id) = around(s, program)? { return Ok(Some(id)); }
+    if is_addon(s, program, facts) == 1 { return Ok(Some(shared_id(s))); }
     if let Some(id) = own_identity(s, facts) { return Ok(Some(id)); }
     folder_identity(s, program, make)
 }
@@ -283,8 +341,10 @@ fn make_container(s: &Mac, id: u64, name: u64, size: u64) -> Result<u64, u64> {
     s.close(hive.map_err(host_error)?);
     container(s, id)
 }
+fn make_shared(s: &Mac) -> Result<u64, u64> { let mut n = Buffer::new(s); n.text(SHARED_NAME); make_container(s, shared_id(s), n.at, n.size) }
 fn container_for(s: &Mac, program: u64, facts: &Facts) -> Result<u64, u64> {
     let Some(id) = identity(s, program, facts, true)? else { return Err(SYSTEM_ERROR); };
+    if text_is(id, SHARED) { return make_shared(s); }
     // Its name is the product's, or else the file's.
     let (name, size) = if usable(facts.product) && own_identity(s, facts) != None { narrow(s, facts.product) } else {
         let mut n = length(program);
@@ -313,7 +373,8 @@ pub fn open_container(id: u64, to: u64) -> u64 {
     if id == 0 || to == 0 { return INVALID_ARGUMENT; }
     poke(to, 0);
     let s = enter();
-    let r = container(&s, id);
+    // The one of add-ons is there as soon as somebody asks for it.
+    let r = if text_is(id, SHARED) { make_shared(&s) } else { container(&s, id) };
     finish(s, r.map(|c| poke(to, c)))
 }
 fn list(s: &Mac, to: u64, count: u64) -> Result<(), u64> {

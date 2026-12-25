@@ -4,7 +4,8 @@
 import Darwin
 import Foundation
 
-/// The C: drives that Mast made: one for each program that was opened by itself, and one for a launcher with all of its games.
+/// The C: drives that Mast made: one for each program that was opened by itself, one for a launcher with all of its games, and one for
+/// add-ons such as DirectX and Visual C++, which every program sees.
 public struct Container: Identifiable, Sendable, Equatable {
     public let id: String
     /// As it is in the folder of containers, where it may be a link.
@@ -14,6 +15,9 @@ public struct Container: Identifiable, Sendable, Equatable {
     public let size: Int64
     /// Its programs left no file in it. They may have kept settings in the registry.
     public let isEmpty: Bool
+    /// What is in it is there for every program, see `SHARED` in runtime/src/launch.rt.
+    public var isShared: Bool { id == Self.shared }
+    static let shared = "shared"
 
     public static func all(in places: Places) -> [Container] {
         Files.names(in: places.containers).compactMap { id in
@@ -53,7 +57,7 @@ public struct Container: Identifiable, Sendable, Equatable {
     }
 
     /// Whether a program may be running in it.
-    public func isInUse() -> Bool { Hosts.use(folder, id: id) }
+    public func isInUse() -> Bool { isShared ? !Hosts.running().isEmpty : Hosts.use(folder, id: id) }
 
     public enum Removed: Sendable, Equatable { case done, inUse, failed }
 

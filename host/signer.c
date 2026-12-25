@@ -91,6 +91,7 @@ static size_t image_digest(const uint8_t *file, size_t n, int kind, size_t sum, 
 }
 
 extern CFArrayRef mast_roots_of_windows(void);
+extern int mast_below_oldest(SecTrustRef trust);
 extern void mast_complete(SecTrustRef *trust, CFMutableArrayRef list, SecPolicyRef policy);
 
 // Whether the certificates lead from the first to a trusted root, on a day that it was good on.
@@ -111,6 +112,7 @@ static int trusted(CFMutableArrayRef list, CFAbsoluteTime day) {
             good = SecTrustEvaluateWithError(trust, NULL);
             CFRelease(roots);
         }
+        if (!good && mast_below_oldest(trust)) good = SecTrustEvaluateWithError(trust, NULL);
         CFRelease(then);
         CFRelease(trust);
     }

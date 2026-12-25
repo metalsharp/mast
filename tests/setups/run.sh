@@ -54,6 +54,13 @@ width() {
     $kind-w64-mingw32-gcc -O1 -static -Wl,--image-base,0x100000000 -Wl,--disable-dynamicbase -Wl,--disable-reloc-section -s "$here/program.c" -o base.exe -ladvapi32 -lcrypt32 -lsetupapi -lole32 -luuid || return 1
     one base.exe base > base.txt; grep -q "done, 0 failed" base.txt && echo "$kind base: ok" || { bad base; cat base.txt; tail -2 errors.txt; }
   else shell='C:\Windows\SysWOW64\cmd.exe'; fi
+  # Add-ons for every program: installed in the container `shared`, seen in every other, and changed by none.
+  mkdir -p addon; $kind-w64-mingw32-gcc -O1 -Wall -static "$here/addon.c" -o addon/addon.exe && cp installed.dll addon/ || return 1
+  for part in without install use after still; do
+    where=; case $part in install|still) where="--container shared" ;; esac
+    ( export MAST_CONTAINERS="$d/addon-c"; one $where addon/addon.exe $part > addon-$part.txt )
+    grep -q "^addon $part: done, 0 failed" addon-$part.txt && echo "$kind addon $part: ok" || { bad "addon $part"; cat addon-$part.txt; tail -2 errors.txt; }
+  done
   # Each line of tools.txt, without the names of this Mac and its times.
   one program.exe run "$shell" /c tools.bat | sed -E "s/time[<=][0-9]+ms/time<1ms/; s/SysWOW64/System32/g" > tools.txt
   [ -z "${WRITE-}" ] || [ $kind != x86_64 ] || cp tools.txt "$here/tools.txt"

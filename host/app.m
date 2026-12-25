@@ -38,6 +38,7 @@ static struct {
     mast_status (*container_for)(const char *, mast_container **);
     int (*signer)(const char *, char *, size_t);
     mast_status (*app_add)(const char *, mast_container *);
+    int (*is_addon)(const char *);
     mast_status (*apps_update)(void);
 } mast;
 
@@ -74,10 +75,11 @@ static BOOL load_framework(void) {
     mast.container_path = dlsym(h, "mast_container_path");
     mast.container_for = dlsym(h, "mast_container_for");
     mast.signer = dlsym(h, "mast_signer");
+    mast.is_addon = dlsym(h, "mast_is_addon");
     mast.app_add = dlsym(h, "mast_app_add");
     mast.apps_update = dlsym(h, "mast_apps_update");
     return mast.launch && mast.wait_async && mast.release && mast.strerror && mast.container_open && mast.container_delete
-        && mast.container_free && mast.container_grant && mast.container_path && mast.container_for && mast.signer && mast.app_add && mast.apps_update;
+        && mast.container_free && mast.container_grant && mast.container_path && mast.container_for && mast.signer && mast.is_addon && mast.app_add && mast.apps_update;
 }
 
 #ifdef MAST_APP_STUB
@@ -123,6 +125,19 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
 
 - (void)quitIfIdle { if (running == 0) [NSApp terminate:nil]; }
 
+#ifndef MAST_APP_STUB
+// The files where add-ons for every program put theirs.
+- (NSSet *)addedFiles:(mast_container *)container {
+    NSMutableSet *all = [NSMutableSet set];
+    NSString *place = [NSString stringWithUTF8String:mast.container_path(container)];
+    for (NSString *folder in @[@"Windows/System32", @"Windows/SysWOW64", @"Windows/WinSxS", @"Windows/Installer", @"Program Files", @"Program Files (x86)"]) {
+        NSString *whole = [place stringByAppendingPathComponent:folder];
+        for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:whole error:nil]) if (![name hasPrefix:@"."]) [all addObject:[whole stringByAppendingPathComponent:name]];
+    }
+    return all;
+}
+#endif
+
 // Starts a program with arguments, in a container if one is given.
 - (void)start:(NSString *)path arguments:(NSArray *)arguments container:(mast_container *)container {
     opened_something = YES;
@@ -149,10 +164,14 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
     running++;
     note("started", [path fileSystemRepresentation], 0);
 #ifndef MAST_APP_STUB
-    // Its app is made beside it, which the program needn't wait for.
-    running++;
+    // What it is for every program has no app. Its app is made beside it else, which the program needn't wait for.
+    if (container) note("shared", [path fileSystemRepresentation], 0);
+    NSSet *before = container ? [[self addedFiles:container] copy] : nil;
+    mast_container *shared = NULL;
+    if (container) mast.container_open("shared", &shared);
+    if (!container) running++;
     NSString *program = [path copy];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    if (!container) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         mast_container *own = NULL;
         mast_status made = mast.container_for([program fileSystemRepresentation], &own);
         if (made == MAST_OK) { made = mast.app_add([program fileSystemRepresentation], own); mast.container_free(own); }
@@ -168,6 +187,14 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
     NSString *kept = [path copy];
     mast.wait_async(process, dispatch_get_main_queue(), ^(int code) {
         note("ended", [kept fileSystemRepresentation], code);
+#ifndef MAST_APP_STUB
+        if (shared) {
+            BOOL more = ![[self addedFiles:shared] isSubsetOfSet:before];
+            mast.container_free(shared);
+            if (more) [self tellInstalled:kept];
+        }
+        [before release];
+#endif
         [kept release];
         mast.release(process);
         self->running--;
@@ -252,9 +279,42 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
     else note("refused", file, 0);
     return yes;
 }
+- (void)tellInstalled:(NSString *)path {
+    note("installed", [path fileSystemRepresentation], 0);
+    if (quiet()) return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setMessageText:@"Installed for all your Windows programs"];
+    [alert setInformativeText:[NSString stringWithFormat:@"Every program finds what “%@” installed, from the next time it starts.", [path lastPathComponent]]];
+    [NSApp activateIgnoringOtherApps:YES];
+    [alert runModal];
+    [alert release];
+}
+// Whether an installer whose signature can't be checked may change what every program uses. -1 is not to open it at all.
+- (int)mayShare:(NSString *)path {
+    const char *given = getenv("MAST_SHARE_ANSWER");
+    if (given) return !strcmp(given, "all") ? 1 : !strcmp(given, "itself") ? 0 : -1;
+    if (quiet()) return 0;
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setMessageText:[NSString stringWithFormat:@"Install “%@” for all your Windows programs?", [path lastPathComponent]]];
+    [alert setInformativeText:@"It says that it is an add-on that many programs share, but Mast can't verify who made it, as happens with old installers. What it installs would be loaded by every Windows program. Choose this only if you trust where it comes from.\n\nInstalled only for itself, it helps no other program."];
+    [alert addButtonWithTitle:@"Only for Itself"];
+    [alert addButtonWithTitle:@"For All Programs"];
+    [[alert addButtonWithTitle:@"Cancel"] setKeyEquivalent:@"\e"];
+    [NSApp activateIgnoringOtherApps:YES];
+    NSModalResponse r = [alert runModal];
+    [alert release];
+    return r == NSAlertSecondButtonReturn ? 1 : r == NSAlertFirstButtonReturn ? 0 : -1;
+}
 - (void)open:(NSString *)path {
     opened_something = YES;
-    if ([self mayOpen:path]) [self start:path arguments:@[] container:NULL]; else [self quitIfIdle];
+    if (![self mayOpen:path]) { [self quitIfIdle]; return; }
+    int addon = mast.is_addon([path fileSystemRepresentation]);
+    if (addon == 2) addon = [self mayShare:path];
+    if (addon < 0) { [self quitIfIdle]; return; }
+    mast_container *shared = NULL;
+    if (addon == 1 && mast.container_open("shared", &shared) != MAST_OK) shared = NULL;
+    [self start:path arguments:@[] container:shared];
+    if (shared) mast.container_free(shared);
 }
 - (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
     for (NSURL *u in urls) if ([u isFileURL]) [self open:[u path]];

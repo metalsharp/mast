@@ -181,9 +181,27 @@ MAST_APP_LOG="$log" MAST_CONTAINERS="$PWD/$out/containers" "$app/Contents/MacOS/
 MAST_APP_LOG="$log" MAST_APP_OPEN="$o/doc.txt" MAST_CONTAINERS="$PWD/$out/containers" "$app/Contents/MacOS/mast-stub" || bundle_fail=1
 [ "$(grep -c "^ended 7 $PWD/$out/program/shell.exe$" "$log")" = 2 ] || { echo "FAIL: the app's program didn't run: $(cat "$log")"; bundle_fail=1; }
 grep -q "^argument 0 [F-Y]:.doc.txt$" "$log" || { echo "FAIL: the document's path: $(cat "$log")"; bundle_fail=1; }
+# The Mast.app that was made with this package.
+opener="${mast%/mast.framework/*}/Mast.app/Contents/MacOS/Mast"
+[ -x "$opener" ] || opener=build/Mast.app/Contents/MacOS/Mast
 # Mast.app opens a program it is given.
-MAST_APP_LOG="$log" MAST_APP_OPEN="$PWD/$out/program/quiet.exe" MAST_CONTAINERS="$PWD/$out/containers" build/Mast.app/Contents/MacOS/Mast || bundle_fail=1
+MAST_APP_LOG="$log" MAST_APP_OPEN="$PWD/$out/program/quiet.exe" MAST_CONTAINERS="$PWD/$out/containers" "$opener" || bundle_fail=1
 grep -q "^ended 5 $PWD/$out/program/quiet.exe$" "$log" || { echo "FAIL: Mast.app: $(cat "$log")"; bundle_fail=1; }
+# An installer that says that it is an add-on for every program, but isn't signed, comes among them only if the person says so.
+mkdir -p "$out/addon"
+x86_64-w64-mingw32-windres tests/setups/addon.rc -o "$out/addon/addon.o" && x86_64-w64-mingw32-gcc -O1 -static tests/setups/addon.c "$out/addon/addon.o" -o "$out/addon/addon.exe" || bundle_fail=1
+cp "$(x86_64-w64-mingw32-gcc -print-file-name=libwinpthread-1.dll)" "$out/addon/installed.dll" 2>/dev/null || cp "$out/addon/addon.exe" "$out/addon/installed.dll"
+"$mast" inspect "$out/addon/addon.exe" | grep -q "^container  shared" && { echo "FAIL: an unsigned add-on is trusted"; bundle_fail=1; }
+for answer in no itself all; do
+  rm -f "$log"
+  MAST_SHARE_ANSWER=$answer MAST_APP_LOG="$log" MAST_APP_OPEN="$PWD/$out/addon/addon.exe" MAST_CONTAINERS="$PWD/$out/addon/$answer" MAST_BUNDLES="$apps" "$opener" || bundle_fail=1
+  touch "$log"; got=$(cut -d' ' -f1 "$log" | { grep -E "^(shared|installed|ended)$" || true; } | tr '\n' ' ')
+  want=; [ $answer = no ] || want="ended "; [ $answer != all ] || want="shared ended installed "
+  [ "$got" = "$want" ] || { echo "FAIL: the add-on with the answer $answer: $got"; bundle_fail=1; }
+  [ -e "$out/addon/$answer/shared/Windows/System32/mastaddon.txt" ] && was=all || was=
+  [ $answer = all ] && [ "$was" = "" ] && { echo "FAIL: the add-on isn't shared"; bundle_fail=1; }
+  [ $answer != all ] && [ "$was" = all ] && { echo "FAIL: the add-on is shared"; bundle_fail=1; }
+done
 # Without the shortcut, as after an uninstaller, the app goes.
 mkdir -p "$out/trash" && cp -R "$app" "$out/trash/"
 env "${run_env[@]}" "$mast" run "$out/program/shell.exe" unlink || bundle_fail=1
@@ -192,7 +210,7 @@ env "${run_env[@]}" "$mast" run "$out/program/shell.exe" unlink || bundle_fail=1
 # An app in the Trash asks once about its container, and keeps it when told to.
 for i in 1 2; do
   MAST_TRASH="$PWD/$out/trash" MAST_TRASH_ANSWER=keep MAST_APP_LOG="$log" MAST_APP_OPEN="$PWD/$out/program/quiet.exe" \
-    MAST_CONTAINERS="$PWD/$out/containers" build/Mast.app/Contents/MacOS/Mast
+    MAST_CONTAINERS="$PWD/$out/containers" "$opener"
 done
 [ "$(grep -c "^kept 0 " "$log")" = 1 ] || { echo "FAIL: the Trash question: $(cat "$log")"; bundle_fail=1; }
 [ "$bundle_fail" = 0 ] && echo "bundles: an app made, run, asked about in the Trash and taken away, as expected"

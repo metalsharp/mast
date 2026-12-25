@@ -4,7 +4,8 @@
 //! The registry. A hive is a file that only grows: a header and a record for each change. The system layer's is
 //! read first and the container's after it, into one tree in memory, so whatever the container says of a key or a
 //! value wins and everything else comes from the system layer as it is today. Each change of the program's
-//! goes to the end of the container's file, and what other processes wrote there meanwhile is read before a key is looked
+//! goes to the end of the container's file. Between the two comes what add-ons for every program wrote, see `file::shows`. The program's changes
+//! are in the container's alone, and what other processes wrote there meanwhile is read before a key is looked
 //! for. When the process ends and no other has the file, the records that count for nothing any more are left out.
 //!
 //! A record: its size, the CRC-32 of what follows, its kind (1 key, 2 value, 3 value deleted, 4 key deleted), the units of the
@@ -190,9 +191,20 @@ fn whole(r: u64, left: u64) -> u64 {
     if round_up(used, 8) != size || crc(r + 8, size - 8) != peek32(r + 4) { 0 } else { size }
 }
 
+/// What a container's own identity and its installers' errands are: not for other programs, though it is of the whole machine.
+static KEPT_APART: [&[u8]; 9] = [b"Software\\Microsoft\\Cryptography", b"Software\\Microsoft\\SQMClient", b"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+    b"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", b"Software\\Wow6432Node\\Microsoft\\Cryptography", b"Software\\Wow6432Node\\Microsoft\\SQMClient",
+    b"Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run", b"Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce", b"System\\CurrentControlSet\\Control\\IDConfigDB"];
+/// Whether others see this record of the shared add-ons.
+fn shows<S: Sys>(s: &S, path: Wide, name: Wide) -> bool {
+    let Some(rest) = after(path, b"\\Registry\\Machine") else { return false; };
+    for apart in KEPT_APART.iter() { if after(rest, *apart).is_some() { return false; } }
+    !text::same(name, crate::own::ascii(s, b"PendingFileRenameOperations"))
+}
+
 /// Plays a hive from a place on into the tree, and gives how long it was and where its last whole record ends. A program that was stopped while it wrote, or a full
 /// volume, can have left part of a record. What others wrote after it counts, so the next whole one is looked for.
-fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64, from: u64) -> Result<(u64, u64), u64> {
+fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64, from: u64, others: bool) -> Result<(u64, u64), u64> {
     let end = s.stat_open(file).map_err(from_host)?.size;
     if end <= from { return Ok((end, from)); }
     let length = end - from;
@@ -212,6 +224,7 @@ fn replay<S: Sys>(s: &S, file: u64, root: u64, layer: u64, from: u64) -> Result<
         let path = Wide { at: r + FIXED, count: paths / 2 };
         let name = Wide { at: r + FIXED + paths, count: names / 2 };
         let time = peek(r + 32);
+        if others && !shows(s, path, name) { at += size; done = at; continue; }
         let mut key = root;
         let mut rest = path;
         let mut levels = 1u64;
@@ -269,7 +282,7 @@ fn catch_up<S: Sys>(s: &S) {
     let size = match s.stat_open(file) { Ok(stat) => stat.size, Err(_) => return };
     let (read, seen) = (crate::k_process::kept(s, HIVE_READ), crate::k_process::kept(s, HIVE_SIZE));
     if size == peek(seen) || peek(read) == 0 { return; }
-    if let Ok((all, done)) = replay(s, file, s.p(REGISTRY), CONTAINER, peek(read)) { poke(read, done); poke(seen, all); }
+    if let Ok((all, done)) = replay(s, file, s.p(REGISTRY), CONTAINER, peek(read), false) { poke(read, done); poke(seen, all); }
 }
 
 // The watcher: a thread of the host that hears when the container's hive grows, for the watches of RegNotifyChangeKeyValue. What
@@ -341,9 +354,11 @@ fn hive_name<S: Sys>(s: &S) -> u64 {
 pub fn load<S: Sys>(s: &S, system: u64, container: u64) -> Result<(), u64> {
     let root = keep(KEY_SIZE);
     s.set_p(REGISTRY, root);
-    replay(s, system, root, SYSTEM, 0)?;
+    replay(s, system, root, SYSTEM, 0, false)?;
+    // One that can't be read is as none.
+    if s.p(ROOT_SHARED) != 0 { if let Ok(more) = s.open(s.p(ROOT_SHARED), hive_name(s), O_READ) { let _ = replay(s, more, root, SYSTEM, 0, true); s.close(more); } }
     let container = current(s, container);
-    let (size, done) = replay(s, container, root, CONTAINER, 0)?;
+    let (size, done) = replay(s, container, root, CONTAINER, 0, false)?;
     if size == 0 {
         // One program alone writes the start of a new hive, and the others wait for it.
         while s.stat_open(container).map_err(from_host)?.size < HEADER {
@@ -530,7 +545,7 @@ fn zones<S: Sys>(s: &S) -> Result<(), u64> {
     let file = peek(crate::k_process::kept(s, ZONES_FILE));
     if file == 0 { return Ok(()); }
     poke(crate::k_process::kept(s, ZONES_FILE), 0);
-    let done = replay(s, file - 1, s.p(REGISTRY), SYSTEM, 0);
+    let done = replay(s, file - 1, s.p(REGISTRY), SYSTEM, 0, false);
     s.close(file - 1);
     match done { Ok(_) => Ok(()), Err(e) => Err(e) }
 }

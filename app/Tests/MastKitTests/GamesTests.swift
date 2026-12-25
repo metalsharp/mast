@@ -116,5 +116,7 @@ import Testing
         #expect(found[0].remove { try FileManager.default.removeItem(at: $0) } == .done)
         #expect(Files.isFile(far.appending(path: "Users/save.dat")) && Container.all(in: stand.places).count == 2)
         #expect(found[2].remove { _ in throw CocoaError(.fileWriteUnknown) } == .failed)
+        try stand.file(all + "/shared/Windows/System32/d3dx9_43.dll", "x")
+        #expect(Container.all(in: stand.places).filter(\.isShared).map(\.id) == ["shared"])
     }
 }

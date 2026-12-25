@@ -48,8 +48,11 @@ Your other files aren't visible to it.
 - **Deleting a container deletes all that is in it**, games and saves too. The program then starts afresh.
 - **Many containers are normal.** Each installer or program that you open by itself gets one, so ten make ten. The app's page **Storage** lists them
   with their sizes, and moves one, or all empty ones, to the Trash.
-- **A DirectX or Visual C++ setup that you open by itself helps no other program**, as it installs into its own container. Games bring theirs along, and the
-  launcher runs it in the right one.
+- **DirectX, Visual C++, .NET, PhysX and OpenAL setups that you open by themselves help every program.** They share one container, `shared`. Each other
+  program sees what is in its `Windows`, `Program Files` and `ProgramData` and in its registry for the whole machine, from its next start, and can't change it: what a
+  program writes stays in its own container.
+- **Only setups signed by their maker get there by themselves.** For one that Mast can't verify, as OpenAL's old one, it asks you.
+- **A setup that a game or launcher runs** installs into that one's container. If the shared one has it already, it finds that and adds next to nothing.
 - **Windows itself isn't in it.** That part is read-only and comes with Mast.
 
 More: [Full Mast Specification, Containers](specification.md#3-containers).

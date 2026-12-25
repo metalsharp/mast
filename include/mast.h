@@ -132,6 +132,10 @@ mast_status mast_program_icon(const char *exe_path, void **ico, size_t *size);
 /* Who signed the program, in UTF-8. 1 if the signature is good and leads to a root that macOS or Windows trusts, 0 if nobody signed it, and
    -1 if the signature isn't good or the file was changed after it. */
 int mast_signer(const char *exe_path, char *name, size_t size);
+/* Whether the program installs an add-on for every program, as DirectX's and Visual C++'s setups do. 1: it does and its maker signed it, and
+   started by itself it works in the container "shared", whose files and settings the programs of all others see. 2: it says so, but its
+   signature can't be checked; only `options.container` brings it there. 0: it doesn't. */
+int mast_is_addon(const char *exe_path);
 
 /* What mast_check says of each function that a program imports. */
 typedef enum mast_export_status {

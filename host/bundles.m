@@ -462,7 +462,8 @@ mast_status mast_app_add(const char *exe_path, mast_container *container) {
         char real[4096];
         if (!realpath(exe_path, real)) return MAST_NOT_FOUND;
         NSString *program = [NSString stringWithUTF8String:real], *place = [NSString stringWithUTF8String:mast_container_path(container)];
-        if (!mast_apps_folder()) return MAST_UNSUPPORTED;
+        // An add-on for every program is no app.
+        if (!mast_apps_folder() || [[place lastPathComponent] isEqual:@"shared"]) return MAST_UNSUPPORTED;
         mast_image_info info = {sizeof info};
         mast_status status = mast_inspect(real, &info);
         if (status != MAST_OK) return status;

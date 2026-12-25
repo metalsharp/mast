@@ -119,7 +119,7 @@ loader. ReShade itself hasn't been tried yet.
 
 ## For apps that use the framework
 
-`include/mast.h` has `mast_app_add`, `mast_apps_update`, `mast_program_icon` and `mast_signer`. In the Terminal:
+`include/mast.h` has `mast_app_add`, `mast_apps_update`, `mast_program_icon`, `mast_signer` and `mast_is_addon`. In the Terminal:
 
 ```
 mast apps                    lists them

@@ -28,6 +28,8 @@ Before a game's first start, Steam runs the setups that the game needs. These ru
 - XNA Framework 4.0 and PhysX
 - .NET 10 Desktop, and the WebView2 runtime
 
+Opened by yourself, setups of DirectX, Visual C++, .NET and PhysX install once for all your programs: [Good to know](containers.md#good-to-know).
+
 ## How setups are run
 
 <picture>

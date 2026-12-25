@@ -102,7 +102,7 @@ Wine has three decades of the Windows API behind it, so it runs more programs th
 
 ## 3. Containers
 
-A program sees a whole `C:` and a whole registry. Both are put together from two layers.
+A program sees a whole `C:` and a whole registry. Both are put together from two layers, and a third between them if add-ons for all programs are installed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/layers-dark.svg">
@@ -114,6 +114,7 @@ A program sees a whole `C:` and a whole registry. Both are put together from two
 | **Whose container** | From the company and product in the program's file. Without these, a random number kept with the folder, so it survives a move | ● |
 | **Setups and launchers** | A setup gets a new container, and what it installs starts there. A launcher keeps all of its games in its own | ● |
 | **Layers** | Copied up under a hidden name and renamed, marked before deleted: a full disk leaves either the old state or the new | ● |
+| **Add-ons for all** | Setups of DirectX, Visual C++, .NET and PhysX that a person opens, if their maker signed them, install into the container `shared`. It is a layer of files and of the machine's registry between a program's own container and the system's | ● |
 | **Registry** | A log of records with a size and a checksum. A torn one is skipped, and those after it still count | ● |
 | **Updates** | A new framework has a new system layer. Containers stay as they are, so nothing is migrated | ● |
 | **Mac apps** | Shortcuts become bundles in `~/Applications/Mast`, with icon, document types and link schemes. In the Trash, one asks whether to uninstall | ● |
@@ -1541,7 +1542,7 @@ no entitlement for it.
 | Functions | For |
 | --- | --- |
 | `mast_launch`, `mast_wait`, `mast_wait_async`, `mast_terminate`, `mast_process_stdio`, `mast_release` | Running a program |
-| `mast_inspect`, `mast_check`, `mast_report_free`, `mast_signer`, `mast_program_icon` | Looking at one before |
+| `mast_inspect`, `mast_check`, `mast_report_free`, `mast_signer`, `mast_is_addon`, `mast_program_icon` | Looking at one before |
 | `mast_app_add`, `mast_apps_update` | [Mac apps](launching.md) for programs and games |
 | `mast_container_for`, `_open`, `_list`, `_id`, `_name`, `_path`, `_grant`, `_delete`, `_free`, `_list_free` | Containers |
 | `mast_capabilities`, `mast_version`, `mast_strerror` | What this Mac and this Mast can do |

@@ -205,12 +205,34 @@ fn mac_root<S: Sys>(s: &S) -> bool {
     true
 }
 /// Whether this is the root of a layer below the container, which no program changes.
-pub fn lower_layer<S: Sys>(s: &S, root: u64) -> bool { root != 0 && (root == s.p(ROOT_SYSTEM) || root == s.p(ROOT_FONTS)) }
+pub fn lower_layer<S: Sys>(s: &S, root: u64) -> bool { root != 0 && (root == s.p(ROOT_SYSTEM) || root == s.p(ROOT_SHARED) || root == s.p(ROOT_FONTS)) }
+
+// Between the container and the system layer is what add-ons for every program installed, as Visual C++'s runtimes and DirectX's do:
+// the container `shared`, whose programs are their installers alone, see `launch::addon`. Of it others see what is Windows' or a
+// program's, not the installers' own files of the person.
+fn shows(path: u64) -> bool {
+    let within = |folder: &[u8]| -> bool {
+        for i in 0..folder.len() { if text::lower(peek8(path + i as u64)) != folder[i] as u64 { return false; } }
+        let next = peek8(path + folder.len() as u64);
+        next == 0 || next == 47
+    };
+    if within(b"windows") { return !within(b"windows/temp") && !within(b"windows/logs"); }
+    within(b"program files") || within(b"program files (x86)") || within(b"programdata")
+}
+fn added<S: Sys>(s: &S, path: u64) -> Result<Option<Found>, u64> {
+    if s.p(ROOT_SHARED) == 0 || !shows(path) { return Ok(None); }
+    there(look(s, s.p(ROOT_SHARED), path))
+}
+/// What the layers below the container have at a path of C:, but for the Mac's fonts and the bridges' DLLs.
+fn lower<S: Sys>(s: &S, path: u64) -> Result<Option<Found>, u64> {
+    if let Some(f) = added(s, path)? { return Ok(Some(f)); }
+    there(look(s, s.p(ROOT_SYSTEM), path))
+}
 
 /// Whether a layer below has a path of C: that shows if the container has nothing there.
 fn below<S: Sys>(s: &S, drive: u64, path: u64) -> Result<bool, u64> {
     if drive != 67 || hidden(s, path)? { return Ok(false); }
-    Ok(there(look(s, s.p(ROOT_SYSTEM), path))?.is_some() || beneath(s, drive, path).is_some())
+    Ok(lower(s, path)?.is_some() || beneath(s, drive, path).is_some())
 }
 fn hide<S: Sys>(s: &S, path: u64) -> Result<(), u64> {
     let (root, to) = place(s, 67, path);
@@ -236,7 +258,7 @@ pub fn find<S: Sys>(s: &S, drive: u64, path: u64) -> Result<Found, u64> {
     let below = if drive == 67 { s.p(ROOT_SYSTEM) } else { 0 };
     match look(s, root, path) { Ok(f) => return Ok(f), Err(e) => if e != 2 && e != 20 { return Err(from_host(e)); } }
     if below != 0 && !hidden(s, path)? {
-        match there(look(s, below, path))? { Some(f) => return Ok(f), None => {} }
+        match lower(s, path)? { Some(f) => return Ok(f), None => {} }
         match beneath(s, drive, path) { Some(f) => return Ok(f), None => {} }
     }
     let last = name_at(path);
@@ -256,8 +278,11 @@ fn place<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
             match look(s, root, folder) {
                 Ok(f) => return (root, bytes(s, &[(f.path, size(f.path)), (path + last - 1, size(path) - last + 1)])),
                 Err(_) => {
-                    // A folder that the system layer has gets its name from there.
-                    let folder = match spelled(s, s.p(ROOT_SYSTEM), folder) { Ok(real) => real, Err(_) => folder };
+                    // A folder that a layer below has gets its name from there.
+                    let folder = match spelled(s, s.p(ROOT_SYSTEM), folder) {
+                        Ok(real) => real,
+                        Err(_) => match added(s, folder) { Ok(Some(f)) => match spelled(s, f.root, folder) { Ok(real) => real, Err(_) => folder }, _ => folder },
+                    };
                     let (r, p) = place(s, drive, folder);
                     s.make_folder(r, p);
                 }
@@ -290,7 +315,7 @@ pub fn home_of<S: Sys>(s: &S, drive: u64, path: u64) -> (u64, u64) {
 /// that the program gave.
 fn copy_up<S: Sys>(s: &S, found: Found, given: u64) -> Result<Found, u64> {
     // By the name that it has, which may differ in case from the one that the program gave.
-    let (root, to) = place(s, 67, if found.root == s.p(ROOT_SYSTEM) { spelled(s, found.root, found.path).map_err(from_host)? } else { given });
+    let (root, to) = place(s, 67, if found.root == s.p(ROOT_SYSTEM) || found.root == s.p(ROOT_SHARED) { spelled(s, found.root, found.path).map_err(from_host)? } else { given });
     if found.stat.kind == FOLDER {
         s.make_folder(root, to).map_err(from_host)?;
     } else {
@@ -468,13 +493,24 @@ pub fn names<S: Sys>(s: &S, drive: u64, path: u64) -> Result<(u64, u64), u64> {
         i += n + 2;
     }
     if layered && found.root == s.p(ROOT_OVERLAY) && !hidden(s, path)? {
+        if let Some(lower) = added(s, path)? {
+            let (more, count) = list_of(s, lower.root, lower.path)?;
+            let mut k = 0u64;
+            while k < count {
+                let n = size(more + k + 1);
+                if !dots(more + k + 1) && !marked(more + k + 1) && !has(s, at, length, more + k + 1, n) { b.bytes(more + k, n + 2); }
+                k += n + 2;
+            }
+        }
+    }
+    if layered && (found.root == s.p(ROOT_OVERLAY) || (found.root == s.p(ROOT_SHARED) && found.root != 0)) && !hidden(s, path)? {
         match there(look(s, s.p(ROOT_SYSTEM), path))? {
             Some(lower) => {
                 let (more, count) = list_of(s, lower.root, lower.path)?;
                 let mut k = 0u64;
                 while k < count {
                     let n = size(more + k + 1);
-                    if !dots(more + k + 1) && !has(s, at, length, more + k + 1, n) { b.bytes(more + k, n + 2); }
+                    if !dots(more + k + 1) && !(found.root == s.p(ROOT_OVERLAY) && has(s, at, length, more + k + 1, n)) && !has(s, b.at, b.size, more + k + 1, n) { b.bytes(more + k, n + 2); }
                     k += n + 2;
                 }
             }
