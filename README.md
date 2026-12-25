@@ -35,6 +35,12 @@ A second build runs with Rosetta 2 on macOS 15 and later.
 
 Both are on the [releases page](https://github.com/metalsharp/mast/releases). Open the image and drag Mast into Applications.
 
+With [Homebrew](https://brew.sh), which takes the right one for your Mac:
+
+```sh
+brew install --cask metalsharp/tap/mast
+```
+
 ___
 
 ## How it works

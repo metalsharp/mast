@@ -39,6 +39,8 @@ Each has a `.sha256` beside it. Mast's own updates look for these names.
    ```
 
 5. **Try both images** of the draft on a Mac that never had Mast, then publish the draft on GitHub.
+6. **Homebrew follows by itself** within six hours: [metalsharp/homebrew-tap](https://github.com/metalsharp/homebrew-tap) looks for a new release and
+   writes its cask. `gh workflow run update.yml -R metalsharp/homebrew-tap` does it at once. It takes versions like 1.2.3, not test versions.
 
 `tools/release-image.sh build/app/Mast.app try.dmg` makes an unsigned image for a look at it.
 
