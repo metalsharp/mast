@@ -42,7 +42,7 @@ enum {
     UI_PRESENT, UI_CURSOR, UI_SCREEN, UI_ACTIVATE, UI_ALERT, UI_PANEL, UI_CLIP_GET, UI_CLIP_SET, UI_CLIP_COUNT,
     UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT, UI_OPEN, UI_TRASH, UI_IDENTITY, UI_BUNDLES, UI_ALPHA,
     UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE, UI_LOOK, UI_TRAY,
-    UI_SHAPE = 42, UI_POWER = 60, UI_DOCK, UI_SOON, UI_VOICE
+    UI_SHAPE = 42, UI_POWER = 60, UI_DOCK, UI_SOON, UI_VOICE, UI_LIMITS
 };
 // The events that go to mast_ui_event.
 enum {
@@ -69,6 +69,8 @@ typedef struct {
     NSEvent *last_press;
     // The W_ flags it has.
     uint64_t flags;
+    // The sizes that the program lets the person give it, without the title bar, see UI_LIMITS. The largest is 0 if it said none.
+    NSSize smallest, largest;
     // Full screen, see `full_step`: the size that the program thinks the screen has, or 0, and where the window goes
     // after it, on the program's screen.
     int64_t full_width, full_height;
@@ -893,6 +895,14 @@ static int last_key = -1;              // the slot whose window had the keys las
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }
 static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window == w) return i; return -1; }
 - (BOOL)windowShouldClose:(NSWindow *)w { if (not_the_script(YES)) return NO; int i = slot_of(w); if (i >= 0) to_runtime(EV_CLOSE, slots[i].id, 0, 0, 0, 0); return NO; }
+// Only while the person drags an edge: what the program or the Mac's full screen asks for goes as it is.
+- (NSSize)windowWillResize:(NSWindow *)w toSize:(NSSize)size {
+    int i = slot_of(w);
+    if (i < 0 || ![w inLiveResize] || slots[i].full_width || slots[i].moving || slots[i].full || slots[i].largest.width <= 0) return size;
+    NSSize in = [w contentRectForFrameRect:NSMakeRect(0, 0, size.width, size.height)].size, most = slots[i].largest, least = slots[i].smallest;
+    in.width = MAX(MIN(in.width, most.width), least.width); in.height = MAX(MIN(in.height, most.height), least.height);
+    return [w frameRectForContentRect:NSMakeRect(0, 0, in.width, in.height)].size;
+}
 - (void)windowDidResize:(NSNotification *)n {
     NSWindow *w = [n object]; int i = slot_of(w); if (i < 0 || i == framed) return;
     if (slots[i].full_width || slots[i].moving) { lay_out(i); return; }
@@ -2000,6 +2010,16 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             NSNotification *n = [NSNotification notificationWithName:NSWindowDidResizeNotification object:win];
             if (!NSEqualSizes(got.size, r.size)) [(id<NSWindowDelegate>)[win delegate] windowDidResize:n];
             if (!NSEqualPoints(got.origin, r.origin)) [(id<NSWindowDelegate>)[win delegate] windowDidMove:n];
+        });
+        return 1;
+    }
+    case UI_LIMITS: {
+        // a: the slot; b, c: the smallest and the largest size, width and height in 32 bits each.
+        int i = (int)a - 1;
+        if (i < 0 || i >= SLOTS || !slots[i].used) return 0;
+        on_main(^{
+            slots[i].smallest = NSMakeSize((uint32_t)b, (uint32_t)(b >> 32));
+            slots[i].largest = NSMakeSize((uint32_t)c, (uint32_t)(c >> 32));
         });
         return 1;
     }

@@ -60,6 +60,7 @@ pub const UI_CURSOR_CLIP: u64 = 33;
 pub const UI_RAW: u64 = 34;
 pub const UI_WINDOW_STYLE: u64 = 35;
 pub const UI_LOOK: u64 = 39;
+const UI_LIMITS: u64 = 64;
 // AppKit's events.
 const EV_MOUSE: u64 = 1;
 const EV_KEY: u64 = 2;
@@ -171,7 +172,10 @@ const LOOK_DARK: u64 = 1;
 const LOOK_COLOR: u64 = 2;
 /// SetWindowRgn's region, of the window's own coordinates, or 0. A window that has one has no title bar of the Mac's.
 pub const W_REGION: u64 = 512;
-pub const W_SIZE: u64 = 520;
+/// The smallest and the largest size that the window last gave, see `limits`: width and height in 32 bits each.
+const W_SMALLEST: u64 = 520;
+const W_LARGEST: u64 = 528;
+pub const W_SIZE: u64 = 536;
 
 // W_FLAGS.
 pub const F_ERASE: u64 = 1;
@@ -217,6 +221,8 @@ pub const F_PAINTS: u64 = 1 << 32;
 const F_FIRST_SIZE: u64 = 1 << 33;
 /// Another program came to the front.
 const F_BEHIND: u64 = 1 << 34;
+/// The Mac changes the window's size right now.
+const F_BY_MAC: u64 = 1 << 35;
 pub const F_PENDING: u64 = F_SIZE | F_MOVE | F_ACTIVATE | F_DEACTIVATE | F_BEHIND | F_MINIMIZE | F_RESTORE;
 
 // A class's record.
@@ -1487,6 +1493,14 @@ fn create<S: Sys>(s: &S, exstyle: u64, class_at: u64, name_at: u64, style: u64, 
         poke(w + W_W, most_i(nw, 0) as u64); poke(w + W_H, most_i(nh, 0) as u64);
         poke(w + W_CR, most_i(nw - r, l) as u64); poke(w + W_CB, most_i(nh - b, t) as u64);
     }
+    // The first message of a window with a caption or an edge to size it by.
+    if !child && !message_only && limited(w) {
+        let m = limits(s, w)?;
+        if record(s, h) != w { room_back(s, mark); return Ok(0); }
+        let (lw, lh) = m.fit(peek(w + W_W) as i64, peek(w + W_H) as i64);
+        poke(w + W_W, lw as u64); poke(w + W_H, lh as u64);
+        poke(w + W_CR, most_i(lw - r, l) as u64); poke(w + W_CB, most_i(lh - b, t) as u64);
+    }
     if !child && !message_only { host_window(s, w); }
     gen_bump(s);
     crate::foreign::ordered(s, w);
@@ -1622,6 +1636,7 @@ fn host_window<S: Sys>(s: &S, w: u64) {
     poke(w + W_SLOT, slot);
     if peek(w + W_LOOK) & (LOOK_DARK | LOOK_COLOR) != 0 { show_look(s, w); }
     show_region(s, w);
+    if peek(w + W_LARGEST) != 0 { tell_limits(s, w); }
     resize_surface(s, w);
 }
 pub const WS_MINIMIZEBOX: u64 = 0x20000;
@@ -1824,6 +1839,64 @@ pub fn children_list(p: u64) -> u64 {
 
 // Showing, moving and sizing.
 
+/// What a window says of its sizes, all with its frame: where it goes when it is maximized, and the smallest and the largest size.
+pub struct Limits { pub full: Rect, pub min_w: i64, pub min_h: i64, pub max_w: i64, pub max_h: i64 }
+impl Limits {
+    pub fn fit(&self, w: i64, h: i64) -> (i64, i64) {
+        let w = if w > self.max_w { self.max_w } else { w };
+        let h = if h > self.max_h { self.max_h } else { h };
+        (if w < self.min_w { self.min_w } else { w }, if h < self.min_h { self.min_h } else { h })
+    }
+}
+const NO_LIMIT: i64 = 0x3FFFFFFF;
+/// Whether a window is asked for them as its size changes: an overlapped one, and one with an edge to size it by. One that
+/// Direct3D or `display` has made fill the screen isn't.
+pub fn limited(w: u64) -> bool {
+    let style = peek(w + W_STYLE);
+    (style & WS_THICKFRAME != 0 || style & (WS_POPUP | WS_CHILD) == 0) && peek(w + W_FLAGS) & (F_FILLS | F_MESSAGE_ONLY | F_BY_MAC) == 0 && peek(w + W_COVERS) == 0
+}
+/// WM_GETMINMAXINFO. The window may be gone after it. Its answer starts as what Windows has by itself: a window with a caption gets
+/// the work area, another all of the display. That is how God of War Ragnarök fills the screen. The usual smallest size is for windows
+/// with a caption, and the usual largest is the user's limit alone, as the Mac's title bar is higher than what Windows allows for.
+pub fn limits<S: Sys>(s: &S, w: u64) -> Result<Limits, Fault> {
+    let captioned = peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION;
+    let (sw, sh) = screen_size(s);
+    let full = if captioned { work_area(s) } else { Rect::new(0, 0, sw, sh) };
+    // SM_CXMINTRACK, SM_CYMINTRACK, SM_CXMAXTRACK and SM_CYMAXTRACK.
+    let metric = |i: u64| -> i64 { match crate::user::GetSystemMetrics(s, i) { Ok(v) => signed32(v) as i64, Err(_) => 0 } };
+    let (min_w, min_h, max_w, max_h) = (metric(34), metric(35), metric(59), metric(60));
+    let h = handle(w);
+    let mark = room_mark(s);
+    let i = room(s, 40);
+    let usual = [0, 0, full.width(), full.height(), full.l, full.t, min_w, min_h, max_w, max_h];
+    for (n, v) in usual.iter().enumerate() { poke32(i + 4 * n as u64, *v as u64); }
+    let _ = send(s, w, WM_GETMINMAXINFO, 0, i)?;
+    let at = |n: u64| -> i64 { signed32(peek32(i + 4 * n)) as i64 };
+    let (x, y) = (at(4), at(5));
+    let mut m = Limits { full: Rect::new(x, y, x + most_i(at(2), 0), y + most_i(at(3), 0)), min_w: at(6), min_h: at(7), max_w: at(8), max_h: at(9) };
+    room_back(s, mark);
+    if !captioned && m.min_w == min_w { m.min_w = 0; }
+    if !captioned && m.min_h == min_h { m.min_h = 0; }
+    if m.max_w == max_w { m.max_w = NO_LIMIT; }
+    if m.max_h == max_h { m.max_h = NO_LIMIT; }
+    if record(s, h) == w && top_level(s, w) {
+        let (small, large) = (pack32(most_i(m.min_w, 0), most_i(m.min_h, 0)), pack32(most_i(m.max_w, 0), most_i(m.max_h, 0)));
+        if small != peek(w + W_SMALLEST) || large != peek(w + W_LARGEST) {
+            poke(w + W_SMALLEST, small);
+            poke(w + W_LARGEST, large);
+            if peek(w + W_SLOT) != 0 { tell_limits(s, w); }
+        }
+    }
+    Ok(m)
+}
+/// For the Mac, which sizes a window with its title bar by itself: without that bar.
+fn tell_limits<S: Sys>(s: &S, w: u64) {
+    let t = title_of(s, w);
+    let (small, large) = (peek(w + W_SMALLEST), peek(w + W_LARGEST));
+    let less = |v: u64| -> u64 { pack32((v & 0xFFFFFFFF) as i64, most_i((v >> 32) as i64 - t, 1)) };
+    s.ui(UI_LIMITS, peek(w + W_SLOT), less(small), less(large), 0, 0, 0);
+}
+
 /// WM_SIZE and WM_MOVE, for where the window is now.
 fn tell_place<S: Sys>(s: &S, w: u64, how: u64) -> Result<(), Fault> {
     let h = handle(w);
@@ -1873,8 +1946,9 @@ pub fn show<S: Sys>(s: &S, w: u64, how: u64) -> Answer {
                 if peek(w + W_FLAGS) & F_MAXIMIZED == 0 { save_normal(w); }
                 poke(w + W_STYLE, (peek(w + W_STYLE) | WS_MAXIMIZE) & !WS_MINIMIZE);
                 poke(w + W_FLAGS, (peek(w + W_FLAGS) | F_MAXIMIZED) & !F_MINIMIZED);
-                // Without a caption it gets all of the display. That is how God of War Ragnarök fills the screen.
-                let wa = if peek(w + W_STYLE) & WS_CAPTION == WS_CAPTION { work_area(s) } else { let (sw, sh) = screen_size(s); Rect::new(0, 0, sw, sh) };
+                let h = handle(w);
+                let wa = limits(s, w)?.full;
+                if record(s, h) != w { return Ok(0); }
                 set_pos(s, w, 0, wa.l, wa.t, wa.width(), wa.height(), SWP_SHOWWINDOW | SWP_NOZORDER | SWP_FRAMECHANGED, false)?;
                 if minimized { crate::winevents::tell(s, crate::winevents::MINIMIZE_END, handle(w), 0, 0)?; }
                 activate_shown(s, w)?;
@@ -1953,8 +2027,10 @@ pub fn set_pos<S: Sys>(s: &S, w: u64, after: u64, x: i64, y: i64, cx: i64, cy: i
         poke(pos, h); poke(pos + 8, after);
         poke32(pos + 16, x as u64); poke32(pos + 20, y as u64); poke32(pos + 24, cx as u64); poke32(pos + 28, cy as u64);
         poke32(pos + 32, flags);
+        if from_host { poke(w + W_FLAGS, peek(w + W_FLAGS) | F_BY_MAC); }
         let _ = send(s, w, WM_WINDOWPOSCHANGING, 0, pos)?;
         if record(s, h) == 0 { room_back(s, mark); return Ok(()); }
+        if from_host { poke(w + W_FLAGS, peek(w + W_FLAGS) & !F_BY_MAC); }
         after = peek(pos + 8);
         x = signed32(peek32(pos + 16)) as i64; y = signed32(peek32(pos + 20)) as i64;
         cx = signed32(peek32(pos + 24)) as i64; cy = signed32(peek32(pos + 28)) as i64;

@@ -48,6 +48,12 @@ tray() { # BITS COMPILER
   local want="1 shown 16x16 First ö|1 shown ready for right|1 shown ready for double|1 notice silent [Title] Something was done.|1 hidden|2 shown 16x16 By GUID|2 gone|1 gone|"
   [ "$(tr '\n' '|' < "$t.log")" = "$want" ] || { echo "FAIL: the notification area showed $(cat "$t.log")"; return 1; }
 }
+# The sizes that a window lets itself have. With a script, the pointer that it moves isn't the person's.
+printf 'wait 1\n' > "$out/limits.script"
+for c in x86_64 i686; do
+  $c-w64-mingw32-gcc -O1 -Wall "$here/limits.c" -o "$out/program/limits-$c.exe"
+  MAST_INPUT_SCRIPT="$PWD/$out/limits.script" MAST_FULL_SCREEN=window MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/limits-$c.exe" || code=$((code + 1))
+done
 # The taskbar's button, on the Dock, whose log says what it would show; the display's ramp; the power; streams on files.
 for c in x86_64 i686; do
   $c-w64-mingw32-gcc -O1 -Wall "$here/dock.c" -o "$out/program/dock-$c.exe" -lole32 -luuid -lshlwapi -lgdi32
