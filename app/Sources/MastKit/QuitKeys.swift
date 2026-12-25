@@ -3,6 +3,7 @@
 
 import Carbon
 import Darwin
+import notify
 
 /// Command-Option-Q ends the games that run, wherever the person is, while the app is open. Each of Mast's programs with a window asks for
 /// the keys too, see `host/quit.m`; the app hears of them when a game that was started without a launcher hangs.

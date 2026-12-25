@@ -43,7 +43,7 @@ struct WelcomePage: View {
             .padding(.horizontal, 48).padding(.top, 64).padding(.bottom, 40)
             .frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity)
         }
-        .scrollEdgeEffectHidden(true, for: .all).scrollContentBackground(.hidden).background(paint.paper)
+        .plainEdges().background(paint.paper)
     }
 
     private func store(_ launcher: Launcher) -> some View {

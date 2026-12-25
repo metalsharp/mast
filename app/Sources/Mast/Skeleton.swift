@@ -18,6 +18,13 @@ extension View {
     func neverMirrored() -> some View { environment(\.layoutDirection, .leftToRight) }
 }
 
+extension View {
+    /// What scrolls keeps the paper up to its edges: from macOS 26 on it would be blurred there.
+    @ViewBuilder func plainEdges() -> some View {
+        if #available(macOS 26, *) { scrollEdgeEffectHidden(true, for: .all).scrollContentBackground(.hidden) } else { scrollContentBackground(.hidden) }
+    }
+}
+
 struct Line: View {
     @Environment(\.paint) private var paint
     var vertical = false
@@ -226,8 +233,7 @@ struct Page<Content: View>: View {
             .frame(maxWidth: 820, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .top)
         }
-        .scrollEdgeEffectHidden(true, for: .all)
-        .scrollContentBackground(.hidden)
+        .plainEdges()
     }
 }
 
