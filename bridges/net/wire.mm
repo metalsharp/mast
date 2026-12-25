@@ -428,7 +428,8 @@ public:
                 if (e) { l->failed = true; l->error = number_of(e, *l); }
                 l->changed.notify_all();
             });
-            bool in_time = wait(g, timeout, [&] { return line->put_done; });
+            // One that breaks just then may never say what became of the piece.
+            bool in_time = wait(g, timeout, [&] { return line->put_done || line->failed; });
             if (line->stopped) return CANCELLED;
             if (!in_time) { line->failed = true; extended_error = 10060; return TIMEOUT; }
             if (line->failed) return failure();
