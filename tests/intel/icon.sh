@@ -37,8 +37,13 @@ for bits in 64 32; do
     [ $which = bare ] && wanted=$out/mast.png || wanted=$out/own.ico
     echo "$name"
     MAST_IDENTITY_LOG="$log" "$mast" run "$out/$name.exe" 2> "$out/$name.err" & started=$!
-    sleep 3
-    said=$("$out/icon" running "$out/mast.png" $(pgrep -f "$out/$name.exe")) || fail "the bundle's icon isn't Mast's"
+    # The Mac looks at a new package's app at its first start, which takes some seconds more.
+    for try in 1 2 3 4 5; do
+      sleep 3
+      ok=1; said=$("$out/icon" running "$out/mast.png" $(pgrep -f "$out/$name.exe")) && break
+      ok=
+    done
+    [ -n "$ok" ] || fail "the bundle's icon isn't Mast's"
     echo "  the bundle's: $said"
     wait $started || fail "it ended with $?"
     [ $which = bare ] && says=' mast$' || says='icon=32x32$'
