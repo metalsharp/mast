@@ -205,6 +205,32 @@ static void datagrams(void) {
     closesocket(b);
 }
 
+// By default a socket for all addresses and one for a single address may have the same port, in either order, and two for the
+// same address may not: the table of "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE" for one user. Steam finds other devices so.
+static void sharing(void) {
+    for (int k = 0; k < 4; k++) {
+        int type = k & 1 ? SOCK_DGRAM : SOCK_STREAM, all_first = k < 2, n = sizeof(struct sockaddr_in);
+        struct sockaddr_in all = {.sin_family = AF_INET}, one = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        struct sockaddr_in *first = all_first ? &all : &one, *second = all_first ? &one : &all;
+        SOCKET a = socket(AF_INET, type, 0), b = socket(AF_INET, type, 0), c = socket(AF_INET, type, 0), d = socket(AF_INET, type, 0);
+        CHECK(!bind(a, (struct sockaddr *)first, n) && !getsockname(a, (struct sockaddr *)first, &n) && first->sin_port);
+        second->sin_port = first->sin_port;
+        if (type == SOCK_STREAM) CHECK(!listen(a, 4));
+        CHECK(!bind(b, (struct sockaddr *)second, n));
+        if (type == SOCK_STREAM) CHECK(!listen(b, 4));
+        CHECK(bind(c, (struct sockaddr *)&all, n) && WSAGetLastError() == WSAEADDRINUSE);
+        CHECK(bind(d, (struct sockaddr *)&one, n) && WSAGetLastError() == WSAEADDRINUSE);
+        if (type == SOCK_DGRAM) {
+            // The one for this address gets what comes to it.
+            char got[8] = "";
+            DWORD wait = 2000;
+            SOCKET mine = all_first ? b : a;
+            setsockopt(mine, SOL_SOCKET, SO_RCVTIMEO, (char *)&wait, sizeof wait);
+            CHECK(sendto(c, "hello", 5, 0, (struct sockaddr *)&one, n) == 5 && recv(mine, got, sizeof got, 0) == 5 && !memcmp(got, "hello", 5));
+        }
+        closesocket(a); closesocket(b); closesocket(c); closesocket(d);
+    }
+}
 static void options(void) {
     SOCKET c, s;
     CHECK(pair(AF_INET, &c, &s));
@@ -635,7 +661,7 @@ int main(int argc, char **argv) {
     if (WSAStartup(MAKEWORD(2, 2), &w) || w.wVersion != MAKEWORD(2, 2)) { printf("WSAStartup failed\n"); return 1; }
     struct { const char *name; void (*run)(void); } checks[] = {
         {"streams", streams}, {"ipv6", ipv6}, {"nonblocking", nonblocking}, {"datagrams", datagrams},
-        {"options", options}, {"overlapped", overlapped_port}, {"routines", routines_and_events},
+        {"sharing", sharing}, {"options", options}, {"overlapped", overlapped_port}, {"routines", routines_and_events},
         {"extensions", extensions}, {"files", files}, {"names", names}, {"children", children}, {"news", news},
     };
     for (unsigned i = 0; i < sizeof checks / sizeof *checks; i++) {
