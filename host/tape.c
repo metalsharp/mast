@@ -238,7 +238,7 @@ static u64 get_signed(void) { u64 v = get_number(); return v >> 1 ^ (0 - (v & 1)
     X(WAITPID) X(KILL) X(PIPE) X(SPAWN) X(CONFINE) X(OFFLINE) X(INTERFACES) X(APPS) X(CRASH) X(SECTRUST) X(CERTIFICATE) X(CFDATA) X(CFARRAY) X(CFSTRING) X(CFCHARACTERS) \
     X(DISPLAY) X(EXECUTABLE) X(MSYNC) X(TRY_LOCK) X(STEAL_LOCK) X(THREAD_INFO) X(SOCKETPAIR) X(RECV) X(SEND) X(SETSOCKOPT) X(SOCKET) X(BIND) X(LISTEN) X(ACCEPT) X(CONNECT) \
     X(SHUTDOWN) X(POLL) X(GETSOCKOPT) X(SENDMSG) X(RECVMSG) X(SOCKNAME) X(PEERNAME) X(KQUEUE) X(KEVENT) X(ADDRINFO) X(NAMEINFO) X(HOSTNAME) X(IFINDEX) X(IFNAME) \
-    X(SERVICE) X(PROTOCOL) X(RUSAGE) X(OWN_USAGE) X(UI) X(GDI) X(HOST_COUNTS) X(SECURE) X(LOCALE) X(CHANGES) X(SOCKETS) X(SHARE_WORD) X(VIEW)
+    X(SERVICE) X(PROTOCOL) X(RUSAGE) X(OWN_USAGE) X(UI) X(GDI) X(HOST_COUNTS) X(SECURE) X(LOCALE) X(CHANGES) X(SOCKETS) X(SHARE_WORD) X(VIEW) X(NAME_AT)
 enum { NOTHING,
 #define X(n) T_##n,
     CALLS(X)
@@ -979,6 +979,24 @@ u64 tape_fstatat(u64 fd, u64 path, u64 to, u64 how) {
     if (off()) return (u64)fstatat((int)fd, P(path), P(to), (int)how);
     u64 r = ANSWER32(T_FSTATAT, fd, how, fstatat((int)fd, P(path), P(to), (int)how));
     if (!r) keep(to, sizeof(struct stat));
+    return r;
+}
+// The last name of a path as its folder spells it, to `to`, which has room for NAME_MAX * 3 + 1 bytes: its length, or 0.
+static u64 name_at(int fd, const char *path, char *to) {
+    struct { uint32_t size; attrreference_t name; char text[NAME_MAX * 3 + 1]; } __attribute__((aligned(4), packed)) b;
+    struct attrlist l = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_NAME };
+    if (getattrlistat(fd, path, &l, &b, sizeof b, FSOPT_NOFOLLOW | FSOPT_RESOLVE_BENEATH)) return 0;
+    const char *from = (const char *)&b.name + b.name.attr_dataoffset;
+    size_t n = strnlen(from, (size_t)((const char *)(&b + 1) - from));
+    if (n > NAME_MAX * 3) return 0;
+    memcpy(to, from, n);
+    to[n] = 0;
+    return n;
+}
+u64 tape_name_at(u64 fd, u64 path, u64 to) {
+    if (off()) return name_at((int)fd, P(path), P(to));
+    u64 r = ANSWER(T_NAME_AT, fd, 0, name_at((int)fd, P(path), P(to)));
+    if (r) keep_text(to);
     return r;
 }
 u64 tape_fstatfs(u64 fd, u64 to) {

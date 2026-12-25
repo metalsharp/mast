@@ -29,6 +29,9 @@ if [ $# = 0 ]; then
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/orphan.c -o "$out/orphan-$c.exe"
     code=0; said=$(cd "$out" && perl -e 'alarm 30; exec @ARGV' "$mast" run "orphan-$c.exe" | tr -d '\r' | tr '\n' ' ') || code=$?
     [ "$code $said" = "23 ends held " ] && echo "orphan, $c: passed" || { echo "orphan, $c: FAILED: $code $said"; failed=$((failed + 1)); }
+    # A search for one name.
+    $c-w64-mingw32-gcc -O1 -Wall -static tests/processes/names.c -o "$out/names-$c.exe"
+    (cd "$out" && "$mast" run "names-$c.exe") || failed=$((failed + 1))
     # Output into a file: from its start with `>`, and at its end with `>>`, also of two at once.
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/adds.c -o "$out/adds-$c.exe"
     said=$(cd "$out" && adds() { "$mast" run "adds-$c.exe" "$@" || echo failed; }; adds one place > adds.txt; adds two place >> adds.txt; cat adds.txt

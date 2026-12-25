@@ -412,6 +412,8 @@ pub fn create<S: Sys>(s: &S, spot: Spot, wanted: u64, attributes: u64, share: u6
         return Err(ACCESS_DENIED);
     }
     let mut did = 1u64;
+    // The file that was made stays open.
+    let mut made = None;
     let mut found = match find(s, spot.drive, spot.path) {
         Ok(f) => {
             if how == CREATE { return Err(OBJECT_NAME_COLLISION); }
@@ -437,16 +439,16 @@ pub fn create<S: Sys>(s: &S, spot: Spot, wanted: u64, attributes: u64, share: u6
             did = 2;
             if options & ONLY_FOLDER != 0 { s.make_folder(root, path).map_err(from_host)?; }
             else {
-                let file = s.open(root, path, O_WRITE | O_CREATE | O_EXCLUSIVE).map_err(from_host)?;
-                s.close(file);
+                made = Some(s.open(root, path, O_BOTH | O_CREATE | O_EXCLUSIVE).map_err(from_host)?);
             }
-            match look(s, root, path) { Ok(f) => f, Err(e) => { s.remove(root, path, options & ONLY_FOLDER != 0); return Err(from_host(e)); } }
+            match look(s, root, path) { Ok(f) => f, Err(e) => { if let Some(file) = made { s.close(file); } s.remove(root, path, options & ONLY_FOLDER != 0); return Err(from_host(e)); } }
         }
         Err(e) => return Err(e),
     };
     let folder = found.stat.kind == FOLDER;
     let mode = if folder { O_READ | O_FOLDER } else if writes || did != 1 { O_BOTH } else { O_READ };
-    let file = match s.open(found.root, found.path, mode) { Ok(f) => f, Err(e) => { if did == 2 { s.remove(found.root, found.path, folder); } return Err(from_host(e)); } };
+    let file = match made { Some(file) => Ok(file), None => s.open(found.root, found.path, mode) };
+    let file = match file { Ok(f) => f, Err(e) => { if did == 2 { s.remove(found.root, found.path, folder); } return Err(from_host(e)); } };
     if did == 0 || did == 3 { match s.resize(file, 0) { Ok(_) => {} Err(e) => { s.close(file); return Err(from_host(e)); } } }
     if did != 1 && !folder {
         if attributes & 2 != 0 { s.set_flags(file, 0x8000); }
@@ -769,14 +771,45 @@ pub fn set_position<S: Sys>(s: &S, o: u64, at: u64) {
     if peek(o + STATE) & (STANDARD_STREAM | HOST_POSITION) != 0 { s.seek(peek(o + FD), at, 0); } else { poke(o + POSITION, at); }
 }
 
+/// A pattern that is one plain name, which programs ask for to see whether a file is there: only that is looked for, however many
+/// the folder has. Whether that was so; then the list has the name as the folder spells it, or nothing.
+fn only<S: Sys>(s: &S, drive: u64, folder: u64, wanted: Wide, b: &mut Buffer<S>) -> Result<bool, u64> {
+    if wanted.count == 0 || wanted.count > 255 { return Ok(false); }
+    let name = scratch(s, wanted.count + 1);
+    let mut i = 0u64;
+    while i < wanted.count {
+        let c = wanted.get(i);
+        // Beyond ASCII the Mac and Windows may differ in what is the same name.
+        if c < 32 || c > 126 { return Ok(false); }
+        for no in b"*?<>\"/\\:|" { if c == *no as u64 { return Ok(false); } }
+        poke8(name + i, c);
+        i += 1;
+    }
+    poke8(name + i, 0);
+    let last = wanted.get(wanted.count - 1);
+    if dots(name) || marked(name) || last == 46 || last == 32 { return Ok(false); }
+    let path = if peek8(folder) == 46 && peek8(folder + 1) == 0 { name } else { bytes(s, &[(folder, size(folder)), (slash(s), 1), (name, wanted.count)]) };
+    let f = match find(s, drive, path) { Ok(f) => f, Err(OBJECT_NAME_NOT_FOUND) => return Ok(true), Err(_) => return Ok(false) };
+    // The Mac's fonts and the bridges' DLLs have names of their own there.
+    if f.root == s.p(ROOT_FONTS) { return Ok(false); }
+    let Some(real) = s.name_in_folder(f.root, f.path) else { return Ok(false); };
+    b.byte(8);
+    b.bytes(real, size(real));
+    b.byte(0);
+    Ok(true)
+}
+
 /// The next name in an open folder that fits its pattern: its kind, name and what it is.
 pub fn next<S: Sys>(s: &S, o: u64) -> Result<(Wide, Found), u64> {
     if peek(o + LIST) == 0 {
         let mut b = Buffer::new(s);
-        // Windows gives these two first, but not for a drive's root.
-        if peek8(peek(o + PATH)) != 46 { b.byte(4); b.text(b"."); b.byte(0); b.byte(4); b.text(b".."); b.byte(0); }
-        let (at, count) = names(s, peek(o + DRIVE), peek(o + PATH))?;
-        b.bytes(at, count);
+        let wanted = Wide { at: peek(o + PATTERN), count: peek(o + PATTERN + 8) };
+        if !only(s, peek(o + DRIVE), peek(o + PATH), wanted, &mut b)? {
+            // Windows gives these two first, but not for a drive's root.
+            if peek8(peek(o + PATH)) != 46 { b.byte(4); b.text(b"."); b.byte(0); b.byte(4); b.text(b".."); b.byte(0); }
+            let (at, count) = names(s, peek(o + DRIVE), peek(o + PATH))?;
+            b.bytes(at, count);
+        }
         let kept = keep(b.size + 1);
         copy(kept, b.at, b.size);
         poke(o + LIST, kept);
