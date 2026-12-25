@@ -1852,7 +1852,7 @@ Measured on an M6 with macOS 27.4, the only Mac at hand.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/speed-dark.svg">
-  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.90, doubles, branches and locked additions 0.99, following pointers 1.11, floats in vectors 1.56, writing memory 1.59, reading memory 1.90, a call and its return 3.00.">
+  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.88, doubles 0.97, branches and locked additions 0.99, ten threads 1.02, following pointers 1.10, writing memory 1.47, floats in vectors 1.55, reading memory 1.76, a call and its return 2.10.">
 </picture>
 
 `tests/speed/kernels.sh` compiles one C file for x86-64 and for arm64, runs the one in Mast and the other by itself, and compares both the times and the
@@ -1860,19 +1860,22 @@ results. Medians of five; the smallest numbers vary by a third from run to run.
 
 | Kernel | Beside native | What makes it so |
 | --- | --: | --- |
-| Integers, each waiting for the last | 1.02× | |
-| Integers side by side | 0.90× | Constants in the instruction; a compare and its jump as two instructions |
-| Doubles | 0.99× | |
-| Branches | 0.99× | |
+| Integers, each waiting for the last | 1.01× | |
+| Integers side by side | 0.88× | Copies, shifts and constants in the instruction that uses them; a compare and its jump as two instructions; several turns of a loop in one block |
+| Doubles | 0.97× | |
+| Branches | 0.99× | A block goes on after jumps that mostly aren't taken |
 | Locked addition | 0.99× | One atomic instruction |
-| Following pointers | 1.11× | |
-| Floats in vectors | 1.56× | Shuffles by one to three instructions |
-| Writing 16 bytes at a time | 1.59× | One check for all accesses near each other |
-| Reading 16 bytes at a time | 1.90× | The same |
-| Writing, as GCC vectorized it | 2.30× | |
-| Reading, as GCC vectorized it | 3.97× | GCC's loop has additions that wait for each other |
-| A call and its return | 3.00× | The return address is written, read back and compared, and both accesses are checked |
-| A call through a pointer | 4.01× | The same |
+| Following pointers | 1.10× | |
+| Floats in vectors | 1.55× | Shuffles by one to three instructions |
+| Writing 16 bytes at a time | 1.47× | One check for all accesses near each other |
+| Reading 16 bytes at a time | 1.76× | The same |
+| Writing, as GCC vectorized it | 1.69× | |
+| Reading, as GCC vectorized it | 3.89× | GCC's loop has additions that wait for each other |
+| A call and its return | 2.10× | The return address is written, read back and compared, and both accesses are checked |
+| A call through a pointer | 3.00× | The same, and the target is looked up in a table |
+
+A separate kernel splits the same integer work between threads: 1.02× with one, two and ten threads on the M6's 12 processors, and
+1.03× with four. Variables of a thread cost what they cost natively.
 
 ### Calls of Windows
 

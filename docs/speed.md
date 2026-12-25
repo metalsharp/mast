@@ -6,7 +6,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/speed-dark.svg">
-  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.90, doubles, branches and locked additions 0.99, following pointers 1.11, floats in vectors 1.56, writing memory 1.59, reading memory 1.90, a call and its return 3.00.">
+  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.88, doubles 0.97, branches and locked additions 0.99, ten threads 1.02, following pointers 1.10, writing memory 1.47, floats in vectors 1.55, reading memory 1.76, a call and its return 2.10.">
 </picture>
 
 ## Calls of Windows

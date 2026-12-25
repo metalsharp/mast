@@ -639,8 +639,8 @@ def voiceover(p):
 @picture('Translated code beside native code')
 def speed(p):
     p.bars([('Time for the same work, native code = 1', [(name, value, value) for name, value in (
-        ('Integers', 0.90), ('Doubles', 0.99), ('Branches', 0.99), ('Locked addition', 0.99), ('Following pointers', 1.11), ('Floats in vectors', 1.56),
-        ('Writing memory', 1.59), ('Reading memory', 1.90), ('A call and its return', 3.00))])], '\u00d7', 3.2)
+        ('Integers', 0.88), ('Doubles', 0.97), ('Branches', 0.99), ('Locked addition', 0.99), ('Ten threads', 1.02), ('Following pointers', 1.10),
+        ('Writing memory', 1.47), ('Floats in vectors', 1.55), ('Reading memory', 1.76), ('A call and its return', 2.10))])], '\u00d7', 3.2)
     p.y -= 6
     p.texts(p.left, p.y + 6, 'Shorter is faster. One C file, compiled for x86-64 and run in Mast, and compiled for arm64 and run by itself. On an M6.', p.right - p.left, 13)
     p.y += 32
