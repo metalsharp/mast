@@ -73,6 +73,13 @@ key is what it is.
 
 With Shift they select, as on the Mac. `keys windows` among a game's options turns this off.
 
+### Force quit a game
+
+**⌥⌘Q ends every game that runs under Mast**, in full screen too, and also one that hangs. Steam and the other launchers stay open. What the
+game hasn't saved is lost. Five seconds after a game's window opens, a panel at the screen's edge says so, and goes away by itself.
+
+The keys work while a program of Mast's has a window, or Mast's app is open. macOS asks for no permission.
+
 ## Options of a game, and which engine draws it
 
 Mast's app has pages for this. A text file does the same: `~/Library/Application Support/Mast/choices.conf`.
