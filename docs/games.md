@@ -32,7 +32,7 @@ through Steam. Nothing here is a promise for another Mac or a later version of a
 | Goat Simulator | Direct3D 9, 32-bit, with .NET | ◐ | Loads into the game | The first start stands still for about a minute while its shaders are built |
 | Rain World | Direct3D 11 | ● | Played | |
 | Nidhogg 2 | Direct3D 11 | ● | Played. A script also goes from its start into a match, and checks picture and sound | |
-| CONTROL Resonant | Direct3D 12 | ◐ | Its menu, at 120 frames a second. Offers FSR and DLSS | Nobody has started a game in it |
+| CONTROL Resonant | Direct3D 12 | ● | Played, with DLSS and frame generation | Frame generation needs ray tracing on, as it is unless you turn it off |
 | BeamNG.drive | Direct3D 11 or 12 | ◐ | A level loads in 25 s, at 85 frames a second on Direct3D 12, with DLSS | |
 | PEAK | Direct3D 12 | ◐ | Its menu, and its island | Short stalls of about a millisecond |
 | Ori and the Blind Forest | Direct3D 11, 32-bit | ◐ | 60 frames a second, with sound, in full screen | |
@@ -41,6 +41,7 @@ through Steam. Nothing here is a promise for another Mac or a later version of a
 | Phantom Blade Zero | Direct3D 12 | ◐ | Its first settings page | Its protection counts new machines, so it is started rarely |
 | Celeste | .NET with XNA, 32-bit | ◐ | Starts and shows its menu | A controller misbehaved. Fixed, and not tried again |
 | DOOM Eternal | Vulkan | ● | Its launcher, and the game in full screen, with DLSS | Short stalls in its menu on a Mac with 16 GB, of which it takes nearly 10 |
+| GTA V Enhanced | Direct3D 12 | ◐ | Its launcher signs in, and the game runs on Mullion and D3DMetal. Story mode only | On VKD3D / DXVK / D7VK its menu has no text and no pictures |
 | Portal with RTX | Vulkan by RTX Remix, 32-bit | ○ | Stops at its start | Needs ray tracing in Vulkan |
 | God of War Ragnarök | Direct3D 12 | ● | Played, with DLSS, at about 48 frames a second | |
 

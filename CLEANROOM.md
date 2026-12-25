@@ -37,6 +37,9 @@ rules make that statement one that can be defended. They bind everyone who write
   loader's reads of Mast's own ntdll; what it wants there was known before to the language model that wrote it, from public descriptions
   of Windows, which themselves come from its machine code. The owner let this one form in on 24 December 2026. What follows it
   is Mast's own.
+- The identifiers of the interfaces for spatial sound (`ISpatialAudioClient` and those that it leads to, in `bridges/audio/wasapi.hpp`) and
+  the type library's of UI Automation: numbers that programs ask for, which Microsoft's pages don't print. The language model that wrote them
+  knew them before. The interfaces' methods are from Microsoft's pages.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

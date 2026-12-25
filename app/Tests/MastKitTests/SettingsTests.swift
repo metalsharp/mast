@@ -36,6 +36,17 @@ import Testing
         #expect(raw["language"] == nil)
     }
 
+    @Test func rayTracingIsOnUnlessItWasTurnedOffSinceThatIsTheDefault() throws {
+        let stand = try Stand(), file = PreferencesFile(stand.places.settings)
+        // Saved when off was the default: nobody may have chosen it.
+        try stand.file("Support/App/settings.json", #"{"rayTracing": false, "metalHUD": true}"#)
+        var s = file.load()
+        #expect(s.rayTracing && s.metalHUD)
+        s.rayTracing = false
+        try file.save(s)
+        #expect(!file.load().rayTracing)
+    }
+
     @Test func setsAnUnreadableFileAside() throws {
         let stand = try Stand(), file = PreferencesFile(stand.places.settings)
         try stand.file("Support/App/settings.json", "{ half")
@@ -58,7 +69,7 @@ import Testing
             game
             bridges DXVK,MetalVulkan
             set MTL_HUD_ENABLED=1
-            set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=0
+            set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=1
             game /Volumes/Games/SteamLibrary/steamapps/common/A Game # 2
             bridges user/mine
 
@@ -87,7 +98,7 @@ import Testing
             set MTL_HUD_ENABLED=0
             set MULLION_ASYNC_PSO=1
             set MULLION_CONFIG=d3d11.preferredMaxFrameRate=60;d3d12.preferredMaxFrameRate=60
-            set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=0
+            set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=1
             set VKD3D_FRAME_RATE=60
             set WINEMETALGL_MAX_FRAME_RATE=60
             game \(folder.path)

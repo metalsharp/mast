@@ -124,7 +124,11 @@ public struct Preferences: Sendable, Equatable, Codable {
 
     public var engine: Engine = .mullion
     public var metalHUD = false
-    public var rayTracing = false
+    /// Direct3D 12 on Vulkan has feature level 12_2 only with it, and games such as CONTROL Resonant generate no frames without that.
+    public var rayTracing = true
+    /// Which of the app's defaults the file was saved with. Before 1 ray tracing was off unless somebody turned it on, and the
+    /// file doesn't say whether somebody did, so an older file gets the new default once.
+    var defaults = 1
     public var more = More()
     /// An engine for the next game alone. It goes when a game has had it.
     public var next: NextGame?
@@ -166,7 +170,10 @@ public struct Preferences: Sendable, Equatable, Codable {
         func get<T: Decodable>(_ key: CodingKeys, _ value: inout T) { if let read = try? c.decodeIfPresent(T.self, forKey: key) { value = read } }
         get(.engine, &engine)
         get(.metalHUD, &metalHUD)
-        get(.rayTracing, &rayTracing)
+        defaults = 0
+        get(.defaults, &defaults)
+        if defaults >= 1 { get(.rayTracing, &rayTracing) }
+        defaults = max(defaults, 1)
         get(.more, &more)
         next = try? c.decodeIfPresent(NextGame.self, forKey: .next)
         get(.games, &games)
@@ -216,6 +223,6 @@ public struct PreferencesFile: Sendable {
 }
 
 extension Preferences {
-    static let names = ["engine", "metalHUD", "rayTracing", "more", "next", "games", "own", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
+    static let names = ["engine", "metalHUD", "rayTracing", "defaults", "more", "next", "games", "own", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
                         "automaticUpdates", "openingAnimation", "started", "rules", "makesApps", "shelf", "vr"]
 }

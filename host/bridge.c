@@ -691,11 +691,105 @@ static void stubs_ahead(void) {
     pthread_mutex_unlock(&making);
 }
 // A vtable of native code's can be written to from now on.
-static void opened(uint64_t vtable, uint32_t count) {
+static int opened(uint64_t vtable, uint32_t count) {
     uint64_t from = vtable & -vm_page_size, end = (vtable + 8 * count + vm_page_size - 1) & -vm_page_size;
-    if (mprotect((void *)from, end - from, PROT_READ | PROT_WRITE)) bridge_say("a vtable of a bridge's can't be written to: %s", strerror(errno));
+    if (!mprotect((void *)from, end - from, PROT_READ | PROT_WRITE)) return 1;
+    bridge_say("a vtable of a bridge's can't be written to: %s", strerror(errno));
+    return 0;
 }
 static void see_newer_ones(uint64_t object, uint64_t vtable, uint32_t count);
+
+
+// Programs hook methods as they do on Windows: VirtualProtect makes a vtable writable, and an address of the program's
+// takes the place of a method's. All objects of a class share the table, so what is called through any of them is seen.
+// Streamline does so with DXGI's factories and swapchains, and without it its Frame Generation never sees a frame.
+typedef struct { uint64_t vtable; const mbi_interface *of; Scope *scope; } Known;
+static Known *known_tables;         // all that see_object was told of
+static size_t known_count, known_room;
+static Table table_pages;           // a page with vtables: how Windows would say it is protected
+static Table table_before;          // a vtable that may have been written to: its methods as they were, TABLE_MOST of them, 0 after the last
+#define TABLE_MOST 256
+static Table code_said;             // a method whose code's protection the program changed: what it is said to be
+#define READ_ONLY 0x02
+#define READ_WRITE 0x04
+#define EXECUTE_READ 0x20
+static int peeked(uint64_t at, uint64_t *to);
+// `tables` is held for all of these.
+static void remember(uint64_t vtable) {
+    if (table_find(&table_before, vtable)) return;
+    uint64_t *was = calloc(TABLE_MOST, 8);
+    for (uint32_t i = 0; was && i < TABLE_MOST && peeked(vtable + 8 * i, &was[i]); i++) if (guests(was[i])) was[i] = 0;
+    if (was) table_put(&table_before, vtable, (uint64_t)was);
+}
+static void know_table(uint64_t vtable, const mbi_interface *of, Scope *scope) {
+    if (known_count == known_room) {
+        size_t room = known_room ? 2 * known_room : 256;
+        Known *more = realloc(known_tables, room * sizeof *more);
+        if (!more) return;
+        known_tables = more;
+        known_room = room;
+    }
+    known_tables[known_count++] = (Known){ vtable, of, scope };
+    for (uint64_t at = vtable & -vm_page_size; at < vtable + 8 * of->method_count; at += vm_page_size) {
+        uint64_t *there = table_find(&table_pages, at);
+        if (!there) table_put(&table_pages, at, READ_ONLY); else if (*there != READ_ONLY) remember(vtable);
+    }
+}
+// What a method was before the program wrote to its table.
+static uint64_t method_before(uint64_t vtable, uint32_t slot, uint64_t now) {
+    if (!guests(now) || slot >= TABLE_MOST) return now;
+    uint64_t *there = table_find(&table_before, vtable), was = there ? ((uint64_t *)*there)[slot] : 0;
+    return was ? was : now;
+}
+// Native code calls what the program put into tables between `from` and `end` with the types of the methods that were there.
+static void see_hooks(uint64_t from, uint64_t end) {
+    for (size_t i = 0; i < known_count; i++) {
+        const Known *k = &known_tables[i];
+        if (k->vtable >= end || k->vtable + 8 * k->of->method_count <= from) continue;
+        for (uint32_t m = 0; m < k->of->method_count; m++) {
+            uint64_t *slot = (uint64_t *)k->vtable + m, function = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+            if ((uint64_t)slot < from || (uint64_t)slot >= end || !function || !guests(function)) continue;
+            if (!table_find(&by_guest, function)) {
+                const Types *types = types_of(k->of->methods[m].types, k->of->methods[m].refs, k->scope);
+                if (types) table_put(&by_guest, function, (uint64_t)types);
+            }
+            if (DOORED) __atomic_store_n(slot, door(function, (uint64_t)mast_guest_entry, function), __ATOMIC_RELEASE);
+        }
+    }
+}
+// BRIDGE_TABLE: how the memory at `at` is protected, if all `size` bytes are on pages with vtables, and how it is from now on
+// if `protect` isn't 0. The Mac's own protection stays open once it was: another thread may be writing.
+static uint64_t table_memory(uint64_t at, uint64_t size, uint64_t protect) {
+    if (guests(at) || at >> 47 || size > 0x100000) return 0;
+    uint64_t from = at & -vm_page_size, end = at + (size ? size : 1), was = 0;
+    os_unfair_lock_lock(&tables);
+    // Who hooks a method may keep a copy of how its code begins, and asks for that to be writable and as it was again:
+    // Streamline does, and gives the method's address on only if both worked. The code is the Mac's, and nothing can be
+    // written to it: that is said of all who want to write code that runs, with PAGE_EXECUTE_READWRITE.
+    if (protect && size <= 64 && (is_door(at) || table_find(&by_function, at))) {
+        uint64_t *there = table_find(&code_said, at);
+        was = there ? *there : EXECUTE_READ;
+        if (protect == READ_WRITE || protect == EXECUTE_READ) table_put(&code_said, at, protect); else was = 0;
+        os_unfair_lock_unlock(&tables);
+        return was;
+    }
+    for (uint64_t page = from; page < end; page += vm_page_size) {
+        uint64_t *there = table_find(&table_pages, page);
+        if (!there) { was = 0; break; }
+        if (page == from) was = *there;
+    }
+    if (was && protect) {
+        if (protect & 0xCC) {
+            for (size_t i = 0; i < known_count; i++)
+                if (known_tables[i].vtable < ((end + vm_page_size - 1) & -vm_page_size) && known_tables[i].vtable + 8 * known_tables[i].of->method_count > from) remember(known_tables[i].vtable);
+            if (!opened(from, (uint32_t)((end - from + 7) / 8))) was = 0;
+        }
+        see_hooks(from, (end + vm_page_size - 1) & -vm_page_size);
+        for (uint64_t page = from; was && page < end; page += vm_page_size) table_put(&table_pages, page, protect);
+    }
+    os_unfair_lock_unlock(&tables);
+    return was;
+}
 
 // The object that a function gave has this interface: its methods can be called from now on. A guest's object that
 // comes back has a vtable of the guest's, which needs nothing.
@@ -712,13 +806,14 @@ static void see_object(uint64_t object, const mbi_interface *of, Scope *scope) {
         if (DOORED) opened(vtable, of->method_count);
         for (uint32_t i = 0; i < of->method_count; i++) {
             const mbi_function *m = &of->methods[i];
-            void **slot = &((void **)vtable)[i], *function = *slot;
-            if (is_door((uint64_t)function)) continue;
+            void **slot = &((void **)vtable)[i], *function = (void *)method_before(vtable, i, (uint64_t)*slot);
+            if (is_door((uint64_t)function) || guests((uint64_t)function)) continue;
             uint32_t number = add_reached(function, m->types, m->refs, scope, of->name, m->name);
             uint64_t stub = DOORED && number ? arm_stub(number - 1) : 0;
-            if (stub) __atomic_store_n(slot, (void *)door((uint64_t)function, (uint64_t)function, stub), __ATOMIC_RELEASE);
+            if (stub && *slot == function) __atomic_store_n(slot, (void *)door((uint64_t)function, (uint64_t)function, stub), __ATOMIC_RELEASE);
         }
         table_put(&by_vtable, key, 1);
+        know_table(vtable, of, scope);
         // An interface may be described more than once, by two bridges or by copies in one: see_newer looks for the one that came first.
         const mbi_interface *first = interface_of(of->iid);
         if (first && first != of) table_put(&by_vtable, pair(vtable, (uint64_t)first), 1);
@@ -1091,8 +1186,11 @@ static int see_newer(uint64_t t, uint64_t at) {
     uint64_t object = FIELD(t, RCX), vtable, method;
     if (bridge_narrow || !object || !peeked(object, &vtable)) return 0;
     uint32_t slot = 0;
-    while (slot < 256 && peeked(vtable + 8 * slot, &method) && method != at) slot++;
-    if (slot == 256 || method != at) return 0;
+    os_unfair_lock_lock(&tables);
+    uint64_t *written = table_find(&table_before, vtable), *before = written ? (uint64_t *)*written : NULL;
+    os_unfair_lock_unlock(&tables);
+    while (slot < 256 && peeked(vtable + 8 * slot, &method) && method != at && !(before && before[slot] == at)) slot++;
+    if (slot == 256 || (method != at && !(before && before[slot] == at))) return 0;
     // Of what is known as IUnknown alone, as a source of Media Foundation's resolver is, that is nearly every interface there is.
     const mbi_interface **newer = NULL;
     size_t count = 0;
@@ -1291,6 +1389,8 @@ static void from_native(uint64_t function, uint64_t *registers) {
     uint64_t t = bridge_current;
     os_unfair_lock_lock(&tables);
     uint64_t *there = table_find(&by_guest, function);
+    // One that it hooked a method with, see BRIDGE_TABLE.
+    if (!there && known_count && !bridge_narrow) { see_hooks(0, ~0ull); there = table_find(&by_guest, function); }
     const Types *types = there ? (const Types *)*there : NULL;
     os_unfair_lock_unlock(&tables);
     uint64_t values[MOST_ARGUMENTS], wholes[MOST_ARGUMENTS][4], reals[4];
@@ -2225,6 +2325,7 @@ uint64_t mast_bridge(uint64_t t, uint64_t what, uint64_t a, uint64_t b, uint64_t
     }
     case BRIDGE_FETCH: return native_count ? fetch(t, a) : 0;
     case BRIDGE_TOUCH: return touch(a, b);
+    case BRIDGE_TABLE: return table_memory(a, b >> 32, (uint32_t)b);
     case BRIDGE_NAME: {
         Native *n = native((uint32_t)a & 0x3FFFFFFF);
         return (uint64_t)(n && n->name ? n->name : "a native function");

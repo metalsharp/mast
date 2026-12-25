@@ -40,7 +40,7 @@ library /Volumes/Games/SteamLibrary/steamapps/common
 game
 bridges Mullion
 set MTL_HUD_ENABLED=0
-set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=0
+set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=1
 
 game /Volumes/Games/SteamLibrary/steamapps/common/Example Game
 bridges DXVK,MetalVulkan

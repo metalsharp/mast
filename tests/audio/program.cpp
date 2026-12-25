@@ -16,6 +16,7 @@
 #include <xapo.h>
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <initializer_list>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,10 +35,121 @@ static short *tone(int rate, double hz, double level, int frames, int channels) 
     return s;
 }
 
+struct Watcher final : IMMNotificationClient {
+    int counted = 0;
+    ULONG STDMETHODCALLTYPE AddRef() override { counted++; return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { counted++; return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **o) override { *o = this; return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
+
+// Spatial sound, whose header the test's tools don't have: the methods in the order of Microsoft's pages.
+struct Formats : IUnknown { virtual HRESULT STDMETHODCALLTYPE GetCount(UINT32 *) = 0; virtual HRESULT STDMETHODCALLTYPE GetFormat(UINT32, WAVEFORMATEX **) = 0; };
+struct Spatial : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetStaticObjectPosition(int, float *, float *, float *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetNativeStaticObjectTypeMask(int *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMaxDynamicObjectCount(UINT32 *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSupportedAudioObjectFormatEnumerator(Formats **) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMaxFrameCount(const WAVEFORMATEX *, UINT32 *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsAudioObjectFormatSupported(const WAVEFORMATEX *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsSpatialAudioStreamAvailable(REFIID, const PROPVARIANT *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ActivateSpatialAudioStream(const PROPVARIANT *, REFIID, void **) = 0;
+};
+struct Thing : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetBuffer(BYTE **, UINT32 *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndOfStream(UINT32) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsActive(BOOL *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAudioObjectType(int *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPosition(float, float, float) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetVolume(float) = 0;
+};
+struct Things : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetAvailableDynamicObjectCount(UINT32 *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetService(REFIID, void **) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Start() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Stop() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reset() = 0;
+    virtual HRESULT STDMETHODCALLTYPE BeginUpdatingAudioObjects(UINT32 *, UINT32 *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EndUpdatingAudioObjects() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ActivateSpatialAudioObject(int, Thing **) = 0;
+};
+struct Wanted { const WAVEFORMATEX *format; int types; UINT32 least, most; int category; HANDLE event; IUnknown *listener; };
+static const GUID SPATIAL = { 0xBBF8E066, 0xAAAA, 0x49BE, { 0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F } };
+static const GUID THINGS = { 0xBAB5F473, 0xB423, 0x477B, { 0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53 } };
+static void spatial() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *e; IMMDevice *d;
+    OK(CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&e)); OK(e->GetDefaultAudioEndpoint(eRender, eConsole, &d));
+    const int FL = 2, FR = 4, SIDE = 32;
+    const HRESULT ORDER = 0x88890101, OVER = 0x88890102, NO_MORE = 0x88890103, FIXED = 0x88890104;
+    Spatial *s; Formats *formats; WAVEFORMATEX *f; UINT32 n, moving; int mask; float x, y, z;
+    HRESULT r = d->Activate(SPATIAL, CLSCTX_INPROC_SERVER, NULL, (void **)&s);
+    OK(r);
+    if (r) return;
+    OK(s->GetSupportedAudioObjectFormatEnumerator(&formats)); OK(formats->GetCount(&n)); CHECK(n >= 1); OK(formats->GetFormat(0, &f));
+    CHECK(f->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && f->nChannels == 1 && f->nSamplesPerSec == 48000);
+    OK(s->IsAudioObjectFormatSupported(f)); OK(s->GetMaxFrameCount(f, &n)); CHECK(n == 480);
+    WAVEFORMATEX other = pcm(1, 48000, 16); CHECK(s->IsAudioObjectFormatSupported(&other) == AUDCLNT_E_UNSUPPORTED_FORMAT);
+    OK(s->GetMaxDynamicObjectCount(&n)); CHECK(n == 0);
+    OK(s->GetNativeStaticObjectTypeMask(&mask)); CHECK((mask & (FL | FR)) == (FL | FR) && !(mask & 1));
+    OK(s->GetStaticObjectPosition(FL, &x, &y, &z)); CHECK(x < 0 && z < 0);
+    CHECK(s->GetStaticObjectPosition(1, &x, &y, &z) == E_INVALIDARG);
+    OK(s->IsSpatialAudioStreamAvailable(THINGS, NULL));
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    Wanted w = { f, FL | FR | SIDE, 0, 0, 0, event, NULL };
+    PROPVARIANT p; PropVariantInit(&p); p.vt = VT_BLOB; p.blob.cbSize = sizeof w; p.blob.pBlobData = (BYTE *)&w;
+    Things *t; Thing *left, *right, *side, *third; BYTE *at; UINT32 bytes; BOOL active;
+    w.least = w.most = 1; CHECK(s->ActivateSpatialAudioStream(&p, THINGS, (void **)&t) == NO_MORE); w.least = w.most = 0;
+    OK(s->ActivateSpatialAudioStream(&p, THINGS, (void **)&t));
+    CHECK(t->EndUpdatingAudioObjects() == ORDER);
+    OK(t->ActivateSpatialAudioObject(FL, &left)); OK(t->ActivateSpatialAudioObject(FR, &right)); OK(t->ActivateSpatialAudioObject(SIDE, &side));
+    CHECK(t->ActivateSpatialAudioObject(64, &third) == (HRESULT)0x8889010B);
+    CHECK(t->ActivateSpatialAudioObject(FL, &third) == (HRESULT)0x8889010C);
+    CHECK(t->ActivateSpatialAudioObject(1, &third) == NO_MORE);
+    CHECK(left->GetBuffer(&at, &bytes) == ORDER);
+    IAudioClock *clock; OK(t->GetService(__uuidof(IAudioClock), (void **)&clock));
+    OK(t->Start()); CHECK(t->Start() == (HRESULT)0x8889010A || t->Start() < 0);
+    DWORD start = GetTickCount();
+    int turns = 0;
+    for (; turns < 100; turns++) {
+        CHECK(WaitForSingleObject(event, 1000) == 0);
+        OK(t->BeginUpdatingAudioObjects(&moving, &n)); CHECK(moving == 0 && n == 480);
+        if (!turns) CHECK(t->BeginUpdatingAudioObjects(&moving, &n) == ORDER);
+        n = 480;
+        for (Thing *o : { left, right, side }) {
+            if (o == side && turns >= 40) continue;     // it ends by that
+            OK(o->GetBuffer(&at, &bytes)); CHECK(bytes == n * 4);
+            for (UINT32 i = 0; i < n; i++) ((float *)at)[i] = (float)((o == side ? 0 : o == left ? 0.5 : 0.25) * sin(2 * PI * 440 * (turns * 480 + i) / 48000));
+        }
+        if (!turns) { OK(left->SetVolume(0.5f)); CHECK(left->SetPosition(0, 0, 0) == FIXED); }
+        OK(t->EndUpdatingAudioObjects());
+    }
+    DWORD took = GetTickCount() - start;
+    CHECK(took > 850 && took < 1200);                   // a second of sound
+    OK(side->IsActive(&active)); CHECK(!active); OK(left->IsActive(&active)); CHECK(active);
+    OK(t->BeginUpdatingAudioObjects(&moving, &n)); CHECK(side->GetBuffer(&at, &bytes) == OVER); OK(t->EndUpdatingAudioObjects());
+    UINT64 hz, position, when; OK(clock->GetFrequency(&hz)); OK(clock->GetPosition(&position, &when)); CHECK((double)position / hz > 0.85);
+    Sleep(100);
+    OK(t->Stop()); OK(t->Reset()); OK(left->IsActive(&active)); CHECK(!active);
+    clock->Release(); right->Release(); side->Release(); CHECK(t->Release() == 0); CHECK(left->GetBuffer(&at, &bytes) < 0); CHECK(left->Release() == 0);
+    CloseHandle(event); CoTaskMemFree(f); formats->Release(); CHECK(s->Release() == 0); d->Release(); e->Release();
+}
+
 static void wasapi() {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IMMDeviceEnumerator *e; IMMDevice *d; IAudioClient *c; IAudioRenderClient *r; WAVEFORMATEX *mix; IAudioClock *clock;
     OK(CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&e));
+    {   // Microsoft's page: registering calls neither AddRef nor Release of the program's object.
+        static Watcher w;
+        OK(e->RegisterEndpointNotificationCallback(&w));
+        OK(e->UnregisterEndpointNotificationCallback(&w));
+        CHECK(w.counted == 0);
+        CHECK(e->UnregisterEndpointNotificationCallback(&w) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    }
     OK(e->GetDefaultAudioEndpoint(eRender, eConsole, &d));
     OK(d->Activate(IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&c));
     OK(c->GetMixFormat(&mix));
@@ -713,7 +825,7 @@ static void resets() {
     CHECK(resets_now == 6000);
 }
 int main(int count, char **names) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "late", late }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "unconverted", unconverted }, { "dsound", dsound }, { "waveout", waveout }, { "resets", resets }, { "timers", timers }, { "midi", midi }, { "files", files }, { "effects", effects }, { "more", more } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "wasapi", wasapi }, { "spatial", spatial }, { "late", late }, { "device", device }, { "capture", capture }, { "xaudio2", xaudio2 }, { "xaudio27", xaudio27 }, { "unconverted", unconverted }, { "dsound", dsound }, { "waveout", waveout }, { "resets", resets }, { "timers", timers }, { "midi", midi }, { "files", files }, { "effects", effects }, { "more", more } };
     for (int i = 1; i < count; i++) for (auto &t : all) if (!strcmp(names[i], t.name)) { t.run(); printf("%s: done\n", t.name); }
     return failures != 0;
 }

@@ -427,6 +427,8 @@ static uint64_t places_of(uint32_t number, uint64_t *out) {
 // For host/ui.m: a display's modes, for user32, or with UINT64_MAX - 2 its places.
 uint64_t mast_bridge_mode(uint64_t which, uint64_t *out, uint64_t number) {
     if (which == UINT64_MAX - 2) return places_of((uint32_t)number, out);
+    // Whether the display is the Mac's own.
+    if (which == UINT64_MAX - 3) return CGDisplayIsBuiltin(number ? display((uint32_t)number) : CGMainDisplayID()) != 0;
     // The adapter's LUID, as it is in memory: Metal's number for the GPU with its highest byte first, which is what the
     // graphics bridges have too.
     if (which == UINT64_MAX - 1) {

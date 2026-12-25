@@ -27,7 +27,7 @@ import Testing
             game
             bridges Mullion
             set MTL_HUD_ENABLED=0
-            set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=0
+            set MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING=1
             variable OPTION_A=for all
             variable OPTION_B=2
             windows 7

@@ -44,9 +44,9 @@ Games see an **NVIDIA GeForce RTX 4080**, so they offer DLSS. MetalFX does the w
 | | |
 | --- | --- |
 | DLSS with Direct3D 11, Direct3D 12 and Vulkan | ● |
-| Frame generation | ● Tried in Subnautica 2 |
+| Frame generation | ● Tried in Subnautica 2 and CONTROL Resonant |
 | DLSS in 32-bit games | – |
-| Ray tracing in Vulkan | ○ |
+| Ray tracing in Vulkan | ◐ On unless you turn it off. Direct3D 12 on VKD3D / DXVK / D7VK has feature level 12_2 with it, and 12_1 without |
 
 ## Shaders
 

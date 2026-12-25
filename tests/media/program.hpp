@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <cguid.h>
 #include <dshow.h>
+#include <dvdmedia.h>
 #include <mmreg.h>
 #include <mfapi.h>
 #include <mfidl.h>

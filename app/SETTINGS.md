@@ -22,7 +22,7 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 | --- | --- | --- |
 | Graphics lane | ● | A picker in the game's row and on its page, beside the one for the next game alone and the one for all games. What the chosen engine hasn't got comes from the others |
 | MetalFX | ● | 1.5×, 1.75×, 2× or off, for all games or one |
-| MoltenVK ray tracing | ● | For all games or one |
+| MoltenVK ray tracing | ● | On, unless it is turned off for all games or one |
 | Metal Reflex | ● | Game's choice, on, boost or off, for all games or one |
 | Mullion: memory saver, keep memory ready, detailed log | ● | Behind "More for Mullion", for all games or one |
 | Limit framerate | ● | 30, 60 or none, for all games or one |

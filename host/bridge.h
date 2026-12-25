@@ -18,6 +18,7 @@
 #define BRIDGE_FILE 12        // a: a DLL's name: the path of a file that shows as it in the system's folder, a C string, or 0; b: 1 for a 64-bit program's DLL in any process
 #define BRIDGE_FILES 13       // a: where the names of all DLLs go that this process can have from bridges, b: room, and 1 << 32 for those of 64-bit programs in any process: their size
 #define BRIDGE_TOGETHER 14    // a: a DLL's name: from now on the DLLs of bridges without it come from those with it, where these have them
+#define BRIDGE_TABLE 15       // a: an address, b: a size << 32 | a protection of Windows', or 0 to look only: how memory with vtables of bridges' was protected, or 0 if it is none
 #define BRIDGE_EXPORT 9       // a: a DLL's name, b: a function's, or #N: whether its bridge has it, for `mast check`
 
 // The C side asks the runtime: mast_bridge_ask(thread, what, a, b, c, d), with the runtime's lock held.

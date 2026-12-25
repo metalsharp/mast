@@ -173,7 +173,8 @@ def bridged():
             words = line.split('#')[0].split()
             if words[:1] == ['dll']:
                 found |= {w.lower() for w in words[1:]}
-    return found
+    # The graphics engines aren't made here; Direct3D 12 is in each that can be chosen for it.
+    return set(found) | {'d3d12.dll'}
 
 
 # Machine code of the guest.

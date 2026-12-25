@@ -781,6 +781,12 @@ monitor's, also for one thread or window (`look.rt`, `k_actctx.rt`). `tests/gui/
 - **Streams on files**: `SHCreateStreamOnFile` and its Ex form read and write.
 - **Hives of a program's own**: `RegLoadAppKey` keeps a private registry in a file. The file is Mast's own form; one that Windows wrote
   is refused with `ERROR_BADDB`.
+- **Message boxes** are the Mac's alerts. One that comes up over a game in full screen goes to the space that the person sees, over the
+  game's window, with a pointer (`ask` in `host/ui.m`). Hidden behind the game it looked like a hang.
+- **⌥⌘Q ends the games** (`host/quit.m`). Every process with a window asks the Mac for the keys, and so does the app. Who hears of them posts a
+  word with `notify`; each game hears it on a thread of its own, so also while the others hang, and ends as by `TerminateProcess`. A game is
+  what `choices.rt` takes for one, but for the launchers' own folders. The panel that names the keys lets clicks through and never
+  becomes the key window. `tests/processes/quit.sh`.
 
 ### Copying and choosing files
 
@@ -1258,6 +1264,8 @@ Nothing of Apple's toolkit is in Mast or its repository. Without a person's own 
 
 Mullion comes first for Direct3D 9 to 12, and VKD3D / DXVK / D7VK by itself only for Direct3D 8 and older; `MAST_BRIDGES=DXVK` chooses it for the others.
 Direct3D 12 on MetalVulkan is VKD3D-Proton, chosen the same way; its shaders go through Apple's Metal Shader Converter.
+A `D3D12Core.dll` is beside `d3d12.dll` on both, with the version of the Agility SDK that a game looks for before it uses its own.
+A game may put functions of its own into an object's table, as Streamline does; calls go through them from both sides (`tests/graphics/hooks.sh`).
 All of them show an NVIDIA GeForce RTX 4080 with driver 999.99, and DLSS Super Resolution runs on MetalFX: Direct3D 11 and 12
 in Mullion, D3DMetal and DXVK's bridge, and Vulkan in MetalVulkan. Test programs of our own prove it, which compare the enlarged
 picture with the true one. Subnautica 2 runs with it, and with frame generation on Mullion and MetalVulkan. Ray reconstruction isn't tested.
@@ -1277,6 +1285,8 @@ could stop a program for ever (`tests/audio/run.sh resets`).
 seconds of silence. There the period is 10 ms, the program's buffer 22 ms, and what is written is heard 32 ms later:
 within the target of one device buffer beyond what the program asked for. The clock was right to 0.002 %, and no period ran dry.
 
+- **Spatial sound** (`ISpatialAudioClient`): the static objects, one for each of up to nine speakers that stand still, are mixed into the device's
+  channels. There are no dynamic objects, as on a PC with no spatial format chosen; programs then use the bed. `tests/audio/run.sh spatial`.
 - **XAudio 2.0 and 2.2 to 2.7** are COM classes, each version with its own interface, volume meter and reverb.
 - **DirectSound's effects** (`dseffects.cpp`): gargle, chorus, flanger, echo, distortion, compressor, parametric equalizer, and
   the I3DL2 and Waves reverbs, by `SetFX` and `GetObjectInPath`, with the documented ranges and presets. How each one sounds in

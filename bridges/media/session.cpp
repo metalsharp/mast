@@ -860,7 +860,14 @@ static HRESULT MFCreateSampleGrabberSinkActivate(IMFMediaType *t, IMFSampleGrabb
 }
 static HRESULT MFShutdownObject(IUnknown *o) { if (auto s = query<IMFShutdown>(o)) return s->Shutdown(); return S_OK; }
 static HRESULT MFRequireProtectedEnvironment(IMFPresentationDescriptor *p) { return p ? S_FALSE : E_POINTER; }
-extern const std::vector<mbi_export> session_exports = { MBI_EXPORT(MFCreateMediaSession, MFCreateMediaSession), MBI_EXPORT(MFCreateTopology, MFCreateTopology), MBI_EXPORT(MFCreateTopologyNode, MFCreateTopologyNode),
+// Partial: Mast has no Windows Media, see docs/specification.md, so there are no ASF files. They are here as programs that import them
+// don't start without.
+static HRESULT MFCreateASFContentInfo(mbi::out<void *> out) { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static HRESULT MFCreateASFProfile(mbi::out<void *> out) { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static HRESULT MFCreateASFMediaSinkActivate(mbi::wide, IUnknown *, mbi::out<void *> out) { if (!out) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+
+extern const std::vector<mbi_export> session_exports = { MBI_EXPORT(MFCreateASFContentInfo, MFCreateASFContentInfo), MBI_EXPORT(MFCreateASFProfile, MFCreateASFProfile), MBI_EXPORT(MFCreateASFMediaSinkActivate, MFCreateASFMediaSinkActivate),
+    MBI_EXPORT(MFCreateMediaSession, MFCreateMediaSession), MBI_EXPORT(MFCreateTopology, MFCreateTopology), MBI_EXPORT(MFCreateTopologyNode, MFCreateTopologyNode),
     MBI_EXPORT(MFCreateTopoLoader, MFCreateTopoLoader), MBI_EXPORT(MFCreatePresentationClock, MFCreatePresentationClock), MBI_EXPORT(MFCreateSystemTimeSource, MFCreateSystemTimeSource), MBI_EXPORT(MFCreateAudioRenderer, MFCreateAudioRenderer),
     MBI_EXPORT(MFCreateAudioRendererActivate, MFCreateAudioRendererActivate), MBI_EXPORT(MFCreateVideoRenderer, MFCreateVideoRenderer), MBI_EXPORT(MFCreateVideoRendererActivate, MFCreateVideoRendererActivate),
     MBI_EXPORT(MFCreateSampleGrabberSinkActivate, MFCreateSampleGrabberSinkActivate), MBI_EXPORT(MFShutdownObject, MFShutdownObject), MBI_EXPORT(MFRequireProtectedEnvironment, MFRequireProtectedEnvironment) };

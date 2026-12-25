@@ -48,12 +48,12 @@ The functions by their first letter. `Other` has the names that begin with a sig
 | [**T**](docs/provenance/t.md) | 104 | 0 | 67 | 15 | 22 | 15 |
 | [**U**](docs/provenance/u.md) | 125 | 0 | 88 | 19 | 18 | 2 |
 | [**V**](docs/provenance/v.md) | 409 | 0 | 370 | 37 | 2 | 6 |
-| [**W**](docs/provenance/w.md) | 433 | 7 | 204 | 58 | 164 | 29 |
+| [**W**](docs/provenance/w.md) | 452 | 7 | 204 | 58 | 183 | 29 |
 | [**X**](docs/provenance/x.md) | 1 | 0 | 0 | 1 | 0 | 0 |
 | [**Y**](docs/provenance/y.md) | 1 | 0 | 1 | 0 | 0 | 0 |
 | [**Z**](docs/provenance/z.md) | 1 | 0 | 1 | 0 | 0 | 0 |
 | [**Other**](docs/provenance/other.md) | 835 | 1 | 495 | 339 | 0 | 96 |
-| **All** | **10,879** | **14** | **6,831** | **1,945** | **2,089** | **572** |
+| **All** | **10,898** | **14** | **6,831** | **1,945** | **2,108** | **572** |
 
 <!-- rows end -->
 

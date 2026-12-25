@@ -17,6 +17,7 @@
 #include "host/dock.h"
 #include "host/input.h"
 #include "host/panel.h"
+#include "host/quit.h"
 #include "host/tape.h"
 #include "host/tray.h"
 #include "host/layout.h"
@@ -466,6 +467,8 @@ static int has_the_mouse(void) {
 // The Mac counts a jump that a program makes as the mouse's in the next event. A pointer moved after each event would never
 // stop, so a hidden one stays parked while its place is only counted. One that is seen, where the Mac can't confine it, moves.
 static void show_place(void) { if (!cursor_hidden) CGWarpMouseCursorPosition(held_at); }
+// What asks the person something over the program's windows, see `ask`.
+static NSWindow *asker;
 static void hold_pointer(void) {
     int asked = clip_slot >= 0 && slots[clip_slot].used && [slots[clip_slot].window isKeyWindow];
     int who = asked ? clip_slot : has_the_mouse();
@@ -477,7 +480,7 @@ static void hold_pointer(void) {
         CGPoint a = on_mac(clip_asked.origin), b = on_mac(CGPointMake(CGRectGetMaxX(clip_asked), CGRectGetMaxY(clip_asked)));
         whole = CGRectMake(a.x, a.y, b.x - a.x, b.y - a.y);
     }
-    int keep = !scripted && who >= 0 && [NSApp isActive];
+    int keep = !scripted && !asker && who >= 0 && [NSApp isActive];
     // A pointer that the person sees stays the Mac's own, which confines it: moved by Mast, each move would count in the next.
     NSWindow *in = keep && !cursor_hidden && [NSWindow instancesRespondToSelector:@selector(setMouseConfinementRect:)] ? slots[who].window : nil;
     int hold = keep && !in && (asked || cursor_hidden);
@@ -868,6 +871,7 @@ static void enter_dock(void) {
     }
     if (dock_word >= 0) notify_set_state(dock_word, 1);
     show_icon();
+    mast_quit_keys(scripted);
 }
 // Once no window of the program is left it goes from the Dock, as from Windows' taskbar. A program that shows its next one soon stays.
 static void window_gone(void) {
@@ -880,6 +884,44 @@ static void window_gone(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (dock_word >= 0) notify_set_state(dock_word, 0);
     });
+}
+// Shows an alert until the person has answered, on the main thread. A game's window may fill the screen, or be on its way to: the alert
+// goes to the space that the person sees, over that window, and they get a pointer for it. A program that waits for an answer to
+// something that nobody sees looks as if it hung.
+static void put_asker_first(void) {
+    if (!asker) return;
+    NSInteger level = NSModalPanelWindowLevel;
+    for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window && [slots[i].window isVisible]) level = MAX(level, [slots[i].window level] + 1);
+    if ([asker isVisible] && [asker isOnActiveSpace] && [asker level] >= level) return;
+    [asker setLevel:level];
+    [asker orderFrontRegardless];
+    [asker makeKeyWindow];
+}
+static NSModalResponse ask(NSAlert *alert) {
+    enter_dock();
+    NSWindow *before = asker;
+    asker = [alert window];
+    [asker setCollectionBehavior:NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary];
+    if (!before && cursor_hidden) [NSCursor unhide];
+    hold_pointer();
+    // A window on its way to full screen gets there first, which it wouldn't beside an alert.
+    for (int tries = 0; tries < 60; tries++) {
+        int moving = 0;
+        for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].moving) moving = 1;
+        if (!moving) break;
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    }
+    [NSApp activate];
+    // The program goes on beside it and may change its window.
+    NSTimer *look = [NSTimer timerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) { (void)t; put_asker_first(); }];
+    [[NSRunLoop currentRunLoop] addTimer:look forMode:NSModalPanelRunLoopMode];
+    NSModalResponse r = [alert runModal];
+    [look invalidate];
+    asker = before;
+    if (!before && cursor_hidden) [NSCursor hide];
+    hold_pointer();
+    window_gone();
+    return r;
 }
 // Before another process of Mast's is ended by force: it is asked to leave the Dock, which nobody else can do for it.
 void mast_out_of_dock(int process) {
@@ -955,6 +997,7 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     slots[i].moving = 0; slots[i].full = 1; slots[i].left = 0;
     lay_out(i);
     full_step(i);
+    put_asker_first();
 }
 - (void)windowDidExitFullScreen:(NSNotification *)n {
     int i = slot_of([n object]); if (i < 0) return;
@@ -1874,7 +1917,7 @@ static NSString *ns_wide(uint64_t at, uint64_t count) {
 // NSCursor's hide and unhide count; Mast's cursor is shown or not.
 static void show_cursor(int on) {
     if (on != cursor_hidden) return;
-    if (on) [NSCursor unhide]; else [NSCursor hide];
+    if (!asker) { if (on) [NSCursor unhide]; else [NSCursor hide]; }
     cursor_hidden = !on;
     hold_pointer();
 }
@@ -2534,9 +2577,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             if (def < (uint64_t)n) order[m++] = (int)def;
             for (int j = 0; j < n; j++) if (j != (int)def || def >= (uint64_t)n) order[m++] = j;
             for (int j = 0; j < m; j++) [alert addButtonWithTitle:[NSString stringWithUTF8String:names[k][order[j]]]];
-            enter_dock();
-            NSModalResponse r = [alert runModal];
-            window_gone();
+            NSModalResponse r = ask(alert);
             int chosen = (int)(r - NSAlertFirstButtonReturn);
             answer = (chosen >= 0 && chosen < m) ? ids[k][order[chosen]] : ids[k][0];
             [alert release];
@@ -2582,9 +2623,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             NSColorWell *well = [[NSColorWell alloc] initWithFrame:NSMakeRect(0, 0, 220, 44)];
             [well setColor:[NSColor colorWithSRGBRed:(rgb & 0xFF) / 255.0 green:((rgb >> 8) & 0xFF) / 255.0 blue:((rgb >> 16) & 0xFF) / 255.0 alpha:1]];
             [alert setAccessoryView:well];
-            enter_dock();
-            BOOL took = [alert runModal] == NSAlertFirstButtonReturn;
-            window_gone();
+            BOOL took = ask(alert) == NSAlertFirstButtonReturn;
             if (took) {
                 NSColor *c = [[well color] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
                 uint64_t r = (uint64_t)lround([c redComponent] * 255), g = (uint64_t)lround([c greenComponent] * 255), b = (uint64_t)lround([c blueComponent] * 255);
@@ -2654,9 +2693,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             [i setState:italic ? NSControlStateValueOn : NSControlStateValueOff];
             [view addSubview:families]; [view addSubview:size]; [view addSubview:b]; [view addSubview:i];
             [alert setAccessoryView:view];
-            enter_dock();
-            BOOL took = [alert runModal] == NSAlertFirstButtonReturn;
-            window_gone();
+            BOOL took = ask(alert) == NSAlertFirstButtonReturn;
             if (took) {
                 picked = [[families titleOfSelectedItem] retain];
                 double points = [size doubleValue];

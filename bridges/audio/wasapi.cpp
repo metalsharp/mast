@@ -4,12 +4,13 @@
 // mmdevapi.dll: the Mac's audio devices as Windows' endpoints, and WASAPI's streams on them. From Microsoft's
 // documentation of each interface.
 //
-// The volume that IAudioEndpointVolume sets is of this program's sound alone, not of the Mac. Spatial audio, hardware
-// offload and device topology are reported as not there.
+// The volume that IAudioEndpointVolume sets is of this program's sound alone, not of the Mac. Hardware offload
+// and device topology are reported as not there.
 
 #include "wasapi.hpp"
 #include "audio.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -493,6 +494,251 @@ HRESULT Client::GetService(const GUID &iid, mbi::any out) {
     return E_NOINTERFACE;
 }
 
+// Spatial sound. A program plays each speaker's channel by an object of its own and Mast puts them together for the speakers that there
+// are. Objects that move are for headphones with a format such as Windows Sonic turned on. Here it is as on a PC with none: there are 0
+// of them, and programs place their sounds themselves.
+constexpr HRESULT SPTLAUDCLNT_E_DESTROYED = hr(0x88890100), SPTLAUDCLNT_E_OUT_OF_ORDER = hr(0x88890101), SPTLAUDCLNT_E_RESOURCES_INVALIDATED = hr(0x88890102),
+    SPTLAUDCLNT_E_NO_MORE_OBJECTS = hr(0x88890103), SPTLAUDCLNT_E_PROPERTY_NOT_SUPPORTED = hr(0x88890104), SPTLAUDCLNT_E_METADATA_FORMAT_NOT_SUPPORTED = hr(0x88890106),
+    SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE = hr(0x88890107), SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE = hr(0x8889010B), SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE = hr(0x8889010C),
+    SPTLAUDCLNT_E_STREAM_NOT_STOPPED = hr(0x8889010A);
+constexpr uint32_t SPATIAL_RATE = 48000, SPATIAL_FRAMES = 480, BED = 0x73F, BED_SPEAKERS = 9;
+// The speakers of AudioObjectType, from bit 1 on: which of Windows' speakers it is or, for those above and below, is played by, and where it
+// is, in metres from the middle of the head: to the right, up, and back.
+struct Speaker { uint32_t speaker; float x, y, z; };
+static constexpr Speaker speakers[] = {
+    { 0x1, -0.5f, 0, -0.866f }, { 0x2, 0.5f, 0, -0.866f }, { 0x4, 0, 0, -1 }, { 0x8, 0, 0, -1 }, { 0x200, -1, 0, 0 }, { 0x400, 1, 0, 0 }, { 0x10, -0.707f, 0, 0.707f }, { 0x20, 0.707f, 0, 0.707f },
+    { 0x1, -0.5f, 0.707f, -0.5f }, { 0x2, 0.5f, 0.707f, -0.5f }, { 0x10, -0.5f, 0.707f, 0.5f }, { 0x20, 0.5f, 0.707f, 0.5f },
+    { 0x1, -0.5f, -0.707f, -0.5f }, { 0x2, 0.5f, -0.707f, -0.5f }, { 0x10, -0.5f, -0.707f, 0.5f }, { 0x20, 0.5f, -0.707f, 0.5f },
+    { 0x100, 0, 0, 1 }, { 0x1, -0.5f, 0, -0.866f }, { 0x2, 0.5f, 0, -0.866f } };
+static const Speaker *speaker_of(int32_t type) {
+    auto t = static_cast<uint32_t>(type);
+    if (t < 2 || t & (t - 1) || t >> (std::size(speakers) + 1)) return nullptr;
+    return &speakers[__builtin_ctz(t) - 1];
+}
+static bool object_format(const WAVEFORMATEX *w) { auto f = audio::read(w); return f.sample == Sample::f32 && f.channels == 1 && f.rate == SPATIAL_RATE; }
+
+class SpatialObject;
+struct Bed {                            // what a stream and its objects share
+    std::mutex lock;
+    std::vector<SpatialObject *> objects;
+    bool updating = false, gone = false;
+};
+class SpatialObject final : public Object<ISpatialAudioObject> {
+public:
+    std::shared_ptr<Bed> bed;
+    int32_t type;
+    Reachable samples{ SPATIAL_FRAMES * sizeof(float) };
+    float volume = 1;
+    uint32_t end = SPATIAL_FRAMES;      // frames that this turn has of it
+    bool active = true, begun = false, given = false, last = false;
+
+    SpatialObject(std::shared_ptr<Bed> b, int32_t t) : bed(std::move(b)), type(t) {}    // the bed's lock is held
+    ~SpatialObject() override { std::lock_guard g(bed->lock); std::erase(bed->objects, this); }
+    HRESULT may() const { return bed->gone ? SPTLAUDCLNT_E_DESTROYED : !active ? SPTLAUDCLNT_E_RESOURCES_INVALIDATED : !bed->updating ? SPTLAUDCLNT_E_OUT_OF_ORDER : S_OK; }
+    HRESULT GetBuffer(mbi::out<BYTE *> out, UINT *bytes) override {
+        if (!out || !bytes) return E_POINTER;
+        *out = nullptr;
+        *bytes = 0;
+        std::lock_guard g(bed->lock);
+        if (HRESULT r = may(); r != S_OK) return r;
+        if (!samples.data()) return E_OUTOFMEMORY;
+        if (!given) memset(samples.data(), 0, samples.size());
+        begun = given = true;
+        *out = samples.data();
+        *bytes = static_cast<UINT>(samples.size());
+        return S_OK;
+    }
+    HRESULT SetEndOfStream(UINT frames) override {
+        std::lock_guard g(bed->lock);
+        if (HRESULT r = may(); r != S_OK) return r;
+        if (frames > SPATIAL_FRAMES) return E_INVALIDARG;
+        end = frames;
+        last = true;
+        return S_OK;
+    }
+    HRESULT IsActive(BOOL *out) override { if (!out) return E_POINTER; std::lock_guard g(bed->lock); *out = active && !bed->gone; return S_OK; }
+    HRESULT GetAudioObjectType(int32_t *out) override { if (!out) return E_POINTER; *out = type; return S_OK; }
+    HRESULT SetPosition(float, float, float) override { std::lock_guard g(bed->lock); HRESULT r = may(); return r != S_OK ? r : SPTLAUDCLNT_E_PROPERTY_NOT_SUPPORTED; }
+    HRESULT SetVolume(float v) override {
+        std::lock_guard g(bed->lock);
+        if (HRESULT r = may(); r != S_OK) return r;
+        if (!(v >= 0 && v <= 1)) return E_INVALIDARG;
+        volume = v;
+        return S_OK;
+    }
+};
+class SpatialStream final : public Object<ISpatialAudioObjectRenderStream> {
+    std::shared_ptr<Bed> bed = std::make_shared<Bed>();
+    Waitable event;                     // goes after the client, whose stream sets it
+    Ref<Client> client;
+    uint32_t allowed, full = 0;
+    std::vector<float> gains, mixed;
+    // The device takes other counts than an object's turn has: the program is asked each time that there is room for one.
+    void ask() const { if (client->stream->waiting() + SPATIAL_FRAMES <= full) event.set(); }
+public:
+    SpatialStream(const Device &d, uint32_t types, Waitable e) : event(std::move(e)), client(new Client(d)), allowed(types) {}
+    ~SpatialStream() override {
+        // A clock of the stream's may outlive it.
+        if (client->stream) { client->Stop(); client->stream->on_turn({}); }
+        std::lock_guard g(bed->lock);
+        bed->gone = true;
+    }
+    HRESULT open() {
+        const Device &d = client->device;
+        audio::Format f{ Sample::f32, d.channels, SPATIAL_RATE, d.mask };
+        uint32_t turn = SPATIAL_FRAMES * 2;
+        HRESULT r = client->begin(SHARED, 0, turn * 8, 0, f, nullptr);
+        if (r != S_OK) return r;
+        turn = static_cast<uint32_t>((static_cast<uint64_t>(client->stream->turn()) * SPATIAL_RATE + d.rate - 1) / d.rate);
+        full = std::min(std::max(2 * SPATIAL_FRAMES, turn + SPATIAL_FRAMES), client->stream->room());
+        gains = audio::matrix(BED_SPEAKERS, BED, d.channels, d.mask);
+        client->stream->on_turn([this] { ask(); });
+        return S_OK;
+    }
+    HRESULT GetAvailableDynamicObjectCount(UINT *out) override { if (!out) return E_POINTER; *out = 0; return S_OK; }
+    HRESULT GetService(const GUID &iid, mbi::any out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == mbi::iid<IAudioRenderClient> || iid == mbi::iid<IAudioCaptureClient>) return E_NOINTERFACE;
+        return client->GetService(iid, out);
+    }
+    HRESULT Start() override {
+        HRESULT r = client->Start();
+        if (r == AUDCLNT_E_NOT_STOPPED) return SPTLAUDCLNT_E_STREAM_NOT_STOPPED;
+        if (r == S_OK) ask();
+        return r;
+    }
+    HRESULT Stop() override { client->Stop(); return S_OK; }
+    HRESULT Reset() override {
+        if (client->started) return SPTLAUDCLNT_E_STREAM_NOT_STOPPED;
+        { std::lock_guard g(bed->lock); bed->updating = false; for (auto *o : bed->objects) o->active = false; bed->objects.clear(); }
+        return client->Reset();
+    }
+    HRESULT BeginUpdatingAudioObjects(UINT *dynamic, UINT *frames) override {
+        if (!dynamic || !frames) return E_POINTER;
+        *dynamic = *frames = 0;
+        std::lock_guard g(bed->lock);
+        if (client->stream->lost()) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (bed->updating) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+        bed->updating = true;
+        *frames = SPATIAL_FRAMES;
+        return S_OK;
+    }
+    HRESULT ActivateSpatialAudioObject(int32_t type, ISpatialAudioObject **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (type == 1) return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
+        if (type && !speaker_of(type)) return E_INVALIDARG;
+        std::lock_guard g(bed->lock);
+        if (client->stream->lost()) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (type && !(allowed & static_cast<uint32_t>(type))) return SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE;
+        for (auto *o : bed->objects) if (type && o->active && o->type == type) return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
+        auto *o = new SpatialObject(bed, type);
+        bed->objects.push_back(o);
+        *out = o;
+        return S_OK;
+    }
+    HRESULT EndUpdatingAudioObjects() override {
+        std::lock_guard g(bed->lock);
+        if (!bed->updating) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+        bed->updating = false;
+        uint32_t channels = client->format.channels;
+        mixed.assign(static_cast<size_t>(SPATIAL_FRAMES) * channels, 0);
+        for (auto *o : bed->objects) {
+            if (!o->active || !o->begun) continue;
+            if (o->given) {
+                auto *in = reinterpret_cast<const float *>(o->samples.data());
+                // One that belongs to no speaker is in both front ones.
+                for (uint32_t s : { o->type ? speaker_of(o->type)->speaker : 1u, o->type ? 0u : 2u }) {
+                    if (!s) continue;
+                    uint32_t column = static_cast<uint32_t>(__builtin_popcount(BED & (s - 1)));
+                    for (uint32_t c = 0; c < channels; c++) {
+                        float g = gains[c * BED_SPEAKERS + column] * o->volume;
+                        if (g != 0) for (uint32_t i = 0; i < o->end; i++) mixed[i * channels + c] += in[i] * g;
+                    }
+                }
+            }
+            // One that the program left out of a turn has ended.
+            if (o->last || !o->given) o->active = false;
+            o->given = false;
+        }
+        if (client->stream->lost()) return AUDCLNT_E_DEVICE_INVALIDATED;
+        client->stream->write(mixed.data(), SPATIAL_FRAMES);
+        ask();
+        return S_OK;
+    }
+};
+class SpatialFormats final : public Object<IAudioFormatEnumerator> {
+public:
+    HRESULT GetCount(UINT *out) override { if (!out) return E_POINTER; *out = 1; return S_OK; }
+    HRESULT GetFormat(UINT i, mbi::out<WAVEFORMATEX *> out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (i) return E_INVALIDARG;
+        auto *it = static_cast<WAVEFORMATEX *>(task_memory(sizeof(WAVEFORMATEX)));
+        if (!it) return E_OUTOFMEMORY;
+        *it = { WAVE_FORMAT_IEEE_FLOAT, 1, SPATIAL_RATE, SPATIAL_RATE * 4, 4, 32, 0 };
+        *out = it;
+        return S_OK;
+    }
+};
+class SpatialClient final : public Object<ISpatialAudioClient> {
+    Device d;
+public:
+    explicit SpatialClient(Device d) : d(std::move(d)) {}
+    HRESULT GetStaticObjectPosition(int32_t type, float *x, float *y, float *z) override {
+        if (!x || !y || !z) return E_POINTER;
+        auto *s = speaker_of(type);
+        if (!s) return E_INVALIDARG;
+        *x = s->x; *y = s->y; *z = s->z;
+        return S_OK;
+    }
+    HRESULT GetNativeStaticObjectTypeMask(int32_t *out) override {
+        if (!out) return E_POINTER;
+        uint32_t there = d.mask ? d.mask : audio::default_mask(d.channels), types = 0;
+        for (uint32_t i = 0; i < std::size(speakers); i++) if ((i < 8 || i == 16) && there & speakers[i].speaker) types |= 2u << i;
+        *out = static_cast<int32_t>(types ? types : 6);
+        return S_OK;
+    }
+    HRESULT GetMaxDynamicObjectCount(UINT *out) override { if (!out) return E_POINTER; *out = 0; return S_OK; }
+    HRESULT GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **out) override { if (!out) return E_POINTER; *out = new SpatialFormats; return S_OK; }
+    HRESULT GetMaxFrameCount(const WAVEFORMATEX *w, UINT *out) override { if (!w || !out) return E_POINTER; *out = 0; if (!object_format(w)) return AUDCLNT_E_UNSUPPORTED_FORMAT; *out = SPATIAL_FRAMES; return S_OK; }
+    HRESULT IsAudioObjectFormatSupported(const WAVEFORMATEX *w) override { return !w ? E_POINTER : object_format(w) ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT; }
+    HRESULT IsSpatialAudioStreamAvailable(const GUID &iid, const PROPVARIANT *more) override {
+        if (!(iid == mbi::iid<ISpatialAudioObjectRenderStream>)) return SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE;
+        return more && more->vt ? SPTLAUDCLNT_E_METADATA_FORMAT_NOT_SUPPORTED : S_OK;
+    }
+    HRESULT ActivateSpatialAudioStream(mbi::in<PROPVARIANT> p, const GUID &iid, mbi::any out) override {
+        if (!p || !out) return E_POINTER;
+        *out = nullptr;
+        // SpatialAudioObjectRenderStreamActivationParams, which is no memory that types could describe. The object that hears of the count of
+        // moving objects never has anything to hear.
+        struct Wide { const WAVEFORMATEX *format; uint32_t types, least, most; int32_t category; uint64_t event, listener; };
+        struct Narrow { uint32_t format, types, least, most; int32_t category; uint32_t event, listener; };
+        static_assert(sizeof(Wide) == 40 && sizeof(Narrow) == 28);
+        BLOB b;
+        memcpy(&b, &p->blob, sizeof b);
+        if (p->vt != 65 || !b.pBlobData || b.cbSize != (host->narrow ? sizeof(Narrow) : sizeof(Wide))) return E_INVALIDARG;
+        Wide w;
+        if (host->narrow) {
+            Narrow n;
+            memcpy(&n, b.pBlobData, sizeof n);
+            w = { reinterpret_cast<const WAVEFORMATEX *>(static_cast<uintptr_t>(n.format)), n.types, n.least, n.most, n.category, host->handle_from_program(n.event), 0 };
+        } else memcpy(&w, b.pBlobData, sizeof w);
+        if (!(iid == mbi::iid<ISpatialAudioObjectRenderStream> || iid == mbi::iid<ISpatialAudioObjectRenderStreamBase>)) return SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE;
+        if (!w.format || w.least > w.most || w.types & 1) return E_INVALIDARG;
+        if (!object_format(w.format)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (w.least) return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
+        Waitable event(w.event);
+        if (!event) return E_INVALIDARG;
+        Device now;
+        if (!audio::find_device(d.id, false, now)) return AUDCLNT_E_DEVICE_INVALIDATED;
+        Ref<SpatialStream> s(new SpatialStream(now, w.types, std::move(event)));
+        if (HRESULT r = s->open(); r != S_OK) return r;
+        return s->QueryInterface(iid, out);
+    }
+};
+
 class SessionList final : public Object<IAudioSessionEnumerator> {
     std::vector<std::shared_ptr<Session>> all;
 public:
@@ -644,6 +890,7 @@ public:
         if (iid == mbi::iid<IAudioEndpointVolume>) return answer(new EndpointVolume(volume_of(now)), iid, out);
         if (iid == mbi::iid<IAudioMeterInformation>) return answer(new Meter(now), iid, out);
         if (iid == mbi::iid<IAudioSessionManager> || iid == mbi::iid<IAudioSessionManager2>) return answer(new SessionManager, iid, out);
+        if (iid == mbi::iid<ISpatialAudioClient> && !now.input) return answer(new SpatialClient(now), iid, out);
         return E_NOINTERFACE;
     }
     HRESULT OpenPropertyStore(DWORD access, IPropertyStore **out) override { if (!out) return E_POINTER; *out = nullptr; if (access > 2) return E_INVALIDARG; if (access) return E_ACCESSDENIED; *out = new Properties(d); return S_OK; }
@@ -664,11 +911,24 @@ bool device_of(const WCHAR *id, Device &out) {
     return false;
 }
 
-static std::vector<Ref<IMMNotificationClient>> device_watchers;
+// RegisterEndpointNotificationCallback calls neither AddRef nor Release of the program's object, says Microsoft's page: the program keeps
+// it alive until it takes it back. Rockstar's launcher stops itself when somebody counts on its. So these are plain pointers, and what
+// tells of a change looks before each call whether the object is still wanted, and holds `telling` during it.
+static std::vector<IMMNotificationClient *> device_watchers;
+static std::recursive_timed_mutex telling;
+template <class F> static void tell_watchers(F what) {
+    std::vector<IMMNotificationClient *> now;
+    { std::lock_guard g(state); now = device_watchers; }
+    for (auto *c : now) {
+        std::lock_guard t(telling);
+        { std::lock_guard g(state); if (std::find(device_watchers.begin(), device_watchers.end(), c) == device_watchers.end()) continue; }
+        what(c);
+    }
+}
 static void device_changed(audio::Change what, const Device &d) {
     auto id = endpoint_id(d);
     const mbi::wide name = { d.id.empty() ? nullptr : id.c_str() };
-    tell(device_watchers, [&](IMMNotificationClient *c) {
+    tell_watchers([&](IMMNotificationClient *c) {
         switch (what) {
             case audio::Change::added: c->OnDeviceAdded(name); c->OnDeviceStateChanged(name, DEVICE_ACTIVE); break;
             case audio::Change::removed: c->OnDeviceStateChanged(name, DEVICE_NOTPRESENT); c->OnDeviceRemoved(name); break;
@@ -710,15 +970,21 @@ public:
         static std::once_flag once;
         std::call_once(once, [] { audio::watch_devices(device_changed); });
         std::lock_guard g(state);
-        device_watchers.push_back(Ref<IMMNotificationClient>::share(c));
+        device_watchers.push_back(c);
         return S_OK;
     }
     HRESULT UnregisterEndpointNotificationCallback(IMMNotificationClient *c) override {
         if (!c) return E_POINTER;
-        Ref<IMMNotificationClient> gone;
-        std::lock_guard g(state);
-        for (auto i = device_watchers.begin(); i != device_watchers.end(); ++i) if (i->get() == c) { gone = *i; device_watchers.erase(i); return S_OK; }
-        return E_NOTFOUND;
+        {
+            std::lock_guard g(state);
+            auto i = std::find(device_watchers.begin(), device_watchers.end(), c);
+            if (i == device_watchers.end()) return E_NOTFOUND;
+            device_watchers.erase(i);
+        }
+        // A call that is under way ends first, as the program may free the object then. Not for ever: a program that waits for this
+        // thread in the call, which it mustn't, would stand still.
+        if (telling.try_lock_for(std::chrono::seconds(1))) telling.unlock();
+        return S_OK;
     }
 };
 
@@ -750,7 +1016,7 @@ static HRESULT ActivateAudioInterfaceAsync(const WCHAR *path, const GUID &iid, m
     a->result = found ? AudioDevice(d).Activate(iid, 0, parameters, { &made }) : E_NOTFOUND;
     if (made) {
         // What the program gets is known by its IID, not as the IUnknown that the operation gives.
-        for (auto *i : { &mbi::interface<IAudioClient>, &mbi::interface<IAudioClient2>, &mbi::interface<IAudioClient3>, &mbi::interface<IAudioEndpointVolume> })
+        for (auto *i : { &mbi::interface<IAudioClient>, &mbi::interface<IAudioClient2>, &mbi::interface<IAudioClient3>, &mbi::interface<IAudioEndpointVolume>, &mbi::interface<ISpatialAudioClient> })
             if (!memcmp(i->iid, &iid, 16)) host->expose_object(made, i);
         a->made = Ref<IUnknown>(static_cast<IUnknown *>(made));
     }
@@ -770,6 +1036,7 @@ std::vector<mbi_interface> wasapi_interfaces() {
     return all<IUnknown, IClassFactory, IPropertyStore, IMMNotificationClient, IMMDevice, IMMEndpoint, IMMDeviceCollection, IMMDeviceEnumerator, IAudioClient, IAudioClient2, IAudioClient3, IAudioRenderClient,
         IAudioCaptureClient, IAudioClock, IAudioClock2, IAudioClockAdjustment, ISimpleAudioVolume, IAudioStreamVolume, IChannelAudioVolume, IAudioSessionEvents, IAudioSessionControl, IAudioSessionControl2,
         IAudioSessionManager, IAudioSessionManager2, IAudioSessionEnumerator, IAudioSessionNotification, IAudioVolumeDuckNotification, IAudioEndpointVolumeCallback, IAudioEndpointVolume, IAudioMeterInformation,
-        IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler>();
+        IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler, IAudioFormatEnumerator, ISpatialAudioClient, ISpatialAudioObjectRenderStreamBase,
+        ISpatialAudioObjectRenderStream, ISpatialAudioObjectBase, ISpatialAudioObject>();
 }
 std::vector<mbi_structure> wasapi_structures() { return { mbi::structure<BLOB>, mbi::structure<PROPVARIANT> }; }

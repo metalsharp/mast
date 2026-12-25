@@ -3,6 +3,7 @@
 //
 // What mfplat.dll has beside the objects that the runtime makes: async results and queues of work, byte streams, and
 // arithmetic with pictures. The runtime's mfplat.dll forwards these to mfcore.dll, where Windows has them too.
+#include "filters.hpp"
 #include "media.hpp"
 #include <algorithm>
 #include <cmath>
@@ -589,6 +590,157 @@ static HRESULT MFCreateAudioMediaType(const WAVEFORMATEX *w, IMFAudioMediaType *
     return failed(r) ? r : hand(out, static_cast<IMFAudioMediaType *>(new AudioType(t, w, size)));
 }
 
+// A media type as DirectShow has it. Microsoft's page: a format of GUID_NULL is one that follows from the major type and the subtype.
+// It doesn't say which: here a wave format for sound, and for pictures the longer header only if the shorter can't say it.
+static uint64_t long_of(IMFAttributes *a, const GUID &key) { uint64_t v = 0; return failed(a->GetUINT64(key, { &v })) ? 0 : v; }
+static UINT short_of(IMFAttributes *a, const GUID &key) { UINT v = 0; return failed(a->GetUINT32(key, { &v })) ? 0 : v; }
+static GUID guid_at(IMFAttributes *a, const GUID &key) { GUID g{}; if (failed(a->GetGUID(key, { reinterpret_cast<uint32_t *>(&g) }))) g = GUID{}; return g; }
+static std::vector<uint8_t> blob_of(IMFAttributes *a, const GUID &key) {
+    UINT n = 0;
+    std::vector<uint8_t> b;
+    if (failed(a->GetBlobSize(key, { &n })) || !n) return b;
+    b.resize(n);
+    if (failed(a->GetBlob(key, { b.data() }, n, { nullptr }))) b.clear();
+    return b;
+}
+static HRESULT directshow_type(IMFMediaType *t, GUID kind, Type &out) {
+    out.major = guid_at(t, MF_MT_MAJOR_TYPE);
+    out.sub = guid_at(t, MF_MT_SUBTYPE);
+    out.temporal = !short_of(t, MF_MT_ALL_SAMPLES_INDEPENDENT);
+    out.fixed = short_of(t, MF_MT_FIXED_SIZE_SAMPLES) != 0;
+    out.size = short_of(t, MF_MT_SAMPLE_SIZE);
+    if (out.major == MFMediaType_Audio) {
+        if (!(kind == GUID_NULL) && !(kind == FORMAT_WaveFormatEx)) return MF_E_INVALIDMEDIATYPE;
+        void *wave = nullptr;
+        HRESULT r = mfplat("MFCreateWaveFormatExFromMFMediaType", "i{by:IMFMediaType}{out:ptr}pI", t, &wave, nullptr, 0);
+        if (failed(r)) return r;
+        auto *w = static_cast<const WAVEFORMATEX *>(wave);
+        out.format.assign(static_cast<uint8_t *>(wave), static_cast<uint8_t *>(wave) + sizeof *w + w->cbSize);
+        if (!out.size) out.size = w->nBlockAlign;
+        task_free(wave);
+        out.kind = FORMAT_WaveFormatEx;
+        return S_OK;
+    }
+    if (!(out.major == MFMediaType_Video)) return MF_E_INVALIDMEDIATYPE;
+    uint64_t frame = long_of(t, MF_MT_FRAME_SIZE), rate = long_of(t, MF_MT_FRAME_RATE), shape = long_of(t, MF_MT_PIXEL_ASPECT_RATIO);
+    auto w = static_cast<UINT>(frame >> 32), h = static_cast<UINT>(frame), over = static_cast<UINT>(shape >> 32), under = static_cast<UINT>(shape);
+    UINT interlace = short_of(t, MF_MT_INTERLACE_MODE);
+    bool square = !over || !under || over == under, whole = interlace == 0 || interlace == 2;
+    if (kind == GUID_NULL) kind = square && whole ? FORMAT_VideoInfo : FORMAT_VideoInfo2;
+    if (!(kind == FORMAT_VideoInfo) && !(kind == FORMAT_VideoInfo2)) return MF_E_INVALIDMEDIATYPE;
+    if (!w || !h) return MF_E_INVALIDMEDIATYPE;
+    out.kind = kind;
+    BitmapInfoHeader b = { sizeof b, static_cast<LONG>(w), static_cast<LONG>(h), 1, 0, out.sub.a, out.size, 0, 0, 0, 0 };
+    if (auto *k = pixel_kind(out.sub)) {
+        UINT all = 0;
+        MFCalculateImageSize(out.sub, w, h, &all);
+        if (!b.image) b.image = all;
+        b.bits = static_cast<WORD>(uint64_t(all) * 8 / (uint64_t(w) * h));
+        if (k->rgb) {
+            b.compression = 0;
+            // A height below zero says that the first line comes first.
+            if (static_cast<int32_t>(short_of(t, MF_MT_DEFAULT_STRIDE)) > 0) b.height = -b.height;
+            if (out.sub == MFVideoFormat_RGB32) out.sub = MEDIASUBTYPE_RGB32;
+            else if (out.sub == MFVideoFormat_RGB24) out.sub = MEDIASUBTYPE_RGB24;
+        }
+        if (!out.size) out.size = b.image;
+    }
+    int64_t each = rate >> 32 && static_cast<UINT>(rate) ? llround(1e7 * static_cast<UINT>(rate) / static_cast<UINT>(rate >> 32)) : 0;
+    DWORD bits = short_of(t, MF_MT_AVG_BITRATE);
+    RECT area = { 0, 0, static_cast<LONG>(w), static_cast<LONG>(h) };
+    auto put = [&](const auto &header) { auto *p = reinterpret_cast<const uint8_t *>(&header); out.format.assign(p, p + sizeof header); };
+    if (kind == FORMAT_VideoInfo) put(VideoInfoHeader{ area, area, bits, 0, each, b });
+    else {
+        // The shape of the picture, not of a pixel. AMINTERLACE_IsInterlaced, and Field1First unless the lower one is first.
+        uint64_t x = uint64_t(w) * (square ? 1 : over), y = uint64_t(h) * (square ? 1 : under);
+        for (uint64_t p = x, q = y; ; ) { if (!q) { x /= p; y /= p; break; } uint64_t c = p % q; p = q; q = c; }
+        put(VideoInfoHeader2{ area, area, bits, 0, each, whole ? 0u : interlace == 4 ? 1u : 5u, 0, static_cast<DWORD>(x), static_cast<DWORD>(y), 0, 0, b });
+    }
+    auto more = blob_of(t, MF_MT_USER_DATA);
+    out.format.insert(out.format.end(), more.begin(), more.end());
+    return S_OK;
+}
+static HRESULT MFInitAMMediaTypeFromMFMediaType(IMFMediaType *t, GUID kind, Out<MediaType> out) {
+    if (!t || !out) return E_POINTER;
+    Type made;
+    HRESULT r = directshow_type(t, kind, made);
+    return failed(r) ? r : made.give(out);
+}
+static HRESULT MFCreateAMMediaTypeFromMFMediaType(IMFMediaType *t, GUID kind, mbi::out<void *> out) {
+    if (!t || !out) return E_POINTER;
+    *out = nullptr;
+    Type made;
+    HRESULT r = directshow_type(t, kind, made);
+    if (failed(r)) return r;
+    *out = made.made();
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+// A store of attributes in a stream. The pages say nothing of how it lies there, as only the other of the two reads it: a mark, how many
+// there are, and of each its key, its type, its size and what it is. Partial: objects can't go along.
+constexpr UINT STORE_MARK = 0x3154414D;
+static HRESULT MFSerializeAttributesToStream(IMFAttributes *a, DWORD options, IStream *to) {
+    if (!a || !to) return E_POINTER;
+    std::vector<uint8_t> all(8);
+    auto add = [&](const void *p, size_t n) { auto *b = static_cast<const uint8_t *>(p); all.insert(all.end(), b, b + n); };
+    UINT count = 0, kept = 0;
+    a->LockStore();
+    HRESULT r = a->GetCount({ &count });
+    for (UINT i = 0; i < count && !failed(r); i++) {
+        GUID key;
+        DWORD type = 0;
+        r = a->GetItemByIndex(i, { reinterpret_cast<uint32_t *>(&key) }, { nullptr });
+        if (!failed(r)) r = a->GetItemType(key, { &type });
+        if (failed(r)) break;
+        std::vector<uint8_t> v;
+        if (type == VT_UNKNOWN) { if (options & 1) r = E_NOTIMPL; continue; }
+        if (type == VT_UI4) { UINT x = short_of(a, key); v.resize(4); memcpy(v.data(), &x, 4); }
+        else if (type == VT_UI8) { uint64_t x = long_of(a, key); v.resize(8); memcpy(v.data(), &x, 8); }
+        else if (type == VT_R8) { double x = 0; a->GetDouble(key, { &x }); v.resize(8); memcpy(v.data(), &x, 8); }
+        else if (type == VT_CLSID) { GUID x = guid_at(a, key); v.resize(16); memcpy(v.data(), &x, 16); }
+        else if (type == VT_LPWSTR) { UINT n = 0; a->GetStringLength(key, { &n }); v.resize(2 * (size_t(n) + 1)); r = a->GetString(key, { reinterpret_cast<WCHAR *>(v.data()) }, n + 1, { nullptr }); }
+        else v = blob_of(a, key);
+        auto size = static_cast<UINT>(v.size());
+        add(&key, 16); add(&type, 4); add(&size, 4); add(v.data(), size);
+        kept++;
+    }
+    a->UnlockStore();
+    if (failed(r)) return r;
+    memcpy(all.data(), &STORE_MARK, 4);
+    memcpy(all.data() + 4, &kept, 4);
+    return to->Write({ all.data() }, static_cast<ULONG>(all.size()), { nullptr });
+}
+static HRESULT read_all(IStream *from, void *to, UINT size) {
+    ULONG got = 0;
+    HRESULT r = size ? from->Read({ static_cast<BYTE *>(to) }, size, { &got }) : S_OK;
+    return failed(r) ? r : got == size ? S_OK : E_FAIL;
+}
+static HRESULT MFDeserializeAttributesFromStream(IMFAttributes *a, DWORD, IStream *from) {
+    if (!a || !from) return E_POINTER;
+    UINT head[2] = {};
+    HRESULT r = read_all(from, head, sizeof head);
+    if (failed(r)) return r;
+    if (head[0] != STORE_MARK) return E_INVALIDARG;
+    r = a->DeleteAllItems();
+    for (UINT i = 0; i < head[1] && !failed(r); i++) {
+        struct { GUID key; DWORD type; UINT size; } of;
+        r = read_all(from, &of, sizeof of);
+        if (failed(r)) break;
+        if (of.size > 1u << 28) return E_INVALIDARG;
+        std::vector<uint8_t> v(size_t(of.size) + 2);
+        r = read_all(from, v.data(), of.size);
+        if (failed(r)) break;
+        auto as = [&]<class T>(T x) { if (of.size == sizeof x) memcpy(&x, v.data(), sizeof x); return x; };
+        if (of.type == VT_UI4) r = a->SetUINT32(of.key, as(UINT{}));
+        else if (of.type == VT_UI8) r = a->SetUINT64(of.key, as(uint64_t{}));
+        else if (of.type == VT_R8) r = a->SetDouble(of.key, as(double{}));
+        else if (of.type == VT_CLSID) r = a->SetGUID(of.key, as(GUID{}));
+        else if (of.type == VT_LPWSTR) r = a->SetString(of.key, { reinterpret_cast<const WCHAR *>(v.data()) });
+        else r = a->SetBlob(of.key, { v.data() }, of.size);
+    }
+    return r;
+}
+
 extern const std::vector<mbi_export> platform_exports = {
     { "MFCreateAsyncResult", reinterpret_cast<void *>(MFCreateAsyncResult_), mbi::function<decltype(&MFCreateAsyncResult_)>::types.at, mbi::function<decltype(&MFCreateAsyncResult_)>::refs.data(), 0 },
     MBI_EXPORT(MFInvokeCallback, MFInvokeCallback), MBI_EXPORT(MFPutWorkItem, MFPutWorkItem), MBI_EXPORT(MFPutWorkItem2, MFPutWorkItem2), MBI_EXPORT(MFPutWorkItemEx, MFPutWorkItemEx), MBI_EXPORT(MFPutWorkItemEx2, MFPutWorkItemEx2),
@@ -606,4 +758,6 @@ extern const std::vector<mbi_export> platform_exports = {
     MBI_EXPORT(MFInitMediaTypeFromVideoInfoHeader, MFInitMediaTypeFromVideoInfoHeader), MBI_EXPORT(MFInitMediaTypeFromVideoInfoHeader2, MFInitMediaTypeFromVideoInfoHeader2),
     MBI_EXPORT(MFCreate2DMediaBuffer, MFCreate2DMediaBuffer), MBI_EXPORT(MFCreateMediaBufferFromMediaType, MFCreateMediaBufferFromMediaType),
     MBI_EXPORT(MFCreateAudioMediaType, MFCreateAudioMediaType),
+    MBI_EXPORT(MFInitAMMediaTypeFromMFMediaType, MFInitAMMediaTypeFromMFMediaType), MBI_EXPORT(MFCreateAMMediaTypeFromMFMediaType, MFCreateAMMediaTypeFromMFMediaType),
+    MBI_EXPORT(MFSerializeAttributesToStream, MFSerializeAttributesToStream), MBI_EXPORT(MFDeserializeAttributesFromStream, MFDeserializeAttributesFromStream),
 };

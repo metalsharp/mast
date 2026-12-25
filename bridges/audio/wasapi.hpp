@@ -28,6 +28,9 @@ MBI_FORWARD(IAudioSessionNotification) MBI_FORWARD(IAudioVolumeDuckNotification)
 MBI_FORWARD(IAudioEndpointVolume) MBI_FORWARD(IAudioMeterInformation) MBI_FORWARD(IActivateAudioInterfaceCompletionHandler)
 MBI_FORWARD(IActivateAudioInterfaceAsyncOperation)
 
+MBI_FORWARD(IAudioFormatEnumerator) MBI_FORWARD(ISpatialAudioClient) MBI_FORWARD(ISpatialAudioObjectRenderStreamBase) MBI_FORWARD(ISpatialAudioObjectRenderStream)
+MBI_FORWARD(ISpatialAudioObjectBase) MBI_FORWARD(ISpatialAudioObject)
+
 struct IPropertyStore : IUnknown {
     virtual HRESULT GetCount(DWORD *count) = 0;
     virtual HRESULT GetAt(DWORD index, PROPERTYKEY *key) = 0;
@@ -197,6 +200,42 @@ struct IAudioMeterInformation : IUnknown {
 struct IActivateAudioInterfaceAsyncOperation : IUnknown { virtual HRESULT GetActivateResult(HRESULT *result, IUnknown **out) = 0; };
 struct IActivateAudioInterfaceCompletionHandler : IUnknown { virtual HRESULT ActivateCompleted(IActivateAudioInterfaceAsyncOperation *operation) = 0; };
 
+// Spatial sound.
+struct IAudioFormatEnumerator : IUnknown {
+    virtual HRESULT GetCount(UINT *count) = 0;
+    virtual HRESULT GetFormat(UINT index, mbi::out<WAVEFORMATEX *> format) = 0;
+};
+struct ISpatialAudioClient : IUnknown {
+    virtual HRESULT GetStaticObjectPosition(int32_t type, float *x, float *y, float *z) = 0;
+    virtual HRESULT GetNativeStaticObjectTypeMask(int32_t *mask) = 0;
+    virtual HRESULT GetMaxDynamicObjectCount(UINT *count) = 0;
+    virtual HRESULT GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **out) = 0;
+    virtual HRESULT GetMaxFrameCount(const WAVEFORMATEX *format, UINT *frames) = 0;
+    virtual HRESULT IsAudioObjectFormatSupported(const WAVEFORMATEX *format) = 0;
+    virtual HRESULT IsSpatialAudioStreamAvailable(const GUID &stream, const PROPVARIANT *more) = 0;
+    virtual HRESULT ActivateSpatialAudioStream(mbi::in<PROPVARIANT> parameters, const GUID &iid, mbi::any out) = 0;
+};
+struct ISpatialAudioObjectRenderStreamBase : IUnknown {
+    virtual HRESULT GetAvailableDynamicObjectCount(UINT *count) = 0;
+    virtual HRESULT GetService(const GUID &iid, mbi::any out) = 0;
+    virtual HRESULT Start() = 0;
+    virtual HRESULT Stop() = 0;
+    virtual HRESULT Reset() = 0;
+    virtual HRESULT BeginUpdatingAudioObjects(UINT *dynamic, UINT *frames) = 0;
+    virtual HRESULT EndUpdatingAudioObjects() = 0;
+};
+struct ISpatialAudioObjectRenderStream : ISpatialAudioObjectRenderStreamBase { virtual HRESULT ActivateSpatialAudioObject(int32_t type, ISpatialAudioObject **out) = 0; };
+struct ISpatialAudioObjectBase : IUnknown {
+    virtual HRESULT GetBuffer(mbi::out<BYTE *> buffer, UINT *bytes) = 0;
+    virtual HRESULT SetEndOfStream(UINT frames) = 0;
+    virtual HRESULT IsActive(BOOL *active) = 0;
+    virtual HRESULT GetAudioObjectType(int32_t *type) = 0;
+};
+struct ISpatialAudioObject : ISpatialAudioObjectBase {
+    virtual HRESULT SetPosition(float x, float y, float z) = 0;
+    virtual HRESULT SetVolume(float volume) = 0;
+};
+
 MBI_INTERFACE(IPropertyStore, IUnknown, "886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99", GetCount, GetAt, GetValue, SetValue, Commit)
 MBI_INTERFACE(IMMNotificationClient, IUnknown, "7991EEC9-7E89-4D85-8390-6C703CEC60C0", OnDeviceStateChanged, OnDeviceAdded, OnDeviceRemoved, OnDefaultDeviceChanged, OnPropertyValueChanged)
 MBI_INTERFACE(IMMDevice, IUnknown, "D666063F-1587-4E43-81F1-B948E807363F", Activate, OpenPropertyStore, GetId, GetState)
@@ -227,3 +266,9 @@ MBI_INTERFACE(IAudioEndpointVolume, IUnknown, "5CDF2C82-841E-4546-9722-0CF740782
 MBI_INTERFACE(IAudioMeterInformation, IUnknown, "C02216F6-8C67-4B5B-9D00-D008E73E0064", GetPeakValue, GetMeteringChannelCount, GetChannelsPeakValues, QueryHardwareSupport)
 MBI_INTERFACE(IActivateAudioInterfaceAsyncOperation, IUnknown, "72A22D78-CDE4-431D-B8CC-843A71199B6D", GetActivateResult)
 MBI_INTERFACE(IActivateAudioInterfaceCompletionHandler, IUnknown, "41D949AB-9862-444A-80F6-C261334DA5EB", ActivateCompleted)
+MBI_INTERFACE(IAudioFormatEnumerator, IUnknown, "DCDAA858-895A-4A22-A5EB-67BDA506096D", GetCount, GetFormat)
+MBI_INTERFACE(ISpatialAudioClient, IUnknown, "BBF8E066-AAAA-49BE-9A4D-FD2A858EA27F", GetStaticObjectPosition, GetNativeStaticObjectTypeMask, GetMaxDynamicObjectCount, GetSupportedAudioObjectFormatEnumerator, GetMaxFrameCount, IsAudioObjectFormatSupported, IsSpatialAudioStreamAvailable, ActivateSpatialAudioStream)
+MBI_INTERFACE(ISpatialAudioObjectRenderStreamBase, IUnknown, "FEAAF403-C1D8-450D-AA05-E0CCEE7502A8", GetAvailableDynamicObjectCount, GetService, Start, Stop, Reset, BeginUpdatingAudioObjects, EndUpdatingAudioObjects)
+MBI_INTERFACE(ISpatialAudioObjectRenderStream, ISpatialAudioObjectRenderStreamBase, "BAB5F473-B423-477B-85F5-B5A332A04153", ActivateSpatialAudioObject)
+MBI_INTERFACE(ISpatialAudioObjectBase, IUnknown, "CCE0B8F2-8D4D-4EFB-A8CF-3D6ECF1C30E0", GetBuffer, SetEndOfStream, IsActive, GetAudioObjectType)
+MBI_INTERFACE(ISpatialAudioObject, ISpatialAudioObjectBase, "DDE28967-521B-46E5-8F00-BD6F2BC8AB1D", SetPosition, SetVolume)
