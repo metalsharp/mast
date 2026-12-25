@@ -99,7 +99,9 @@ const X_HOST: u64 = 120;
 const X_PROCESS: u64 = 128;
 const X_THREAD: u64 = 136;
 const X_WHEN: u64 = 144;
-const STAND: u64 = 160;
+/// When a shared surface was last shown.
+const X_SHOWN: u64 = 160;
+const STAND: u64 = 168;
 
 // The process's own record of all this, at FOREIGN.
 const P_TABLE: u64 = 0;
@@ -571,12 +573,9 @@ fn entry<S: Sys>(s: &S, e: u64) {
         POST => window::post(s, w, message, wp, arrived(s, lp)),
         INPUT => window::input_from(s, w, message, wp, lp, more),
         PRESENT => {
-            let r = peek(w + W_SHARED);
-            let t = table(s);
-            s.lock_word(t + T_LOCK, true);
-            poke(r + R_DIRTY, 0);
-            s.unlock_word(t + T_LOCK);
-            window::present_window(s, w);
+            // One picture a frame: who draws faster than that would keep this process at copying, and its threads from the lock.
+            let x = peek(w + W_STAND);
+            if x != 0 && s.ticks() - peek(x + X_SHOWN) < 160000 { window::changed(s, w); } else { window::present_window(s, w); }
         }
         INVALIDATE => {
             let area = if more & 8 != 0 { 0 } else { region::of(Rect::new(low(wp), high(wp), low(lp), high(lp))) };
@@ -1240,6 +1239,42 @@ pub fn input<S: Sys>(s: &S, w: u64, message: u64, wp: u64, lp: u64, more: u64) {
 // Surfaces that two processes draw in.
 
 fn round_page(size: u64) -> u64 { round_up(size, 0x4000) }
+/// After its pixels a shared surface has a lock, which who draws a picture in it or shows it has meanwhile: else the Mac shows the
+/// upper half of one picture and the lower half of the next, as with Chromium, whose pages are drawn by a process of their own.
+fn surface_lock(p: u64, sw: u64, sh: u64) -> u64 { p + round_up(4 * sw * sh, 8) }
+fn surface_size(sw: u64, sh: u64) -> u64 { round_page(round_up(4 * sw * sh, 8) + 8) }
+/// Takes the lock of the surface that the window `w` is in, if that is shared: where the lock is, for `let_go`, or 0. Nothing that
+/// could map another surface may happen until then.
+pub fn hold<S: Sys>(s: &S, w: u64) -> u64 {
+    if w == 0 { return 0; }
+    let top = window::top_of(s, w);
+    let x = peek(top + W_STAND);
+    if x == 0 || peek(x + X_MAP) == 0 { return 0; }
+    let at = surface_lock(peek(x + X_MAP), peek(top + W_SW), peek(top + W_SH));
+    s.lock_word(at, true);
+    at
+}
+pub fn let_go<S: Sys>(s: &S, at: u64) { if at != 0 { s.unlock_word(at); } }
+/// Whether another process's window has a new surface, so that what is drawn in this one is lost. For who has the lock.
+pub fn stale<S: Sys>(s: &S, w: u64) -> bool {
+    if w == 0 { return false; }
+    let top = window::top_of(s, w);
+    if !is(top) || peek(top + W_STAND) == 0 { return false; }
+    let r = peek(top + W_SHARED);
+    let number = peek(r + R_SURFACE);
+    peek(r + R_HANDLE) == handle(top) && number != 0 && number != peek(peek(top + W_STAND) + X_SURFACE)
+}
+/// This window of this process is about to be shown: what is drawn in it from now on by others is for the next time.
+pub fn showing<S: Sys>(s: &S, w: u64) -> u64 {
+    let x = peek(w + W_STAND);
+    if x == 0 || is(w) || peek(x + X_MAP) == 0 { return 0; }
+    let t = table(s);
+    s.lock_word(t + T_LOCK, true);
+    poke(peek(w + W_SHARED) + R_DIRTY, 0);
+    s.unlock_word(t + T_LOCK);
+    poke(x + X_SHOWN, s.ticks());
+    hold(s, w)
+}
 /// Moves the surface of a window of this process into memory that others can map, and gives its number.
 fn share_surface<S: Sys>(s: &S, w: u64) -> u64 {
     if peek(w + W_PIXELS) == 0 || peek(w + W_SLOT) == 0 { return 0; }
@@ -1259,7 +1294,7 @@ fn share_surface<S: Sys>(s: &S, w: u64) -> u64 {
 fn new_surface<S: Sys>(s: &S, w: u64, sw: u64, sh: u64) -> u64 {
     let x = peek(w + W_STAND);
     let number = peek(x + X_SURFACE) + 1;
-    let size = round_page(4 * sw * sh);
+    let size = surface_size(sw, sh);
     let n = name(s, 112, handle(w), number);
     let Ok((fd, _, had)) = s.share(n, size) else { return 0; };
     if had < size && s.resize(fd, size).is_err() { s.unshare(n, fd); return 0; }
@@ -1286,8 +1321,12 @@ pub fn resize_surface<S: Sys>(s: &S, w: u64, sw: u64, sh: u64) -> u64 {
     let (old, size, fd, number) = (peek(x + X_MAP), peek(x + X_SIZE), peek(x + X_FD), peek(x + X_SURFACE));
     let p = new_surface(s, w, sw, sh);
     if p == 0 { return 0; }
+    // Who draws in the old one is done with a picture before this, or sees after it that there is a new one, see `stale`.
+    let lock = surface_lock(old, peek(w + W_SW), peek(w + W_SH));
+    s.lock_word(lock, true);
     window::copy_surface(p, sw, sh, old, peek(w + W_SW), peek(w + W_SH));
     announce(s, w, sw, sh);
+    s.unlock_word(lock);
     // Who draws in the old one still has it, until it sees that there is a new one.
     s.unmap_shared(old, size);
     s.unshare(name(s, 112, handle(w), number), fd);
@@ -1323,7 +1362,7 @@ fn surface<S: Sys>(s: &S, top: u64) {
         if !there || number == 0 || (number == peek(x + X_SURFACE) && peek(x + X_MAP) != 0) { return; }
         drop_surface(s, top);
         if let Ok((fd, size)) = s.open_shared(name(s, 112, handle(top), number)) {
-            if size >= 4 * sw * sh {
+            if size >= surface_size(sw, sh) {
                 if let Ok(p) = s.map_shared(fd, size) {
                     poke(x + X_SURFACE, number);
                     poke(x + X_MAP, p);

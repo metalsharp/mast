@@ -696,7 +696,9 @@ primary one's mode can be changed. A window whose client area covers the program
 opacity, a color that is seen through, or a picture with alpha. `tests/display/run.sh` checks them, and photographs the windows.
 
 A picture that a program draws itself goes to its window as an IOSurface, whose colors the graphics chip matches, and only
-the newest one waits for the main thread (`present` in `host/ui.m`). So a program that draws faster than the Mac shows, as Chromium's pages do, doesn't fall behind.
+the newest one waits for the main thread (`present` in `host/ui.m`). So a program that draws faster than the Mac shows, as Chromium's pages do, doesn't fall behind. A window that
+  another process draws in, as Chromium's pages are drawn, has its picture in memory that both share, with a lock, so that no half-drawn one
+  is shown, and is shown once a frame however often it is drawn.
 
 In full screen, or with raw input, Command is a key like another. Elsewhere Command with C, V, X, Z, A, S or Y is Control's.
 

@@ -54,6 +54,11 @@ for c in x86_64 i686; do
   $c-w64-mingw32-gcc -O1 -Wall "$here/limits.c" -o "$out/program/limits-$c.exe"
   MAST_INPUT_SCRIPT="$PWD/$out/limits.script" MAST_FULL_SCREEN=window MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/limits-$c.exe" || code=$((code + 1))
 done
+# A window that another process draws in without a pause.
+for c in x86_64 i686; do
+  $c-w64-mingw32-gcc -O2 -Wall "$here/shared.c" -o "$out/program/shared-$c.exe" -lgdi32
+  MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/shared-$c.exe" || code=$((code + 1))
+done
 # The taskbar's button, on the Dock, whose log says what it would show; the display's ramp; the power; streams on files.
 for c in x86_64 i686; do
   $c-w64-mingw32-gcc -O1 -Wall "$here/dock.c" -o "$out/program/dock-$c.exe" -lole32 -luuid -lshlwapi -lgdi32
