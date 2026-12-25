@@ -126,13 +126,13 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
 - (void)quitIfIdle { if (running == 0) [NSApp terminate:nil]; }
 
 #ifndef MAST_APP_STUB
-// The files where add-ons for every program put theirs.
+// What is where add-ons for every program put theirs, but for the folder where DirectX's setup has its own parts from its start on.
 - (NSSet *)addedFiles:(mast_container *)container {
     NSMutableSet *all = [NSMutableSet set];
     NSString *place = [NSString stringWithUTF8String:mast.container_path(container)];
     for (NSString *folder in @[@"Windows/System32", @"Windows/SysWOW64", @"Windows/WinSxS", @"Windows/Installer", @"Program Files", @"Program Files (x86)"]) {
         NSString *whole = [place stringByAppendingPathComponent:folder];
-        for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:whole error:nil]) if (![name hasPrefix:@"."]) [all addObject:[whole stringByAppendingPathComponent:name]];
+        for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:whole error:nil]) if (![name hasPrefix:@"."] && [name caseInsensitiveCompare:@"directx"]) [all addObject:[whole stringByAppendingPathComponent:name]];
     }
     return all;
 }
@@ -189,7 +189,8 @@ static NSArray *arguments_of(NSString *command, NSString *link) {
         note("ended", [kept fileSystemRepresentation], code);
 #ifndef MAST_APP_STUB
         if (shared) {
-            BOOL more = ![[self addedFiles:shared] isSubsetOfSet:before];
+            // ERROR_SUCCESS_REBOOT_REQUIRED and ERROR_SUCCESS_REBOOT_INITIATED are successes too.
+            BOOL more = (code == 0 || code == 3010 || code == 1641) && ![[self addedFiles:shared] isSubsetOfSet:before];
             mast.container_free(shared);
             if (more) [self tellInstalled:kept];
         }
