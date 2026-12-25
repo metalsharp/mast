@@ -37,3 +37,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `K32QueryWorkingSetEx` | kernelbase.dll, kernel32.dll | partial | `runtime/src/k_memory.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex) | – | Waits | Waits |
 | `keybd_event` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-keybd_event) | – | Waits | Waits |
 | `KillTimer` | user32.dll | implemented | `runtime/src/timers.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-killtimer) | – | Waits | Waits |
+| `KiRaiseUserExceptionDispatcher` | ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
+| `KiUserApcDispatcher` | ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
+| `KiUserCallbackDispatcher` | ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
+| `KiUserExceptionDispatcher` | ntdll.dll | partial | `runtime/src/exception.rt` | no page of its own | – | Waits | Waits |

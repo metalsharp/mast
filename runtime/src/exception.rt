@@ -87,6 +87,36 @@ pub fn capture_at(t: u64, to: u64) {
     poke32(to + C_FLOAT + 0x18, peek(t + MXCSR));
     poke32(to + C_FLOAT + 0x1C, 0xFFFF);
     copy(to + C_XMM, t + VECTORS, 256);
+    copy(to + C_DEBUG, t + DEBUG, 48);
+}
+/// Where a CONTEXT has Dr0 to Dr3, Dr6 and Dr7.
+pub const C_DEBUG: u64 = 0x48;
+/// The debug registers from six words. Those on data, whose kind isn't 0, are kept and never met.
+pub fn take_debug(t: u64, six: &[u64; 6]) {
+    for i in 0..6u64 {
+        let at = t + DEBUG + 8 * i;
+        if peek(at) != six[i as usize] { poke(at, six[i as usize]); if i != 4 { poke(t + DEBUG_CHANGED, 1); } }
+    }
+}
+/// Tells the processor which instructions threads have breakpoints on, if that changed by a CONTEXT that this thread got.
+pub fn settle_breaks<S: Sys>(s: &S, t: u64) {
+    if peek(t + DEBUG_CHANGED) == 0 { return; }
+    poke(t + DEBUG_CHANGED, 0);
+    let list = scratch(s, 120);
+    let mut n = 0u64;
+    let mut one = s.p(THREADS);
+    while one != 0 {
+        let control = peek(one + DEBUG + 40);
+        for i in 0..4u64 {
+            if (control >> ((2 * i) as u32)) & 3 == 0 || (control >> ((16 + 4 * i) as u32)) & 3 != 0 { continue; }
+            let at = peek(one + DEBUG + 8 * i);
+            let mut k = 0u64;
+            while k < n && peek(list + 8 * k) != at { k += 1; }
+            if k == n && n < 15 { poke(list + 8 * n, at); n += 1; }
+        }
+        one = peek(one + NEXT_THREAD);
+    }
+    s.breaks(list, n);
 }
 
 /// Takes the processor's state from a CONTEXT, as far as its flags say.
@@ -99,6 +129,12 @@ pub fn restore_at(t: u64, from: u64) {
         poke(t + RIP, peek(from + C_RIP));
         poke(t + RSP, peek(from + C_RSP));
         poke(t + FLAGS, (peek32(from + C_EFLAGS) & 0x244DD5) | 0x202);
+        // RF: the instruction runs, breakpoint or not.
+        poke(t + DEBUG_ONCE, if peek32(from + C_EFLAGS) & 0x10000 != 0 { peek(from + C_RIP) } else { 0 });
+    }
+    if flags & 0x10 != 0 {
+        let d = from + C_DEBUG;
+        take_debug(t, &[peek(d), peek(d + 8), peek(d + 16), peek(d + 24), peek(d + 32), peek(d + 40)]);
     }
     if flags & 2 != 0 {
         let sp = peek(t + RSP);
@@ -466,6 +502,39 @@ pub fn dispatch<S: Sys>(s: &S, record: u64, context: u64) -> ! {
         if crate::debug::raised(s, record, true) { s.resume(); }
     }
     if s.narrow() { crate::narrow_exception::dispatch(s, record); }
+    if !s.arm() && crate::threads::on_the_way(s, EXCEPTION_THUNK) { by_the_program(s, record, context); }
+    offer(s, record, context)
+}
+/// Where an EXCEPTION_RECORD is from the CONTEXT that Windows leaves on the stack for KiUserExceptionDispatcher, at the stack
+/// pointer. Between the two is what tells of an extended state.
+const RECORD_BEHIND: u64 = 0x4F0;
+/// Enters the exception at KiUserExceptionDispatcher, where the program has code of its own now, as profilers and overlays put there.
+/// It comes back if the stack has no room, and else goes on in the function below, if that code calls what was there.
+fn by_the_program<S: Sys>(s: &S, record: u64, context: u64) {
+    let size = RECORD_BEHIND + RECORD_SIZE + 0x18;
+    let sp = sp_of(s, context);
+    if sp < s.t(STACK_LOW) + size + 0x1000 || sp > s.t(STACK_HIGH) { return; }
+    let at = (sp - size) & !15;
+    if s.span(at, size, WRITE).is_err() { return; }
+    copy(at, context, CONTEXT_SIZE);
+    fill(at + CONTEXT_SIZE, 0, RECORD_BEHIND - CONTEXT_SIZE);
+    copy(at + RECORD_BEHIND, record, RECORD_SIZE);
+    s.set_t(RSP, at);
+    s.set_t(RIP, s.p(EXCEPTION_THUNK));
+    s.resume()
+}
+/// KiUserExceptionDispatcher: nothing calls it. The stack pointer is at the CONTEXT, and the record behind that.
+pub fn KiUserExceptionDispatcher<S: Sys>(s: &S) -> Answer {
+    let at = s.t(RSP);
+    s.span(at, RECORD_BEHIND + RECORD_SIZE, READ)?;
+    let (record, context) = (scratch(s, RECORD_SIZE), scratch(s, CONTEXT_SIZE));
+    copy(context, at, CONTEXT_SIZE);
+    copy(record, at + RECORD_BEHIND, RECORD_SIZE);
+    // The handlers' frames begin below where the exception was.
+    restore(s, context);
+    offer(s, record, context)
+}
+fn offer<S: Sys>(s: &S, record: u64, context: u64) -> ! {
     match ask(s, record, context) {
         Ok(at) => { restore(s, at); s.resume() }
         // The stack itself can't be used, or handlers fail in turn.
@@ -763,6 +832,7 @@ pub fn stopped<S: Sys>(s: &S, stop: u64) {
         6 => raise(s, INTEGER_DIVIDE_BY_ZERO, 0, &[]),
         7 => { s.set_t(RIP, pc - 1); raise(s, BREAKPOINT, 0, &[0]) }
         8 => { s.set_t(FLAGS, s.t(FLAGS) & !0x100); raise(s, SINGLE_STEP, 0, &[]) }
+        16 => raise(s, SINGLE_STEP, 0, &[]),
         9 => raise(s, float_code(s.t(MXCSR)), 0, &[0, s.t(MXCSR)]),
         10 => raise(s, ACCESS_VIOLATION, 0, &[0, 0xFFFFFFFFFFFFFFFF]),
         11 => match s.t(FAULT_AT) {

@@ -112,14 +112,20 @@ uint64_t mast_many_files(void) {
 
 // How many units of 100 ns a turn of the processor's counter is, as a fraction of 2^64, rounded up. With it the program's
 // own code makes of rdtsc what clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100 is. 0 where the two aren't the same clock.
+// The program's rdtsc is some bits ahead of the Mac's counter, see `stamp_shift` in cpu/src/integer.rt.
+static int ahead(uint64_t rate) { int shift = 0; while (shift < 8 && rate << shift <= 2000000000) shift++; return shift; }
+uint64_t mast_counter_rate(void) { uint64_t rate; __asm__("mrs %0, cntfrq_el0" : "=r"(rate)); return rate << ahead(rate); }
 uint64_t mast_counter_scale(void) {
     uint64_t rate, count;
     __asm__("mrs %0, cntfrq_el0" : "=r"(rate));
+    int shift = ahead(rate);
+    rate <<= shift;
     if (rate <= 10000000) return 0;
     uint64_t scale = (uint64_t)((((unsigned __int128)10000000 << 64) + rate - 1) / rate);
     for (int i = 0; i < 8; i++) {
         uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100;
         __asm__ volatile("isb\n mrs %0, cntvct_el0\n isb" : "=r"(count));
+        count <<= shift;
         uint64_t after = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100, made = (uint64_t)((unsigned __int128)count * scale >> 64);
         if (made >= before && made <= after) return scale;
     }

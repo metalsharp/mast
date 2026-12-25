@@ -334,6 +334,15 @@ module rtl
 DbgUiRemoteBreakin void(ptr) implemented -
 RtlUserThreadStart void(ptr,ptr) implemented -
 LdrInitializeThunk void(ptr,ptr) partial -
+module exception
+KiUserExceptionDispatcher void() partial -
+module nt
+KiUserApcDispatcher void() partial -
+KiUserCallbackDispatcher void() partial -
+KiRaiseUserExceptionDispatcher status() partial -
+NtContinueEx status(ptr,ptr) partial -
+NtQueueApcThreadEx status(handle,handle,ptr,ptr,ptr,ptr) partial -
+module rtl
 RtlFindMessage status(ptr,u32,u32,u32,ptr) implemented -
 RtlFindCharInUnicodeString status(u32,ptr,ptr,ptr) partial -
 module odds

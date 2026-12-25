@@ -253,6 +253,11 @@ _x86_host_counter:
     mrs x0, cntvct_el0
     ret
 
+.globl _x86_host_rate
+_x86_host_rate:
+    mrs x0, cntfrq_el0
+    ret
+
 // With a tape, see host/tape.c: the function at x86_tape gets 0 for the counter, and 1 with the address of the thread's word that stops
 // its code for `pause`.
 .globl _x86_host_stamp

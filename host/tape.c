@@ -876,7 +876,8 @@ u64 tape_nanosleep(u64 a, u64 b) {
 
 u64 tape_clock(u64 which) { return off() ? clock_gettime_nsec_np((clockid_t)which) : ANSWER(T_CLOCK, which, 0, clock_gettime_nsec_np((clockid_t)which)); }
 u64 tape_mach_time(void) { return off() ? mach_absolute_time() : ANSWER(T_CLOCK, 100, 0, mach_absolute_time()); }
-extern u64 mast_counter_scale(void);
+extern u64 mast_counter_scale(void), mast_counter_rate(void);
+u64 tape_counter_rate(void) { return off() ? mast_counter_rate() : ANSWER(T_CLOCK, 101, 0, mast_counter_rate()); }
 // 0: the program doesn't make the time of the counter by itself.
 u64 tape_counter_scale(void) { return mast_tape && !me.aside ? 0 : mast_counter_scale(); }
 u64 tape_random(u64 to, u64 size) { if (off()) { arc4random_buf(P(to), size); return 0; } ANSWER(T_RANDOM, size, 0, (arc4random_buf(P(to), size), 0)); keep(to, size); return 0; }

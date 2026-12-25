@@ -26,7 +26,7 @@
 use core::operations::{compare_exchange, copy_nonoverlapping, load, store};
 use crate::emit::*;
 use crate::host;
-use crate::decode::{Insn, decode_at, point};
+use crate::decode::{Insn, decode_any, point};
 use crate::memory::{EXECUTE, GUARD, allowed, peek};
 use crate::state::{Cpu, FAULT_AT, PAGES, RIP, Stop};
 use crate::translate::{self, PAST_SAFEPOINT, CHECK_KINDS, WIDE_KINDS, EXIT_BRANCH, EXIT_CALL, EXIT_CALL_ONWARD, EXIT_INDIRECT, EXIT_INTERPRET, EXIT_ONWARD, EXIT_RETURN, EXIT_SAFEPOINT, EXIT_TAKEN, EXIT_TAKEN_ONWARD, EXIT_STOP, LAST_EXIT, T, exit_slot};
@@ -128,6 +128,9 @@ const MANY_HERES: u64 = 1 << 16;
 /// Of each generation: where its last block ends, and how many times it was dropped.
 const ENDS: u64 = 384;
 const SERIALS: u64 = 640;
+/// How many addresses of instructions threads have breakpoints on by their debug registers, and those, see `breaks`.
+const BREAKS: u64 = 896;
+const MOST_BREAKS: u64 = 15;
 const RECORD: u64 = 1024;
 const KNOWN_PLACES: u64 = 1 << 14;
 const KNOWN_RECORDS: u64 = 1 << 15;
@@ -296,6 +299,8 @@ fn make() -> u64 {
     put_exits(r, cache, exits, table);
     put_exits(r, cache.wrapping_add(part.wrapping_mul(gens)), exits.wrapping_add(gens.wrapping_mul(EXIT_TABLE)), table);
     host::writable(0);
+    // The place that the address 0 is looked for at, see `vacate`.
+    set(table.wrapping_add(8), get(r.wrapping_add(HERE)));
     set(r.wrapping_add(AT), cache.wrapping_add(EXIT_ROOM));
     r
 }
@@ -480,6 +485,8 @@ fn enlist(r: u64, rip: u64, code: u64) {
 /// nothing was dropped meanwhile. If something was, what it was made of may have changed, and it is made again with
 /// the lock.
 pub fn find(cpu: Cpu, r: u64, rip: u64) -> u64 {
+    // Nothing can be in the first 64 KB, and the table takes the addresses 0 and 1 for places without any.
+    if rip < 0x10000 { return get(r.wrapping_add(HERE)); }
     let code = lookup(r, rip);
     if code != 0 { return code; }
     host::lock();
@@ -606,7 +613,7 @@ pub fn known(cpu: Cpu, r: u64, insn: &mut Insn) -> Stop {
     let table = get(r.wrapping_add(KNOWN));
     let whole = rip & 0xFFF <= 0xFF0 && allowed(cpu.get(PAGES), rip) & (EXECUTE | GUARD) == EXECUTE;
     if table == 0 || !whole {
-        match decode_at(cpu, rip) { Ok(it) => { *insn = it; } Err(stop) => return stop }
+        match decode_any(cpu, rip) { Ok(it) => { *insn = it; } Err(stop) => return stop }
         return 0;
     }
     let (low, high) = (peek(rip, 3), peek(rip.wrapping_add(8), 3));
@@ -624,7 +631,7 @@ pub fn known(cpu: Cpu, r: u64, insn: &mut Insn) -> Stop {
         point(cpu, insn);
         return 0;
     }
-    match decode_at(cpu, rip) { Ok(it) => { *insn = it; } Err(stop) => return stop }
+    match decode_any(cpu, rip) { Ok(it) => { *insn = it; } Err(stop) => return stop }
     // Another thread may have written the bytes since: what was decoded has to be what was read.
     if place == 0 || peek(rip, 3) != low || peek(rip.wrapping_add(8), 3) != high { return 0; }
     host::lock();
@@ -786,6 +793,8 @@ fn vacate(r: u64, e: u64) {
     let mut i = e.wrapping_sub(table) >> 4;
     let next = table.wrapping_add(((i.wrapping_add(1)) & (ENTRIES - 1)) << 4);
     set(e, GONE);
+    // Whoever goes to the address 0 or 1 finds a place without any address by it, and the interpreter in it.
+    set(e.wrapping_add(8), get(r.wrapping_add(HERE)));
     more(r, TOMBS);
     if get(next) != 0 { return; }
     let mut tries = 0u64;
@@ -818,6 +827,7 @@ fn close_gap(r: u64, e: u64) {
         hole = i;
     }
     set(table.wrapping_add(hole << 4), 0);
+    set(table.wrapping_add(hole << 4).wrapping_add(8), get(r.wrapping_add(HERE)));
 }
 
 /// Makes `before`, a node's number and 1, the one before the node `n`, which is its number and 1 too.
@@ -1176,6 +1186,55 @@ pub fn forget_range(state: u64, address: u64, size: u64) -> u64 {
     0
 }
 
+/// x86_breaks(state, list, count): the addresses that breakpoints of any thread's debug registers are on, from now on. Code is
+/// shared by all threads, so it ends before each of them, and there the interpreter looks whether the breakpoint is this thread's.
+pub fn breaks(state: u64, list: u64, count: u64) -> u64 {
+    let r = translator();
+    if r == 0 { return 0; }
+    let n = if count > MOST_BREAKS { MOST_BREAKS } else { count };
+    let mut old = [0u64; 15];
+    host::lock();
+    let before = get(r.wrapping_add(BREAKS));
+    let mut i = 0u64;
+    while i < before { old[i as usize] = get(r.wrapping_add(BREAKS + 8).wrapping_add(i << 3)); i = i.wrapping_add(1); }
+    i = 0;
+    while i < n { set(r.wrapping_add(BREAKS + 8).wrapping_add(i << 3), get(list.wrapping_add(i << 3))); i = i.wrapping_add(1); }
+    set(r.wrapping_add(BREAKS), n);
+    host::unlock();
+    i = 0;
+    while i < before { forget_range(state, old[i as usize], 1); i = i.wrapping_add(1); }
+    i = 0;
+    while i < n { forget_range(state, get(list.wrapping_add(i << 3)), 1); i = i.wrapping_add(1); }
+    n
+}
+pub fn breaks_at(rip: u64) -> bool {
+    let r = get(host::global());
+    if r == 0 || r == 0xFFFFFFFFFFFFFFFF { return false; }
+    let n = get(r.wrapping_add(BREAKS));
+    let mut i = 0u64;
+    while i < n { if get(r.wrapping_add(BREAKS + 8).wrapping_add(i << 3)) == rip { return true; } i = i.wrapping_add(1); }
+    false
+}
+/// Whether the thread stops before the instruction at RIP. SDM 3B, 19.2: bits 2i and 2i+1 of Dr7 enable the breakpoint i, bits 16+4i
+/// and 17+4i are 0 for one on an instruction, and Dr6 tells which it was.
+pub fn breaks_here(cpu: Cpu, r: u64) -> bool {
+    if get(r.wrapping_add(BREAKS)) == 0 { return false; }
+    let rip = cpu.get(crate::state::RIP);
+    let control = cpu.get(crate::state::DEBUG_CONTROL);
+    let mut met = 0u64;
+    let mut i = 0u64;
+    while i < 4 {
+        if (control >> ((i << 1) as u32)) & 3 != 0 && (control >> ((16 + (i << 2)) as u32)) & 3 == 0 && cpu.get(crate::state::DEBUG.wrapping_add(i << 3)) == rip { met |= 1 << (i as u32); }
+        i = i.wrapping_add(1);
+    }
+    if met == 0 { return false; }
+    let once = cpu.get(crate::state::DEBUG_ONCE);
+    cpu.set(crate::state::DEBUG_ONCE, 0);
+    if once == rip { return false; }
+    cpu.set(crate::state::DEBUG_STATUS, 0xFFFF0FF0 | met);
+    true
+}
+
 /// After EXIT_STOP: the stop, and for syscall what the interpreter also does, see `integer`.
 pub fn stopped(cpu: Cpu) -> u64 {
     let stop = cpu.get(SITE);
@@ -1273,7 +1332,7 @@ pub fn version() -> u64 {
     translator();
     let r = get(host::global());
     let narrow = if r == 0 { 0 } else { get(r.wrapping_add(MODE)) };
-    (crate::ops::SOURCES << 2) | (narrow << 1) | host::alternate()
+    ((crate::ops::SOURCES ^ crate::integer::stamp_shift()) << 2) | (narrow << 1) | host::alternate()
 }
 
 fn word_at(at: u64) -> u64 { let w: u32 = unsafe { load(at as usize as *const u32) }; w as u64 }
@@ -1655,6 +1714,8 @@ const BATCH_ROOM: u64 = 1 << 20;
 /// other and to what is there already are made straight before any thread can get to them.
 fn fetch(cpu: Cpu, r: u64, rip: u64) -> u64 {
     let mut shelf = get(r.wrapping_add(SHELVES));
+    // What was translated ahead knows of no breakpoints.
+    if get(r.wrapping_add(BREAKS)) != 0 { return 0; }
     // What was translated ahead has no wide forms.
     if wide_page(r, rip) || wide_page(r, rip.wrapping_add(LONGEST)) { return 0; }
     while shelf != 0 {

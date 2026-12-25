@@ -202,6 +202,9 @@ uint64_t mast_intel_spawn(pid_t *id, const char *path, const void *actions, cons
 uint64_t (*x86_unpacker)(uint8_t *, uint64_t, const uint8_t *, uint64_t);
 uint64_t mast_opcodes(void) { return 0; }
 uint64_t mast_forms(void) { return 0; }
+uint64_t x86_breaks(uint64_t *t, const uint64_t *list, uint64_t n) { (void)t; (void)list; (void)n; return 0; }
+// Rosetta's CPUID tells the program the speed.
+uint64_t mast_counter_rate(void) { return 0; }
 uint64_t x86_forget(uint64_t *t, uint64_t at, uint64_t size) { (void)t; (void)at; (void)size; return 0; }
 uint64_t x86_plain(uint64_t *t, uint64_t at, uint64_t size) { (void)t; (void)at; (void)size; return 0; }
 uint64_t x86_alias(uint64_t *t, uint64_t a, uint64_t b) { (void)t; (void)a; (void)b; return 0; }

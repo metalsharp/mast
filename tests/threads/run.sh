@@ -32,6 +32,9 @@ for compiler in x86_64 i686; do
   "$mast" run "$out/top-$compiler.exe" || failed=$((failed + 1))
   $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/before.c -o "$out/before-$compiler.exe"
   "$mast" run "$out/before-$compiler.exe" || failed=$((failed + 1))
+  $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/breaks.c -o "$out/breaks-$compiler.exe"
+  echo "breakpoints of the debug registers and the processor's speed, $compiler:"
+  "$mast" run "$out/breaks-$compiler.exe" || failed=$((failed + 1))
   echo "functions left without a return, $compiler:"
   (cd "$out" && MAST_DOCK_LOG="$out/dock" MAST_BUNDLES="$out/bundles" "$mast" run "left-$compiler.exe") || failed=$((failed + 1))
   bits=$([ $compiler = i686 ] && echo 32 || echo 64)
