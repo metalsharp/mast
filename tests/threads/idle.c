@@ -18,6 +18,39 @@ static ULONGLONG spent(void) {
     GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u);
     return ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);
 }
+// What 20000 waits take that end at once, in units of 100 ns.
+static LONGLONG waits(HANDLE e) {
+    LARGE_INTEGER from, to, each;
+    QueryPerformanceFrequency(&each);
+    QueryPerformanceCounter(&from);
+    for (int i = 0; i < 20000; i++) { WaitForSingleObject(e, 0); SetEvent(e); }
+    QueryPerformanceCounter(&to);
+    return (to.QuadPart - from.QuadPart) * 10000000 / each.QuadPart;
+}
+// Timers that aren't due cost a wait nothing, however many a program has: Overwatch's first thread got no turn beside one
+// that waited all the time, as each wait looked at them all.
+static void many(void) {
+    enum { MANY = 10000 };
+    static HANDLE t[MANY];
+    HANDLE e = CreateEventW(NULL, FALSE, TRUE, NULL);
+    LARGE_INTEGER hour = { .QuadPart = -36000000000LL }, soon = { .QuadPart = -200000 };
+    waits(e);
+    LONGLONG without = waits(e);
+    for (int i = 0; i < MANY; i++) { t[i] = CreateWaitableTimerW(NULL, TRUE, NULL); SetWaitableTimer(t[i], &hour, 0, NULL, NULL, FALSE); }
+    LONGLONG with = waits(e);
+    printf("  20000 waits: %.1f ms, and %.1f ms with %d timers set\n", without / 1e4, with / 1e4, MANY);
+    CHECK(with < 10 * without + 200000);
+    // One of them that becomes the soonest fires, also after the soonest before it was stopped.
+    CHECK(SetWaitableTimer(t[1], &soon, 0, NULL, NULL, FALSE) && CancelWaitableTimer(t[1]));
+    CHECK(SetWaitableTimer(t[MANY / 2], &soon, 0, NULL, NULL, FALSE));
+    CHECK(WaitForSingleObject(t[MANY / 2], 2000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(t[1], 0) == WAIT_TIMEOUT && WaitForSingleObject(t[0], 0) == WAIT_TIMEOUT);
+    // And one that is due again and again goes on after others have fired.
+    CHECK(SetWaitableTimer(t[2], &soon, 20, NULL, NULL, FALSE) && WaitForSingleObject(t[2], 2000) == WAIT_OBJECT_0);
+    for (int i = 0; i < MANY; i++) CloseHandle(t[i]);
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
+    CloseHandle(e);
+}
 int main(void) {
     enum { COUNT = 100 };
     HANDLE t[COUNT], fast = CreateWaitableTimerW(NULL, FALSE, NULL);
@@ -52,6 +85,7 @@ int main(void) {
     CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION && sum == 12);
     SetEvent(never);
     for (int i = 0; i < COUNT; i++) CHECK(WaitForSingleObject(t[i], 5000) == WAIT_OBJECT_0);
+    many();
     printf("idle: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

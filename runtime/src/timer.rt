@@ -7,7 +7,8 @@
 //! until the soonest timer that can end it is due, and what looks at timers fires first those that are due, see `fire`.
 //! That is enough: a timer's state can only be seen by a wait or a call of the API, and its APC only runs in an
 //! alertable wait of the thread that set it. The other threads sleep on: a game has a hundred of them, and a timer of a
-//! millisecond.
+//! millisecond. A program may also have thousands of timers, and a thread that does nothing but wait: `TIMERS_DUE` says
+//! before when none is due, so that only a wait after that looks at all of them.
 
 use crate::effects::*;
 use crate::k_base::{made, object_text, opened, refuse};
@@ -43,7 +44,10 @@ pub fn create<S: Sys>(s: &S, name: Wide, manual: bool) -> Result<(u64, bool), u6
 }
 
 fn drop_apc<S: Sys>(s: &S, o: u64) {
-    if peek(o + APC_THREAD) != 0 { object::release(s, peek(o + APC_THREAD)); }
+    if peek(o + APC_THREAD) != 0 {
+        s.set_p(TIMERS_APCS, s.p(TIMERS_APCS) - 1);
+        object::release(s, peek(o + APC_THREAD));
+    }
     poke(o + APC_THREAD, 0);
     poke(o + APC_FUNCTION, 0);
 }
@@ -55,10 +59,12 @@ pub fn set<S: Sys>(s: &S, o: u64, units: u64, period: u64, function: u64, argume
     poke(o + SIGNAL, 0);
     poke(o + DUE, s.ticks().wrapping_add(units) | 1);
     poke(o + PERIOD, period);
+    if s.p(TIMERS_DUE) == 0 || peek(o + DUE) < s.p(TIMERS_DUE) { s.set_p(TIMERS_DUE, peek(o + DUE)); }
     if function != 0 {
         let me = s.t(OWN_OBJECT);
         poke(me + COUNT, peek(me + COUNT) + 1);
         poke(o + APC_THREAD, me);
+        s.set_p(TIMERS_APCS, s.p(TIMERS_APCS) + 1);
         poke(o + APC_FUNCTION, function);
         poke(o + APC_ARGUMENT, argument);
     }
@@ -66,7 +72,7 @@ pub fn set<S: Sys>(s: &S, o: u64, units: u64, period: u64, function: u64, argume
     sync::signal(s, o);
 }
 
-/// Stops a timer; its state stays.
+/// Stops a timer; its state stays. `TIMERS_DUE` may then be too soon, which costs one look at them all.
 pub fn cancel<S: Sys>(s: &S, o: u64) {
     poke(o + DUE, 0);
     drop_apc(s, o);
@@ -74,9 +80,11 @@ pub fn cancel<S: Sys>(s: &S, o: u64) {
 
 /// Fires the timers that are due: each is signalled, queues its APC, and is set again if it has a period.
 pub fn fire<S: Sys>(s: &S) {
-    let mut o = s.p(TIMERS);
-    if o == 0 { return; }
+    if s.p(TIMERS_DUE) == 0 { return; }
     let now = s.ticks();
+    if s.p(TIMERS_DUE) > now { return; }
+    let mut first = 0u64;
+    let mut o = s.p(TIMERS);
     while o != 0 {
         let due = peek(o + DUE);
         if due != 0 && due <= now {
@@ -96,14 +104,17 @@ pub fn fire<S: Sys>(s: &S) {
                 poke(o + DUE, if next > now { next } else { now + period } | 1);
             }
         }
+        let due = peek(o + DUE);
+        if due != 0 && (first == 0 || due < first) { first = due; }
         o = peek(o + NEXT);
     }
+    s.set_p(TIMERS_DUE, first);
 }
 
 /// How long until the soonest timer is due that can end a wait of the calling thread for these objects, or FOREVER: one
 /// of them, or in an `alertable` wait one whose APC is the thread's.
 pub fn soonest<S: Sys>(s: &S, list: u64, count: u64, alertable: bool) -> u64 {
-    if s.p(TIMERS) == 0 { return sync::FOREVER; }
+    if s.p(TIMERS_DUE) == 0 { return sync::FOREVER; }
     let mut first = sync::FOREVER;
     let mut i = 0u64;
     while i < count {
@@ -111,7 +122,7 @@ pub fn soonest<S: Sys>(s: &S, list: u64, count: u64, alertable: bool) -> u64 {
         if peek(o + TYPE) == TIMER && peek(o + DUE) != 0 && peek(o + DUE) < first { first = peek(o + DUE); }
         i += 1;
     }
-    if alertable {
+    if alertable && s.p(TIMERS_APCS) != 0 {
         let me = s.t(OWN_OBJECT);
         let mut o = s.p(TIMERS);
         while o != 0 {
