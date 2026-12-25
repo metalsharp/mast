@@ -256,6 +256,9 @@ instruction has done anything, and the interpreter runs that instruction again f
 - **Chaining.** A block ends in a jump to the next one. Until that is known it goes through a table of blocks.
 - **Calls and returns** are `bl` and `ret`, which the processor pairs. The return address is also on the program's stack, is read back and compared, as a program
   may change it.
+- **Small functions** are in the block of their call: up to 8 plain instructions and 32 bytes that go straight to a return. What the block knows
+  stays known, and one that writes no memory needs no look where it returns to. The block goes when either code is written, and
+  a file of translations has the function's bytes, which are compared before the block is taken.
 - **Flags** that the block writes again before anyone reads them aren't made. After a compare whose flags only the jump behind it reads, the rest aren't kept. The one
   place where that shows is the context of a fault a few instructions after such a jump.
 - **Safepoints.** Each block looks at a flag, so that a thread can be stopped where its state is exact.
@@ -1853,7 +1856,7 @@ Measured on an M6 with macOS 27.4, the only Mac at hand.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/speed-dark.svg">
-  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.88, doubles 0.97, branches and locked additions 0.99, ten threads 1.02, following pointers 1.10, writing memory 1.47, floats in vectors 1.55, reading memory 1.76, a call and its return 2.10.">
+  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.88, doubles 0.97, branches and locked additions 0.99, ten threads 1.02, a call of a small function 1.07, following pointers 1.10, writing memory 1.45, floats in vectors 1.60, reading memory 1.72, a call through a pointer 3.03.">
 </picture>
 
 `tests/speed/kernels.sh` compiles one C file for x86-64 and for arm64, runs the one in Mast and the other by itself, and compares both the times and the
@@ -1867,13 +1870,13 @@ results. Medians of five; the smallest numbers vary by a third from run to run.
 | Branches | 0.99× | A block goes on after jumps that mostly aren't taken |
 | Locked addition | 0.99× | One atomic instruction |
 | Following pointers | 1.10× | |
-| Floats in vectors | 1.55× | Shuffles by one to three instructions |
-| Writing 16 bytes at a time | 1.47× | One check for all accesses near each other |
-| Reading 16 bytes at a time | 1.76× | The same |
-| Writing, as GCC vectorized it | 1.69× | |
+| Floats in vectors | 1.60× | |
+| Writing 16 bytes at a time | 1.45× | One check for all accesses near each other |
+| Reading 16 bytes at a time | 1.72× | The same |
+| Writing, as GCC vectorized it | 1.80× | |
 | Reading, as GCC vectorized it | 3.89× | GCC's loop has additions that wait for each other |
-| A call and its return | 2.10× | The return address is written, read back and compared, and both accesses are checked |
-| A call through a pointer | 3.00× | The same, and the target is looked up in a table |
+| A call of a small function | 1.07× | The function is in the block of the call; the return address is written all the same |
+| A call through a pointer | 3.03× | The return address is written, read back and compared, both accesses are checked, and the target is looked up in a table |
 
 A separate kernel splits the same integer work between threads: 1.02× with one, two and ten threads on the M6's 12 processors, and
 1.03× with four. Variables of a thread cost what they cost natively.

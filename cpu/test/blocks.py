@@ -6,7 +6,7 @@
 # jumps skip ahead within a run, and some instructions are ones that the translator leaves to the interpreter. With
 # `each`, every line has one instruction and its name, COUNT for each form that FORMS and WHOLE have, and now and then
 # others after it that show what it did. `frames` instead of it, for 32-bit code, makes functions' prologues, accesses at
-# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps, `copies` calculations with many copies and shifts. With NARROW set in the environment the code is 32-bit code.
+# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps, `copies` calculations with many copies and shifts, `within` calls of small functions. With NARROW set in the environment the code is 32-bit code.
 import os
 import random
 import sys
@@ -941,6 +941,66 @@ def copies(r, regs=None):
     return code
 
 
+def within(r, regs=None):
+    """A loop that calls small functions, which the translator has within the block of the call: flags are set in one and seen after
+    its return or the other way round, some write memory, and a few the address that they return to."""
+    def small():
+        k, d, size = r.random(), r.choice(FREE), pick_size(r)
+        if k < 0.3:
+            return with_constant(r, r.choice([0, 1, 2, 3, 4, 5, 6, 7, 8]), size, d, r.random() < 0.2)
+        if k < 0.45:
+            return operand(r, size, d, [r.randrange(8) * 8 + (0 if size == 0 else 1) + (2 if r.random() < 0.5 else 0)])
+        if k < 0.55:
+            return rex(True, d, 3) + [r.choice([0x89, 0x8B, 0x8B])] + at_data(d, r.randrange(0, 0x68))
+        if k < 0.6:
+            # mov reg, [rsp + 4 or 8], as functions of 32-bit code get what they are given.
+            return rex(True, d, 4) + [0x8B, 0x44 | (d & 7) << 3, 0x24, r.choice([0, 4, 8])]
+        if k < 0.68:
+            return rex(False, 0, 0) + [0x0F, 0x90 + r.randrange(16)] + direct(0, r.randrange(3))
+        if k < 0.74:
+            return rex(True, d, r.choice(FREE)) + [0x0F, 0x40 + r.randrange(16)] + direct(d, r.choice([0, 1, 2]))
+        if k < 0.76:
+            # add byte [rsp], 1: it returns past the nop after its call.
+            return [0x80, 0x04, 0x24, 1]
+        return instruction(r)
+
+    def function():
+        code = []
+        for _ in range(r.randrange(1, 6)):
+            one = small()
+            if len(one) <= 10:
+                code += one
+        return code + (r.choice([[0xC3], [0xC3], [0xC2, 8, 0]]))
+    functions = [function(), function()]
+    if functions[0][-1] == 0 or functions[1][-1] == 0:
+        functions = [f if f[-1] == 0 else f[:-1] + [0xC2, 8, 0] for f in functions]
+    clean = functions[0][-1] == 0
+    # mov dword [rbx + 0x78], turns. What the code before it does with the stack is made good by the push.
+    code = [0xC7, 0x43, 0x78, r.randrange(1, 9), 0, 0, 0]
+    start, calls = len(code), []
+    for _ in range(r.randrange(1, 4)):
+        if r.random() < 0.6:
+            code += compared(r)
+        elif r.random() < 0.5:
+            code += copies(r)[:0] + instruction(r)
+        if clean:
+            code += [0x50] * (2 if NARROW else 1)
+        if r.random() < 0.4:
+            code += with_constant(r, r.choice([0, 5, 7, 8]), pick_size(r), r.choice(FREE))
+        calls.append((len(code), r.randrange(2) if r.random() < 0.3 else 0))
+        code += [0xE8, 0, 0, 0, 0, 0x90]
+        if r.random() < 0.5:
+            code += [0x70 + r.randrange(16), 2, 0x89, 0xC8] if r.random() < 0.5 else rex(False, 0, 0) + [0x0F, 0x90 + r.randrange(16)] + direct(0, r.randrange(3))
+    # sub dword [rbx + 0x78], 1; jnz to the start of the loop
+    code += [0x83, 0x6B, 0x78, 1]
+    code += [0x0F, 0x85] + list((start - len(code) - 6 & 0xFFFFFFFF).to_bytes(4, "little")) + [0xCC]
+    places = [len(code), len(code) + len(functions[0])]
+    code += functions[0] + functions[1]
+    for at, which in calls:
+        code[at + 1:at + 5] = list((places[which] - at - 5 & 0xFFFFFFFF).to_bytes(4, "little"))
+    return code
+
+
 def shuffles():
     """Every constant of shufps, shufpd, pshufd, pshuflw and pshufhw and of their forms with three registers, with the registers alike and not."""
     for d, a, b in ((0, 0, 1), (0, 0, 0), (2, 3, 4), (2, 3, 2), (2, 2, 3), (2, 3, 3)):
@@ -973,10 +1033,10 @@ def main():
         WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
     WHOLE.update({"vex%d.%d.%02x%s.%s" % (it[0], it[1], it[5], "" if it[6] is None else "/%d" % it[6], it[2]): lambda r, regs, it=it: vex(r, it) for it in VEX})
     WHOLE.update({"beside%x.%s" % (it[0] or 0, bytes(it[1]).hex()): lambda r, regs, it=it: beside(r, it) for it in BESIDE})
-    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies})
+    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies, "within": within})
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
-    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared", "copies") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
+    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared", "copies", "within") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
     if sys.argv[3:] == ["shuffles"]:
         for code in shuffles():
             print("".join("%02x" % b for b in code + [0xCC]), " ".join("%x" % v for v in [0, 0, 0, DATA, DATA + 0xF00] + [0] * 11), "202")
@@ -990,7 +1050,7 @@ def main():
         elif name[0] == "frames":
             code, sites = frames(r, regs)
             code, name = code + [0xCC], None
-        elif name[0] in ("compared", "copies") and sys.argv[3] == name[0]:
+        elif name[0] in ("compared", "copies", "within") and sys.argv[3] == name[0]:
             code, sites, name = WHOLE[name[0]](r, regs) + [0xCC], [], None
         else:
             code, sites = (WHOLE[name[0]](r, regs) if name[0] in WHOLE else form(r, *name[1:])) + [0xCC], []

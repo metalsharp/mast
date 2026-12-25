@@ -215,6 +215,13 @@ pub struct T {
     borrowed: bool,
     /// Whether the call that is next returns into this block, which goes on after it.
     returns: bool,
+    /// The small function that the block has within it instead of a call, see `within`: where its code starts and ends, 0 without
+    /// one, and its bytes; and whether the translator's lock isn't held, and the end of the image, if it is translated ahead.
+    pub inner: u64,
+    pub inner_end: u64,
+    pub inner_bytes: [u64; 4],
+    pub unlocked: bool,
+    pub image_end: u64,
     /// The copies and shifts that wait, by the register that is to have them, see `put_lazily`, and whether the instruction being
     /// translated is one that lets them.
     held: [u64; 32],
@@ -410,7 +417,7 @@ pub fn put_check(c: &mut Code, kind: u64) {
 impl T {
     pub fn new(at: u64, end: u64, exits: u64) -> T {
         T { c: Code { at: at, end: end }, first: at, exits: exits, sites: [0u64; 160], rips: [0u64; 160], kinds: [0u64; 160], stacks: [0u64; 160], lasts: [0u64; 160], stubs: 0, targets: [0u64; 12], target_count: 0, fail: false, ended: 0,
-            fixed: false, image: 0, places: 0, relocations: [0u64; 64], relocation_count: 0, mxcsr_plain: false, low: false, stack: float_stack::nothing(), wide: false, mmx: 0, flags_dead: false, parity: true, carry: true, fused: false, condition: 0, borrowed: false, returns: false, held: [0u64; 32], lazy: false, cpu: 0, next: 0, left: 0, hold: 0, single: 0, turned: false, early: false, owes: [0u64; MOST_STUBS as usize], values: [0u64; MOST_STUBS as usize], late: false, owed: 0, owed_a: 0, owed_b: 0, owed_value: 0, owed_wide: false,
+            fixed: false, image: 0, places: 0, relocations: [0u64; 64], relocation_count: 0, mxcsr_plain: false, low: false, stack: float_stack::nothing(), wide: false, mmx: 0, flags_dead: false, parity: true, carry: true, fused: false, condition: 0, borrowed: false, returns: false, inner: 0, inner_end: 0, inner_bytes: [0u64; 4], unlocked: false, image_end: 0, held: [0u64; 32], lazy: false, cpu: 0, next: 0, left: 0, hold: 0, single: 0, turned: false, early: false, owes: [0u64; MOST_STUBS as usize], values: [0u64; MOST_STUBS as usize], late: false, owed: 0, owed_a: 0, owed_b: 0, owed_value: 0, owed_wide: false,
             read_from: [0u64; 21], read_to: [0u64; 21], write_from: [0u64; 21], write_to: [0u64; 21], lasts_of: [0u64; 21], at_place: NOWHERE, at_offset: 0, forked: false, steady: false,
             pairs: [0u64; 4], pair: 0, wants: [0u64; 160], backs: [0u64; 160], reached: [UNREACHED; 48], surveyed: 0, number: 0,
             alternate: crate::host::alternate() != 0, uppers: [wide::NONE; 8], cleared: 0, turn: 0, busy: 0 }
@@ -742,6 +749,8 @@ impl T {
         let how = self.owed;
         self.owed = 0;
         if how == 0 { return; }
+        // All of them, whatever the instruction that was last needed.
+        self.parity = true;
         if borrowed { self.put(CFINV); }
         let (a, wide) = (self.owed_a, self.owed_wide);
         let b = if self.owed_b == NOWHERE { self.constant(B, self.owed_value); B } else { self.owed_b };
@@ -1357,11 +1366,12 @@ const OWED_TEST: u64 = 2;
 /// they are set again soon. There a load or a store may come before that, so if it faults, or if the thread is stopped at
 /// the block, CF, PF, AF and SF of the context may be others than x86's. The program itself never sees that, and going on from
 /// such a context is as good.
-fn flags_dead(cpu: Cpu, insn: &Insn, after: &mut Insn, condition: &mut u64) -> u64 {
+fn flags_dead(cpu: Cpu, insn: &Insn, after: &mut Insn, condition: &mut u64, back: u64) -> u64 {
     // It matters only to what sets flags.
     if insn.op == ops::MOV || insn.op == ops::EXTEND || insn.op == ops::PUSH || insn.op == ops::POP || insn.op >= ops::FXSAVE || flag_free(insn) { return SEEN; }
     let mut pc = insn.next;
     let mut n = 0u64;
+    let (mut page, mut back) = (insn.at >> 12, back);
     // Whether all that came between can't fault, and whether none of it sets a flag.
     let (mut free, mut silent) = (true, true);
     while n < 16 {
@@ -1369,7 +1379,9 @@ fn flags_dead(cpu: Cpu, insn: &Insn, after: &mut Insn, condition: &mut u64) -> u
         // The first is what the block has next.
         if n == 0 { *after = next; }
         // On the page of `insn`, so that code written there takes this block's translation away as well.
-        if (next.next.wrapping_sub(1) >> 12) != (insn.at >> 12) { return SEEN; }
+        if (next.next.wrapping_sub(1) >> 12) != page { return SEEN; }
+        // Or on that of the call that it is within, whose block this is as well.
+        if next.op == ops::RET && back != 0 { pc = back; page = back >> 12; back = 0; n = n.wrapping_add(1); continue; }
         if sets_all_flags(&next) || resets_flags(&next) { return DEAD; }
         if next.op == ops::JCC {
             // PF needs the result, which only the whole template keeps.
@@ -1379,7 +1391,7 @@ fn flags_dead(cpu: Cpu, insn: &Insn, after: &mut Insn, condition: &mut u64) -> u
             if !silent || (!free && (next.sub & 14 == 2 || next.sub & 14 == 6)) { return SEEN; }
             *condition = next.sub;
             let target = next.wrap(next.next.wrapping_add(next.imm));
-            let (there, here) = (passes_flags(cpu, target, insn.at >> 12), passes_flags(cpu, next.next, insn.at >> 12));
+            let (there, here) = (passes_flags(cpu, target, page), passes_flags(cpu, next.next, page));
             if there && here { return BRANCH_ONLY; }
             let compares = n == 0 && insn.size >= 2 && ((insn.op == ops::ALU && insn.sub == 7) || insn.op == ops::TEST);
             return if !compares { SEEN } else if there { LATE } else if here { EARLY } else { SEEN };
@@ -1412,21 +1424,22 @@ fn moves(insn: &Insn) -> bool {
 const WANTS_PARITY: u64 = 1;
 const WANTS_CARRY: u64 = 2;
 /// Which of `open` what is at `pc` may see before it is set again, on the guest's page `page`, and behind `jumps` conditional
-/// jumps on both ways. As with BRANCH_ONLY, the context of a fault that comes first may have others than x86's.
-fn wanted(cpu: Cpu, pc: u64, page: u64, open: u64, jumps: u64) -> u64 {
-    let (mut pc, mut open) = (pc, open);
+/// jumps on both ways. `back` is where a return goes that is within the block, or 0. As with BRANCH_ONLY, the context of a fault that comes first may have others than x86's.
+fn wanted(cpu: Cpu, pc: u64, page: u64, open: u64, jumps: u64, back: u64) -> u64 {
+    let (mut pc, mut page, mut open, mut back) = (pc, page, open, back);
     let mut n = 0u64;
     while n < 10 {
         let next = match decode_at(cpu, pc) { Ok(i) => i, Err(_) => return open };
         if pc >> 12 != page || (next.next.wrapping_sub(1) >> 12) != page || next.lock || shortened(&next) { return open; }
+        if next.op == ops::RET && back != 0 { pc = back; page = back >> 12; back = 0; n = n.wrapping_add(1); continue; }
         let looks = next.op == ops::CMOV || next.op == ops::SETCC || next.op == ops::JCC;
         if looks {
             let kind = next.sub & 14;
             if (kind == 10 && open & WANTS_PARITY != 0) || ((kind == 2 || kind == 6) && open & WANTS_CARRY != 0) { return open; }
             if next.op == ops::JCC {
                 if jumps == 0 { return open; }
-                let there = wanted(cpu, next.wrap(next.next.wrapping_add(next.imm)), page, open, jumps - 1);
-                return there | wanted(cpu, next.next, page, open, jumps - 1);
+                let there = wanted(cpu, next.wrap(next.next.wrapping_add(next.imm)), page, open, jumps - 1, 0);
+                return there | wanted(cpu, next.next, page, open, jumps - 1, 0);
             }
         } else {
             if sets_all_flags(&next) || resets_flags(&next) { return 0; }
@@ -3130,6 +3143,107 @@ fn returns_only(start: u64) {
     patch(start + 4, word_at(start + 4) | 1);
 }
 
+/// The most bytes and instructions of a function that a block has within it.
+const INNER_BYTES: u64 = 32;
+const INNER_MOST: u64 = 8;
+
+/// Whether an instruction may be in such a function: none that jumps, moves the stack's pointer or leaves the block for good.
+fn simple(insn: &Insn) -> bool {
+    let op = insn.op;
+    if insn.lock || insn.mmx || shortened(insn) || register_of(insn, insn.a) == 4 || insn.vex != 0 { return false; }
+    let named = op == ops::LEA || op == ops::EXTEND || op == ops::CMOV || op == ops::IMUL || op == ops::SCAN || op == ops::POPCNT;
+    if named && insn.reg == 4 { return false; }
+    if op == ops::TO_GPR || op == ops::FLOAT_TO_GPR || op == ops::MOVMSK || op == ops::PMOVMSKB { return insn.reg != 4 && !(insn.direct && insn.rm == 4); }
+    named || op == ops::ALU || op == ops::TEST || op == ops::UNARY || op == ops::MOV || op == ops::CWD || op == ops::BSWAP || op == ops::SETCC || op == ops::SHIFT
+        || op == ops::NOP || op == ops::PACKED || op == ops::UNPCK || op == ops::PSHUF || op == ops::SHUFP
+        || (op >= ops::VMOV && op <= ops::FROM_GPR) || op == ops::FARITH || op == ops::FSQRT || op == ops::FCMP || op == ops::FCOMI
+        || op == ops::INT_TO_FLOAT || op == ops::FLOAT_TO_FLOAT
+}
+/// Whether it leaves memory as it is.
+fn only_reads(insn: &Insn) -> bool {
+    let op = insn.op;
+    if op == ops::NOP || op == ops::LEA || insn.direct { return true; }
+    let (count, writes) = operand(insn);
+    count != 0 && !writes
+}
+
+/// Whether the function that `insn` calls is so small that the block has it within it, instead of a call: up to INNER_MOST
+/// instructions that go straight to a return. 0 if not, 1 if it is, and 3 if it also leaves memory as it is, so that it returns to
+/// where it was called from whatever the stack has. The block is dropped with that code too, see `jit::finish`, and one block
+/// has one such function, as often as it calls that.
+///
+/// What this saves is the pair for the return, the look whether the thread is to stop, a second check of the stack, and all
+/// that the block knew.
+fn within(cpu: Cpu, t: &mut T, insn: &Insn) -> u64 {
+    if insn.a != IMM || insn.lock || shortened(insn) || (insn.low && insn.size < 2) { return 0; }
+    let target = insn.wrap(insn.next.wrapping_add(insn.imm));
+    if t.inner != 0 && t.inner != target { return 0; }
+    if t.fixed { if target < t.image || target.wrapping_add(INNER_BYTES) > t.image_end { return 0; } }
+    // From now on a write there drops something, so what is read now is what counts.
+    else if t.inner == 0 && !crate::jit::watch(cpu, target, target.wrapping_add(INNER_BYTES), t.unlocked) { return 0; }
+    let mut pc = target;
+    let mut n = 0u64;
+    let mut pure = 3u64;
+    while n < INNER_MOST {
+        let next = match decode_at(cpu, pc) { Ok(i) => i, Err(_) => return 0 };
+        if next.next.wrapping_sub(target) > INNER_BYTES { return 0; }
+        if next.op == ops::RET {
+            if next.lock || shortened(&next) || (next.low && next.size < 2) || next.imm & 0xFFFF > 4000 { return 0; }
+            if t.inner == 0 {
+                t.inner = target;
+                t.inner_end = next.next;
+                let mut k = 0u64;
+                while target.wrapping_add(k) < next.next {
+                    let byte = unsafe { core::operations::load(target.wrapping_add(k) as usize as *const u8) } as u64;
+                    t.inner_bytes[(k >> 3) as usize] |= byte << (((k & 7) << 3) as u32);
+                    k = k.wrapping_add(1);
+                }
+            }
+            return pure;
+        }
+        if !simple(&next) { return 0; }
+        if !only_reads(&next) { pure = 1; }
+        pc = next.next;
+        n = n.wrapping_add(1);
+    }
+    0
+}
+/// The guest's address `value` in T4, from a stub that nothing goes to. That has nothing to bring up to date first, so that the
+/// address is where `finish` thinks.
+fn near_address(t: &mut T, value: u64) {
+    let stack = t.stack;
+    t.stack = float_stack::nothing();
+    let at = t.c.here();
+    t.to_stub(load_near(T4, at, at), value, EXIT_INTERPRET);
+    t.stack = stack;
+}
+/// The call of a function that the block has within it: the return address goes to the stack, as ever.
+fn enter(t: &mut T, insn: &Insn) {
+    let (size, bytes) = (word(insn), word_bytes(insn));
+    near_address(t, insn.next);
+    t.steady = true;
+    t.put(add_sub_imm(!insn.low, true, false, AT, 27, bytes, false));
+    t.at(4, NO_REGISTER, 0, BIAS - bytes);
+    t.check(insn, size, WRITE);
+    t.access(memory(size, STORE, T4, AT, 0));
+    t.put(add_sub_imm(!insn.low, true, false, 27, 27, bytes, false));
+}
+/// And its return, to `back`. If the function wrote memory, the stack may have another address now, and then the interpreter returns.
+fn leave_it(t: &mut T, insn: &Insn, back: u64, pure: bool) {
+    let (size, bytes) = (word(insn), word_bytes(insn));
+    t.steady = true;
+    if !pure {
+        t.put(mov(true, AT, 27));
+        t.at(4, NO_REGISTER, 0, BIAS);
+        t.check(insn, size, READ);
+        t.access(memory(size, LOAD, T3, AT, 0));
+        near_address(t, back);
+        t.put(logic(true, EOR, false, T3, T3, T4, LSL, 0));
+        t.slow_zero(T3, true, insn.at);
+    }
+    t.put(add_sub_imm(!insn.low, false, false, 27, 27, bytes + (insn.imm & 0xFFFF), false));
+}
+
 /// Translates the block at `rip` into `t`. It gives where the guest's code ends, or 0 if not even the first
 /// instruction is one that the templates have.
 pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
@@ -3143,6 +3257,8 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
     let mut after = crate::decode::BLANK;
     // How many calls the block goes on after.
     let mut calls = 0u64;
+    // In a function that the block has within it: where that returns to, else 0, and whether it leaves memory as it is.
+    let (mut back, mut pure) = (0u64, false);
     t.low = cpu.narrow();
     t.cpu = cpu.at;
     t.held = [0u64; 32];
@@ -3200,6 +3316,31 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
             t.back(mark, stubs);
             t.borrowed = borrowed;
         }
+        if back != 0 && insn.op == ops::RET {
+            t.at_place = NOWHERE;
+            leave_it(t, &insn, back, pure);
+            pc = back;
+            back = 0;
+            count = count.wrapping_add(1);
+            if count >= most { t.settle(); t.go(rip, pc); break; }
+            base = count;
+            t.survey(cpu, pc, most.wrapping_sub(count), rip);
+            continue;
+        }
+        if insn.op == ops::CALL && back == 0 && count.wrapping_add(INNER_MOST + 3) < most && t.stubs + 60 < MOST_STUBS {
+            let how = within(cpu, t, &insn);
+            if how != 0 {
+                t.at_place = NOWHERE;
+                enter(t, &insn);
+                back = insn.next;
+                pure = how == 3;
+                pc = t.inner;
+                count = count.wrapping_add(1);
+                base = count;
+                t.survey(cpu, pc, most.wrapping_sub(count), 0xFFFFFFFFFFFFFFFF);
+                continue;
+            }
+        }
         if insn.op == ops::CALL && count.wrapping_add(1) < most && calls < MOST_CALLS && t.stubs + 40 < MOST_STUBS {
             // What it returns to stays in this block too.
             t.settle();
@@ -3240,12 +3381,14 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
         }
         let stubs = t.stubs;
         let (plain, stack, borrowed) = (t.mxcsr_plain, t.stack, t.borrowed);
-        let seen = flags_dead(cpu, &insn, &mut after, &mut t.condition);
+        // What follows the call is seen too, if that is on the page of the call itself.
+        let beyond = if pure && back != 0 && back.wrapping_sub(1) >> 12 == back >> 12 { back } else { 0 };
+        let seen = flags_dead(cpu, &insn, &mut after, &mut t.condition, beyond);
         t.flags_dead = seen == DEAD;
         t.early = seen == EARLY;
         t.late = seen == LATE || t.early;
         let some = if seen == SEEN && !insn.lock && (insn.op == ops::ALU || insn.op == ops::TEST || insn.op == ops::UNARY || insn.op == ops::SHIFT) {
-            wanted(cpu, insn.next, insn.at >> 12, WANTS_PARITY | WANTS_CARRY, 1)
+            wanted(cpu, insn.next, insn.at >> 12, WANTS_PARITY | WANTS_CARRY, 1, beyond)
         } else { WANTS_PARITY | WANTS_CARRY };
         t.parity = some & WANTS_PARITY != 0;
         t.carry = some & WANTS_CARRY != 0;
@@ -3280,6 +3423,8 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
     }
     t.finish();
     if t.fail || !t.c.room(0) { t.c.at = start; return 0; }
+    // Where the code of the block itself ends, if it stopped within the function.
+    if back != 0 { pc = back; }
     if far > pc { far } else { pc }
 }
 

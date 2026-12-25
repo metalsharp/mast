@@ -40,8 +40,12 @@ static void code(uint8_t *c) {
     static const uint8_t first[] = {0x85, 0xC0, 0x74, 0x3C, 0xE8, 0xF7, 0, 0, 0, 0xE9, 0xF2, 1, 0, 0};
     // 040: inc edx; inc edx; dec ecx; jnz 042, which is in the middle of this block; call 100; jmp 300
     static const uint8_t second[] = {0xFF, 0xC2, 0xFF, 0xC2, 0xFF, 0xC9, 0x75, 0xFA, 0xE8, 0xB3, 0, 0, 0, 0xE9, 0xAE, 2, 0, 0};
-    // 100: add ebx, 5; ret
-    static const uint8_t function[] = {0x83, 0xC3, 0x05, 0xC3};
+    // 100: add ebx, 5; push rax; pop rax; ret. With the stack in it, it is no function that a block has within it.
+    static const uint8_t function[] = {0x83, 0xC3, 0x05, 0x50, 0x58, 0xC3};
+    // 500: call 2100; add ebx, ebx; int3. 2100: add ebx, 5; ret, which a block has within it.
+    static const uint8_t sixth[] = {0xE8, 0xFB, 0x1B, 0, 0, 0x01, 0xDB, 0xCC}, small[] = {0x83, 0xC3, 0x05, 0xC3};
+    memcpy(c + 0x500, sixth, sizeof sixth);
+    memcpy(c + 0x2100, small, sizeof small);
     // 200: mov eax, 0; mov ecx, 3; jmp 000, back
     static const uint8_t third[] = {0xB8, 0, 0, 0, 0, 0xB9, 3, 0, 0, 0, 0xE9, 0xF1, 0xFD, 0xFF, 0xFF};
     // 300: test ebx, ebx; jz 1000, which can't be executed; js 2FF0, whose end is in the middle of an instruction;
@@ -162,6 +166,37 @@ static void large(void) {
     printf("ahead: the large program has %llu blocks, %llu taken, %llu collections\n", count, taken, x86_cache(0));
 }
 
+// A block of a file with a small function within it, from another page: it is taken only while the function is what it was.
+static void inner(void) {
+    code((uint8_t *)CODE);
+    code((uint8_t *)(CODE + BY));
+    x86_forget(state, CODE, SIZE);
+    x86_forget(state, CODE + BY, SIZE);
+    uint64_t starts[] = {CODE + 0x500};
+    start(CODE);
+    check(translate_ahead(state, starts, 1, CODE, CODE + SIZE, out, sizeof out, 0) != 0 && out[3] == 1 && START(0) == 0x500 && out[8] >> 46 & 1,
+          "the block with a function within it isn't there alone");
+    for (uint64_t at = 0; at <= BY; at += BY) {
+        uint8_t *constant = (uint8_t *)(CODE + at + 0x2102);
+        check(load_all(state, out, CODE + at) == 1, "the block with a function within it wasn't kept");
+        for (int turn = 0; turn < 3; turn++) {
+            // 5, which the file has, then 7, and 5 again.
+            *constant = turn == 1 ? 7 : 5;
+            x86_forget(state, CODE + at + 0x2000, 0x1000);
+            uint64_t taken = x86_cache(5);
+            check(same(CODE + at + 0x500) && state[3] == 2ull * *constant, "a block has a function within it as it was before");
+            check(x86_cache(5) - taken == (turn != 1), turn == 1 ? "a block was taken though the function within it isn't the file's" : "the block with a function within it wasn't taken");
+        }
+        // Nor while the function is no code.
+        part[((CODE + at + 0x2000) >> 12) & 0xFFFFF] = PAGE_READ;
+        x86_forget(state, CODE + at + 0x2000, 0x1000);
+        start(CODE + at + 0x500);
+        check(x86_run(state, 0) == STOP_ACCESS && state[CPU_FAULT_AT / 8] == CODE + at + 0x2100, "a function ran in a page without code");
+        part[((CODE + at + 0x2000) >> 12) & 0xFFFFF] = PAGE_READ | PAGE_WRITE | PAGE_EXECUTE;
+        x86_forget(state, CODE + at + 0x2000, 0x1000);
+    }
+}
+
 int main(void) {
     setenv("MAST_CODE_CACHE", "4", 1);
     if (mmap((void *)(CODE & ~0x3FFFull), 0x1C000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) return perror("mmap"), 1;
@@ -249,6 +284,7 @@ int main(void) {
     state[CPU_RIP / 8] = CODE + BY + 0x400;
     check(x86_run(state, 0) == STOP_BREAKPOINT && ((uint8_t *)(CODE + BY))[0x102] == 9, "the program didn't change its code");
     check((uint32_t)state[3] == 18, "the program ran the code from before its change");
+    inner();
     large();
     printf("ahead: %llu blocks translated and kept, %d wrong\n", count, wrong);
     return wrong != 0;

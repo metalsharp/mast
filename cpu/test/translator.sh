@@ -4,7 +4,7 @@
 #
 # translator.sh [COUNT [SEED]]: tests the translator apart from the model. COUNT random runs of instructions go both
 # through the interpreter alone and through the translator, and must end the same; so must each form that `blocks.py`
-# names, alone and with many numbers, compares with the jumps after them, and calculations with many copies, also as a processor without FEAT_AFP runs them; then code that writes code must
+# names, alone and with many numbers, compares with the jumps after them, and calculations with many copies, and loops that call small functions, also as a processor without FEAT_AFP runs them; then code that writes code must
 # see what it wrote, what is translated ahead must be all that jumps and calls reach, and locked instructions must be
 # exact and in order between threads, and a store with little room must run the right code. The same runs of 32-bit code follow, with those of functions' frames near the ends
 # of pages, and a program in C that llvm-mingw makes, if it is there. `../build.sh` comes first.
@@ -33,10 +33,15 @@ python3 "$here/blocks.py" $((count * 4)) "$seed" copies > "$out/copies.txt"
 "$out/blocks" < "$out/copies.txt"
 AHEAD=1 "$out/blocks" < "$out/copies.txt"
 SHORT=1 "$out/blocks" < "$out/copies.txt"
+python3 "$here/blocks.py" $((count * 4)) "$seed" within > "$out/within.txt"
+"$out/blocks" < "$out/within.txt"
+AHEAD=1 "$out/blocks" < "$out/within.txt"
+AHEAD=1 MOVED=1 "$out/blocks" < "$out/within.txt"
+SHORT=1 "$out/blocks" < "$out/within.txt"
 python3 "$here/blocks.py" 1 1 shuffles > "$out/shuffles.txt"
 "$out/blocks" < "$out/shuffles.txt"
 MAST_NO_AFP=1 EACH=50 "$out/blocks" < "$out/each.txt"
-"$out/changes" 5000
+MAST_CODE_CACHE=4 "$out/changes" 5000
 "$out/ahead"
 "$out/atomics" 10000
 "$out/store" 2000000
@@ -47,6 +52,9 @@ python3 "$here/blocks.py" "$count" "$seed" > "$out/narrow.txt"
 AHEAD=1 "$out/blocks" < "$out/narrow.txt"
 python3 "$here/blocks.py" $((count * 4)) "$seed" compared > "$out/compared.txt"
 "$out/blocks" < "$out/compared.txt"
+python3 "$here/blocks.py" $((count * 4)) "$seed" within > "$out/within.txt"
+"$out/blocks" < "$out/within.txt"
+AHEAD=1 "$out/blocks" < "$out/within.txt"
 python3 "$here/blocks.py" 10 "$seed" each > "$out/narrow-each.txt"
 EACH=10 "$out/blocks" < "$out/narrow-each.txt"
 # The same with x87 in the form for numbers that aren't doubles, which otherwise only comes after a while.

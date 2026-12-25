@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Code that writes code: a loop changes the constant of a function in another page and calls it, many times, with
-// the translator. Each call has to see the constant just written.
+// the translator. Each call has to see the constant just written. Then functions so small that a block has them within it.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +16,78 @@
 #define DATA 0x800003000ull
 
 uint64_t x86_host_clock_page(uint64_t state, uint64_t page) { return 0; }
+
+uint64_t x86_cache(uint64_t what);
+uint64_t x86_collect(uint64_t *state);
+
+// Runs until something else than a collection stops it.
+static uint64_t run(uint64_t *state) {
+    uint64_t stop;
+    while ((stop = x86_run(state, 0)) == STOP_SAFEPOINT) { x86_collect(state); state[0x320 / 8] = 0; }
+    return stop;
+}
+
+// Small functions, which a block has within it instead of a call: CALLERS programs that each call one of FUNCTIONS, on their own
+// page, on others and across the end of one. Functions and callers change all the time, as the runtime would tell the translator,
+// in a code cache that has no room for all of it, and what runs has to be what is there.
+#define CALLERS 600
+#define FUNCTIONS 400
+#define PLACE 0x800100000ull
+#define PAGES 256ull
+static int functions(uint64_t *state, uint8_t *part, long rounds) {
+    if (mmap((void *)PLACE, PAGES << 12, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) return perror("mmap"), 1;
+    for (uint64_t i = 0; i < PAGES; i++) part[(PLACE >> 12) + i & 0xFFFFF] = PAGE_READ | PAGE_EXECUTE;
+    memset((void *)PLACE, 0xCC, PAGES << 12);
+    static uint32_t constant[FUNCTIONS];
+    static int calls[CALLERS];
+    // Callers have 64 bytes near the start of a quarter of a page, functions 8 at the end of one, some of them across it.
+    #define CALLER(i) (PLACE + ((uint64_t)(i) * 7 % (PAGES * 4 - 4) << 10) + 0x10)
+    #define FUNCTION(i) (PLACE + ((uint64_t)(i) * 13 % (PAGES * 4 - 4) << 10) + 0x400 - ((i) % 3 == 0 ? 4 : 16))
+    uint64_t collected = x86_cache(0), marks = 0;
+    srand(3);
+    long wrong = 0;
+    for (long n = 0; n < rounds; n++) {
+        int f = n < FUNCTIONS ? (int)n : rand() % FUNCTIONS, c = n < CALLERS ? (int)n : rand() % CALLERS;
+        if (n < FUNCTIONS || rand() % 4 == 0) {
+            // lea eax, [rcx + imm32]; ret
+            uint8_t code[7] = {0x8D, 0x81, 0, 0, 0, 0, 0xC3};
+            constant[f] = (uint32_t)rand();
+            memcpy(code + 2, &constant[f], 4);
+            memcpy((void *)FUNCTION(f), code, 7);
+            x86_forget(state, FUNCTION(f), 7);
+        }
+        if (n < CALLERS || rand() % 8 == 0) {
+            // mov ecx, 5; call; mov r8, rax; mov ecx, r8d; call; int3
+            uint8_t code[] = {0xB9, 5, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0x49, 0x89, 0xC0, 0x44, 0x89, 0xC1, 0xE8, 0, 0, 0, 0, 0xCC};
+            calls[c] = n < FUNCTIONS ? (int)(rand() % (n + 1)) : rand() % FUNCTIONS;
+            int32_t one = (int32_t)(FUNCTION(calls[c]) - CALLER(c) - 10), two = one - 11;
+            memcpy(code + 6, &one, 4);
+            memcpy(code + 17, &two, 4);
+            memcpy((void *)CALLER(c), code, sizeof code);
+            x86_forget(state, CALLER(c), sizeof code);
+        }
+        // Now and then a breakpoint in a function, which no thread here has on.
+        if (rand() % 512 == 0) { uint64_t list[] = {FUNCTION(rand() % FUNCTIONS) + (rand() & 1 ? 6 : 0)}; x86_breaks(state, list, (uint64_t)(rand() & 1)); marks++; }
+        for (int k = 0; k < 4; k++) {
+            int i = n < CALLERS ? rand() % (int)(n + 1) : rand() % CALLERS;
+            state[4] = DATA + 0xF00;
+            state[CPU_RIP / 8] = CALLER(i);
+            uint64_t stop = run(state);
+            uint32_t want = 5 + 2 * constant[calls[i]];
+            if (stop != STOP_BREAKPOINT || (uint32_t)state[0] != want || state[4] != DATA + 0xF00) {
+                if (wrong++ < 5) printf("changes: round %ld, caller %d of function %d: stop %llu, %08x, and %08x wanted\n", n, i, calls[i], stop, (uint32_t)state[0], want);
+            }
+        }
+    }
+    x86_breaks(state, NULL, 0);
+    printf("changes: small functions, %ld rounds, %ld wrong, %llu collections, %llu breakpoints, %llu addresses\n", rounds, wrong, x86_cache(0) - collected, marks, x86_cache(3));
+    // Once all of it is forgotten, no list has any of it.
+    x86_forget(state, PLACE, PAGES << 12);
+    x86_forget(state, CODE & ~0xFFFull, 0x3000);
+    uint64_t left = x86_cache(3);
+    if (left != 0) printf("changes: %llu addresses are left\n", left);
+    return wrong != 0 || left > 64;
+}
 
 int main(int argc, char **argv) {
     static uint64_t pages[0x8000];
@@ -46,7 +118,7 @@ int main(int argc, char **argv) {
     state[CPU_FORMS / 8] = (uint64_t)x86_forms;
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    uint64_t stop = x86_run(state, 0);
+    uint64_t stop = run(state);
     clock_gettime(CLOCK_MONOTONIC, &b);
     uint64_t want = 0;
     for (long i = 0; i < rounds; i++) want += 1000 + (uint64_t)i;
@@ -72,10 +144,10 @@ int main(int argc, char **argv) {
         state[6] = state[8] = 0;
         state[7] = (uint64_t)rounds;
         state[CPU_RIP / 8] = CODE;
-        stop = x86_run(state, 0);
+        stop = run(state);
         want = (uint64_t)rounds * (uint64_t)(rounds - 1) / 2;
         printf("changes: after a call%s, sum %llu (%llu wanted), stop %llu\n", through ? " through a register" : "", state[8], want, stop);
         wrong |= !(state[8] == want && stop == STOP_BREAKPOINT);
     }
-    return wrong;
+    return wrong | functions(state, part, rounds * 40);
 }
