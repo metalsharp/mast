@@ -363,7 +363,8 @@ static INT_PTR CALLBACK page_proc(HWND d, UINT m, WPARAM wp, LPARAM lp) {
 }
 static struct { DLGTEMPLATE t; WORD menu, cls, title; WORD pt; WCHAR face[13]; } page_template;
 static void make_template(void) {
-    page_template.t.style = WS_CHILD | DS_SETFONT | DS_CONTROL;
+    // Disabled, as Visual C++ makes the templates of pages; the sheet has it enabled nevertheless.
+    page_template.t.style = WS_CHILD | WS_DISABLED | DS_SETFONT | DS_CONTROL;
     page_template.t.cx = 200; page_template.t.cy = 120;
     page_template.pt = 8;
     wcscpy(page_template.face, L"MS Shell Dlg");
@@ -388,7 +389,8 @@ static void CALLBACK wizard_timer(HWND w, UINT m, UINT_PTR id, DWORD t) {
     busy = 1;
     switch (sheet_step++) {
     case 0: PropSheet_SetWizButtons(sheet_window, wizard_disabled ? 0 : PSWIZB_NEXT); PropSheet_PressButton(sheet_window, PSBTN_NEXT); break;
-    case 1: PropSheet_SetWizButtons(sheet_window, PSWIZB_BACK | PSWIZB_FINISH); snap(sheet_window, L"wizard"); break;
+    case 1: { HWND page = PropSheet_GetCurrentPageHwnd(sheet_window); CHECK(page && IsWindowEnabled(page), "a page of a disabled template takes clicks"); }
+            PropSheet_SetWizButtons(sheet_window, PSWIZB_BACK | PSWIZB_FINISH); snap(sheet_window, L"wizard"); break;
     default: KillTimer(NULL, id); PropSheet_PressButton(sheet_window, PSBTN_FINISH);
     }
     busy = 0;

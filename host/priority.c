@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 // Whether this is mast-host-game: a game's threads are work that someone looks at, where a console program's are not.
@@ -92,6 +93,21 @@ uint64_t mast_exchange(uint64_t at, uint64_t size, uint64_t old, uint64_t new) {
                      : __atomic_compare_exchange_n((uint64_t *)at, &old, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return (uint64_t)done;
+}
+
+// The Mac lets a program that the Finder starts have 256 descriptors, and one of a shell as many as the shell says. A Windows program
+// may have thousands of files open, and `spawn` in runtime/src/mac.rt needs numbers from 256 on.
+uint64_t mast_many_files(void) {
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r)) return 0;
+    static const rlim_t wanted[] = {65536, 10240, 4096, 1024};
+    for (unsigned i = 0; i < sizeof wanted / sizeof *wanted; i++) {
+        rlim_t w = wanted[i] < r.rlim_max ? wanted[i] : r.rlim_max;
+        if (w <= r.rlim_cur) return r.rlim_cur;
+        struct rlimit more = {w, r.rlim_max};
+        if (!setrlimit(RLIMIT_NOFILE, &more)) return w;
+    }
+    return r.rlim_cur;
 }
 
 // How many units of 100 ns a turn of the processor's counter is, as a fraction of 2^64, rounded up. With it the program's

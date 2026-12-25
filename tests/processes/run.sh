@@ -15,6 +15,9 @@ mast=${MAST:-$PWD/build/mast.framework/Helpers/mast}
 failed=0
 echo "translated:"
 (cd "$out" && "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))
+# As the Finder starts them: with 256 descriptors at most.
+echo "from the Finder:"
+(ulimit -S -n 256; cd "$out" && "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))
 echo "interpreted:"
 (cd "$out" && MAST_INTERPRET=1 "$mast" run procs.exe ${1:+"$1"}) || failed=$((failed + 1))
 if [ $# = 0 ]; then
