@@ -5,6 +5,7 @@
 // documentation has it. For the program's first thread that is before the entry point, which some programs' DLLs count on.
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
 static volatile LONG order, first, second, entered;
 static volatile DWORD in;
@@ -65,8 +66,37 @@ static int led(void) {
 static int led(void) { return 0; }
 #endif
 
-int main(void) {
-    int bad = led();
+// A program that starts this one suspended may have its first thread begin in code of its own, as Steam does for its overlay, which
+// then goes on where the thread would have begun. What the DLLs queued still comes first.
+static int elsewhere(void) {
+    char self[MAX_PATH], line[MAX_PATH + 16];
+    STARTUPINFOA s = {sizeof s}; PROCESS_INFORMATION p;
+    CONTEXT c; DWORD code = 0; SIZE_T done;
+    GetModuleFileNameA(NULL, self, sizeof self);
+    wsprintfA(line, "\"%s\" led", self);
+    if (!CreateProcessA(self, line, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &s, &p)) { printf("CreateProcess: %lu\n", GetLastError()); return 1; }
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+    int fine = GetThreadContext(p.hThread, &c);
+    unsigned char *there = VirtualAllocEx(p.hProcess, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#ifdef _WIN64
+    unsigned char code_of[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0}; // mov rax, where; jmp rax
+    memcpy(code_of + 2, &c.Rip, 8); c.Rip = (DWORD64)there;
+#else
+    unsigned char code_of[6] = {0x68, 0, 0, 0, 0, 0xC3}; // push where; ret
+    memcpy(code_of + 1, &c.Eip, 4); c.Eip = (DWORD)there;
+#endif
+    fine = fine && there && WriteProcessMemory(p.hProcess, there, code_of, sizeof code_of, &done) && SetThreadContext(p.hThread, &c);
+    if (!fine) { printf("a program led elsewhere: error %lu\n", GetLastError()); TerminateProcess(p.hProcess, 1); return 1; }
+    ResumeThread(p.hThread);
+    if (WaitForSingleObject(p.hProcess, 20000)) TerminateProcess(p.hProcess, 2);
+    GetExitCodeProcess(p.hProcess, &code);
+    if (code != 42) printf("a program whose first thread was led elsewhere: %lu, not 42\n", code);
+    return code != 42;
+}
+
+int main(int count, char **arguments) {
+    if (count > 1) return first == 1 && in == GetCurrentThreadId() ? 42 : 7;
+    int bad = led() + elsewhere();
     LONG at = InterlockedIncrement(&order);
     if (first != 1 || at != 2 || in != GetCurrentThreadId()) { printf("the first thread's: call %ld, main %ld\n", first, at); bad++; }
     order = 0;
