@@ -35,6 +35,9 @@ def stand(root, page, o):
     support = root / "Support"
     if page != "welcome":
         for path in LAUNCHERS.values(): put(support / "Containers/made-up" / path, "MZ")
+        # Steam has the library on the drive, as F:.
+        put(support / "Containers/made-up/.mast.grants", f"F\t\t{drive.parent}\n")
+        put(support / "Containers/made-up/Program Files (x86)/Steam/config/libraryfolders.vdf", '"libraryfolders"\n{\n"1"\n{\n"path" "F:\\\\SteamLibrary"\n}\n}\n')
         put(support / "Containers/made-up-too/Users/User/AppData/Local/Notes/notes.ini", "x")
         put(support / "Containers/empty/.mast.registry")
         for name, folder in (("Notes", "made-up-too"), ("setup.exe", "empty")): subprocess.run(["/usr/bin/xattr", "-w", "framework.mast.name", name, support / "Containers" / folder], check=True)
