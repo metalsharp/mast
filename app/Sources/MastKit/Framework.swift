@@ -10,9 +10,9 @@ public enum Opener {
     public static func place(in app: URL) -> URL { app.appending(path: "Contents/Frameworks/Mast.app") }
 
     @discardableResult
-    public static func register(in app: URL) -> Bool {
+    public static func register(in app: URL, again: Bool = false) -> Bool {
         let opener = place(in: app)
-        return Files.isFolder(opener) && LSRegisterURL(opener as CFURL, false) == noErr
+        return Files.isFolder(opener) && LSRegisterURL(opener as CFURL, again) == noErr
     }
 }
 
@@ -39,6 +39,13 @@ public struct Framework: Sendable, Equatable {
         var features: [String: Int] = [:]
         for line in LineFile(contentsOf: folder.appending(path: "Resources/features"))?.lines ?? [] { features[line.word] = Int(line.value) }
         self.features = features
+    }
+
+    /// Its version by its Info.plist, without running anything of it.
+    static func version(of folder: URL) -> Version? {
+        (try? Data(contentsOf: folder.appending(path: "Versions/A/Resources/Info.plist")))
+            .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+            .flatMap { ($0["CFBundleShortVersionString"] as? String).flatMap(Version.init) }
     }
 
     /// The one that the person named, then the one in the app, then one beside the app or a folder up, as build/app/Mast.app and

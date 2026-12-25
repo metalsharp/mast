@@ -20,7 +20,7 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 
 | MetalSharp | | In Mast |
 | --- | --- | --- |
-| Graphics lane | ● | A picker in the game's row and on its page, beside the one for the next game alone and the one for all games. What the chosen engine hasn't got comes from the others |
+| Graphics lane | ● | On the game's page, right below Play. For all games, and for the next game alone, on Graphics. What the chosen engine hasn't got comes from the others |
 | MetalFX | ● | 1.5×, 1.75×, 2× or off, for all games or one |
 | MoltenVK ray tracing | ● | On, unless it is turned off for all games or one |
 | Metal Reflex | ● | Game's choice, on, boost or off, for all games or one |
@@ -32,7 +32,7 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 | Shader caches, removed by lane | ● | On the game's page, with sizes, and on Storage for all games. A running game keeps its own |
 | Favorite, hide from library | ● | On the game's page |
 | Card art | ● | From Steam's own cache, else from its public server, or a picture of the person's own |
-| Make report | ◐ | A text file from Storage, without the user name. It has no logs in it |
+| Make report | ◐ | A text file from Settings and the Help menu, without the user name. It has no logs in it |
 | DLL overrides | ● | For a game: `n`, `b`, `n,b`, `b,n` or `d`, by name or as a whole line from a guide. [An engine of the person's own](README.md#what-works) does it for graphics DLLs |
 | Launch arguments | ● | For a game. They follow Steam's own launch options |
 | Name | ◐ | A game is called what Steam calls it |
@@ -65,11 +65,11 @@ Mast has no Wine, so some of them mean nothing here. This page goes through all 
 | Library layout | ● | A list or pictures |
 | Show hidden games | ● | In Settings |
 | Check for updates, download and install | ● | On Updates |
-| Start and stop Steam | ● | On Games, and "Stop all Windows programs" on Storage |
-| Force quit running games | ● | The same, after a second click |
+| Start and stop Steam | ● | On Games, and "Stop all Windows programs" in Settings |
+| Force quit running games | ● | The same, after a second click. Option-Command-Q ends a game from anywhere |
 | Shader caches | ● | On Storage, and translated programs apart from them |
 | Open logs, open data | ● | On Storage |
-| Low performance mode | ◐ | The app does nothing when nobody uses it. The opening can be switched off, and Reduce Motion stops all drawings |
+| Low performance mode | ◐ | The app does nothing when nobody uses it. The opening can be switched off in Settings, under "More", and Reduce Motion stops all drawings |
 | Window size | ◐ | The window keeps the size that it was given |
 | Steam Web API key | ◐ | Not needed: Steam's own files say what is installed. What isn't installed is in Steam |
 | Data location | ○ | The core has its containers in one place. Steam's libraries can be on any drive |

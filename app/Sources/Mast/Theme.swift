@@ -47,6 +47,7 @@ extension EnvironmentValues {
 /// The drawings' sizes of text.
 enum Face {
     static let page = Font.system(size: 22, weight: .semibold)
+    static let lead = Font.system(size: 15, weight: .semibold)
     static let part = Font.system(size: 16, weight: .semibold)
     static let title = Font.system(size: 13, weight: .semibold)
     static let text = Font.system(size: 13)

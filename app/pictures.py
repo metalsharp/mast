@@ -4,16 +4,21 @@
 """Draws the app's pages into PNG files with a made-up library, without showing a window: a look at each page, theme and language while
 the Mac is used for something else. The app must be a debug build (CONFIG=debug bash app/build.sh).
 
-  app/pictures.py FOLDER [PAGE...] [--dark] [--theme blue] [--language de] [--size 1020x720]"""
-import argparse, concurrent.futures, json, os, pathlib, shutil, subprocess, sys
+  app/pictures.py FOLDER [PAGE...] [--dark] [--theme blue] [--language de] [--size 1020x720] [--new]"""
+import argparse, concurrent.futures, json, os, pathlib, shutil, struct, subprocess, sys
 
 APP = pathlib.Path(__file__).resolve().parent.parent / "build/app/Mast.app/Contents/MacOS/Mast"
 GAMES = [("9000101", "Frostline"), ("9000102", "Kitebound"), ("1245620", "ELDEN RING"), ("9000104", "Low Orbit"), ("9000105", "The Quiet Harbour"), ("9000106", "Paper Lanterns")]
 LAUNCHERS = {"steam": "Program Files (x86)/Steam/steam.exe", "epic": "Program Files/Epic Games/Launcher/Portal/Binaries/Win64/EpicGamesLauncher.exe"}
 # A page's name, the section it is in, and what is done there: a game to open, or another state of Main.swift's.
-PAGES = {"welcome": ("games", ""), "games": ("games", ""), "grid": ("games", ""), "epic": ("games", ""), "ubisoft": ("games", ""), "other": ("games", ""),
-         **{"game-" + g: ("games", "1245620") for g in ("game", "graphics", "screen", "system", "start", "dlls", "variables", "caches")},
-         "graphics": ("graphics", ""), "engines": ("engines", ""), "toolkit": ("toolkit", ""), "vr": ("vr", ""), "updates": ("updates", ""), "storage": ("storage", ""), "settings": ("settings", "")}
+PAGES = {"welcome": ("games", ""), "games": ("games", ""), "grid": ("games", ""), "epic": ("games", ""), "ubisoft": ("games", ""), "ubisoft-fetched": ("games", "fetched"), "other": ("games", ""),
+         "games-looking": ("games", "looking"), "games-starting": ("games", "starting"), "games-signin": ("games", "waiting"), "games-trouble": ("games", "trouble"),
+         "game": ("games", "1245620"), **{"game-" + g: ("games", "1245620") for g in ("graphics", "mullion", "screen", "system", "start", "this", "dlls", "variables", "caches")},
+         "graphics": ("graphics", ""), "graphics-open": ("graphics", "folds"), "engines": ("engines", ""), "toolkit": ("toolkit", ""), "vr": ("vr", ""),
+         "updates": ("updates", ""), **{"updates-" + u: ("updates", u) for u in ("newest", "found", "loading", "ready", "held", "installing", "updated", "none", "unsigned", "space")},
+         "storage": ("storage", ""), "settings": ("settings", ""), "settings-open": ("settings", "folds")}
+# The pages of a person who has only just begun: no launcher, no engine of Apple's.
+NEW = {"welcome", "ubisoft", "ubisoft-fetched"}
 
 def put(path, text=""):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,11 +35,26 @@ def stand(root, page, o):
     support = root / "Support"
     if page != "welcome":
         for path in LAUNCHERS.values(): put(support / "Containers/made-up" / path, "MZ")
+        # Steam has the library on the drive, as F:.
+        put(support / "Containers/made-up/.mast.grants", f"F\t\t{drive.parent}\n")
+        put(support / "Containers/made-up/Program Files (x86)/Steam/config/libraryfolders.vdf", '"libraryfolders"\n{\n"1"\n{\n"path" "F:\\\\SteamLibrary"\n}\n}\n')
         put(support / "Containers/made-up-too/Users/User/AppData/Local/Notes/notes.ini", "x")
         put(support / "Containers/empty/.mast.registry")
         for name, folder in (("Notes", "made-up-too"), ("setup.exe", "empty")): subprocess.run(["/usr/bin/xattr", "-w", "framework.mast.name", name, support / "Containers" / folder], check=True)
-    settings = {"started": page != "welcome", "openingAnimation": False, "automaticUpdates": False, "loadPictures": False, "appearance": "dark" if o.dark else "light", "theme": o.theme,
-                "language": o.language, "layout": "grid" if page == "grid" else "list", "shelf": page if page in ("epic", "ubisoft", "other") else "steam", "vr": {"on": False, "headset": o.headset, "client": ""}}
+    framework = root / "mast.framework"
+    put(framework / "Helpers/mast", "#!/bin/sh\n[ \"$1\" = version ] && echo mast 0.1\nexit 0\n")
+    (framework / "Helpers/mast").chmod(0o755)
+    for bridge in ("Mullion", "DXVK", "MetalVulkan", "WineMetalGL", "D3DMetal"): put(framework / "Bridges" / bridge / "x")
+    for file in ("features", "games.conf"): shutil.copy(APP.parents[5] / "resources" / file, (framework / "Resources").mkdir(exist_ok=True) or framework / "Resources")
+    if page not in NEW and not o.new:
+        toolkit = support / "D3DMetal/D3DMetal.framework/Versions/A"
+        # The first eight bytes of a program for arm64 are all that is read of it.
+        put(toolkit / "x"); (toolkit / "D3DMetal").write_bytes(struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 6, 0, 0, 0, 0))
+        put(toolkit / "Resources/Info.plist", '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>4.0</string></dict></plist>')
+        put(support / "MetalVR/bin/metalvrd", "#!/bin/sh\n"); (support / "MetalVR/bin/metalvrd").chmod(0o755)
+        put(support / "MetalVR/lib/metalvr/VERSION", "MetalVR 0.4.0 (made up)")
+    settings = {"framework": str(framework), "started": page != "welcome", "openingAnimation": False, "automaticUpdates": False, "loadPictures": False, "appearance": "dark" if o.dark else "light", "theme": o.theme,
+                "language": o.language, "layout": "grid" if page == "grid" else "list", "shelf": page.split("-")[0] if page.split("-")[0] in ("epic", "ubisoft", "other") else "steam", "vr": {"on": False, "headset": o.headset, "client": ""}}
     put(support / "App/settings.json", json.dumps(settings))
     return support
 
@@ -44,6 +64,7 @@ def draw(page, o):
     support, picture = stand(root, page, o), pathlib.Path(o.folder).resolve() / f"{page}.png"
     environment = dict(os.environ, MAST_BUNDLES=str(root / "Applications"), MAST_CONTAINERS=str(support / "Containers"), MAST_APP_SUPPORT=str(support), MAST_APP_VOLUMES=str(root / "Volumes"), MAST_APP_SECTION=section, MAST_APP_SCRIPT=script, MAST_APP_PICTURE=str(picture),
                        MAST_APP_WAIT=str(o.wait), MAST_APP_SIZE=o.size)
+    picture.unlink(missing_ok=True)
     if page.startswith("game-"): environment["MAST_APP_GROUP"] = page[5:]
     result = subprocess.run([APP], env=environment, capture_output=True, text=True, timeout=90)
     return page, result.returncode == 0 and picture.exists(), result.stderr[-300:]
@@ -52,6 +73,7 @@ p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDes
 p.add_argument("folder"); p.add_argument("pages", nargs="*", metavar="PAGE", help=" ".join(PAGES))
 p.add_argument("--dark", action="store_true"); p.add_argument("--theme", default="mast"); p.add_argument("--language", default="en")
 p.add_argument("--size", default="1180x800"); p.add_argument("--wait", type=float, default=5); p.add_argument("--headset", default="quest-3")
+p.add_argument("--new", action="store_true", help="a person who has neither D3DMetal nor MetalVR yet")
 o = p.parse_args()
 os.makedirs(o.folder, exist_ok=True)
 with concurrent.futures.ThreadPoolExecutor(3) as pool:

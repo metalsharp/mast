@@ -4,24 +4,24 @@
 import MastKit
 import SwiftUI
 
-/// What went wrong, on whichever page the person is.
-struct Trouble: View {
+/// Without the framework nothing runs, which the way to it is said with. An app of a release has it inside.
+struct MissingFramework: View {
     @Environment(Model.self) private var model
-    var body: some View { if let trouble = model.trouble { Note(title: L("trouble.title"), text: trouble) } }
+    var body: some View {
+        if model.framework == nil {
+            StateCard(title: L("framework.none"), text: L("framework.none.text"), sign: .mark(.empty), lit: true) {
+                Button(L("choose")) { model.chooseFramework() }.buttonStyle(SkeletonButton(kind: .main))
+            }
+        }
+    }
 }
 
 /// Says that a choice is kept and does nothing yet, for as long as that is so.
 struct Honest: View {
     @Environment(Model.self) private var model
     var body: some View {
-        if let framework = model.framework {
-            if !framework.readsChoices { Note(title: L("honest.title"), text: L("honest.text")) }
-        } else {
-            VStack(alignment: .leading, spacing: 10) {
-                Note(title: L("framework.none"), text: L("framework.none.text"))
-                Button(L("framework.choose")) { model.section = .settings }.buttonStyle(SkeletonButton())
-            }
-        }
+        MissingFramework()
+        if let framework = model.framework, !framework.readsChoices { Note(title: L("honest.title"), text: L("honest.text")) }
     }
 }
 
@@ -72,20 +72,6 @@ struct GameLine: View {
     }
 }
 
-/// Which engine one game has, or the one of all games.
-struct EnginePicker: View {
-    @Environment(Model.self) private var model
-    let engine: Engine?
-    let general: Engine
-    let label: String
-    let choose: (Engine?) -> Void
-    var body: some View {
-        PickerButton(label: label, options: [.init(id: "", title: L("as.all", model.name(general)))] + model.choices.map {
-            .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text), enabled: model.problem($0) == nil || $0 == engine)
-        }, selected: engine?.id ?? "", soft: engine == nil) { choose(Engine(id: $0)) }
-    }
-}
-
 extension Engine {
     /// The name of the text that says what it draws.
     var text: String {
@@ -106,41 +92,57 @@ struct GraphicsPage: View {
     var body: some View {
         @Bindable var model = model
         Page(title: L("graphics.title"), text: L("graphics.text")) {
-            Trouble()
+            Honest()
             chain
             Part(title: L("graphics.all"), text: L("graphics.all.text")) {
-                Cells(options: model.choices.map { .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text)) }, selected: model.settings.engine.id, least: 220) {
+                Cells(options: model.choices.map { .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text)) }, selected: model.settings.engine.id, least: 280) {
                     if let engine = Engine(id: $0) { model.settings.engine = engine }
                 }
                 if let problem = model.problem(model.settings.engine) {
                     Note(title: L("graphics.cannot", model.name(model.settings.engine)), text: problem)
-                    if model.settings.engine == .d3dMetal { Button(L("start.toolkit.show")) { model.section = .toolkit }.buttonStyle(SkeletonButton()) }
+                    if model.settings.engine == .d3dMetal { Button(L("start.toolkit.show")) { model.open(.toolkit) }.buttonStyle(SkeletonButton(kind: .main)) }
                 } else if case .own = model.settings.engine, let framework = model.framework, !framework.readsEngines {
                     Note(title: L("honest.engine"), text: L("honest.engine.text"))
                 }
-                Honest()
-                Note(title: L("graphics.auto"), text: L("graphics.auto.text"))
+                Text(verbatim: L("graphics.auto") + ". " + L("graphics.auto.text")).font(Face.small).foregroundStyle(paint.soft).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
             }
-            Part(title: L("once.title"), text: L("once.text")) {
-                Chips(label: L("once.title"), options: [.init(id: "", title: L("once.none"))] + model.choices.map { .init(id: $0.id, title: model.name($0), enabled: model.problem($0) == nil) },
-                      selected: model.settings.next?.engine.id ?? "") { id in model.settings.next = Engine(id: id).map { NextGame(engine: $0) } }
-            }
-            Part(title: L("graphics.switches")) {
-                Table {
-                    Toggle(isOn: $model.settings.metalHUD) { Words(title: L("hud.title"), text: L("hud.text")) }.padding(14)
-                    MoreRows(general: nil, more: model.settings.more, set: change)
-                    Toggle(isOn: $model.settings.rayTracing) { Words(title: L("rt.title"), text: L("rt.text")) }.padding(14)
+            VStack(spacing: 10) {
+                fold("switches", L("graphics.switches"), L("group.graphics.text"), changed: speedChanges) {
+                    Table {
+                        ChoiceRow(title: L("limit.title"), values: MoreRows.limits, value: model.settings.more.frameLimit, general: 0, forGame: false) { v in change { $0.frameLimit = v } }
+                        MoreRows(general: nil, more: model.settings.more, set: change)
+                        Toggle(isOn: $model.settings.rayTracing) { Words(title: L("rt.title"), text: L("rt.text")) }.padding(14)
+                        Toggle(isOn: $model.settings.metalHUD) { Words(title: L("hud.title"), text: L("hud.text")) }.padding(14)
+                        if model.settings.metalHUD { HUDRow(general: nil, more: model.settings.more, set: change) }
+                    }
+                    .toggleStyle(SkeletonToggle())
                 }
-                .toggleStyle(SkeletonToggle())
+                fold("mullion", L("more.mullion"), L("group.mullion.text"), changed: [more.saver == true, more.ready == false, more.log == true]) {
+                    Table { MullionRows(general: nil, more: model.settings.more, set: change) }
+                }
+                fold("screen", L("options.screen"), L("group.screen.text"), changed: [(options.screen ?? .display) != .display, (options.display ?? .game) != .game, (options.retina ?? .usual) != .usual, options.log == true]) {
+                    ScreenRows(general: nil, options: options, set: option)
+                }
+                fold("system", L("options.system"), L("group.system.text"), changed: [(options.windows ?? .w11) != .w11, (options.cores ?? 0) != 0, options.low == true]) {
+                    SystemRows(general: nil, options: options, set: option)
+                    if let framework = model.framework, !framework.readsOptions, options != Options() { Note(title: L("honest.engine"), text: L("honest.options.text")) }
+                }
+                fold("once", L("once.title"), L("once.text"), changed: [model.settings.next != nil]) {
+                    Chips(label: L("once.title"), options: [.init(id: "", title: L("once.none"))] + model.choices.map { .init(id: $0.id, title: model.name($0), enabled: model.problem($0) == nil) },
+                          selected: model.settings.next?.engine.id ?? "") { id in model.settings.next = Engine(id: id).map { NextGame(engine: $0) } }
+                }
+                if let last = model.lastGame, model.framework?.tellsLastGame == true {
+                    Fold(id: "last", title: L("last.title"), text: [URL(filePath: last.program).lastPathComponent, last.got].compactMap { $0 }.joined(separator: " · ")) { lastPart(last) }
+                }
             }
-            Part(title: L("more.mullion")) { Table { MullionRows(general: nil, more: model.settings.more, set: change) } }
-            Part(title: L("options.screen")) { ScreenRows(general: nil, options: options, set: option) }
-            Part(title: L("options.system")) {
-                SystemRows(general: nil, options: options, set: option)
-                if let framework = model.framework, !framework.readsOptions, options != Options() { Note(title: L("honest.engine"), text: L("honest.options.text")) }
-            }
-            if let last = model.lastGame, model.framework?.tellsLastGame == true { lastPart(last) }
         }
+    }
+
+    private var more: More { model.settings.more }
+    private var speedChanges: [Bool] { [model.settings.metalHUD, !model.settings.rayTracing, (more.frameLimit ?? 0) != 0, (more.metalFX ?? 0) != 0, (more.reflex ?? .game) != .game] }
+    private func fold(_ id: String, _ title: String, _ text: String, changed: [Bool], @ViewBuilder content: () -> some View) -> some View {
+        let count = changed.count { $0 }
+        return Fold(id: id, title: title, text: text, note: count > 0 ? L("tab.changed", count.asNumber) : nil, content: content)
     }
 
     private func change(_ work: (inout More) -> Void) { work(&model.settings.more) }
@@ -176,79 +178,10 @@ struct GraphicsPage: View {
     }
 
     private func lastPart(_ last: LastGame) -> some View {
-        Part(title: L("last.title")) {
-            Table {
-                Row(title: L("last.program")) { Text(verbatim: URL(filePath: last.program).lastPathComponent).font(Face.mono).foregroundStyle(paint.soft) }
-                Row(title: L("last.got")) { Text(verbatim: last.got ?? "–").font(Face.mono).foregroundStyle(paint.path) }
-                if !last.problems.isEmpty { Row(title: L("last.problems"), text: last.problems.joined(separator: "\n")) {} }
-            }
-        }
-    }
-}
-
-struct UpdatesPage: View {
-    @Environment(\.paint) private var paint
-    @Environment(Model.self) private var model
-
-    var body: some View {
-        @Bindable var model = model
-        Page(title: L("updates.title"), text: L("updates.text")) {
-            Trouble()
-            Table {
-                Row(title: L("updates.this"), text: model.updated.map { L("updates.updated", $0) }) {
-                    Text(verbatim: model.appVersion).font(Face.mono).foregroundStyle(paint.soft)
-                }
-                state
-                Toggle(isOn: $model.settings.automaticUpdates) { Words(title: L("updates.auto"), text: L("updates.auto.text")) }.toggleStyle(SkeletonToggle()).padding(14)
-            }
-            if let release = model.release, let body = release.body, !body.isEmpty {
-                Part(title: L("updates.new", release.version?.description ?? release.tag_name)) {
-                    Text(verbatim: String(body.prefix(4000))).font(Face.text).foregroundStyle(paint.soft).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Part(title: L("updates.keeps")) { Note(title: L("updates.keeps.title"), text: L("updates.keeps.text")) }
-        }
-    }
-
-    @ViewBuilder private var state: some View {
-        switch model.update {
-        case .idle: Row(title: L("updates.idle"), mark: .empty) { check }
-        case .asking: Loading(text: L("updates.asking")).padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        case .noRelease: Row(title: L("updates.none"), text: L("updates.none.text"), mark: .empty) { check }
-        case .newest: Row(title: L("updates.newest"), mark: .full) { check }
-        case .offline: Row(title: L("updates.offline"), text: L("updates.offline.text"), mark: .empty) { check }
-        case .found(let release):
-            Row(title: L("updates.found", release.version?.description ?? ""), text: release.archive?.size.asSize, mark: .half) {
-                Button(L("updates.load")) { model.load(release) }.buttonStyle(SkeletonButton(kind: .main))
-            }
-        case .loading(let done):
-            VStack(alignment: .leading, spacing: 10) {
-                HStack { Text(verbatim: L("updates.loading")).font(Face.title).foregroundStyle(paint.ink); Spacer(); Button(L("cancel")) { model.stopLoading() }.buttonStyle(SkeletonButton(kind: .quiet)) }
-                Bar(done: done)
-            }
-            .padding(14)
-        case .checking: Loading(text: L("updates.checking")).padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        case .ready(let version):
-            Row(title: L("updates.ready", version), text: L("updates.ready.text"), mark: .full) {
-                Button(L("updates.install")) { Task { await model.install() } }.buttonStyle(SkeletonButton(kind: .main))
-            }
-        case .installing(let version): Loading(text: L("updates.installing", version)).padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        case .failed(let problem): Row(title: L("updates.failed"), text: L(Self.text(problem)), mark: .empty) { check }
-        }
-    }
-
-    private var check: some View { Button(L("updates.check")) { Task { await model.checkForUpdates() } }.buttonStyle(SkeletonButton()) }
-
-    static func text(_ problem: UpdateProblem) -> String {
-        switch problem {
-        case .offline, .download: "problem.download"
-        case .damaged: "problem.damaged"
-        case .wrongSignature, .wrongApp: "problem.signature"
-        case .unsigned: "problem.unsigned"
-        case .notWritable, .translocated: "problem.place"
-        case .gameRunning: "problem.game"
-        case .notStarted: "problem.notstarted"
-        case .files: "problem.files"
+        Table {
+            Row(title: L("last.program")) { Text(verbatim: URL(filePath: last.program).lastPathComponent).font(Face.mono).foregroundStyle(paint.soft) }
+            Row(title: L("last.got")) { Text(verbatim: last.got ?? "–").font(Face.mono).foregroundStyle(paint.path) }
+            if !last.problems.isEmpty { Row(title: L("last.problems"), text: last.problems.joined(separator: "\n")) {} }
         }
     }
 }

@@ -48,13 +48,21 @@ public struct DiskImage: Sendable, Equatable {
         return .unreadable
     }
 
-    /// Mounts the image where Finder doesn't show it. `accepted` is the person's own answer to the licence; without it nothing is
-    /// answered, and `diskutil` doesn't mount an image that asks. `hdiutil` isn't used: with `-plist` it mounts one without asking.
-    public func mount(accepted: Bool) throws -> MountedImage {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "Mast-\(UUID().uuidString)")
+    /// Mounts the image where Finder doesn't show it, in a folder of its own inside `place`. `accepted` is the person's own answer to
+    /// the licence; without it an image that has one isn't mounted at all, as `hdiutil` may do so without asking.
+    public func mount(accepted: Bool, in place: URL = FileManager.default.temporaryDirectory) throws -> MountedImage {
+        // `diskutil image` came with macOS 26.
+        if #available(macOS 26, *) { return try mount(accepted: accepted, in: place, byDiskutil: true) }
+        return try mount(accepted: accepted, in: place, byDiskutil: false)
+    }
+
+    func mount(accepted: Bool, in place: URL = FileManager.default.temporaryDirectory, byDiskutil: Bool) throws -> MountedImage {
+        guard try accepted || terms() == .none else { throw Problem.refused("licence") }
+        let folder = place.appending(path: "Mast-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let result = try Command.run("/usr/sbin/diskutil", ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", folder.path, url.path],
-                                     input: accepted ? "Y\n" : nil)
+        let result = byDiskutil
+            ? try Command.run("/usr/sbin/diskutil", ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", folder.path, url.path], input: accepted ? "Y\n" : nil)
+            : try Command.run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", folder.path, url.path], input: accepted ? "Y\n" : nil)
         guard result.code == 0 else {
             rmdir(folder.path)
             throw Problem.refused(result.errors)
@@ -66,6 +74,8 @@ public struct DiskImage: Sendable, Equatable {
 public final class MountedImage: Sendable {
     public let folder: URL
     init(folder: URL) { self.folder = folder }
+    /// The folder is gone once it was unmounted.
+    deinit { if Files.isFolder(folder) { eject() } }
 
     /// Unmounts it. It is tried again for a while, as Spotlight or a scanner may look at a new volume.
     public func eject() {

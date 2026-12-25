@@ -18,6 +18,13 @@ extension View {
     func neverMirrored() -> some View { environment(\.layoutDirection, .leftToRight) }
 }
 
+extension View {
+    /// What scrolls keeps the paper up to its edges: from macOS 26 on it would be blurred there.
+    @ViewBuilder func plainEdges() -> some View {
+        if #available(macOS 26, *) { scrollEdgeEffectHidden(true, for: .all).scrollContentBackground(.hidden) } else { scrollContentBackground(.hidden) }
+    }
+}
+
 struct Line: View {
     @Environment(\.paint) private var paint
     var vertical = false
@@ -64,7 +71,8 @@ struct ArrowView: View {
 }
 
 struct SkeletonButton: ButtonStyle {
-    enum Kind { case normal, main, quiet }
+    /// The one that a page is about, one beside it, one for later such as in every row of a list, and one that is only words.
+    enum Kind { case main, normal, light, quiet }
     var kind = Kind.normal
     func makeBody(configuration: Configuration) -> some View { Look(configuration: configuration, kind: kind) }
 
@@ -77,16 +85,25 @@ struct SkeletonButton: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(kind == .quiet ? Face.text : Face.title)
-                .foregroundStyle(!enabled ? paint.soft : kind == .normal ? paint.ink : kind == .main ? paint.paper : paint.path)
+                .foregroundStyle(ink)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, kind == .quiet ? 0 : 14)
                 .padding(.vertical, kind == .quiet ? 2 : 7)
-                .background { if kind == .main, enabled { paint.path } else if kind == .normal, over || configuration.isPressed { paint.shade } }
+                .background { if kind == .main, enabled { paint.path } else if kind != .main, kind != .quiet, over || configuration.isPressed { paint.shade } }
                 .overlay(alignment: .bottom) { if kind == .quiet, over { paint.path.frame(height: 1) } }
-                .framed(kind == .quiet ? .clear : !enabled ? paint.line : kind == .main || over ? paint.path : paint.ink)
+                .framed(kind == .quiet ? .clear : !enabled ? paint.line : kind == .main || over ? paint.path : kind == .light ? paint.line : paint.ink)
                 .opacity(configuration.isPressed ? 0.7 : 1)
                 .contentShape(Rectangle())
                 .onHover { over = $0 }
+        }
+        private var ink: Color {
+            guard enabled else { return paint.soft }
+            return switch kind {
+            case .main: paint.paper
+            case .normal: paint.ink
+            case .light: over ? paint.path : paint.soft
+            case .quiet: paint.path
+            }
         }
     }
 }
@@ -151,9 +168,9 @@ struct Row<End: View>: View {
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             if let mark { MarkView(mark) }
-            Words(title: title, text: text)
+            Words(title: title, text: text).frame(minWidth: 120, alignment: .leading)
             Spacer(minLength: 8)
-            end
+            HStack(spacing: 14) { end }.layoutPriority(1)
         }
         .padding(.horizontal, 14).padding(.vertical, 11)
     }
@@ -207,27 +224,161 @@ struct Part<Content: View>: View {
     }
 }
 
-/// A page: its title, a line below it, and its parts. It scrolls, and loads long lists as they come into view.
-struct Page<Content: View>: View {
+/// A page: the way back if it has one, its title with a sentence below it and what belongs beside it, what went wrong or was done just
+/// now, and then its parts. It scrolls, and loads long lists as they come into view.
+struct Page<Content: View, Side: View>: View {
     @Environment(\.paint) private var paint
-    let title: String
-    let text: String
+    let title: String?
+    let text: String?
+    let back: (title: String, go: () -> Void)?
+    @ViewBuilder let side: Side
     @ViewBuilder let content: Content
+    /// Lines of text and rows are read across, so a page is only as wide as that is easy. A grid of pictures uses more of a large window.
+    var width: CGFloat { wide ? 1240 : 880 }
+    let wide: Bool
+
+    init(title: String?, text: String? = nil, back: (title: String, go: () -> Void)? = nil, wide: Bool = false, @ViewBuilder side: () -> Side, @ViewBuilder content: () -> Content) {
+        self.wide = wide
+        self.title = title; self.text = text; self.back = back
+        self.side = side(); self.content = content()
+    }
+
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: title).font(Face.page).foregroundStyle(paint.ink).accessibilityAddTraits(.isHeader)
-                    Text(verbatim: text).font(Face.text).foregroundStyle(paint.soft).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            LazyVStack(alignment: .leading, spacing: 26) {
+                if back != nil || title != nil {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let back {
+                            Button(action: back.go) {
+                                HStack(spacing: 8) { Chevron(back: true); Text(verbatim: back.title) }
+                            }
+                            .buttonStyle(SkeletonButton(kind: .quiet)).keyboardShortcut("[")
+                        }
+                        if let title {
+                            HStack(alignment: .center, spacing: 16) {
+                                Text(verbatim: title).font(Face.page).foregroundStyle(paint.ink).accessibilityAddTraits(.isHeader)
+                                Spacer(minLength: 0)
+                                side
+                            }
+                            .frame(minHeight: 32)
+                            if let text { Text(verbatim: text).font(Face.text).foregroundStyle(paint.soft).lineSpacing(2).fixedSize(horizontal: false, vertical: true).padding(.top, -6) }
+                        }
+                    }
                 }
+                Trouble()
+                Said()
                 content
             }
-            .padding(.horizontal, 36).padding(.top, 40).padding(.bottom, 36)
-            .frame(maxWidth: 820, alignment: .leading)
+            .padding(.horizontal, 36).padding(.top, 40).padding(.bottom, 40)
+            .frame(maxWidth: width, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .top)
         }
-        .scrollEdgeEffectHidden(true, for: .all)
-        .scrollContentBackground(.hidden)
+        .plainEdges()
+    }
+}
+
+extension Page where Side == EmptyView {
+    init(title: String?, text: String? = nil, back: (title: String, go: () -> Void)? = nil, @ViewBuilder content: () -> Content) {
+        self.init(title: title, text: text, back: back, side: { EmptyView() }, content: content)
+    }
+}
+
+/// What few people need: a box that says what is in it, and that opens below itself. A page's own boxes stay as they were left until
+/// the app ends.
+struct Fold<Content: View>: View {
+    @Environment(\.paint) private var paint
+    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(Model.self) private var model
+    let id: String
+    let title: String
+    let text: String
+    /// At the end, such as how much of it was changed.
+    var note: String?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let open = model.unfolded.contains(id)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(still ? nil : .easeOut(duration: 0.18)) { if open { model.unfolded.remove(id) } else { model.unfolded.insert(id) } }
+            } label: {
+                HStack(spacing: 14) {
+                    Chevron(open: open).frame(width: 9)
+                    Words(title: title, text: text)
+                    Spacer(minLength: 8)
+                    if let note { Text(verbatim: note).font(Face.small).foregroundStyle(paint.path).fixedSize() }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 12)
+                .framed(open ? paint.path : paint.line)
+            }
+            .buttonStyle(PlainPress())
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(Text(verbatim: [note, L(open ? "fold.open" : "fold.closed")].compactMap { $0 }.joined(separator: ", ")))
+            if open {
+                VStack(alignment: .leading, spacing: 14) { content }
+                    .padding(.top, 14).padding(.leading, 18).padding(.bottom, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .leading) { paint.path.frame(width: 1) }
+                    .transition(.opacity)
+            }
+        }
+    }
+}
+
+/// How something stands, and the next step: the first thing on a page that has one.
+struct StateCard<Actions: View>: View {
+    enum Sign: Equatable { case mark(Mark), busy, none }
+    @Environment(\.paint) private var paint
+    let title: String
+    var text: String?
+    var sign = Sign.none
+    /// How far it is, if that is known.
+    var done: Double?
+    /// It asks for attention.
+    var lit = false
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 16) {
+                    head.frame(minWidth: 260, maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 10) { actions }.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    head.frame(maxWidth: .infinity, alignment: .leading)
+                    Flow(gap: 10) { actions }
+                }
+            }
+            if let done { Bar(done: done) }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(paint.shade).framed(lit ? paint.path : paint.line)
+    }
+
+    private var head: some View {
+        HStack(alignment: .center, spacing: 14) {
+            switch sign {
+            case .mark(let mark): MarkView(mark)
+            case .busy: Spinner()
+            case .none: EmptyView()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    Text(verbatim: title).font(Face.lead).foregroundStyle(paint.ink)
+                    if let done { Text(done, format: .percent.precision(.fractionLength(0))).font(Face.text).monospacedDigit().foregroundStyle(paint.soft).accessibilityHidden(true) }
+                }
+                if let text { Text(verbatim: text).font(Face.text).foregroundStyle(paint.soft).lineSpacing(2) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+extension StateCard where Actions == EmptyView {
+    init(title: String, text: String? = nil, sign: Sign = .none, done: Double? = nil, lit: Bool = false) {
+        self.init(title: title, text: text, sign: sign, done: done, lit: lit) { EmptyView() }
     }
 }
 
@@ -289,6 +440,8 @@ struct Field: View {
     @Environment(\.paint) private var paint
     let title: String
     @Binding var text: String
+    /// Command-F goes to it.
+    var finds = false
     @FocusState private var focused: Bool
     var body: some View {
         TextField("", text: $text)
@@ -299,6 +452,8 @@ struct Field: View {
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
             .framed(focused ? paint.path : paint.line, width: focused ? 1.5 : 1)
+            .background { if finds { Button("") { focused = true }.keyboardShortcut("f").opacity(0).accessibilityHidden(true) } }
+            .onKeyPress(.escape) { guard finds, !text.isEmpty else { return .ignored }; text = ""; return .handled }
             .accessibilityLabel(Text(verbatim: title))
     }
 }
@@ -306,9 +461,10 @@ struct Field: View {
 /// How far something is, as the drawings' bars.
 struct Bar: View {
     @Environment(\.paint) private var paint
+    @Environment(\.accessibilityReduceMotion) private var still
     let done: Double
     var body: some View {
-        GeometryReader { room in paint.path.frame(width: room.size.width * min(max(done, 0), 1)) }
+        GeometryReader { room in paint.path.frame(width: room.size.width * min(max(done, 0), 1)).animation(still ? nil : .linear(duration: 0.2), value: done) }
             .frame(height: 8).framed(paint.path)
             .accessibilityElement().accessibilityValue(Text(done, format: .percent.precision(.fractionLength(0))))
     }

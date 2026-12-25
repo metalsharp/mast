@@ -280,7 +280,22 @@ promised, all in `Sources/MastKit/Play.swift`, `Registry.swift` and `SteamLibrar
 The core allows both for now. It plans a command that says whether a container's program runs, and one that gives a folder a letter. They
 will be named in [`Resources/features`](#what-the-framework-can-do), and until then this way stays. Neither has been tried with a real Steam.
 
+**Something has started** when a process whose program is `Helpers/mast-host…` has a window on the screen that wasn't there before the
+click. The app asks macOS for the owners, numbers and sizes of windows only, which needs no permission. A program that ends with an error
+within 30 seconds is said to have ended right after its start.
+
 The core leaves `start` and `arguments` out for a program that a person names, so for a game that the app starts itself the app puts both in.
+
+## What an update renews outside the app
+
+`Sources/MastKit/Surroundings.swift` relies on what `host/bundles.m`, `host/launchers.m` and `host/home.c` leave behind:
+
+- The apps in `~/Applications/Mast` have `MastFramework` and `MastStub` in their `Info.plist`, and `Contents/MacOS/mast-stub`. The app writes
+  both keys and the program anew and signs the app ad hoc, for apps of Start menu entries, of games and of a person's own programs alike. Then it runs
+  `mast apps update`, which does the core's own part.
+- A framework says which build it is by the processor of `Versions/A/Libraries/libmast.dylib`, and how new it is by `CFBundleShortVersionString`
+  in its `Info.plist`. Both have to be right for one outside the app to be replaced.
+- A process that runs from a copy of `mast-host` in Mast's folder is told by the link `Libraries` beside `Helpers`.
 
 ## What works without this
 

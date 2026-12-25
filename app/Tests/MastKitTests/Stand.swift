@@ -91,3 +91,29 @@ final class Server: @unchecked Sendable {
         return URL(string: "http://127.0.0.1:\(port)\(path)")!
     }
 }
+
+/// For tests that wait for other programs or check signatures: two at a time. macOS checks a signature with threads of the same pool
+/// that the tests run on, and with each of those waiting, none would be left for it.
+struct TwoAtATime: TestTrait, SuiteTrait, TestScoping {
+    var isRecursive: Bool { true }
+
+    private actor Gate {
+        static let shared = Gate()
+        private var free = 2
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+        func enter() async {
+            if free > 0 { free -= 1 } else { await withCheckedContinuation { waiting.append($0) } }
+        }
+        func leave() { if waiting.isEmpty { free += 1 } else { waiting.removeFirst().resume() } }
+    }
+
+    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
+        // A suite goes through here too, without a case of its own.
+        guard testCase != nil else { return try await function() }
+        await Gate.shared.enter()
+        do { try await function() } catch { await Gate.shared.leave(); throw error }
+        await Gate.shared.leave()
+    }
+}
+
+extension Trait where Self == TwoAtATime { static var twoAtATime: Self { Self() } }

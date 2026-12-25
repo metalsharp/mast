@@ -107,7 +107,7 @@ extension Model {
         case .noSteamVR: L("vr.nosteamvr")
         case .didNotStart: L("vr.notstarted")
         case .registry, .files: L("problem.files")
-        case nil: L(UpdatesPage.text(error as? UpdateProblem ?? .files))
+        case nil: UpdatesPage.text(error as? UpdateProblem ?? .files)
         }
     }
 }
@@ -116,22 +116,32 @@ struct HeadsetPage: View {
     @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
     @Held private var client = ""
+    /// The person wants another headset than the one that they chose.
+    @Held private var chooses = false
 
     var body: some View {
         let vr = model.vr, headset = model.settings.vr.headset
         Page(title: L("vr.title"), text: L("vr.text")) {
-            Trouble()
             server(vr, headset)
-            Part(title: L("vr.headset"), text: L("vr.headset.text")) {
-                Cells(options: Headset.allCases.map { .init(id: $0.rawValue, title: $0.name, text: L($0.isWireless ? "vr.wireless" : "vr.cable")) }, selected: headset?.rawValue ?? "", least: 170) { id in
-                    model.settings.vr.headset = Headset(rawValue: id)
+            if let headset, !chooses {
+                Table {
+                    Row(title: headset.name, text: L(headset.isWireless ? "vr.wireless" : "vr.cable"), mark: .full) {
+                        Button(L("vr.change")) { chooses = true }.buttonStyle(SkeletonButton()).disabled(vr.runs)
+                    }
                 }
-                .disabled(vr.runs)
+            } else {
+                Part(title: L("vr.headset"), text: L("vr.headset.text")) {
+                    Cells(options: Headset.allCases.map { .init(id: $0.rawValue, title: $0.name, text: L($0.isWireless ? "vr.wireless" : "vr.cable")) }, selected: headset?.rawValue ?? "", least: 170) { id in
+                        model.settings.vr.headset = Headset(rawValue: id)
+                        chooses = false
+                    }
+                    .disabled(vr.runs)
+                }
             }
             if let headset {
                 Part(title: L("vr.steps", headset.name)) { VStack(spacing: 0) { ForEach(Array(steps(headset, vr).enumerated()), id: \.offset) { n, step in one(n, step, headset, vr) } }.padding(.top, 6) }
             }
-            Note(title: L("vr.home"), text: L("vr.home.text"))
+            if vr.installed != nil { Note(title: L("vr.home"), text: L("vr.home.text")) }
         }
         .onAppear { client = model.settings.vr.client; model.lookForServer() }
     }
@@ -139,8 +149,7 @@ struct HeadsetPage: View {
     private func server(_ vr: Headsets, _ headset: Headset?) -> some View {
         Table {
             switch vr.work {
-            case .loading(let done):
-                VStack(alignment: .leading, spacing: 10) { Text(verbatim: L("vr.loading")).font(Face.title).foregroundStyle(paint.ink); Bar(done: done) }.padding(14)
+            case .loading(let done): StateCard(title: L("vr.loading"), sign: .busy, done: done)
             case .installing: Loading(text: L("vr.installing")).padding(14).frame(maxWidth: .infinity, alignment: .leading)
             default:
                 if let version = vr.installed {

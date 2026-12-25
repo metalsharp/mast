@@ -88,17 +88,23 @@ struct SmallMark: View {
     }
 }
 
-/// What the app starts with: the strands come in, close to the square, and the M stands in it. It is drawn once and then goes.
-/// With Reduce Motion the finished drawing is shown for a moment.
+/// What the app starts with: the strands come in, close to the square, and the M stands in it. It is there for as long as that takes to
+/// draw, under a second, and longer only while a new version is put in place, which it says. A click or a key ends it. With Reduce
+/// Motion the finished drawing is shown, and goes as soon as the app is ready.
 struct Opening: View {
     @Environment(\.paint) private var paint
     @Environment(\.accessibilityReduceMotion) private var still
+    /// What is being waited for. Without it nothing is.
     let text: String?
+    /// The first page has all that it shows.
+    let ready: Bool
     let done: () -> Void
     @Held private var strands: CGFloat = 0
     @Held private var square: CGFloat = 0
     @Held private var letter: CGFloat = 0
     @Held private var filled: Double = 0
+    @Held private var drawn = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         ZStack {
@@ -115,73 +121,122 @@ struct Opening: View {
                     Emblem.Back().trim(from: 0, to: letter).stroke(paint.ink, lineWidth: 1.5)
                     Emblem.Front().trim(from: 0, to: letter).stroke(paint.path, lineWidth: 1.5)
                 }
-                .frame(width: 340, height: 340)
+                .frame(width: 300, height: 300)
                 .neverMirrored()
                 Text(verbatim: "Mast").font(.system(size: 30, weight: .semibold)).foregroundStyle(paint.ink).opacity(filled)
-                Text(verbatim: text ?? " ").font(Face.text).foregroundStyle(paint.soft).opacity(filled)
+                ZStack { if let text { Loading(text: text) } }.frame(height: 34)
             }
         }
         .ignoresSafeArea()
+        .contentShape(Rectangle())
+        .onTapGesture(perform: end)
+        .focusable().focused($focused).focusEffectDisabled()
+        .onKeyPress { _ in end(); return .handled }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: text ?? "Mast"))
+        .onAppear { focused = true }
         .task {
-            if still {
-                (strands, square, letter, filled) = (1, 1, 1, 1)
-                try? await Task.sleep(for: .milliseconds(700))
-            } else {
-                withAnimation(.easeOut(duration: 0.8)) { strands = 1 }
-                withAnimation(.easeInOut(duration: 0.65).delay(0.45)) { square = 1 }
-                withAnimation(.easeInOut(duration: 0.45).delay(0.85)) { letter = 1 }
-                withAnimation(.easeOut(duration: 0.35).delay(1.15)) { filled = 1 }
-                try? await Task.sleep(for: .milliseconds(1850))
+            if still || text != nil { (strands, square, letter, filled, drawn) = (1, 1, 1, 1, true) } else {
+                withAnimation(.easeOut(duration: 0.45)) { strands = 1 }
+                withAnimation(.easeInOut(duration: 0.4).delay(0.2)) { square = 1 }
+                withAnimation(.easeInOut(duration: 0.3).delay(0.4)) { letter = 1 }
+                withAnimation(.easeOut(duration: 0.25).delay(0.6)) { filled = 1 }
+                try? await Task.sleep(for: .milliseconds(900))
+                drawn = true
             }
-            done()
+            if ready { return end() }
+            // A drive that is slow to answer is waited for on the page itself, which has placeholders for that.
+            try? await Task.sleep(for: .milliseconds(500))
+            end()
+        }
+        .onChange(of: ready) { if ready, drawn { end() } }
+        .onChange(of: text) { if text == nil { end() } }
+    }
+
+    private func end() { if text == nil { done() } }
+}
+
+/// A mark that runs along the edge of a square. With Reduce Motion it fades instead.
+struct Spinner: View {
+    @Environment(\.paint) private var paint
+    @Environment(\.accessibilityReduceMotion) private var still
+    var size: CGFloat = 16
+    @Held private var turn = false
+    var body: some View {
+        ZStack {
+            Rectangle().stroke(paint.line, lineWidth: 1)
+            Runner(at: turn && !still ? 1 : 0).stroke(paint.path, lineWidth: 2).opacity(still && turn ? 0.35 : 1)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .onAppear { withAnimation(still ? .easeInOut(duration: 1.2).repeatForever() : .linear(duration: 1.2).repeatForever(autoreverses: false)) { turn = true } }
+    }
+
+    /// A quarter of the square's edge, `at` being how far around it is.
+    struct Runner: Shape {
+        var at: CGFloat
+        var animatableData: CGFloat { get { at } set { at = newValue } }
+        func path(in rect: CGRect) -> Path {
+            let edge = Path(rect), begin = at.truncatingRemainder(dividingBy: 1), end = begin + 0.25
+            var path = edge.trimmedPath(from: begin, to: min(end, 1))
+            if end > 1 { path.addPath(edge.trimmedPath(from: 0, to: end - 1)) }
+            return path
         }
     }
 }
 
-/// Something goes on: a mark that runs along the edge of a square. It is only there while it does. With Reduce Motion it stands.
+/// Something goes on. It is only there while it does.
 struct Loading: View {
     @Environment(\.paint) private var paint
-    @Environment(\.accessibilityReduceMotion) private var still
     let text: String
-    @Held private var turn = false
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                Rectangle().stroke(paint.line, lineWidth: 1)
-                Rectangle().trim(from: 0, to: 0.25).stroke(paint.path, lineWidth: 2)
-                    .rotationEffect(.degrees(turn ? 360 : 0))
-            }
-            .frame(width: 16, height: 16)
+            Spinner()
             Text(verbatim: text).font(Face.text).foregroundStyle(paint.soft)
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-        .onAppear { if !still { withAnimation(.timingCurve(0.6, 0, 0.4, 1, duration: 1.1).repeatForever(autoreverses: false)) { turn = true } } }
     }
 }
 
-/// Rows that are being looked for, as empty frames.
+/// Games that are being looked for, as empty frames in the places that they will have.
 struct Ghosts: View {
     @Environment(\.paint) private var paint
     @Environment(\.accessibilityReduceMotion) private var still
-    @Held private var shown = 0.35
+    var grid = false
+    @Held private var shown = 0.4
     var body: some View {
-        Table {
-            ForEach(0..<4, id: \.self) { n in
-                HStack(spacing: 14) {
-                    Rectangle().fill(paint.line).frame(width: CGFloat(120 + 34 * (n * 7 % 4)), height: 8)
-                    Spacer()
-                    Rectangle().strokeBorder(paint.line).frame(width: 90, height: 18)
+        Group {
+            if grid {
+                LazyVGrid(columns: GameTile.columns, alignment: .leading, spacing: 16) {
+                    ForEach(0..<8, id: \.self) { n in
+                        VStack(alignment: .leading, spacing: 9) {
+                            Rectangle().fill(paint.shade).framed(paint.line).frame(width: 132, height: 198).frame(maxWidth: .infinity)
+                            bar(n)
+                            Rectangle().strokeBorder(paint.line).frame(height: 32)
+                        }
+                        .padding(12).framed(paint.line)
+                    }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 14)
+            } else {
+                Table {
+                    ForEach(0..<6, id: \.self) { n in
+                        HStack(spacing: 12) {
+                            Rectangle().fill(paint.shade).framed(paint.line).frame(width: 32, height: 48)
+                            bar(n)
+                            Spacer()
+                            Rectangle().strokeBorder(paint.line).frame(width: 118, height: 32)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                    }
+                }
             }
         }
         .opacity(shown)
         .accessibilityHidden(true)
-        .onAppear { if !still { withAnimation(.easeInOut(duration: 0.8).repeatForever()) { shown = 0.9 } } }
+        .onAppear { if !still { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { shown = 0.9 } } }
     }
+    private func bar(_ n: Int) -> some View { Rectangle().fill(paint.line).frame(width: CGFloat(70 + 34 * (n * 7 % 4) / (grid ? 2 : 1)), height: 8) }
 }
 
 /// The sidebar's drawings, each in 16 by 16.

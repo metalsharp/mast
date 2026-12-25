@@ -10,7 +10,8 @@ enum Main {
     static func main() {
         // From launchd, see mast_watch_update in host/launchers.m: brings the apps of Windows programs up to date, without a window.
         if CommandLine.arguments.dropFirst().elementsEqual(["--update-apps"]) {
-            guard let framework = Framework.find(named: nil, app: Bundle.main.bundleURL), let result = try? Command.run(framework.command.path, ["apps", "update"]) else { exit(1) }
+            let named = PreferencesFile(Places.standard().settings).load().framework
+            guard let framework = Framework.find(named: named, app: Bundle.main.bundleURL), let result = try? Command.run(framework.command.path, ["apps", "update"]) else { exit(1) }
             exit(result.code)
         }
         #if DEBUG
@@ -62,10 +63,26 @@ enum Picture {
         case "licence": model.toolkitStep = .licence(.init(text: licence, isRTF: true))
         case "copying": model.toolkitStep = .copying
         case "failed": model.toolkitStep = .failed(.wrongSignature)
+        case "newest": model.update = .newest
+        case "found":
+            let release = Data(#"{"tag_name":"v0.2","body":"What a new version brings is said here, by the people who made it.","draft":false,"prerelease":false,"assets":[{"name":"Mast-0.2-arm64.dmg","browser_download_url":"https://example.invalid/a","size":241172480}]}"#.utf8)
+            if let release = try? JSONDecoder().decode(Release.self, from: release) { (model.release, model.update) = (release, .found(release)) }
         case "loading": model.update = .loading(0.42)
         case "ready": model.update = .ready("0.2")
+        case "held": model.update = .waiting("0.2", ["Steam", "Frostline"])
+        case "installing": model.update = .installing("0.2")
+        case "updated": var result = Surroundings.Result()
+            (result.apps, result.outside) = (3, .renewed("/Library/Frameworks/mast.framework"))
+            (model.updated, model.around) = ("0.1", result)
         case "none": model.update = .noRelease
         case "unsigned": model.update = .failed(.unsigned)
+        case "space": model.update = .failed(.noSpace(Int64(900 << 20)))
+        case "looking": model.looksAgain()
+        case "fetched": model.fetched = [.ubisoft]
+        case "starting": model.starting = Starting(name: "Frostline", game: model.libraries?.flatMap(\.games).first { $0.name == "Frostline" }?.id, phase: .window)
+        case "slow": model.starting = Starting(name: "ELDEN RING", game: model.game, phase: .slow)
+        case "trouble": model.fail(L("run.early", "Frostline", "3"), model.libraries?.flatMap(\.games).first.map { .engine($0.id) })
+        case "folds": model.unfolded = ["switches", "settings", "caches", "once"]
         case "picker":
             model.picker = PickerRequest(options: model.choices.map { .init(id: $0.id, title: model.name($0), text: model.problem($0) ?? L($0.text), enabled: model.problem($0) == nil) },
                                          selected: "mullion", frame: CGRect(x: 760, y: 330, width: 210, height: 28)) { _ in }
@@ -80,7 +97,7 @@ enum Picture {
             model.open(.metalSharp)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { model.takeOver() }
         case _ where name.hasPrefix("play "): if let game = ((model.libraries?.flatMap(\.games) ?? []) + model.others).first(where: { $0.app == name.dropFirst(5) }) { model.play(game) }
-        case "waiting": if let game = model.libraries?.flatMap(\.games).first { model.waiting = Waiting(game: game, since: nil) }
+        case "waiting": if let game = model.libraries?.flatMap(\.games).first { model.waiting = Waiting(game: game, since: nil); model.begins(game.name, game: game.id, phase: .signIn) }
         // The page of a game, by Steam's number or the app's name for it.
         case _ where !name.isEmpty: model.game = ((model.libraries?.flatMap(\.games) ?? []) + model.others).first { $0.app == name }?.id
         default: break

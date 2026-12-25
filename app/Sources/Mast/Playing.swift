@@ -32,19 +32,21 @@ extension Model {
 
     func launch(_ launcher: Launcher.Installed) {
         guard let framework else { return }
+        begins(launcher.launcher.name, phase: .window)
         run(framework.process(for: Start(launcher), settings: settings, places: places), name: launcher.launcher.name, launcher: launcher.launcher)
     }
 
-    func canPlay(_ game: Game) -> Bool { framework != nil && game.state != .missing && waiting?.game != game }
+    func canPlay(_ game: Game) -> Bool { framework != nil && game.state != .missing && !isStarting(game) }
 
     func play(_ game: Game) {
         guard let framework else { return }
         trouble = nil
         guard game.isSteams else {
             let choice = choice(game), launchers = launchers
+            begins(game.name, game: game.id, phase: .window)
             Task {
                 guard let start = (try? await Command.aside { Start(game, choice: choice, launchers: launchers) }) ?? nil else { return explain(game, L("play.noprogram", game.name)) }
-                run(framework.process(for: start, settings: settings, places: places), name: game.name, launcher: launchers.first { $0.program == start.program }?.launcher)
+                run(framework.process(for: start, settings: settings, places: places), name: game.name, launcher: launchers.first { $0.program == start.program }?.launcher, game: game)
             }
             return
         }
@@ -54,19 +56,22 @@ extension Model {
     /// By way of the program's own entry for headsets, as SteamVR's library does it.
     func playInVR(_ game: Game) {
         guard let framework, let steam = launcher(.steam) else { return }
+        begins(game.name, game: game.id, phase: .steam)
         run(framework.process(for: Start(steam, arguments: ["steam://launch/\(game.app)/VR"]), settings: settings, places: places), name: game.name, launcher: .steam)
     }
 
     private func startInSteam(_ game: Game) {
         guard let framework else { return }
-        guard let steam = launcher(.steam) else { return explain(game, L("play.nosteam")) }
-        guard let library = libraries?.first(where: { $0.games.contains(game) }), known.contains(library.folder.path) else { return explain(game, L("library.unknown")) }
+        guard let steam = launcher(.steam) else { return explain(game, L("play.nosteam"), .launcher(.steam)) }
+        guard let library = libraries?.first(where: { $0.games.contains(game) }) else { return }
+        guard known.contains(library.folder.path) else { return explain(game, L("library.unknown"), .library(library.folder)) }
         Task {
             let state = SteamState(steam)
             let (runs, signedIn) = (try? await Command.aside { (state.runs(), state.isSignedIn()) }) ?? (false, false)
             if runs, signedIn { return tellSteam(steam, game) }
             // A game that starts together with Steam doesn't find it. So Steam comes first, and the game when somebody is signed in.
             waiting = Waiting(game: game, since: runs ? nil : Date())
+            begins(game.name, game: game.id, phase: .signIn)
             let watcher = FolderWatcher(pause: 1) { Task { @MainActor in self.checkSignIn(ended: false) } }
             // The folder too, as the core puts a new file in the old one's place at times.
             watcher.watch([state.registry, steam.root])
@@ -76,14 +81,15 @@ extension Model {
     }
 
     /// Goes to the game's page, where the reason is at the top.
-    private func explain(_ game: Game, _ text: String) {
+    private func explain(_ game: Game, _ text: String, _ remedy: Remedy? = nil) {
         section = .games
-        self.game = game.id
-        trouble = text
+        (self.game, starting) = (game.id, nil)
+        fail(text, remedy)
     }
 
     private func tellSteam(_ steam: Launcher.Installed, _ game: Game) {
         guard let framework, let arguments = Launcher.steam.startArguments(game.app) else { return }
+        begins(game.name, game: game.id, phase: .steam)
         run(framework.process(for: Start(steam, arguments: arguments), settings: settings, places: places), name: game.name, launcher: .steam)
     }
 
@@ -105,12 +111,18 @@ extension Model {
         }
     }
 
-    func stopWaiting() { (waiting, signIn) = (nil, nil) }
+    func stopWaiting() {
+        if starting?.phase == .signIn { starting = nil }
+        (waiting, signIn) = (nil, nil)
+    }
 
     // Launchers and libraries.
 
     /// The store's own installer, which the person's browser loads.
-    func getInstaller(_ launcher: Launcher) { NSWorkspace.shared.open(launcher.installer) }
+    func getInstaller(_ launcher: Launcher) {
+        fetched.insert(launcher)
+        NSWorkspace.shared.open(launcher.installer)
+    }
     func openInstaller() { runProgram(in: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) }
 
     func steamHas(_ library: String) -> Bool { known.contains(library) }

@@ -43,16 +43,17 @@ struct PlayButton: View {
     var wide = false
     var body: some View {
         Button { model.play(game) } label: {
+            let starts = model.isStarting(game)
             HStack(spacing: 9) {
-                Triangle().frame(width: 9, height: 11).neverMirrored()
-                if !small { Text(verbatim: L("play")) }
+                if starts { Spinner(size: 11) } else { Triangle().frame(width: 9, height: 11).neverMirrored() }
+                if !small { Text(verbatim: starts ? L("starting.title", game.name) : L("play")).lineLimit(1) }
             }
             .frame(maxWidth: wide ? .infinity : nil)
         }
         .buttonStyle(PlayLook(small: small))
         .disabled(!model.canPlay(game))
         .help(Text(verbatim: L("play.game", game.name)))
-        .accessibilityLabel(Text(verbatim: L("play.game", game.name)))
+        .accessibilityLabel(Text(verbatim: L(model.isStarting(game) ? "starting.title" : "play.game", game.name)))
     }
 }
 
@@ -82,18 +83,22 @@ private struct PlayLook: ButtonStyle {
     }
 }
 
-/// What the app started, and the game that waits for Steam.
+/// What the app started and what is still open.
 struct Running: View {
+    @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(Set(model.runs.map(\.name))).sorted().prefix(3), id: \.self) { Loading(text: L("run.running", $0)) }
-            if let waiting = model.waiting {
-                Note(title: L("play.waiting", waiting.game.name))
-                Button(L("cancel")) { model.stopWaiting() }.buttonStyle(SkeletonButton(kind: .quiet))
+        let names = Set(model.runs.map(\.name)).subtracting([model.starting?.name].compactMap { $0 }).sorted()
+        if !names.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(verbatim: L("running.title")).font(Face.small).foregroundStyle(paint.soft)
+                ForEach(names.prefix(4), id: \.self) { name in
+                    HStack(spacing: 9) { MarkView(.full); Text(verbatim: name).font(Face.text).foregroundStyle(paint.ink).lineLimit(1) }
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -136,20 +141,13 @@ struct OldPage: View {
 
     var body: some View {
         @Bindable var model = model
-        Page(title: L("old.title", Model.name(app)), text: L("old.text", Model.name(app))) {
-            Trouble()
+        Page(title: L("old.title", Model.name(app)), text: L("old.text", Model.name(app)), back: model.moving == nil ? (L("old.back"), { model.old = nil }) : nil) {
             if let moving = model.moving {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text(verbatim: L("old.copying", moving.name)).font(Face.title).foregroundStyle(paint.ink)
-                        Spacer()
-                        Button(L("cancel")) { model.stopsMoving.isSet = true }.buttonStyle(SkeletonButton(kind: .quiet))
-                    }
-                    Bar(done: moving.share)
+                StateCard(title: L("old.copying", moving.name), sign: .busy, done: moving.share) {
+                    Button(L("cancel")) { model.stopsMoving.isSet = true }.buttonStyle(SkeletonButton())
                 }
-            } else {
-                if let first = model.moved.first { Note(title: first, text: model.moved.count > 1 ? model.moved.dropFirst().joined(separator: "\n") : nil) }
-                Button(L("old.back")) { model.old = nil }.buttonStyle(SkeletonButton(kind: .quiet)).keyboardShortcut("[")
+            } else if let first = model.moved.first {
+                Note(title: first, text: model.moved.count > 1 ? model.moved.dropFirst().joined(separator: "\n") : nil)
             }
             if let found = model.oldGames {
                 if found.isEmpty { Note(title: L("old.nothing")) } else {
