@@ -555,11 +555,12 @@ def launching_app(p):
 
 @picture('How far the games came')
 def games_state(p):
-    p.legend([(2, 'played'), (1, 'starts, its menu or more'), (0, 'doesn\u2019t start')])
+    p.legend([(2, 'tested, and it works'), (0, 'doesn\u2019t start yet')])
     p.gap(8)
-    games = [('Counter-Strike 2', 2), ('Subnautica 2', 2), ('Deadlock', 2), ('Geometry Dash', 2), ('DOOM', 2), ('Dead Cells', 2), ('Rain World', 2), ('Nidhogg 2', 2),
-             ('CONTROL Resonant', 1), ('BeamNG.drive', 1), ('PEAK', 1), ('Ori', 1), ('Portal 2', 1), ('Mirror\u2019s Edge', 1), ('Phantom Blade Zero', 1), ('Celeste', 1),
-             ('Portal with RTX', 0), ('God of War Ragnar\u00f6k', 0)]
+    games = [('Counter-Strike 2', 2), ('Subnautica 2', 2), ('Deadlock', 2), ('Geometry Dash', 2), ('DOOM', 2), ('Dead Cells', 2),
+             ('Combat Master', 2), ('Overwatch 2', 2), ('DREDGE', 2), ('Goat Simulator', 2), ('Rain World', 2), ('Nidhogg 2', 2),
+             ('CONTROL Resonant', 2), ('BeamNG.drive', 2), ('PEAK', 2), ('Ori', 2), ('Portal 2', 2), ('Mirror\u2019s Edge', 2),
+             ('Phantom Blade Zero', 2), ('Celeste', 2), ('DOOM Eternal', 2), ('GTA V Enhanced', 2), ('God of War Ragnar\u00f6k', 2), ('Portal with RTX', 0)]
     each = (p.right - p.left) / 4
     for i, (name, state) in enumerate(games):
         x, y = p.left + each * (i % 4), p.y + 26 * (i // 4)

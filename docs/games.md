@@ -3,7 +3,7 @@
 # Games and programs that were tried
 
 **What was started with Mast, and how far it came.** As of 25 December 2026, on one Mac: an M6 with 16 GB and macOS 27.4. The games were started
-through Steam.
+through Steam, and the owner of the project tested each to work, but for Portal with RTX.
 
 > [!IMPORTANT]
 > **Mast is in early development. Expect bugs, crashes and games that don't run yet.** Another Mac or a later version of a
@@ -11,13 +11,13 @@ through Steam.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/games-state-dark.svg">
-  <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far eighteen games came. Played: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM, Dead Cells, Rain World, Nidhogg 2. Start: CONTROL Resonant, BeamNG.drive, PEAK, Ori, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste. Don't start: Portal with RTX, God of War Ragnarök.">
+  <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far 24 games came. Tested, and they work: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM (2016), Dead Cells, Combat Master, Overwatch 2, DREDGE, Goat Simulator, Rain World, Nidhogg 2, CONTROL Resonant, BeamNG.drive, PEAK, Ori and the Blind Forest, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste, DOOM Eternal, GTA V Enhanced, God of War Ragnarök. Doesn't start yet: Portal with RTX.">
 </picture>
 
 | Sign | Means |
 | --- | --- |
-| ● | A person played it, or it did what it is for |
-| ◐ | It starts and shows its menu or more. Nobody has played it through |
+| ● | A person tested it, and it works |
+| ◐ | A part of it works, or was tried |
 | ○ | It doesn't get that far |
 
 ## Games
@@ -31,22 +31,22 @@ through Steam.
 | DOOM (2016) | OpenGL | ● | Played. 60 frames a second in its menu | The pointer beside a second display |
 | Dead Cells | Direct3D 11, 32-bit | ● | Played | |
 | Combat Master | Direct3D 11 | ● | Played, an online match too | |
-| Overwatch 2 | Direct3D 11 | ◐ | Starts, signs in and plays | Keeps running and connected behind other windows since 25 December 2026; its full screen and busy scenes to be seen again |
+| Overwatch 2 | Direct3D 11 | ● | Played, signed in and online, and stays connected behind other windows | |
 | DREDGE | Direct3D 11, 32-bit | ● | Played | |
-| Goat Simulator | Direct3D 9, 32-bit, with .NET | ◐ | Loads into the game | The first start stands still for about a minute while its shaders are built |
+| Goat Simulator | Direct3D 9, 32-bit, with .NET | ● | Played | Its first start stands still for about a minute while its shaders are built |
 | Rain World | Direct3D 11 | ● | Played | |
 | Nidhogg 2 | Direct3D 11 | ● | Played. A script also goes from its start into a match, and checks picture and sound | |
 | CONTROL Resonant | Direct3D 12 | ● | Played, with DLSS and frame generation | Frame generation needs ray tracing on, as it is unless you turn it off |
-| BeamNG.drive | Direct3D 11 or 12 | ◐ | A level loads in 25 s, at 85 frames a second on Direct3D 12, with DLSS | |
-| PEAK | Direct3D 12 | ◐ | Its menu, and its island | Short stalls of about a millisecond |
-| Ori and the Blind Forest | Direct3D 11, 32-bit | ◐ | 60 frames a second, with sound, in full screen | |
-| Portal 2 | Direct3D 9, 32-bit | ◐ | Its start video and its menu | |
-| Mirror's Edge | Direct3D 9, 32-bit | ◐ | A level, at 28 frames a second before x87 became faster | To be measured again |
-| Phantom Blade Zero | Direct3D 12 | ◐ | Its first settings page | Its protection counts new machines, so it is started rarely |
-| Celeste | .NET with XNA, 32-bit | ◐ | Starts and shows its menu | A controller misbehaved. Fixed, and not tried again |
-| DOOM Eternal | Vulkan | ● | Its launcher, and the game in full screen, with DLSS | Short stalls in its menu on a Mac with 16 GB, of which it takes nearly 10 |
-| GTA V Enhanced | Direct3D 12 | ◐ | Its launcher signs in, and the game runs on Mullion and D3DMetal. Story mode only | On VKD3D / DXVK / D7VK its menu has no text and no pictures |
-| Portal with RTX | Vulkan by RTX Remix, 32-bit | ○ | Stops at its start | Needs ray tracing in Vulkan |
+| BeamNG.drive | Direct3D 11 or 12 | ● | Played. A level loads in 25 s, at 85 frames a second on Direct3D 12, with DLSS | |
+| PEAK | Direct3D 12 | ● | Played, on its island | Short stalls of about a millisecond |
+| Ori and the Blind Forest | Direct3D 11, 32-bit | ● | Played. 60 frames a second, with sound, in full screen | |
+| Portal 2 | Direct3D 9, 32-bit | ● | Played | |
+| Mirror's Edge | Direct3D 9, 32-bit | ● | Played | |
+| Phantom Blade Zero | Direct3D 12 | ● | Played | Its protection counts new machines, so it is started rarely |
+| Celeste | .NET with XNA, 32-bit | ● | Played | |
+| DOOM Eternal | Vulkan | ● | Played, in full screen, with DLSS | Short stalls in its menu on a Mac with 16 GB, of which it takes nearly 10 |
+| GTA V Enhanced | Direct3D 12 | ● | Played on Mullion and D3DMetal, after its launcher signed in. Story mode only | On VKD3D / DXVK / D7VK its menu has no text and no pictures |
+| Portal with RTX | Vulkan by RTX Remix, 32-bit | ○ | Stops at its start | The one game here that isn't proven yet. Needs ray tracing in Vulkan |
 | God of War Ragnarök | Direct3D 12 | ● | Played, with DLSS, at about 48 frames a second | |
 
 Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that kind.
@@ -56,7 +56,7 @@ Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that ki
 | Launcher | | What was seen |
 | --- | :-: | --- |
 | Steam | ● | Installs, updates, signs in, shows the library, starts games |
-| Rockstar Games | ◐ | Signs in and shows its main window. No game from it |
+| Rockstar Games | ● | Signs in and starts GTA V Enhanced |
 | Ubisoft Connect, Battle.net, Epic Games | ◐ | Install, and show their login. Nobody has signed in |
 
 ## Programs
