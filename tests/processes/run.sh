@@ -32,6 +32,10 @@ if [ $# = 0 ]; then
     # A search for one name.
     $c-w64-mingw32-gcc -O1 -Wall -static tests/processes/names.c -o "$out/names-$c.exe"
     (cd "$out" && "$mast" run "names-$c.exe") || failed=$((failed + 1))
+    # What pipes without a name say of themselves.
+    $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/streams.c -o "$out/streams-$c.exe"
+    said=$(cd "$out" && printf in | "$mast" run "streams-$c.exe" | cat) || true
+    case $said in *"streams: 0 wrong"*) echo "pipes without a name, $c: passed";; *) echo "pipes without a name, $c: FAILED: $said"; failed=$((failed + 1));; esac
     # Output into a file: from its start with `>`, and at its end with `>>`, also of two at once.
     $c-w64-mingw32-gcc -O2 -Wall -static tests/processes/adds.c -o "$out/adds-$c.exe"
     said=$(cd "$out" && adds() { "$mast" run "adds-$c.exe" "$@" || echo failed; }; adds one place > adds.txt; adds two place >> adds.txt; cat adds.txt

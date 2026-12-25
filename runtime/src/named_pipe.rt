@@ -123,6 +123,81 @@ fn pipe_of<S: Sys>(s: &S, h: u64) -> Result<u64, u64> {
     if peek(o + DEVICE) != PIPE_DEVICE { return Err(INVALID_HANDLE); }
     Ok(o)
 }
+/// Whether it is a pipe of the host's: one of CreatePipe's, or a stream that the program was started with. On Windows such a pipe
+/// is a named one without a name, so that what asks and sets their state is for these too. The end that reads is the server's.
+pub fn is_stream<S: Sys>(s: &S, o: u64) -> bool {
+    peek(o + DEVICE) == 0 && peek(o + STATE) & crate::file::SEEKS == 0 && match s.stat_open(peek(o + FD)) { Ok(stat) => stat.kind == 1 || stat.kind == 12, Err(_) => false }
+}
+/// Waits until a pipe has something to read or has ended. False if CancelSynchronousIo stopped the wait: a second stream, whose other
+/// end that closes, wakes this thread as well.
+pub fn await_data<S: Sys>(s: &S, fd: u64) -> bool {
+    if s.readable(fd, 0) { return true; }
+    let o = s.t(OWN_OBJECT);
+    if o == 0 { s.readable(fd, crate::sync::FOREVER); return true; }
+    let Ok((near, far)) = s.stream_pair() else { s.readable(fd, crate::sync::FOREVER); return true; };
+    poke(o + object::IO_WAIT, far + 1);
+    s.either_readable(fd, near);
+    let stopped = peek(o + object::IO_WAIT) == object::IO_CANCELLED;
+    poke(o + object::IO_WAIT, 0);
+    s.close(near);
+    if !stopped { s.close(far); }
+    !stopped
+}
+/// Ends the wait of the thread whose object this is, if it has one.
+pub fn stop_waiting<S: Sys>(s: &S, o: u64) -> bool {
+    let far = peek(o + object::IO_WAIT);
+    if far == 0 || far == object::IO_CANCELLED { return false; }
+    poke(o + object::IO_WAIT, object::IO_CANCELLED);
+    s.close(far - 1);
+    true
+}
+/// A read of no bytes from a pipe waits until there are some, and fails when none can come any more: programs wait so for a pipe that
+/// they didn't open with FILE_FLAG_OVERLAPPED, as Node.js does with its input.
+pub fn arrives<S: Sys>(s: &S, fd: u64) -> Result<(), u64> {
+    loop {
+        if !await_data(s, fd) { return Err(CANCELLED); }
+        if s.waiting(fd).map_err(from_host)? != 0 { return Ok(()); }
+        // Another thread may have read what came. If not, that it doesn't have to wait means the end.
+        if s.readable(fd, 0) && s.waiting(fd).map_err(from_host)? == 0 { return Err(PIPE_BROKEN); }
+    }
+}
+fn reads(o: u64) -> bool { peek(o + ACCESS) & crate::file::READ_DATA != 0 }
+/// Any pipe's object, and whether it is one of the host's.
+fn either<S: Sys>(s: &S, h: u64) -> Result<(u64, bool), u64> {
+    let o = object::get(s, h, FILE)?;
+    if is_pipe(o) { Ok((o, false)) } else if is_stream(s, o) { Ok((o, true)) } else { Err(INVALID_HANDLE) }
+}
+/// FILE_PIPE_INFORMATION and FILE_PIPE_LOCAL_INFORMATION, classes 23 and 24: 2 and 10 numbers of 32 bits, put at `to`.
+pub fn information<S: Sys>(s: &S, o: u64, class: u64, to: u64) -> Result<u64, u64> {
+    let stream = !is_pipe(o);
+    if stream && !is_stream(s, o) { return Err(INVALID_PARAMETER); }
+    let state = if stream { 0 } else { peek(o + P_STATE) };
+    if class == 23 {
+        poke32(to, if state & READ_MESSAGES != 0 { 1 } else { 0 });
+        poke32(to + 4, if state & NOWAIT != 0 || (stream && peek(o + STATE) & crate::file::NOWAIT != 0) { 1 } else { 0 });
+        return Ok(8);
+    }
+    let (r, sizes) = if stream { (0, 0) } else { (peek(o + P_SERVER), peek(o + P_SIZES)) };
+    let server = if stream { reads(o) } else { state & SERVER != 0 };
+    let access = peek(o + ACCESS);
+    let here = stream || state & CONNECTED != 0;
+    let waiting = if here && access & 1 != 0 { s.waiting(peek(o + FD)).unwrap_or(0) } else { 0 };
+    // Which way it goes is said from the server's side.
+    let way = if access & 3 == 3 { 2 } else if (access & 1 != 0) == server { 0 } else { 1 };
+    let (incoming, outgoing) = if sizes == 0 { (0x10000, 0x10000) } else { (sizes >> 32, sizes & 0xFFFFFFFF) };
+    poke32(to, if state & MESSAGES != 0 { 1 } else { 0 });
+    poke32(to + 4, way);
+    poke32(to + 8, if stream { 1 } else if r == 0 { 255 } else { peek(r + R_MOST) });
+    poke32(to + 12, if r == 0 { 1 } else { peek(r + R_INSTANCES) });
+    poke32(to + 16, incoming);
+    poke32(to + 20, waiting);
+    // What was written is the host's already, so that all of the room is left.
+    poke32(to + 24, outgoing);
+    poke32(to + 28, outgoing);
+    poke32(to + 32, if here { 3 } else if server && peek(o + FD) == NONE_FD { 2 } else { 4 });
+    poke32(to + 36, if server { 1 } else { 0 });
+    Ok(40)
+}
 fn is_pipe(o: u64) -> bool { peek(o + DEVICE) == PIPE_DEVICE }
 fn new_pipe(fd: u64, state: u64, readable: bool, writable: bool) -> u64 {
     let o = object::new(FILE);
@@ -232,6 +307,7 @@ pub fn receive<S: Sys>(s: &S, o: u64, to: u64, size: u64) -> Result<(u64, bool),
     let state = peek(o + P_STATE);
     if state & CONNECTED == 0 { return Err(if fd == NONE_FD && state & SERVER != 0 { PIPE_LISTENING } else { PIPE_BROKEN }); }
     if state & MESSAGES == 0 {
+        if size == 0 { arrives(s, fd)?; return Ok((0, false)); }
         let n = s.read(fd, to, size, None).map_err(from_host)?;
         if n == 0 && size != 0 { return Err(PIPE_BROKEN); }
         return Ok((n, false));
@@ -291,6 +367,10 @@ pub fn read_file<S: Sys>(s: &S, o: u64, place: u64, size: u64, got: u64, overlap
     if !ready {
         if overlapped != 0 && state & OVERLAPPED != 0 { return begin(s, o, DO_READ, place, size, overlapped); }
         if state & NOWAIT != 0 { return fail(s, ERROR_NO_DATA); }
+        if !await_data(s, fd) {
+            k_files::finished(s, o, overlapped, CANCELLED, 0)?;
+            return refuse(s, CANCELLED);
+        }
     }
     let r = receive(s, o, place, size);
     let (status, n) = match r { Ok((n, more)) => (if more { BUFFER_OVERFLOW } else { SUCCESS }, n), Err(e) => (e, 0) };
@@ -598,7 +678,14 @@ pub fn WaitNamedPipeW<S: Sys>(s: &S, name: u64, timeout: u64) -> Answer { let w 
 pub fn WaitNamedPipeA<S: Sys>(s: &S, name: u64, timeout: u64) -> Answer { let w = crate::k_base::narrow_in(s, name)?; wait_named(s, w, timeout) }
 
 pub fn GetNamedPipeInfo<S: Sys>(s: &S, h: u64, flags: u64, out_size: u64, in_size: u64, most: u64) -> Answer {
-    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let (o, stream) = match either(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
+    if stream {
+        s.want32(flags, if reads(o) { 1 } else { 0 })?;
+        s.want32(out_size, 0x10000)?;
+        s.want32(in_size, 0x10000)?;
+        s.want32(most, 1)?;
+        return Ok(1);
+    }
     let state = peek(o + P_STATE);
     s.want32(flags, (if state & SERVER != 0 { 1 } else { 0 }) | (if state & MESSAGES != 0 { 4 } else { 0 }))?;
     let sizes = peek(o + P_SIZES);
@@ -609,7 +696,13 @@ pub fn GetNamedPipeInfo<S: Sys>(s: &S, h: u64, flags: u64, out_size: u64, in_siz
     Ok(1)
 }
 fn handle_state<S: Sys>(s: &S, h: u64, mode: u64, instances: u64, user: u64, room: u64) -> Answer {
-    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let (o, stream) = match either(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
+    if stream {
+        s.want32(mode, if peek(o + STATE) & crate::file::NOWAIT != 0 { 1 } else { 0 })?;
+        s.want32(instances, 1)?;
+        if user != 0 && room != 0 { s.w8(user, 0)?; }
+        return Ok(1);
+    }
     let state = peek(o + P_STATE);
     s.want32(mode, (if state & NOWAIT != 0 { 1 } else { 0 }) | (if state & READ_MESSAGES != 0 { 2 } else { 0 }))?;
     let r = peek(o + P_SERVER);
@@ -626,9 +719,14 @@ pub fn GetNamedPipeHandleStateA<S: Sys>(s: &S, h: u64, mode: u64, instances: u64
     handle_state(s, h, mode, instances, user, room)
 }
 pub fn SetNamedPipeHandleState<S: Sys>(s: &S, h: u64, mode: u64, _count: u64, _timeout: u64) -> Answer {
-    let o = match pipe_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) };
+    let (o, stream) = match either(s, h) { Ok(x) => x, Err(e) => return refuse(s, e) };
     if mode == 0 { return Ok(1); }
     let m = s.r32(mode)?;
+    if stream {
+        if m & 2 != 0 { return fail(s, 87); }
+        poke(o + STATE, (peek(o + STATE) & !crate::file::NOWAIT) | (if m & 1 != 0 { crate::file::NOWAIT } else { 0 }));
+        return Ok(1);
+    }
     let state = peek(o + P_STATE);
     if m & 2 != 0 && state & MESSAGES == 0 { return fail(s, 87); }
     let state = (state & !(READ_MESSAGES | NOWAIT)) | (if m & 2 != 0 { READ_MESSAGES } else { 0 }) | (if m & 1 != 0 { NOWAIT } else { 0 });
