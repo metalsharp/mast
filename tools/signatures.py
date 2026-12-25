@@ -728,6 +728,11 @@ def provenance():
             parts = line.split('\t')
             if len(parts) >= 3 and parts[2].isdigit():
                 fields[parts[0]] = int(parts[2])
+    else:
+        # A new checkout has no report. What the pages say of the tests stays.
+        for page in glob.glob(os.path.join(ROOT, 'docs/provenance/*.md')):
+            for name, count in re.findall(r'^\| `([^`]+)` \|.* \| (\d+) fields \| [^|]* \| [^|]* \|$', open(page).read(), re.M):
+                fields[name] = int(count)
     # A page for each first letter, as GitHub shows no file of all of them.
     pages = {}
     for f in sorted(functions, key=lambda f: f.name.lower()):

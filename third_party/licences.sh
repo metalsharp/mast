@@ -3,10 +3,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # third_party/licences.sh FOLDER: puts into FOLDER the licence texts and notices of everything that Mast.framework contains and
-# others wrote, beside third_party_licensing.md, which lists it. The engines' are in their folders in Bridges.
+# others wrote, beside third_party_licensing.md, which lists it. The engines' are in their folders in Bridges. A checkout without the sources
+# of Mono or Rattle takes the folder that a release's archive for developers has: build/licences, or what MAST_LICENCES names.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-to=$1
+to=$1 given=${MAST_LICENCES:-$PWD/build/licences}
+if [ ! -d src/wine-mono ] || [ ! -e src/mast-rattle/LICENSE ]; then
+  [ -d "$given" ] || { echo "third_party/licences.sh: error: neither src/wine-mono and src/mast-rattle are there nor $given" >&2; exit 1; }
+  mkdir -p "$to" && cp -R "$given/." "$to/"
+  exit 0
+fi
 mkdir -p "$to/native" "$to/wine-mono" "$to/rattle" "$to/blood"
 cp LICENSE "$to/"
 # The page without what only leads to other files of the repository: its picture and the lines to other pages.

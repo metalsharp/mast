@@ -20,6 +20,7 @@ export MAST_VERSION=$number
 fail() { echo "release-pack.sh: $*" >&2; exit 1; }
 [[ $number =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "a version is like 0.2.0 or 0.2.0-alpha.1"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "there are changes that aren't committed: a release is of a commit"
+[ -d src/wine-mono ] && [ -e src/mast-rattle/LICENSE ] || fail "the sources of Mono and Rattle have to be there, whose licences go into the package"
 out=$root/build/dist/$number
 mkdir -p "$out"
 stage=$(mktemp -d "$root/build/dist/stage.XXXXXX")
@@ -46,7 +47,8 @@ mono() { # FRAMEWORK FOLDER
   mkdir -p "$2/$name"
   cp -Rl "$1"/Versions/A/Resources/system/Windows/Mono/. "$2/$name/"
 }
-archive() { # ARCH
+archive() { # ARCH FRAMEWORK
+  cp -R "$2/Versions/A/Resources/Licenses" "$stage/$1/build/licences"
   { echo "Mast $number for developers, $1"; echo "commit $(git rev-parse HEAD)"; echo "Unpack it in a checkout of that commit. CONTRIBUTING.md says what comes next."; } > "$stage/$1/build/DEVELOPER.txt"
   COPYFILE_DISABLE=1 tar -C "$stage/$1" -czf "$out/Mast-$number-dev-$1.tar.gz" build
 }
@@ -65,6 +67,8 @@ for arch in "$@"; do
     mkdir -p "$to/tree/build" "$to/third_party" "$to/engines"
     git archive HEAD runtime signatures api-layer tools cpu host include assets bridges readers resources third_party third_party_licensing.md LICENSE | tar -x -C "$to/tree"
     for file in runtime.o cpu.o tables.s text.s thunks.s; do cp -c "build/tree/build/$file" "$to/tree/build/"; cp -c "build/tree/build/$file" "$to/"; done
+    ln -s ../../src "$to/tree/src"
+    cp -Rc build/tree/build/resources "$to/tree/build/"
     cp -c build/probe.txt build/probe32.txt "$to/"
     for part in native fonts windows bundle.txt; do cp -Rc "build/third_party/$part" "$to/third_party/"; done
     mono "$to/mast.framework" "$to/third_party/mono"
@@ -82,13 +86,14 @@ for arch in "$@"; do
     bash host/build-intel.sh > /dev/null
     mkdir -p "$to/intel/third_party"
     cp -Rc build/intel/mast.framework build/intel/Mast.app build/intel/bridges build/intel/runtime.o build/intel/runtime.made "$to/intel/"
+    cp -c build/probe.txt build/probe32.txt "$to/"    # what `tools/dev check` compares with
     for part in native fonts windows bundle.txt; do cp -Rc "build/intel/third_party/$part" "$to/intel/third_party/"; done
     mono "$to/intel/mast.framework" "$to/intel/third_party/mono"
     ;;
   *) fail "arm64 or x86_64, not $arch" ;;
   esac
   [ ! -e "$to/mast.framework/Versions/A/Bridges/D3DMetal/D3DMetal.framework" ] || fail "Apple's D3DMetal is in the package, which only a person may put there"
-  archive "$arch"
+  case $arch in arm64) archive arm64 build/mast.framework ;; *) archive x86_64 build/intel/mast.framework ;; esac
 done
 (cd "$out" && shasum -a 256 Mast-build-*.zip Mast-"$number"-dev-*.tar.gz | tee SHA256SUMS)
 echo "for the workflow: $(shasum -a 256 "$out/SHA256SUMS" | cut -c1-64)"

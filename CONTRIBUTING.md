@@ -30,7 +30,12 @@ cd mast
 ```
 
 Each release has an archive for developers with what takes long to build. Take the one for you, check out the commit that its
-`build/DEVELOPER.txt` names, and unpack it in the checkout:
+`build/DEVELOPER.txt` names, unpack it in the checkout, and get the [Blood](docs/blood.md) compiler:
+
+```sh
+tar -xzmf Mast-VERSION-dev-x86_64.tar.gz     # -m: newer than the checkout's files, so nothing is made again
+tools/blood.sh
+```
 
 | | `Mast-VERSION-dev-x86_64.tar.gz` | `Mast-VERSION-dev-arm64.tar.gz` |
 | --- | --- | --- |
