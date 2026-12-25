@@ -138,13 +138,24 @@ extern char every_service[];
 __attribute__((used)) static void service_seen(void) { seen_services++; }
 __asm__(".text\nevery_service:\n push %rax\n push %r10\n pushfq\n sub $0x28, %rsp\n call service_seen\n add $0x28, %rsp\n popfq\n pop %r10\n pop %rax\n jmp *%r10\n");
 static void services(void) {
+    memset(&kept_context, 0xCC, sizeof kept_context);
     unsigned long long a = 0x1122334455667788, b = 0x99AABBCCDDEEFF00, c = (unsigned long long)&kept_context, d = 0x0123456789ABCDEF;
     void (*capture)(CONTEXT *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCaptureContext");
     __asm__ volatile("mov %5, %%rax\n mov %6, %%r10\n mov %7, %%rcx\n mov %8, %%r11\n sub $0x28, %%rsp\n call *%4\n add $0x28, %%rsp\n mov %%rax, %0\n mov %%r10, %1\n mov %%rcx, %2\n mov %%r11, %3\n"
         : "=m"(after[0]), "=m"(after[1]), "=m"(after[2]), "=m"(after[3]) : "S"(capture), "m"(a), "m"(b), "m"(c), "m"(d) : "rax", "rcx", "r10", "r11", "memory", "cc");
     CHECK(after[0] == a && after[1] == b && after[2] == c && after[3] == d);
     CHECK(kept_context.Rax == a && kept_context.R10 == b && kept_context.Rcx == c && kept_context.R11 == d);
-    CHECK((kept_context.ContextFlags & CONTEXT_FULL) == CONTEXT_FULL && kept_context.SegCs == 0x33 && kept_context.MxCsr == 0x1F80);
+    CHECK((kept_context.ContextFlags & CONTEXT_FULL) == CONTEXT_FULL && (kept_context.ContextFlags & 0x10) == 0 && kept_context.SegCs == 0x33 && kept_context.MxCsr == 0x1F80);
+    // What was in the memory of a CONTEXT makes no breakpoints of the thread that goes on by it.
+    static CONTEXT there __attribute__((aligned(16)));
+    static volatile int again;
+    void (*back)(CONTEXT *, void *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRestoreContext");
+    memset(&there, 0xFF, sizeof there);
+    capture(&there);
+    if (!again++) back(&there, 0);
+    CONTEXT now = {0};
+    now.ContextFlags = 0x100010;
+    CHECK(again == 2 && GetThreadContext(GetCurrentThread(), &now) && now.Dr0 != ~0ull && (now.Dr7 & 0xFF) == 0);
     LONG (NTAPI *set)(HANDLE, int, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationProcess");
     struct { ULONG version, reserved; void *callback; } on = {0, 0, every_service}, off = {0, 0, 0};
     CHECK(set(GetCurrentProcess(), 40, &on, sizeof on) == 0);

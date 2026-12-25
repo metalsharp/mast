@@ -86,7 +86,8 @@ QUICK KiUserExceptionDispatcher
     call rax
 1:
 // The registers as the caller has them after the call, each of which it finds as it was: functions that see every system service's end
-// call this, and count on that. A CONTEXT that isn't aligned is the runtime's to deal with.
+// call this, and count on that. The debug registers aren't among them, and the flags say so: whoever restores the CONTEXT would
+// else get breakpoints from what was in that memory. A CONTEXT that isn't aligned is the runtime's to deal with.
 QUICK RtlCaptureContext
     pushfq
     test cl, 15
@@ -106,7 +107,7 @@ QUICK RtlCaptureContext
     mov [rcx + 0xE0], r13
     mov [rcx + 0xE8], r14
     mov [rcx + 0xF0], r15
-    mov dword ptr [rcx + 0x30], 0x10001F
+    mov dword ptr [rcx + 0x30], 0x10000F
     stmxcsr [rcx + 0x34]
     mov dword ptr [rcx + 0x38], 0x2B0033
     mov dword ptr [rcx + 0x3C], 0x53002B
