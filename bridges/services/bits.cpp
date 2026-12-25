@@ -368,7 +368,7 @@ public:
 void bits::notify(const std::vector<Job> &all) {
     for (auto &j : all) {
         Ref<IBackgroundCopyCallback> callback;
-        bool changed, ended_now;
+        bool changed, ended_now, unseen;
         std::vector<size_t> files;
         {
             std::lock_guard g(listeners_lock);
@@ -377,6 +377,8 @@ void bits::notify(const std::vector<Job> &all) {
             Listener &l = at->second;
             changed = l.state != -1 && (l.state != j.state || l.modified != j.modified);
             ended_now = (l.state != j.state || (l.again && file_time() >= l.again)) && (j.state == TRANSFERRED || j.state == ERROR);
+            // It ran and ended since the last look: its changes on the way are told first.
+            unseen = ended_now && l.state != -1 && l.state != j.state && l.state != CONNECTING && l.state != TRANSFERRING;
             l.files.resize(j.files.size());
             for (size_t i = 0; i < j.files.size(); i++) if (j.files[i].complete && !l.files[i]) { l.files[i] = true; files.push_back(i); }
             l.state = j.state;
@@ -394,6 +396,7 @@ void bits::notify(const std::vector<Job> &all) {
             }
         }
         HRESULT r = S_OK;
+        if (unseen && j.notify & 8) callback->JobModification(job.get(), 0);
         if (ended_now && j.state == TRANSFERRED && j.notify & 1) r = callback->JobTransferred(job.get());
         else if (ended_now && j.state == ERROR && j.notify & 2) { Ref<IBackgroundCopyError> e(new CopyError(j)); r = callback->JobError(job.get(), e.get()); }
         else if (changed && j.notify & 8) callback->JobModification(job.get(), 0);
