@@ -77,7 +77,7 @@ the C standard defines; the thunk checks errno and the rounding mode as Microsof
   Universal Root Certification Authority, are DigiCert's files from its
   [list of roots](https://knowledge.digicert.com/general-information/digicert-trusted-root-authority-certificates), checked against
   the fingerprints there. Mast trusts those two for signed programs and time stamps only.
-- `RtlInitUnicodeString` in `api-layer/m0` is M0's demonstration. No program gets it.
+- `RtlInitUnicodeString` in `api-layer/m0` is a demonstration. No program gets it.
 
 ### Orders, ordinals and layouts
 

@@ -100,7 +100,7 @@ api-layer/build.sh api-layer/m0   # a Windows API function in Rattle, to build/m
 api-layer/build.sh api-layer/numbers
 api-layer/test/run.sh             # calls both from assembly, from C and from many threads
 src/mast-rattle/arm64-model/check.sh all 4000000    # the processor model against this Mac
-src/mast-rattle/arm64-model/encodings.py            # its encodings against Arm's, see src/mast-rattle/MAST.md
+src/mast-rattle/arm64-model/encodings.py            # its encodings against Arm's, see src/mast-rattle/docs/model.md
 SPEC=1 src/mast-rattle/arm64-model/check.sh all 4000000   # what it does against Arm's specification, also there
 src/mast-rattle/arm64-model/litmus.sh               # and how its threads see each other's memory
 ```
