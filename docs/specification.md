@@ -260,6 +260,9 @@ instruction has done anything, and the interpreter runs that instruction again f
   right until the program loads something else, which might show it what another thread did later. `tests/threads/order.c` has two threads look for that.
 - **An address** that is a register and a constant isn't calculated: the check and the access both go by the register. It is made only if
   something else needs it.
+- **The table of blocks** has 4 million places of 16 bytes, and functions that are beside each other in the program are beside each other in it
+  (`lookup_place` in `cpu/src/translate.rt`). With thousands of functions, as games have, that keeps what they call in fewer lines of the processor's caches.
+  `tests/speed/functions.py` measures calls among 1 to 16,384 functions.
 - **Calls through a register** go past the safepoint of a function that only returns. The table of blocks has a bit for that, which returns and jumps
   take off, so that a program which goes round by them alone can still be stopped. `cpu/test/changes.c` has four such programs.
 - **Small functions** are in the block of their call: up to 8 plain instructions and 32 bytes that go straight to a return. What the block knows
