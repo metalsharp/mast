@@ -58,6 +58,8 @@ tools/dev stop
 A package has to be signed. Put `MAST_IDENTITY` and `MAST_PROFILE` into the environment or into `build/signing.env`, a shell
 file that git doesn't see. Engines that aren't in `bridges/` are taken from `build/engines`, a folder or a link to one.
 
+How a release is signed and notarized: [Making a release](releasing.md).
+
 ## Tests
 
 ```sh
