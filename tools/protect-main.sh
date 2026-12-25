@@ -12,6 +12,7 @@
 #
 # GitHub has these rules for public repositories, and for private ones with GitHub Pro. It takes gh, signed in as an admin.
 set -euo pipefail
+cd "$(dirname "$0")/.."
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 if [ "${1:-}" = status ]; then
   gh api "repos/$repo/branches/main/protection" --jq '{reviews: .required_pull_request_reviews.required_approving_review_count,
@@ -33,7 +34,8 @@ gh api -X PUT "repos/$repo/branches/main/protection" --input - > /dev/null <<'JS
   "allow_deletions": false
 }
 JSON
-owner=$(gh api "repos/$repo" --jq .owner.id)
+# The repository may be an organization's. The person who says yes is the one in CODEOWNERS.
+owner=$(gh api "users/$(sed -n 's/^\* *@\([^ ]*\).*/\1/p' .github/CODEOWNERS)" --jq .id)
 gh api -X PUT "repos/$repo/environments/release" --input - > /dev/null <<JSON
 { "reviewers": [{ "type": "User", "id": $owner }], "deployment_branch_policy": { "protected_branches": true, "custom_branch_policies": false } }
 JSON

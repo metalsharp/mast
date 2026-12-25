@@ -17,7 +17,7 @@ runtime to install by hand, and no settings page that has to be visited.
 | **Runs** | 64-bit and 32-bit x86 programs, and ARM64 programs with some gaps |
 | **Windows API** | 10,873 functions in about 150 DLLs. 8,784 of them answer, 2,089 only fail as documented |
 | **Games** | [Those that were tried](games.md), with how far each came |
-| **State** | Early development, on the way to the [first alpha](#the-first-alpha): expect bugs |
+| **State** | Early development. [The first release](#the-first-release) is 1.0.0: expect bugs |
 | **Licence** | AGPL-3.0 only |
 
 <picture>
@@ -2096,24 +2096,21 @@ are the reference.
 
 The small gaps of each part are in its own section, under "Not there".
 
-### The first alpha
+### The first release
 
-Nothing is published, neither source nor programs, until all four hold:
+1.0.0, of 25 December 2026. The owner tested it with the games on [the page of games](games.md) and decided to publish it.
 
-1. Every section of this page is there, but for what is marked as after the alpha.
-2. A real program has been run and verified on each graphics and compute API.
-3. The release gates pass: proofs or their published debts, tests, budgets, no new step for the user, and no Rosetta.
-4. The owner has verified the build and confirmed the release.
-
-| API | Program | Verified |
+| API | Tested with | |
 | --- | --- | :-: |
-| Direct3D 9 | Portal 2, 32-bit | ○ |
-| Direct3D 10 | Mast's own demo | ○ |
-| Direct3D 11 | Subnautica | ○ |
-| Direct3D 12 | Diablo II: Resurrected, then God of War Ragnarök | ○ |
-| OpenGL | DOOM (2016); Quake 4 for 32 bits | ○ |
-| Vulkan | DOOM Eternal | ○ |
-| OpenCL | LuxMark | ○ |
+| Direct3D 9 | Portal 2, 32-bit | ● |
+| Direct3D 10 | Mast's own tests | ◐ |
+| Direct3D 11 | Counter-Strike 2, Deadlock | ● |
+| Direct3D 12 | God of War Ragnarök, Subnautica 2 | ● |
+| OpenGL | DOOM (2016) | ● |
+| Vulkan | DOOM Eternal | ● |
+| OpenCL | Mast's own tests | ◐ |
+
+● a game that a person played, ◐ tests alone. What this page marks as not there yet was open at the release too.
 
 How each program's API was found is in the [platform facts](platform-facts.md#the-graphics-api-of-each-alpha-program).
 

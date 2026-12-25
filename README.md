@@ -7,7 +7,7 @@
 
 ___
 
-<a href="https://github.com/aaf2tbz/mast/releases/tag/v1.0"><img src="https://img.shields.io/github/v/release/aaf2tbz/mast?filter=v1.0-white.svg&style=for-the-badge" alt="Release"></a>
+<a href="https://github.com/metalsharp/mast/releases/latest"><img src="https://img.shields.io/github/v/release/metalsharp/mast?color=white&style=for-the-badge" alt="Release"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-white.svg?style=for-the-badge" alt="License"></a>
 <a href="https://discord.gg/H3YrTQ9ZJU"><img src="https://img.shields.io/badge/Discord-Join%20Chat-white.svg?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a> 
 
@@ -24,7 +24,7 @@ A second build runs with Rosetta 2 on macOS 15 and later.
 
 > [!IMPORTANT]
 > **Mast is in early development. Expect bugs, crashes and games that don't run yet.** What works today can break tomorrow. [Games that were tried](docs/games.md)
-> says how far each came, and a [report](https://github.com/aaf2tbz/mast/issues/new/choose) of what went wrong helps.
+> says how far each came, and a [report](https://github.com/metalsharp/mast/issues/new/choose) of what went wrong helps.
 
 ## Get it
 
@@ -33,7 +33,7 @@ A second build runs with Rosetta 2 on macOS 15 and later.
 | Apple silicon, macOS 27 or later | `Mast-VERSION-arm64.dmg` |
 | Apple silicon, macOS 15 or 26 | `Mast-VERSION-x86_64.dmg`, which runs with Rosetta 2 |
 
-Both are on the [releases page](https://github.com/aaf2tbz/mast/releases). Open the image and drag Mast into Applications.
+Both are on the [releases page](https://github.com/metalsharp/mast/releases). Open the image and drag Mast into Applications.
 
 ___
 

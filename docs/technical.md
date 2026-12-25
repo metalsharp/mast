@@ -43,7 +43,7 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, che
 Clone with the submodule, or fetch it later with `git submodule update --init`:
 
 ```sh
-git clone --recurse-submodules https://github.com/aaf2tbz/mast
+git clone --recurse-submodules https://github.com/metalsharp/mast
 ```
 
 The tools, from Homebrew: `bash coreutils findutils gawk gmp gnu-sed grep elan-init llvm`, with Xcode's command-line tools

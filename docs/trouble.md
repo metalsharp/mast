@@ -6,7 +6,7 @@
 
 > [!IMPORTANT]
 > **Mast is in early development. Expect bugs, crashes and games that don't run yet.** What you
-> [report](https://github.com/aaf2tbz/mast/issues/new/choose) gets looked at.
+> [report](https://github.com/metalsharp/mast/issues/new/choose) gets looked at.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/trouble-dark.svg">

@@ -20,7 +20,7 @@ D3DMetal and a VR headset, and keeps itself up to date. It is written in SwiftUI
   <img src="pictures/game-light.png" width="100%" alt="A game's page in the app: its picture with Play on top, then the engines to choose from, and then boxes to open for its other settings.">
 </picture>
 
-Mast is in early development, and so is its app: expect bugs. [Reports](https://github.com/aaf2tbz/mast/issues) help, and the app's Settings
+Mast is in early development, and so is its app: expect bugs. [Reports](https://github.com/metalsharp/mast/issues) help, and the app's Settings
 save one to send along.
 
 | At a glance | |

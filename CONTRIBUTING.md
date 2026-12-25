@@ -6,7 +6,7 @@
 
 | You want to | Do this |
 | --- | --- |
-| **Report a problem** | [Open an issue](https://github.com/aaf2tbz/mast/issues/new/choose). [When something doesn't work](docs/trouble.md) says where the report file is; look through it for names before you attach it |
+| **Report a problem** | [Open an issue](https://github.com/metalsharp/mast/issues/new/choose). [When something doesn't work](docs/trouble.md) says where the report file is; look through it for names before you attach it |
 | **Say how a game runs** | The same, with the form for games: the engine, your Mac, and how far it came |
 | **Report a hole in security** | [In private](SECURITY.md) |
 | **Change something** | Read on. For something large, open an issue first, so that nobody works for nothing |
@@ -25,7 +25,7 @@ Work with a language model is held to the same rules, and the person who sends i
 ## Start in minutes
 
 ```sh
-git clone --recurse-submodules https://github.com/aaf2tbz/mast
+git clone --recurse-submodules https://github.com/metalsharp/mast
 cd mast
 ```
 

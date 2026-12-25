@@ -119,5 +119,5 @@ struct EarlyNote: View {
             Button(L("trouble.report")) { NSWorkspace.shared.open(Self.issues) }.buttonStyle(SkeletonButton())
         }
     }
-    static let issues = URL(string: "https://github.com/aaf2tbz/mast/issues")!
+    static let issues = URL(string: "https://github.com/metalsharp/mast/issues")!
 }

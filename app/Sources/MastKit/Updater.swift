@@ -97,9 +97,9 @@ public enum UpdateProblem: Error, Equatable, Sendable {
 
 /// Asks where the releases are. There is no token: a private repository looks as if it had no release.
 public struct ReleaseFeed: Sendable {
-    public static let github = URL(string: "https://api.github.com/repos/aaf2tbz/mast/releases?per_page=20")!
+    public static let github = URL(string: "https://api.github.com/repos/metalsharp/mast/releases?per_page=20")!
     /// The same for a person, with the files to load.
-    public static let page = URL(string: "https://github.com/aaf2tbz/mast/releases")!
+    public static let page = URL(string: "https://github.com/metalsharp/mast/releases")!
     public let url: URL
     public init(_ url: URL = Self.github) { self.url = url }
 
