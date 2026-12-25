@@ -54,7 +54,7 @@ for compiler in x86_64 i686; do
   echo "heap, $compiler"
   (cd "$out" && "$mast" run "heap-$compiler.exe" 20000 times) || failed=$((failed + 1))
   (cd "$out" && MAST_INTERPRET=1 "$mast" run "heap-$compiler.exe" 500) || failed=$((failed + 1))
-  $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/idle.c -o "$out/idle-$compiler.exe"
+  $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/idle.c -o "$out/idle-$compiler.exe" -lws2_32
   echo "idle, $compiler"
   (cd "$out" && "$mast" run "idle-$compiler.exe") || failed=$((failed + 1))
   $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/space.c -o "$out/space-$compiler.exe"

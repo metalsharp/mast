@@ -3,6 +3,7 @@
 //
 // Threads that wait for something else than a timer sleep while a timer of a millisecond runs, and a timer ends the
 // waits that it should: of who waits for it, set before or during the wait, and by its APC.
+#include <winsock2.h>
 #include <windows.h>
 #include <stdio.h>
 static int checks, failures;
@@ -51,6 +52,54 @@ static void many(void) {
     CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
     CloseHandle(e);
 }
+// A thread that asks sockets again and again without waiting, as a game's does, takes no turn from the others: it had the
+// runtime's lock during the system call, and another thread's call took half a millisecond. So with the page of the clocks.
+static volatile LONG enough;
+static SOCKET asked;
+static DWORD WINAPI asks(void *p) {
+    (void)p;
+    while (!enough) {
+        fd_set r;
+        struct timeval none = { 0, 0 };
+        FD_ZERO(&r);
+        FD_SET(asked, &r);
+        if (select(0, &r, NULL, NULL, &none) < 0) return WSAGetLastError();
+    }
+    return 0;
+}
+static DWORD WINAPI looks(void *p) { DWORD x = 0; (void)p; while (!enough) x += *(volatile DWORD *)0x7FFE0008; return x & 0; }
+static void beside(void) {
+    WSADATA d;
+    WSAStartup(0x202, &d);
+    asked = socket(AF_INET, SOCK_DGRAM, 0);
+    HANDLE e = CreateEventW(NULL, FALSE, TRUE, NULL);
+    LONGLONG alone = waits(e);
+    LPTHREAD_START_ROUTINE each[] = { asks, looks };
+    for (int i = 0; i < 2; i++) {
+        DWORD code = 1;
+        enough = 0;
+        HANDLE t = CreateThread(NULL, 0, each[i], NULL, 0, NULL);
+        Sleep(50);
+        LONGLONG with = waits(e);
+        enough = 1;
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0);
+        printf("  20000 waits: %.1f ms alone, and %.1f ms beside a thread that %s\n", alone / 1e4, with / 1e4, i ? "reads the clocks" : "asks a socket");
+        CHECK(with < 10 * alone + 1000000);
+    }
+    // The clocks of that page go on, and not backwards.
+    ULONGLONG first = *(volatile ULONGLONG *)0x7FFE0008, last = first;
+    int back = 0;
+    for (ULONGLONG at = GetTickCount64(); GetTickCount64() - at < 50;) { ULONGLONG now = *(volatile ULONGLONG *)0x7FFE0008; if (now < last) back++; last = now; }
+    CHECK(!back && last - first > 400000 && last - first < 5000000);
+    // One that another thread closes meanwhile isn't a socket any more.
+    enough = 0;
+    HANDLE t = CreateThread(NULL, 0, asks, NULL, 0, NULL);
+    DWORD code = 0;
+    Sleep(20);
+    closesocket(asked);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == WSAENOTSOCK);
+    enough = 1;
+}
 int main(void) {
     enum { COUNT = 100 };
     HANDLE t[COUNT], fast = CreateWaitableTimerW(NULL, FALSE, NULL);
@@ -86,6 +135,7 @@ int main(void) {
     SetEvent(never);
     for (int i = 0; i < COUNT; i++) CHECK(WaitForSingleObject(t[i], 5000) == WAIT_OBJECT_0);
     many();
+    beside();
     printf("idle: %d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

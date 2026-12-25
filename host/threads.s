@@ -119,20 +119,6 @@ _mast_steal_lock:
     cset x0, eq
     ret
 
-// x86_host_clock_page(state, page): the interpreter, which runs without the lock, is about to read the page of
-// the clocks.
-.globl _x86_host_clock_page
-_x86_host_clock_page:
-    stp x29, x30, [sp, #-32]!
-    mov x29, sp
-    stp x0, x1, [sp, #16]
-    bl _mast_runtime_lock
-    ldp x0, x1, [sp, #16]
-    bl _mast_clock_page
-    bl _mast_runtime_unlock
-    ldp x29, x30, [sp], #32
-    ret
-
 // mast_start_thread(records): a detached thread of the host that runs the guest's thread of those records. It
 // gives 0, or the error of pthread_create.
 .globl _mast_start_thread

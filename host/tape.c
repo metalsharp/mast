@@ -47,6 +47,7 @@
 #include <Security/Security.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -462,6 +463,21 @@ static void release(int unlocks) {
 }
 // A turn for code that runs without the lock. When the tape ended while it waited, all is as without one.
 static void acquire_turn(void) { acquire(0); if (mast_tape == TAPE_ENDED && holder != &me) release(0); }
+// x86_host_clock_page(state, page): the interpreter, which runs without the lock, is about to read the page of the clocks.
+// Windows writes the clocks there once in a millisecond at most, so what is younger than half of one stays: a thread that looks
+// at them all the time then needs the lock only so often. With a tape each look counts.
+extern u64 mast_clock_page(u64 state, u64 page);
+u64 x86_host_clock_page(u64 state, u64 page) {
+    static _Atomic uint64_t written;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_load_explicit(&written, memory_order_acquire);
+    if (!mast_tape && last && now - last < 500000) return 0;
+    mast_runtime_lock();
+    mast_clock_page(state, page);
+    atomic_store_explicit(&written, now, memory_order_release);
+    mast_runtime_unlock();
+    return 0;
+}
+
 // mast_runtime_lock and mast_runtime_unlock with a tape, see host/threads.s.
 void mast_tape_lock(void) {
     int before = errno;
