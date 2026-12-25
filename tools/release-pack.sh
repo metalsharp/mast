@@ -39,9 +39,12 @@ app() { # ARCH FRAMEWORK APP
   ditto -c -k --keepParent "$3" "$out/Mast-build-$1.zip"
 }
 # Mono is in the framework and in third_party alike: as hard links it is in the archive once.
+# third_party/bundle.sh looks for the folder with the version's name.
 mono() { # FRAMEWORK FOLDER
-  mkdir -p "$2"
-  cp -Rl "$1"/Versions/A/Resources/system/Windows/Mono/wine-mono-* "$2/"
+  local name
+  name=$(basename "$(ls -dt build/third_party/mono/wine-mono-[0-9]*/ | head -1)")
+  mkdir -p "$2/$name"
+  cp -Rl "$1"/Versions/A/Resources/system/Windows/Mono/. "$2/$name/"
 }
 archive() { # ARCH
   { echo "Mast $number for developers, $1"; echo "commit $(git rev-parse HEAD)"; echo "Unpack it in a checkout of that commit. CONTRIBUTING.md says what comes next."; } > "$stage/$1/build/DEVELOPER.txt"
