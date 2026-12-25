@@ -44,6 +44,8 @@ ___
   <img src="assets/how-it-works-light.svg" width="100%" alt="How a Windows program runs in Mast, in five steps. Load: mast-host maps, relocates and binds the program and its DLLs and starts its first thread. Translate: x86 code becomes arm64 code block by block, with x86's registers kept in arm64's. Call: a call of Windows goes through a stub DLL and a thunk to Mast's own function, and its result comes back in rax. Answer: files, the registry, threads, windows and processes are built on what macOS has. Bridge: native libraries pass graphics to Metal, sound to Core Audio, controllers to Game Controller, text to Core Text and network to Network.">
 </picture>
 
+___
+
 ## Docs
 
 Every page is short and has pictures.
@@ -59,6 +61,8 @@ Every page is short and has pictures.
 - **[What a program may do](docs/safety.md)**: files, network and the sandbox
 - **[VoiceOver](docs/voiceover.md)**: Windows programs with the Mac's screen reader
 
+___
+
 ### How it works
 
 - **[Graphics](docs/graphics.md)**: Direct3D, Vulkan and OpenGL on Metal, and DLSS
@@ -69,6 +73,8 @@ Every page is short and has pictures.
 - **[The translator](docs/translator.md)**: from x86 code to arm64
 - **[Speed](docs/speed.md)** and **[Performance](docs/performance.md)**: beside native code, and beside Wine with FEX
 - **[Full Mast Specification](docs/specification.md)**: all of it in detail, section by section
+
+___
 
 ### Work on Mast
 
@@ -81,11 +87,15 @@ Every page is short and has pictures.
 - **[Signature table](signatures/README.md)**: how each Windows function is described
 - **[Platform facts](docs/platform-facts.md)** and **[differences from Windows](docs/deviations.md)**
 
+___
+
 ### Rules and origins
 
 - **[Clean-room rules](CLEANROOM.md)**: what Mast's code may and may not come from
 - **[Provenance](PROVENANCE.md)**: where each Windows function comes from
 - **[Third-party licensing](third_party_licensing.md)**: the work of others in Mast
+
+___
 
 ## License
 
