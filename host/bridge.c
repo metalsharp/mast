@@ -89,6 +89,7 @@ __thread uint64_t bridge_current;   // the records of this thread
 static __thread Bridge *attaching;
 static pthread_key_t attached_key;
 
+int64_t mast_log(const void *at, int64_t size);
 void bridge_say(const char *format, ...) {
     char line[1024];
     va_list list;
@@ -98,8 +99,11 @@ void bridge_say(const char *format, ...) {
     va_end(list);
     if (n > (int)sizeof line - 2) n = sizeof line - 2;
     line[n++] = '\n';
-    write(2, line, n);
+    // Into the same file as Mast's own lines, as a program that the Finder starts has nobody to read its errors.
+    mast_log(line, n);
 }
+// The last call of the Mac's code that no bridge describes, for the report of the program that it ends.
+char bridge_unknown[1024];
 
 static int same_name(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
 
@@ -1089,25 +1093,29 @@ static int see_newer(uint64_t t, uint64_t at) {
     uint32_t slot = 0;
     while (slot < 256 && peeked(vtable + 8 * slot, &method) && method != at) slot++;
     if (slot == 256 || method != at) return 0;
-    enum { MOST = 16 };
-    const mbi_interface *newer[MOST];
-    int count = 0;
+    // Of what is known as IUnknown alone, as a source of Media Foundation's resolver is, that is nearly every interface there is.
+    const mbi_interface **newer = NULL;
+    size_t count = 0;
     os_unfair_lock_lock(&tables);
-    for (size_t i = 0; i < interface_room; i++) {
-        if (!interfaces[i] || !table_find(&by_vtable, pair(vtable, (uint64_t)interfaces[i]))) continue;
-        for (size_t k = 0; k < interface_room && count < MOST; k++)
-            if (interfaces[k] && interfaces[k]->method_count > slot && extends(interfaces[k], interfaces[i])) newer[count++] = interfaces[k];
+    newer = malloc((interface_room + 1) * sizeof *newer);
+    const mbi_interface *known[32];
+    int all = 0;
+    for (size_t i = 0; i < interface_room && all < 32; i++) if (interfaces[i] && table_find(&by_vtable, pair(vtable, (uint64_t)interfaces[i]))) known[all++] = interfaces[i];
+    for (size_t k = 0; newer && k < interface_room; k++) {
+        if (!interfaces[k] || interfaces[k]->method_count <= slot) continue;
+        for (int i = 0; i < all; i++) if (extends(interfaces[k], known[i])) { newer[count++] = interfaces[k]; break; }
     }
     os_unfair_lock_unlock(&tables);
     int seen = 0;
     mast_runtime_unlock();
-    for (int i = 0; i < count && !seen; i++) {
+    for (size_t i = 0; i < count && !seen; i++) {
         void *it = NULL;
         // IUnknown's: QueryInterface 0 and Release 2.
         if (((int32_t (*)(uint64_t, const uint8_t *, void **))((void **)vtable)[0])(object, newer[i]->iid, &it) < 0 || !it) continue;
         if ((uint64_t)it == object) { see_object(object, newer[i], NULL); seen = 1; }
         ((uint32_t (*)(void *))(*(void ***)it)[2])(it);
     }
+    free(newer);
     mast_runtime_lock();
     return seen;
 }
@@ -1147,6 +1155,9 @@ static uint64_t fetch(uint64_t t, uint64_t at) {
         if (number) return stub_of(t, number - 1);
     }
     Dl_info info;
+    int told = snprintf(bridge_unknown, sizeof bridge_unknown, "%#llx", (unsigned long long)at);
+    if (dladdr((void *)at, &info) && info.dli_fname)
+        told += snprintf(bridge_unknown + told, sizeof bridge_unknown - told, "  %s + %06llx  %s", info.dli_fname, (unsigned long long)(at - (uint64_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "");
     if (!bridge_narrow) {
         // Whose method it is, as far as the first argument says.
         uint64_t object = FIELD(t, RCX), vtable = 0, method = 0;
@@ -1161,6 +1172,7 @@ static uint64_t fetch(uint64_t t, uint64_t at) {
             }
             for (size_t i = 0; i < interface_room; i++) if (interfaces[i] && table_find(&by_vtable, pair(vtable, (uint64_t)interfaces[i]))) known++;
         }
+        if (told < (int)sizeof bridge_unknown) snprintf(bridge_unknown + told, sizeof bridge_unknown - told, "\n%#llx  %s, with the table %#llx, %s, known for %d interfaces, method %d", (unsigned long long)object, guests(object) ? "the program's object" : "a bridge's object", (unsigned long long)vtable, guests(vtable) ? "the program's" : "a bridge's", known, slot);
         bridge_say("the first argument is %#llx, %s, its table %#llx, %s, which is known for %d interfaces, and this is its method %d", (unsigned long long)object, guests(object) ? "the program's" : "a bridge's",
             (unsigned long long)vtable, guests(vtable) ? "the program's" : "a bridge's", known, slot);
     }

@@ -194,3 +194,9 @@ __crt_debugger_hook = msvcr110.crt_debugger_hook
 __clean_type_info_names_internal = msvcr110.clean_type_names
 
 same msvcrt.dll
+
+# The forms of these for C++, which have the last argument of C's always.
+?_open@@YAHPEBDHH@Z = ucrtbase._open
+?_wopen@@YAHPEB_WHH@Z = ucrtbase._wopen
+?_sopen@@YAHPEBDHHH@Z = ucrtbase._sopen
+?_wsopen@@YAHPEB_WHHH@Z = ucrtbase._wsopen

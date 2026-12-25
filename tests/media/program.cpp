@@ -170,6 +170,10 @@ static void platform() {
 struct Event { MediaEventType type; HRESULT status; IUnknown *object; };
 static Event next(IMFMediaEventGenerator *g) { IMFMediaEvent *e = NULL; Event v = { MEUnknown, E_FAIL, NULL }; if (FAILED(g->GetEvent(0, &e))) return v; e->GetType(&v.type); e->GetStatus(&v.status); PROPVARIANT p; PropVariantInit(&p); e->GetValue(&p); if (p.vt == VT_UNKNOWN && p.punkVal) { v.object = p.punkVal; v.object->AddRef(); } PropVariantClear(&p); e->Release(); return v; }
 static void sources() {
+    // The source as the resolver gives it, used without asking for its interface first, as Unity does: it is the same object. This comes
+    // before anything that asks.
+    { IMFSourceResolver *x; OK(MFCreateSourceResolver(&x)); MF_OBJECT_TYPE k = MF_OBJECT_INVALID; IUnknown *u = NULL; OK(x->CreateObjectFromURL(L"clip.mp4", MF_RESOLUTION_MEDIASOURCE, NULL, &k, &u)); x->Release();
+      IMFMediaSource *m = (IMFMediaSource *)u; DWORD is = 0; OK(m->GetCharacteristics(&is)); CHECK(is & MFMEDIASOURCE_CAN_SEEK); OK(m->Shutdown()); IS(m->GetCharacteristics(&is), MF_E_SHUTDOWN); m->Release(); }
     IMFSourceResolver *x; OK(MFCreateSourceResolver(&x)); MF_OBJECT_TYPE k = MF_OBJECT_INVALID; IUnknown *u = NULL; OK(x->CreateObjectFromURL(L"clip.mp4", MF_RESOLUTION_MEDIASOURCE, NULL, &k, &u)); IS(k, MF_OBJECT_MEDIASOURCE); IMFMediaSource *m = NULL; OK(u->QueryInterface(IID_PPV_ARGS(&m))); u->Release();
     Done d; OK(x->BeginCreateObjectFromURL(L"tone.wav", MF_RESOLUTION_MEDIASOURCE, NULL, NULL, &d, NULL)); CHECK(d.wait()); OK(x->EndCreateObjectFromURL(d.result, &k, &u)); IS(k, MF_OBJECT_MEDIASOURCE); IMFMediaSource *w = NULL; OK(u->QueryInterface(IID_PPV_ARGS(&w))); u->Release(); OK(w->Shutdown()); w->Release();
     IS(x->CreateObjectFromURL(L"not.wmv", MF_RESOLUTION_MEDIASOURCE, NULL, &k, &u), MF_E_UNSUPPORTED_BYTESTREAM_TYPE); x->Release();

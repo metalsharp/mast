@@ -9,6 +9,7 @@
 //! each wait: to end it, or to keep it suspended until it is resumed.
 
 use crate::effects::*;
+use crate::exception::{C_RAX, C_RIP, CONTEXT_SIZE, capture_at};
 use crate::module;
 use crate::object::{self, CODE, NUMBER, RECORDS, SIGNAL};
 use crate::own::give_back;
@@ -133,13 +134,46 @@ pub fn run<S: Sys>(s: &S) -> ! {
     end(s, code)
 }
 fn begin<S: Sys>(s: &S) -> Answer {
-    if let Err(status) = module::thread_storage(s) { process::leave(s, status); }
-    crate::loader_lock::thread_calls(s, module::THREAD_ATTACH)?;
+    let (mut start, mut parameter) = (s.t(START), s.t(PARAMETER));
+    let plain = s.t(HOW) != POOL_WORKER && s.t(HOW) != POOL_WAITER;
+    if plain && on_the_way(s, THREAD_THUNK) {
+        // Windows enters a thread there, with the registers that it is to go on with: at RtlUserThreadStart, with the thread's function
+        // in RCX and its argument in RDX. Who put code there may have changed them.
+        let c = crate::comobj::room(s, CONTEXT_SIZE + 16);
+        if c == 0 { process::leave(s, NO_MEMORY); }
+        let context = round_up(c, 16);
+        capture_at(s.thread(), context);
+        poke(context + C_RIP, s.p(THREAD_START));
+        poke(context + C_RAX + 8, start);
+        poke(context + C_RAX + 16, parameter);
+        let nt = match module::containing(s, s.p(THREAD_THUNK)) { Some(m) => peek(m + module::BASE), None => 0 };
+        s.call(s.p(THREAD_THUNK), &[context, nt])?;
+        (start, parameter) = (peek(context + C_RAX + 8), peek(context + C_RAX + 16));
+        crate::comobj::free(s, c);
+    } else { attach(s)?; }
     match s.t(HOW) {
         POOL_WORKER => crate::pool::work(s),
         POOL_WAITER => crate::pool::watch(s),
-        _ => s.call(s.t(START), &[s.t(PARAMETER)]),
+        // What was queued for it before it ran comes first.
+        _ => { crate::sync::run_apcs(s)?; enter(s, start, parameter) }
     }
+}
+/// What a thread needs before its function: its storage, and the DLLs' DllMain hears of it.
+pub fn attach<S: Sys>(s: &S) -> Result<(), Fault> {
+    if let Err(status) = module::thread_storage(s) { process::leave(s, status); }
+    crate::loader_lock::thread_calls(s, module::THREAD_ATTACH)
+}
+/// Whether the program put code of its own at the start of a function that Windows leads each thread through. Mast's threads
+/// begin without those, so they go through one only then. All of the stubs start with `mov r10, rcx`.
+pub fn on_the_way<S: Sys>(s: &S, field: u64) -> bool { let at = s.p(field); at != 0 && peek32(at) & 0xFFFFFF != 0xD18B4C }
+/// A thread's function, by RtlUserThreadStart and BaseThreadInitThunk if they are on the way.
+pub fn enter<S: Sys>(s: &S, start: u64, parameter: u64) -> Answer {
+    if on_the_way(s, THREAD_START) { return s.call(s.p(THREAD_START), &[start, parameter]); }
+    enter_base(s, start, parameter)
+}
+pub fn enter_base<S: Sys>(s: &S, start: u64, parameter: u64) -> Answer {
+    if on_the_way(s, BASE_THUNK) { return s.call(s.p(BASE_THUNK), &[0, start, parameter]); }
+    s.call(start, &[parameter])
 }
 
 /// Ends the calling thread: its DLLs and fiber-local storage hear of it first. The last thread ends the process.

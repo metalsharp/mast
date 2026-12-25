@@ -1054,7 +1054,10 @@ u64 tape_executable(u64 to, u64 size) {
     if (!r) keep_text(to);
     return r;
 }
-PATH2(kill, T_KILL, (u64 id, u64 number), id, number, kill((pid_t)id, (int)number))
+// One that is ended by force leaves the Dock first, see host/ui.m.
+extern void mast_out_of_dock(int process);
+static int end_or_ask(pid_t id, int number) { if (number == SIGKILL && id > 0) mast_out_of_dock(id); return kill(id, number); }
+PATH2(kill, T_KILL, (u64 id, u64 number), id, number, end_or_ask((pid_t)id, (int)number))
 u64 tape_waitpid(u64 id, u64 status, u64 how) {
     if (off()) return (u64)waitpid((pid_t)id, P(status), (int)how);
     u64 r = ANSWER32(T_WAITPID, id, how, waitpid((pid_t)id, P(status), (int)how));
@@ -1483,6 +1486,8 @@ void mast_tape_begin(u64 record, u64 watches) {
 }
 void mast_tape_done(void) { if (mast_tape && holds()) release(0); }
 
+// What the Mac's side has to do before the process ends, see host/ui.m.
+void (*mast_at_end)(void);
 u64 tape_exit(u64 code) {
     if (mast_tape == TAPE_RECORDS) {
         // Others may still run: the lock stays with this one.
@@ -1497,6 +1502,7 @@ u64 tape_exit(u64 code) {
         uint8_t has = get_id();
         if (has != T_EXIT) lost("its end", name_of(has));
     }
+    if (mast_at_end) mast_at_end();
     _exit((int)code);
 }
 

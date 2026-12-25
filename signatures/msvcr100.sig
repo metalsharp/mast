@@ -127,3 +127,9 @@ __crtLCMapStringA = msvcr120.crt_lcmap_a
 __crtCompareStringA = msvcr120.crt_compare_a
 __crt_debugger_hook = msvcr120.crt_debugger_hook
 __clean_type_info_names_internal = msvcr120.clean_type_names
+
+# The forms of these for C++, which have the last argument of C's always.
+?_open@@YAHPEBDHH@Z = ucrtbase._open
+?_wopen@@YAHPEB_WHH@Z = ucrtbase._wopen
+?_sopen@@YAHPEBDHHH@Z = ucrtbase._sopen
+?_wsopen@@YAHPEB_WHHH@Z = ucrtbase._wsopen

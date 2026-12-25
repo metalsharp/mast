@@ -10,6 +10,8 @@
 
 extern void mast_ui_on_main(void (^work)(void));
 extern void mast_ui_start(void);
+extern void mast_ui_dock(void);
+extern void mast_ui_docked(void);
 extern void mast_runtime_lock(void);
 extern void mast_runtime_unlock(void);
 
@@ -244,7 +246,9 @@ uint64_t mast_panel_show(Panel *pn) {
             if (pn->kind != 1) [(NSOpenPanel *)panel setAccessoryViewDisclosed:YES];
         }
         if (pn->kind != 2) [rows applyType];
+        mast_ui_dock();
         NSModalResponse r = [panel runModal];
+        mast_ui_docked();
         [rows collect];
         if (rows->pressed) pn->answer = 2;
         else if (r == NSModalResponseOK) {

@@ -864,6 +864,34 @@ static void async() {
         SAYS(c.take(), "1 200000");
     }
     {
+        // What is here already is told by the call itself, with the notification before it returns.
+        Conversation c;
+        Request r("http", L"GET", "/big?5000", s);
+        CHECK(WinHttpSendRequest(r, nullptr, 0, nullptr, 0, 0, (DWORD_PTR)&c));
+        CHECK(c.wait());
+        CHECK(WinHttpReceiveResponse(r, nullptr));
+        CHECK(c.wait());
+        std::string whole;
+        bool good = true, ended = false;
+        for (int asked = 0; good && !ended && asked < 200; asked++) {
+            c.take();
+            DWORD there = 0, got = 0;
+            good = WinHttpQueryDataAvailable(r, &there);
+            auto told = c.take();
+            good = good && c.wait();
+            if (!there) { ended = told == "40000" && !c.count; continue; }
+            good = good && told == "40000" && c.count == there && there <= sizeof c.buffer * 2;
+            std::string part(there, 0);
+            good = good && WinHttpReadData(r, &part[0], there, &got) && c.take() == "80000" && c.wait() && got == there && c.count == there;
+            whole += part;
+        }
+        CHECK(good);
+        CHECK(ended);
+        IS(whole.size(), 5000);
+        for (size_t j = 0; good && j < whole.size(); j++) good = (unsigned char)whole[j] == big_byte(j);
+        CHECK(good);
+    }
+    {
         // Another operation while one runs, and the end of the handle while it waits.
         Conversation c;
         HINTERNET k = WinHttpConnect(s, HERE, (INTERNET_PORT)ports["silent"], 0);

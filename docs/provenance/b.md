@@ -26,6 +26,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `bad_typeid_delete` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxlib.rt` | no page of its own | – | Waits | Waits |
 | `bad_typeid_from` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxlib.rt` | no page of its own | – | Waits | Waits |
 | `bad_typeid_new` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxlib.rt` | no page of its own | – | Waits | Waits |
+| `BaseThreadInitThunk` | kernelbase.dll, kernel32.dll | partial | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `BCryptCloseAlgorithmProvider` | bcrypt.dll | implemented | `runtime/src/bcrypt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptclosealgorithmprovider) | – | Waits | Waits |
 | `BCryptCreateHash` | bcrypt.dll | implemented | `runtime/src/bcrypt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptcreatehash) | – | Waits | Waits |
 | `BCryptDecrypt` | bcrypt.dll | partial | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptdecrypt) | – | Waits | Waits |

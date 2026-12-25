@@ -541,6 +541,24 @@ static void named_pipes(void) {
     HANDLE server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 4096, 4096, 0, NULL);
     CHECK(server != INVALID_HANDLE_VALUE);
     CHECK(CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 1, 4096, 4096, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY);
+    {
+        // The name's other form is the same pipe. Node.js makes its pipes to a child by it.
+        char one[] = "\\\\?\\pipe\\mast test\\other form", two[] = "\\\\.\\pipe\\mast test\\other form", got[3] = { 0 };
+        DWORD n = 0;
+        HANDLE a = CreateNamedPipeA(one, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE | WRITE_DAC, PIPE_TYPE_BYTE, 1, 65536, 65536, 0, NULL);
+        CHECK(a != INVALID_HANDLE_VALUE);
+        HANDLE b = CreateFileA(two, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(b != INVALID_HANDLE_VALUE);
+        CHECK(WriteFile(b, "ab", 2, &n, NULL) && n == 2);
+        CloseHandle(b);
+        CloseHandle(a);
+        a = CreateNamedPipeA(two, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 4096, 4096, 0, NULL);
+        b = CreateFileA(one, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE);
+        CHECK(WriteFile(b, "cd", 2, &n, NULL) && ReadFile(a, got, 2, &n, NULL) && n == 2 && !strcmp(got, "cd"));
+        CloseHandle(b);
+        CloseHandle(a);
+    }
     CHECK(GetFileType(server) == FILE_TYPE_PIPE);
     DWORD flags = 0, n;
     CHECK(GetNamedPipeInfo(server, &flags, NULL, NULL, NULL) && flags == (PIPE_SERVER_END | PIPE_TYPE_MESSAGE));

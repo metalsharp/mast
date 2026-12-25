@@ -55,6 +55,30 @@ static void streams(void) {
     if (s) { CHECK(IStream_Stat(s, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == 0 && !st.pwcsName, "empty"); CHECK(FAILED(IStream_Read(s, b, 1, &n)), "only to write"); IStream_Release(s); }
 }
 
+/* A maximized window has the work area if it has a caption and all of the display if not: God of War Ragnarök takes its
+   window's style away, gives it the display's rectangle and then maximizes it. */
+static void maximized(void) {
+    HWND h = CreateWindowExW(0, L"STATIC", L"maximized", WS_OVERLAPPEDWINDOW, 100, 100, 500, 400, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    MONITORINFO m = { sizeof m };
+    RECT r, c;
+    GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m);
+    ShowWindow(h, SW_SHOW);
+    ShowWindow(h, SW_MAXIMIZE);
+    GetWindowRect(h, &r);
+    CHECK(IsZoomed(h) && EqualRect(&r, &m.rcWork), "maximized with a caption: %ld %ld %ld %ld", r.left, r.top, r.right, r.bottom);
+    ShowWindow(h, SW_RESTORE);
+    GetWindowRect(h, &r);
+    CHECK(!IsZoomed(h) && r.left == 100 && r.right == 600 && r.bottom == 500, "restored: %ld %ld %ld %ld", r.left, r.top, r.right, r.bottom);
+    SetWindowLongA(h, GWL_STYLE, 0);
+    SetWindowPos(h, HWND_TOPMOST, m.rcMonitor.left, m.rcMonitor.top, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    ShowWindow(h, SW_MAXIMIZE);
+    GetWindowRect(h, &r);
+    GetClientRect(h, &c);
+    CHECK(IsZoomed(h) && EqualRect(&r, &m.rcMonitor), "maximized without a caption: %ld %ld %ld %ld", r.left, r.top, r.right, r.bottom);
+    CHECK(c.right == m.rcMonitor.right && c.bottom == m.rcMonitor.bottom, "its client area: %ld x %ld", c.right, c.bottom);
+    DestroyWindow(h);
+}
+
 int main(void) {
     WNDCLASSW c = { 0 }; c.lpfnWndProc = proc; c.lpszClassName = L"Dock"; c.hInstance = GetModuleHandleW(NULL);
     RegisterClassW(&c);
@@ -108,6 +132,7 @@ int main(void) {
     SetWindowPos(h, HWND_TOP, 10, 10, 200, 100, 0);
     for (int i = 0; i < 20; i++) { pump(); Sleep(20); }
     DestroyWindow(h);
+    maximized();
     pump();
     printf("dock: %d checks, %d failures\n", checks, failures);
     return failures != 0;

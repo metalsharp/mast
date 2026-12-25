@@ -231,6 +231,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `LdrFindResource_U` | ntdll.dll | implemented | `runtime/src/k_base.rt` | no page of its own | – | Waits | Waits |
 | `LdrGetDllHandle` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `LdrGetProcedureAddress` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
+| `LdrInitializeThunk` | ntdll.dll | partial | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `LdrLoadDll` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `LdrLockLoaderLock` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `LdrRegisterDllNotification` | ntdll.dll | partial | `runtime/src/loader_lock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrregisterdllnotification) | – | Waits | Waits |

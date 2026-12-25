@@ -351,6 +351,18 @@ static void signed_content() {
     IS(m->flags.cbData, 0); CHECK(m->file != NULL); IS(m->file->kind, 3); CHECK(m->file->file && !*m->file->file);
     CHECK(!decode(X509_ASN_ENCODING, "1.3.6.1.4.1.311.2.1.4", der, 40, 0x8000, NULL, &m, &n));
     LocalFree(a);
+    // PKCS_CONTENT_INFO, as a time stamp in a signature is one: its type, and the content as it is encoded, or none.
+    auto encode = (BOOL (WINAPI *)(DWORD, LPCSTR, const void *, DWORD, void *, void *, DWORD *))(void *)GetProcAddress(GetModuleHandleA("crypt32.dll"), "CryptEncodeObjectEx");
+    static const BYTE info[] = { 0x30, 15, 6, 9, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 7, 2, 0xA0, 2, 0x30, 0 };
+    for (int whole = 1; whole >= 0; whole--) {
+        BYTE one[17], back[32]; CRYPT_CONTENT_INFO *c = NULL; DWORD size = whole ? 17 : 13, m = sizeof back;
+        memcpy(one, info, 17); if (!whole) one[1] = 11;
+        n = 0; CHECK(decode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_CONTENT_INFO, one, size, 0, NULL, NULL, &n) && n > sizeof *c);
+        CHECK(decode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS_CONTENT_INFO, one, size, 0x8000, NULL, &c, &n) && c); if (!c) return;
+        CHECK(!strcmp(c->pszObjId, szOID_RSA_signedData)); IS(c->Content.cbData, whole ? 2 : 0); if (whole) CHECK(c->Content.pbData[0] == 0x30 && !c->Content.pbData[1]);
+        CHECK(encode(PKCS_7_ASN_ENCODING, PKCS_CONTENT_INFO, c, 0, NULL, back, &m)); IS(m, size); CHECK(!memcmp(back, one, size));
+        LocalFree(c);
+    }
 }
 static void memory() {
     bitmaps();

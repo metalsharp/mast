@@ -15,13 +15,13 @@ runtime to install by hand, and no settings page that has to be visited.
 | --- | --- |
 | **Runs on** | Apple silicon, macOS 27 or later. Tried on an M6 only |
 | **Runs** | 64-bit and 32-bit x86 programs, and ARM64 programs with some gaps |
-| **Windows API** | 10,871 functions in about 150 DLLs. 8,782 of them answer, 2,089 only fail as documented |
+| **Windows API** | 10,873 functions in about 150 DLLs. 8,784 of them answer, 2,089 only fail as documented |
 | **Games** | [Those that were tried](games.md), with how far each came |
 | **Licence** | AGPL-3.0 only. Nothing is published before the [first alpha](#the-first-alpha) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/spec-state-dark.svg">
-  <img src="../assets/docs/spec-state-light.svg" width="100%" alt="Where each part of Mast stands. Loader: programs of 64 and 32 bits, containers and processes are built; ARM64 programs are partly there. Translator: translation while a program runs and ahead of time is built; AVX2 and AES are translated, AVX-512 is not; the proof covers register arithmetic. Windows API, 10,871 functions: system, windows and games are built; installers, launchers and the modern desktop are partly there. Bridges: graphics with six engines, sound, controllers, network and services are built, though no real controller has been tried; video plays but there is no capture. Around it: Mac apps for programs and games are built; the sandbox is there by a switch; a run is recorded up to its first call of an engine; a notarised release comes before the first alpha.">
+  <img src="../assets/docs/spec-state-light.svg" width="100%" alt="Where each part of Mast stands. Loader: programs of 64 and 32 bits, containers and processes are built; ARM64 programs are partly there. Translator: translation while a program runs and ahead of time is built; AVX2 and AES are translated, AVX-512 is not; the proof covers register arithmetic. Windows API, 10,873 functions: system, windows and games are built; installers, launchers and the modern desktop are partly there. Bridges: graphics with six engines, sound, controllers, network and services are built, though no real controller has been tried; video plays but there is no capture. Around it: Mac apps for programs and games are built; the sandbox is there by a switch; a run is recorded up to its first call of an engine; a notarised release comes before the first alpha.">
 </picture>
 
 Throughout this page: **●** built · **◐** partly there · **○** not there yet. "Built" means that it works in its tests.

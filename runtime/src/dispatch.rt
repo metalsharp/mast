@@ -123,6 +123,12 @@ pub fn unknown(t: u64) -> u64 {
     INVALID_SYSTEM_SERVICE
 }
 
+/// Whether the name is this one, which ends with a 0.
+fn called(n: u64, one: &[u8]) -> bool {
+    for i in 0..one.len() { if peek8(n + i as u64) != one[i] as u64 { return false; } }
+    true
+}
+
 /// For the trace: the text that an argument leads to, if there is one: of 16-bit characters if the function's name ends with
 /// W, bytes with A or for GetProcAddress, and the name that LdrGetProcedureAddress gets as a length and an address.
 fn shown(s: &Mac, b: &mut Buffer<Mac>, number: u64, at: u64) {
@@ -131,19 +137,21 @@ fn shown(s: &Mac, b: &mut Buffer<Mac>, number: u64, at: u64) {
     let last = peek8(n + host::strlen(n) - 1);
     let name = peek8(n) == 0x47 && peek8(n + 3) == 0x50 && peek8(n + 7) == 0x41;                          // GetProcAddress
     let asked = peek8(n) == 0x4C && peek8(n + 1) == 0x64 && peek8(n + 3) == 0x47 && peek8(n + 6) == 0x50; // LdrGetProcedureAddress
-    if last == 0x41 || name || asked {
+    // Functions of the C runtime and of sockets, whose names don't tell. Of the printf family it is the format.
+    let plain = called(n, b"getenv\0") || called(n, b"getaddrinfo\0") || called(n, b"gethostbyname\0") || called(n, b"fputs\0") || called(n, b"puts\0") || called(n, b"__stdio_common_v");
+    if last == 0x41 || name || asked || plain {
         let (at, most) = if asked { (s.r64(at + 8).unwrap_or(0), s.r16(at).unwrap_or(0)) } else { (at, 200) };
         let mut i = 0u64;
         while i < most && i < 200 {
             let c = match s.r8(at + i) { Ok(c) => c, Err(_) => return };
             if c == 0 { break; }
-            if c < 32 || c > 126 { return; }
+            if (c < 32 && c != 10 && c != 13 && c != 9) || c > 126 { return; }
             i += 1;
         }
         if i < 2 { return; }
         b.text(b" \"");
         let mut j = 0u64;
-        while j < i { b.byte(s.r8(at + j).unwrap_or(0)); j += 1; }
+        while j < i { let c = s.r8(at + j).unwrap_or(0); b.byte(if c < 32 { 32 } else { c }); j += 1; }
         b.text(b"\"");
         return;
     }
@@ -162,6 +170,9 @@ fn shown(s: &Mac, b: &mut Buffer<Mac>, number: u64, at: u64) {
     while j < i { let c = s.r16(at + 2 * j).unwrap_or(0); b.byte(if c < 32 { 32 } else { c }); j += 1; }
     b.text(b"\"");
 }
+
+/// For the trace: the number of the thread that calls, by which a call and its result are found among those of others.
+fn whose(s: &Mac, b: &mut Buffer<Mac>) { b.text(b" #"); b.hex(s.t(THREAD_ID) & 0xFFFFFFFF, 4, false); }
 
 /// For the trace: a function's result. Those that every program calls all the time aren't told of.
 fn given(s: &Mac, v: u64) {
@@ -186,6 +197,7 @@ fn given(s: &Mac, v: u64) {
     put_name(&mut b, number & 0xFFFFFF);
     b.text(b" gave ");
     b.hex(v, if s.narrow() { 8 } else { 12 }, false);
+    whose(s, &mut b);
     s.tell(b.at, b.size);
 }
 
@@ -228,6 +240,7 @@ pub fn trace(t: u64) -> u64 {
         b.hex(s.r32(sp).unwrap_or(0), 8, false);
         i = 1;
         while i < 4 { shown(&s, &mut b, number, s.r32(sp + 4 * i).unwrap_or(0)); i += 1; }
+        whose(&s, &mut b);
         s.tell(b.at, b.size);
         s.set_t(SCRATCH, mark);
         return 0;
@@ -238,10 +251,21 @@ pub fn trace(t: u64) -> u64 {
     b.text(b" from ");
     b.hex(match s.r64(s.t(RSP)) { Ok(v) => v, Err(_) => 0 }, 12, false);
     for field in [0x50u64, RDX, R8].iter() { shown(&s, &mut b, number, s.t(*field)); }
+    // The format is the third or fourth of theirs, and what it's told with is behind it: the first four, as text where they are some.
+    if number & 0x80000000 != 0 && called(name(number & 0xFFFFFF), b"__stdio_common_v") {
+        shown(&s, &mut b, number, s.t(R9));
+        let list = s.r64(s.t(RSP) + 0x30).unwrap_or(0);
+        let mut i = 0u64;
+        while i < 4 && list >= 0x10000 { shown(&s, &mut b, number, s.r64(list + 8 * i).unwrap_or(0)); i += 1; }
+        b.text(b" with");
+        i = 0;
+        while i < 4 && list >= 0x10000 { b.text(b" "); b.hex(s.r64(list + 8 * i).unwrap_or(0), 12, false); i += 1; }
+    }
     // The name in the OBJECT_ATTRIBUTES of a service, which is its third argument.
     if service(&s) && s.r32(s.t(R8)).unwrap_or(0) == 0x30 && s.r64(s.t(R8) + 16).unwrap_or(0) != 0 {
         if let Ok(w) = s.unicode(s.r64(s.t(R8) + 16).unwrap_or(0)) { b.text(b" \""); let mut i = 0u64; while i < w.count && i < 300 { b.byte(w.get(i) & 0xFF); i += 1; } b.text(b"\""); }
     }
+    whose(&s, &mut b);
     s.tell(b.at, b.size);
     s.set_t(SCRATCH, mark);
     0

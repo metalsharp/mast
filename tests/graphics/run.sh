@@ -52,6 +52,13 @@ only=("$@")
 for b in "" -32; do
   for v in 9 10 11 12; do one d3d$v$b Mullion "$src/mullion/mast-tests/build/d3d$v$b.exe" Direct3D "triangle hud" 500; done
   one vulkan$b MetalVulkan "$src/metalvulkan/mast-tests/build/vulkan$b.exe" Vulkan "triangle hud" 500
+  # With a loader of Vulkan's beside it, as DOOM Eternal's launcher has one, which would find no driver: any DLL will do.
+  if [ -e "$src/metalvulkan/mast-tests/build/vulkan$b.exe" ]; then
+    mkdir -p "$out/beside$b"; cp "$src/metalvulkan/mast-tests/build/vulkan$b.exe" "$out/beside$b/"
+    printf 'int vkNothing(void) { return 0; }' > "$out/beside$b/none.c"
+    "$([ -z "$b" ] && echo x86_64 || echo i686)-w64-mingw32-gcc" -shared "$out/beside$b/none.c" -o "$out/beside$b/vulkan-1.dll"
+  fi
+  one vulkan-beside$b MetalVulkan "$out/beside$b/vulkan$b.exe" Vulkan "triangle hud" 500
   one opencl$b MetalCL "$src/metalcl/mast-tests/build/opencl$b.exe" OpenCL picture 600 window
   one gl$b WineMetalGL "$src/winemetalgl/mast-tests/build/gl$b.exe" OpenGL "triangle hud" 500
   one gl1$b WineMetalGL "$src/winemetalgl/mast-tests/build/gl1$b.exe" OpenGL "triangle hud" 500

@@ -1664,3 +1664,6 @@ DebugBreakProcess bool(handle) implemented
 module thread_api wow64apiset
 Wow64GetThreadContext bool(handle,ptr) implemented
 Wow64SetThreadContext bool(handle,ptr) implemented
+module rtl
+# kernel32's alone on Windows, where every thread's function is called from.
+BaseThreadInitThunk void(u32,ptr,ptr) partial -

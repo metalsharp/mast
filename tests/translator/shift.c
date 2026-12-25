@@ -12,6 +12,9 @@ static const char *names[] = { "alpha", "beta", "gamma", "delta", "epsilon", "ze
 static uint64_t (*steps[4])(uint64_t);
 
 static uint64_t rotate(uint64_t x) { return (x << 13) | (x >> 51); }
+#ifndef BASE
+#define BASE 0x1E000000000ull
+#endif
 #ifndef SALT
 #define SALT 0
 #endif
@@ -32,6 +35,15 @@ static uint64_t pick(uint64_t x) {
     }
 }
 
+// Addresses far outside the image that are reckoned from a place in it, as protected code has them, and corrected afterwards: by
+// RIP, and as eight bytes that the loader moves. And a number that looks like an address in the image, and isn't one.
+static uint64_t outside(void) {
+    uint64_t here, above, below, moves, number;
+    __asm__("leaq table(%%rip), %0\n leaq table+0x40000000(%%rip), %1\n leaq table-0x30000000(%%rip), %2\n movabsq $table+0x50000000, %3\n movabsq %5, %4"
+        : "=r"(here), "=r"(above), "=r"(below), "=r"(moves), "=r"(number) : "i"(BASE + 0x1234));
+    return (above - here) ^ (below - here) * 3 ^ (moves - here) * 5 ^ (number - BASE) * 7;
+}
+
 __declspec(dllexport) uint64_t shift_work(uint64_t seed, int rounds) {
     steps[0] = rotate;
     steps[1] = mix;
@@ -46,6 +58,7 @@ __declspec(dllexport) uint64_t shift_work(uint64_t seed, int rounds) {
         while (*n) x = x * 31 + (uint8_t)*n++;
         // An address of the image itself, which differs with the base, kept out of the result.
         x += (uint64_t)(uintptr_t)&table[r & 255] - (uint64_t)(uintptr_t)table;
+        x ^= outside();
     }
     return x;
 }

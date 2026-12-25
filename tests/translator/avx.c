@@ -918,6 +918,8 @@ static void features(void) {
     cpuid(1, 0, r);
     CHECK((r[2] & 0x3ED83203) == 0x3ED83203 && !(r[2] >> 30 & 1));      // SSE3 to F16C, and no RDRAND
     CHECK(!(r[2] >> 4 & 1) || 1);
+    cpuid(0x80000000, 0, r); CHECK(r[0] >= 0x80000006);
+    cpuid(0x80000006, 0, r); CHECK((r[2] & 0xFF) == 64 && r[2] >> 16 == 256);                    // the second cache: its lines, by which Unreal Engine 4 divides, and its size
     cpuid(7, 0, r); CHECK((r[1] & 0x128) == 0x128 && !(r[1] & 0x20010000) && r[0] == 0);       // BMI1, AVX2 and BMI2, but no AVX-512 or SHA
     cpuid(0x80000001, 0, r); CHECK((r[2] & 0x21) == 0x21);
     start(); in.r[2] = 0; go(xgetbv_); CHECK((u32)out.r[0] == 7 && (u32)out.r[3] == 0);

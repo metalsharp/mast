@@ -23,6 +23,8 @@
 // The newest reports that stay.
 #define REPORTS 40
 
+extern char bridge_unknown[1024];
+
 static int log_fd = 2;
 static pthread_once_t log_once = PTHREAD_ONCE_INIT;
 
@@ -128,6 +130,7 @@ int64_t mast_crash_report(const char *body, int64_t size, char *told) {
     strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S %z", &t);
     fprintf(f, "Mast's report of a program that stopped\n\nMast        %s\nMac         %s, %s\nmacOS       %s (%s)\nWhen        %s\n", mast_version(), chip, model, system, build, when);
     put(f, body, (size_t)size);
+    if (*bridge_unknown) { fputs("\nThe Mac's code that it called, which no bridge describes\n", f); put(f, bridge_unknown, strlen(bridge_unknown)); fputc('\n', f); }
     fclose(f);
     tidy(folder);
     snprintf(told, 1024, "%s", path);

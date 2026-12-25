@@ -235,6 +235,37 @@ fn make<S: Sys>(s: &S, d: u64, class: u64, iid: u64, to: u64) -> Answer {
 
 // Programs.
 
+/// The tables by which the ordinary code of the loaded image `m` calls its methods, see ECMA-335 II.25.3.3.3: in the file they hold
+/// the methods' tokens, and from here on their addresses. An entry has the table's address, how many it holds, and what kind.
+fn connect<S: Sys>(s: &S, m: u64, assembly: u64) -> Answer {
+    let own = mono(s, b"mono_assembly_get_image", &[assembly])?;
+    let image = module::image(m);
+    let (header, size) = image.directory(s, 14);
+    if own == 0 || header == 0 || size < 72 { return Ok(BAD_FORMAT); }
+    let (list, bytes) = (image.field(s, header + 48).unwrap_or(0), image.field(s, header + 52).unwrap_or(0));
+    let was = room(s, 4);
+    if was == 0 { return Ok(E_OUTOFMEMORY); }
+    let mut e = list;
+    while e != 0 && e + 8 <= list + bytes {
+        let Ok(at) = image.at(s, e, 8) else { return Ok(BAD_FORMAT); };
+        let (table, count, kind) = (peek32(at), peek16(at + 4), peek16(at + 6));
+        let wide = if kind & 2 != 0 { 8u64 } else { 4 };
+        let Ok(slots) = image.at(s, table, wide * count) else { return Ok(BAD_FORMAT); };
+        crate::k_base::VirtualProtect(s, slots, wide * count, 4, was)?;
+        let mut i = 0u64;
+        while i < count {
+            let f = mono(s, b"mono_marshal_get_vtfixup_ftnptr", &[own, s.r32(slots + wide * i)?, kind])?;
+            if f == 0 { return Ok(NO_METHOD); }
+            if wide == 8 { s.w64(slots + 8 * i, f)?; } else { s.w32(slots + 4 * i, f)?; }
+            i += 1;
+        }
+        let before = s.r32(was)?;
+        crate::k_base::VirtualProtect(s, slots, wide * count, before, was)?;
+        e += 8;
+    }
+    free(s, was);
+    Ok(S_OK)
+}
 /// What a program for .NET starts at: Mono runs its Main, and what that gives ends the process.
 pub fn _CorExeMain<S: Sys>(s: &S) -> Answer {
     if !library(s)? { return crate::process::exit(s, NO_RUNTIME); }
@@ -248,6 +279,17 @@ pub fn _CorExeMain<S: Sys>(s: &S) -> Answer {
     let mut i = 1u64;
     while i < n { let a = lend(s, Wide { at: peek(list + 16 * i), count: peek(list + 16 * i + 8) }); s.wp(argv + word * (i + 1), a)?; i += 1; }
     s.wp(argv + word * (n + 1), 0)?;
+    // One with both kinds of code has to be the image that is loaded, and its own code calls the other by a table.
+    if peek(module::nth(s, 0) + module::STATE) & module::ONLY_IL == 0 {
+        let d = domain(s)?;
+        if d == 0 { return crate::process::exit(s, NO_RUNTIME); }
+        let a = assembly_of(s, d, program(s))?;
+        if a == 0 { return crate::process::exit(s, BAD_FORMAT); }
+        let r = connect(s, module::nth(s, 0), a)?;
+        if r != S_OK { return crate::process::exit(s, r); }
+        let code = mono(s, b"mono_jit_exec", &[d, a, n, argv + word])?;
+        return crate::process::exit(s, code & 0xFFFFFFFF);
+    }
     let code = mono(s, b"mono_main", &[n + 1, argv])?;
     crate::process::exit(s, code & 0xFFFFFFFF)
 }

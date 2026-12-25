@@ -85,8 +85,13 @@ public enum Hosts {
     /// Ends the Windows programs of one framework: asks first, and after two seconds ends what is left. Says how many there were.
     public static func stop(in framework: URL) -> Int {
         let start = Files.real(framework).path + "/"
+        // It may run from a copy, beside a link to the framework's libraries: host/home.c.
+        func of(_ path: String) -> Bool {
+            guard let helpers = path.range(of: "/Helpers/mast-host") else { return false }
+            return (Files.real(URL(filePath: path[..<helpers.lowerBound] + "/Libraries")).path + "/").hasPrefix(start)
+        }
         // The path is asked for again before each signal, as a number can belong to another process by then.
-        func ours(_ id: pid_t) -> Bool { path(of: id).map { $0.hasPrefix(start) && $0.contains("/Helpers/mast-host") } ?? false }
+        func ours(_ id: pid_t) -> Bool { path(of: id).map { of($0) } ?? false }
         let ids = running().map(\.id).filter(ours)
         for id in ids where ours(id) { kill(id, SIGTERM) }
         for _ in 0..<20 where ids.contains(where: ours) { usleep(100_000) }

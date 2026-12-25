@@ -75,6 +75,7 @@ typedef struct {
     int dropped;                    // it let go of the screen while another program was in front, see `let_go`
     int64_t x, y, width, height;
     int full, moving, leaving, left, low;   // it is so; the Mac is changing it, for the program out of it; the person left it; the program minimized it
+    BOOL docked;                    // it is shown and one that a program is in the Dock for, see `enter_dock`
 } Slot;
 static Slot slots[SLOTS];
 
@@ -799,6 +800,75 @@ static void show_icon(void) {
     [NSApp setApplicationIconImage:shown_icon];
     [[NSApp dockTile] display];
 }
+// A process is in the Dock once it shows a window of its program, and not for having started this code: one with an icon in the tray, or a
+// helper that waits for messages, has none on Windows' taskbar either. It leaves before it ends, or the Dock would keep it among the
+// recent apps, under the name of its bundle.
+static BOOL in_dock;
+extern void (*mast_at_end)(void);
+static int dock_word = -1;       // of notify's: its state is 1 while the process is in the Dock, for mast_out_of_dock
+// A minimized window has a tile of its own there. The Dock would keep that for good once the process has left it.
+static void no_tiles(void) {
+    for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].window && [slots[i].window isMiniaturized]) [slots[i].window orderOut:nil];
+}
+static void leave_dock(void) {
+    BOOL tiles = NO;
+    for (int i = 0; i < SLOTS && !tiles; i++) tiles = slots[i].used && slots[i].window && [slots[i].window isMiniaturized];
+    if (tiles && [NSThread isMainThread]) no_tiles();
+    else if (tiles) {
+        // The main thread may be busy, or waiting for this one.
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{ no_tiles(); dispatch_semaphore_signal(done); });
+        // Then the process stays in the Dock, which clears the tiles of one that ends there by itself.
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC))) {
+            mast_dock_log("stays for its tiles");
+            if (dock_word >= 0) notify_set_state(dock_word, 0);
+            return;
+        }
+    }
+    if (tiles) mast_dock_log("tiles gone");
+    ProcessSerialNumber me = {0, kCurrentProcess};
+    TransformProcessType(&me, kProcessTransformToUIElementApplication);
+    if (dock_word >= 0) notify_set_state(dock_word, 0);
+}
+static void enter_dock(void) {
+    if (in_dock) return;
+    in_dock = YES;
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    mast_at_end = leave_dock;
+    if (dock_word < 0) {
+        char name[64];
+        snprintf(name, sizeof name, "framework.mast.dock.%d", getpid());
+        if (notify_register_dispatch(name, &dock_word, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int w) { (void)w; leave_dock(); })) dock_word = -1;
+    }
+    if (dock_word >= 0) notify_set_state(dock_word, 1);
+    show_icon();
+}
+// Once no window of the program is left it goes from the Dock, as from Windows' taskbar. A program that shows its next one soon stays.
+static void window_gone(void) {
+    if (!in_dock) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!in_dock || [NSApp modalWindow]) return;
+        for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].docked) return;
+        in_dock = NO;
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if (dock_word >= 0) notify_set_state(dock_word, 0);
+    });
+}
+// Before another process of Mast's is ended by force: it is asked to leave the Dock, which nobody else can do for it.
+void mast_out_of_dock(int process) {
+    char name[64];
+    int word;
+    uint64_t state = 0;
+    snprintf(name, sizeof name, "framework.mast.dock.%d", process);
+    if (notify_register_check(name, &word)) return;
+    if (!notify_get_state(word, &state) && state) {
+        notify_post(name);
+        for (int i = 0; i < 100 && state; i++) { usleep(2000); if (notify_get_state(word, &state)) break; }
+    }
+    notify_cancel(word);
+}
+void mast_ui_dock(void) { enter_dock(); }
+void mast_ui_docked(void) { window_gone(); }
 // Whether MAST_OPEN_LOG, for tests, got a line instead of the Mac being asked to open or show something.
 static BOOL open_logged(const char *what, uint64_t how) {
     const char *log = getenv("MAST_OPEN_LOG");
@@ -1587,13 +1657,12 @@ void mast_ui_main(void) {
         [NSApplication sharedApplication];
         delegate = [[MastDelegate alloc] init];
         [NSApp setDelegate:delegate];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         menus();
         NSRect v = [[NSScreen mainScreen] visibleFrame], f = [[NSScreen mainScreen] frame];
         work_top = f.size.height - (v.origin.y + v.size.height);
         work_bottom = v.origin.y;
         [NSApp finishLaunching];
-        if (!scripted) [NSApp activateIgnoringOtherApps:YES];
     }
     for (;;) @autoreleasepool { [NSApp run]; }
 }
@@ -1884,6 +1953,10 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         on_main(^{
             NSWindow *w = slots[i].window;
             if (!w) return;
+            // Menus and hints are popups that don't take the keys.
+            uint64_t kind = slots[i].flags;
+            if (how != 0 && how != 3 && !(kind & (W_TOOL | W_QUIET)) && (!(kind & W_POPUP) || how != 2)) { slots[i].docked = YES; enter_dock(); }
+            if (how == 0) { slots[i].docked = NO; window_gone(); }
             switch (how) {
             case 0: let_go(i); [w orderOut:nil]; script_key_gone(i); break;
             case 1: take_key(i); full_step(i); break;
@@ -2057,6 +2130,8 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             s->drag_effect = 0;
             s->window = nil;
             s->view = nil;
+            s->docked = NO;
+            window_gone();
             tell_front();
             forget_pictures(i);
             pthread_mutex_lock(&slots_lock);
@@ -2374,7 +2449,9 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             if (def < (uint64_t)n) order[m++] = (int)def;
             for (int j = 0; j < n; j++) if (j != (int)def || def >= (uint64_t)n) order[m++] = j;
             for (int j = 0; j < m; j++) [alert addButtonWithTitle:[NSString stringWithUTF8String:names[k][order[j]]]];
+            enter_dock();
             NSModalResponse r = [alert runModal];
+            window_gone();
             int chosen = (int)(r - NSAlertFirstButtonReturn);
             answer = (chosen >= 0 && chosen < m) ? ids[k][order[chosen]] : ids[k][0];
             [alert release];
@@ -2420,7 +2497,10 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             NSColorWell *well = [[NSColorWell alloc] initWithFrame:NSMakeRect(0, 0, 220, 44)];
             [well setColor:[NSColor colorWithSRGBRed:(rgb & 0xFF) / 255.0 green:((rgb >> 8) & 0xFF) / 255.0 blue:((rgb >> 16) & 0xFF) / 255.0 alpha:1]];
             [alert setAccessoryView:well];
-            if ([alert runModal] == NSAlertFirstButtonReturn) {
+            enter_dock();
+            BOOL took = [alert runModal] == NSAlertFirstButtonReturn;
+            window_gone();
+            if (took) {
                 NSColor *c = [[well color] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
                 uint64_t r = (uint64_t)lround([c redComponent] * 255), g = (uint64_t)lround([c greenComponent] * 255), b = (uint64_t)lround([c blueComponent] * 255);
                 chosen = r | g << 8 | b << 16;
@@ -2489,7 +2569,10 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             [i setState:italic ? NSControlStateValueOn : NSControlStateValueOff];
             [view addSubview:families]; [view addSubview:size]; [view addSubview:b]; [view addSubview:i];
             [alert setAccessoryView:view];
-            if ([alert runModal] == NSAlertFirstButtonReturn) {
+            enter_dock();
+            BOOL took = [alert runModal] == NSAlertFirstButtonReturn;
+            window_gone();
+            if (took) {
                 picked = [[families titleOfSelectedItem] retain];
                 double points = [size doubleValue];
                 tenths = (uint64_t)lround((points > 0 ? points : 10) * 10);

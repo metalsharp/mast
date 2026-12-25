@@ -355,6 +355,8 @@ static HRESULT resolve(std::shared_ptr<media::Bytes> bytes, const std::string &n
     auto source = file ? new_source(file) : Ref<IMFMediaSource>();
     if (!source) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
     if (type) *type = IS_SOURCE;
+    // Programs use it as the source that it is without asking for that interface, and on Windows it is the same object.
+    if (host->narrow) host->object_for_program(source.get(), &mbi::interface<IMFMediaSource>); else host->expose_object(source.get(), &mbi::interface<IMFMediaSource>);
     *out = source.give();
     return S_OK;
 }

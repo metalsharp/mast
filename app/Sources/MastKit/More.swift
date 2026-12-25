@@ -64,7 +64,7 @@ public struct More: Sendable, Equatable, Codable {
 
     /// The names that go to the engines, and so to the Mac's process, as app/CORE.md has them. All others go to the Windows program
     /// alone: a choice is no way to give a process of the Mac's DYLD_… or the like.
-    public static let prefixes = ["MULLION_", "DXVK_", "VKD3D_", "MVK_CONFIG_", "METALSHARP_", "WINEMETALGL_", "METALCL_", "D3DM_", "MTL_HUD_"]
+    public static let prefixes = ["MAST_VULKAN_", "MULLION_", "DXVK_", "VKD3D_", "MVK_CONFIG_", "METALSHARP_", "WINEMETALGL_", "METALCL_", "D3DM_", "MTL_HUD_"]
 
     public static func isEngines(_ name: String) -> Bool {
         prefixes.contains { name.hasPrefix($0) && name.count > $0.count } && name.utf8.allSatisfy { (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }

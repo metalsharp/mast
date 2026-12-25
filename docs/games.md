@@ -26,6 +26,7 @@ through Steam. Nothing here is a promise for another Mac or a later version of a
 | Geometry Dash | OpenGL | ● | Played | |
 | DOOM (2016) | OpenGL | ● | Played. 60 frames a second in its menu | The pointer beside a second display |
 | Dead Cells | Direct3D 11, 32-bit | ● | Played | |
+| Combat Master | Direct3D 11 | ● | Played, an online match too | |
 | Rain World | Direct3D 11 | ● | Played | |
 | Nidhogg 2 | Direct3D 11 | ● | Played. A script also goes from its start into a match, and checks picture and sound | |
 | CONTROL Resonant | Direct3D 12 | ◐ | Its menu, at 120 frames a second. Offers FSR and DLSS | Nobody has started a game in it |
@@ -36,8 +37,9 @@ through Steam. Nothing here is a promise for another Mac or a later version of a
 | Mirror's Edge | Direct3D 9, 32-bit | ◐ | A level, at 28 frames a second before x87 became faster | To be measured again |
 | Phantom Blade Zero | Direct3D 12 | ◐ | Its first settings page | Its protection counts new machines, so it is started rarely |
 | Celeste | .NET with XNA, 32-bit | ◐ | Starts and shows its menu | A controller misbehaved. Fixed, and not tried again |
+| DOOM Eternal | Vulkan | ● | Its launcher, and the game in full screen, with DLSS | Short stalls in its menu on a Mac with 16 GB, of which it takes nearly 10 |
 | Portal with RTX | Vulkan by RTX Remix, 32-bit | ○ | Stops at its start | Needs ray tracing in Vulkan |
-| God of War Ragnarök | Direct3D 12 | ○ | Ends at its start | A helper of its publisher's protects itself, and Mast doesn't take such programs apart |
+| God of War Ragnarök | Direct3D 12 | ● | Played, with DLSS, at about 48 frames a second | |
 
 Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that kind.
 
@@ -70,7 +72,7 @@ a list of these, taken from what MetalSharp learnt, and follows it by itself. It
 - A game that isn't in the list needs nothing.
 
 > [!IMPORTANT]
-> **ELDEN RING, ARMORED CORE VI, GTA V Enhanced and Dune: Awakening run offline only.** Their protection against cheating needs Windows' kernel. Mast starts the
+> **ELDEN RING and its NIGHTREIGN, ARMORED CORE VI, both GTA V and Dune: Awakening run offline only.** Their protection against cheating needs Windows' kernel. Mast starts the
 > game's own program without it and pretends nothing, so the companies' servers turn you away. Play alone and offline. The app says so on the game's page.
 
 ### Adding a game

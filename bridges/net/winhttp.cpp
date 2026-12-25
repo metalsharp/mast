@@ -214,22 +214,35 @@ public:
 
 template <class T> Use<T> find_handle(uint64_t h) { DWORD e; auto u = table.use<T>(h, e); if (!u) fail(e); return u; }
 
+// Whether the next `n` bytes of an asynchronous request's answer, or its end, are here. Then WinHttpQueryDataAvailable and
+// WinHttpReadData do their work before they return, as their documentation says they may, and programs count on it: God of War
+// Ragnarök asks for as long as the number that it gets from the call itself is 0. A program that reads on in its notifications
+// gets every other one from another thread, so that its stack doesn't fill up.
+thread_local int inside = 0;
+bool at_once(Use<Request> &r, DWORD n) {
+    if (inside || r->pending || !r->working.try_lock()) return false;
+    std::lock_guard g(r->working, std::adopt_lock);
+    auto e = r->current();
+    return e && !r->is_closed() && e->ready(n);
+}
+
 // Does an operation at once, or on another thread with a notification at its end. `done` tells of the success.
-BOOL perform(Use<Request> &r, Function function, std::function<DWORD(Request &)> what, std::function<void(Request &)> done) {
+// `now`: at once for an asynchronous request too, with the notification before the call returns.
+BOOL perform(Use<Request> &r, Function function, std::function<DWORD(Request &)> what, std::function<void(Request &)> done, bool now = false) {
     if (!r->async) {
         std::lock_guard g(r->working);
         return answer(what(*r));
     }
     if (r->pending.exchange(true)) return fail(WRONG_STATE);
     auto kept = std::make_shared<Use<Request>>(std::move(r));
-    run([kept, function, what, done] {
+    auto work = [kept, function, what, done] {
         auto &q = **kept;
         DWORD e;
         { std::lock_guard g(q.working); e = what(q); }
         q.pending = false;
-        if (!e) { done(q); return; }
-        q.tell_error(function, e);
-    });
+        if (!e) done(q); else q.tell_error(function, e);
+    };
+    if (now) { inside++; work(); inside--; } else run(work);
     host->set_last_error(OK);
     return 1;
 }
@@ -371,8 +384,8 @@ BOOL WinHttpQueryDataAvailable(HANDLE request, DWORD *n) {
     if (!r->async && !n) return fail(BAD_PARAMETER);
     if (!r->answered || r->pending) return fail(WRONG_STATE);
     auto count = std::make_shared<DWORD>(0);
-    bool async = r->async;
-    return perform(r, API_QUERY, [=](Request &q) { DWORD e = q.current()->available(count.get()); if (n && !async) *n = *count; return e; }, [=](Request &q) { q.tell(DATA_AVAILABLE, count.get(), sizeof(DWORD)); });
+    bool now = !r->async || at_once(r, 1);
+    return perform(r, API_QUERY, [=](Request &q) { DWORD e = q.current()->available(count.get()); if (n && now) *n = *count; return e; }, [=](Request &q) { q.tell(DATA_AVAILABLE, count.get(), sizeof(DWORD)); }, now);
 }
 DWORD read_data(uint64_t request, void *to, DWORD n, DWORD *got, bool fill) {
     if (got) *got = 0;
@@ -382,8 +395,8 @@ DWORD read_data(uint64_t request, void *to, DWORD n, DWORD *got, bool fill) {
     if ((!to && n) || (!r->async && !got)) return BAD_PARAMETER;
     if (!r->answered || r->pending) return WRONG_STATE;
     auto count = std::make_shared<DWORD>(0);
-    bool async = r->async;
-    if (perform(r, API_READ, [=](Request &q) { DWORD x = q.current()->read(to, n, count.get(), fill); if (got && !async) *got = *count; return x; }, [=](Request &q) { q.tell_buffer(READ_COMPLETE, to, *count); })) return OK;
+    bool now = !r->async || at_once(r, fill ? n : std::min<DWORD>(n, 1));
+    if (perform(r, API_READ, [=](Request &q) { DWORD x = q.current()->read(to, n, count.get(), fill); if (got && now) *got = *count; return x; }, [=](Request &q) { q.tell_buffer(READ_COMPLETE, to, *count); }, now)) return OK;
     return host->get_last_error();
 }
 BOOL WinHttpReadData(HANDLE request, void *to, DWORD n, DWORD *got) { return answer(read_data(request, to, n, got, true)); }

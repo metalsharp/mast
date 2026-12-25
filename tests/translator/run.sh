@@ -89,7 +89,7 @@ echo "translation cache: a changed block or file is refused, and the program run
 # Once with a base above 4 GB, and once with one below, as the DLLs of Visual C++ 2010 have.
 for base in 0x1e000000000 0x79730000; do
 mkdir -p "$out/moved"
-x86_64-w64-mingw32-gcc -O2 -mcmodel=large -shared "$here/shift.c" -o "$out/moved/shift.dll" -Wl,--image-base,$base -Wl,--out-implib,"$out/moved/libshift.a"
+x86_64-w64-mingw32-gcc -O2 -mcmodel=large -DBASE="${base}ull" -shared "$here/shift.c" -o "$out/moved/shift.dll" -Wl,--image-base,$base -Wl,--out-implib,"$out/moved/libshift.a"
 x86_64-w64-mingw32-gcc -O2 -shared "$here/blocker.c" -o "$out/moved/blocker.dll" -Wl,--image-base,$base -L"$out/moved" -lshift -Wl,--out-implib,"$out/moved/libblocker.a"
 x86_64-w64-mingw32-gcc -O2 -DBASE="${base}ull" "$here/moved.c" -o "$out/moved/moved_a.exe" -L"$out/moved" -lshift
 x86_64-w64-mingw32-gcc -O2 -DBLOCKED -DBASE="${base}ull" "$here/moved.c" -o "$out/moved/moved_b.exe" -L"$out/moved" -lblocker -lshift

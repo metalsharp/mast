@@ -16,6 +16,8 @@
 
 extern void mast_ui_on_main(void (^work)(void));
 extern void mast_ui_start(void);
+extern void mast_ui_dock(void);
+extern void mast_ui_docked(void);
 extern void mast_runtime_lock(void);
 extern void mast_runtime_unlock(void);
 
@@ -155,6 +157,7 @@ static void ask(PrintAsk *a) {
     __block NSString *picked = nil;
     mast_ui_on_main(^{
         @autoreleasepool {
+            mast_ui_dock();
             NSPrintInfo *info = [[[NSPrintInfo sharedPrintInfo] copy] autorelease];
             NSPrinter *p = name ? [NSPrinter printerWithName:name] : nil;
             if (p) [info setPrinter:p];
@@ -203,6 +206,7 @@ static void ask(PrintAsk *a) {
                 a->to_file = chosen_path != nil;
             }
         }
+        mast_ui_docked();
         dispatch_semaphore_signal(done);
     });
     mast_runtime_unlock();
