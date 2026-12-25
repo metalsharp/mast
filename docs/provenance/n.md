@@ -275,7 +275,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `NtClose` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntclose) | 2 fields | Waits | Waits |
 | `NtCommitTransaction` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcommittransaction) | – | Waits | Waits |
 | `NtContinue` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
-| `NtContinueEx` | ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
+| `NtContinueEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateDebugObject` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateEvent` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreateevent) | 1 fields | Waits | Waits |
 | `NtCreateFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile) | 4 fields | Waits | Waits |
@@ -339,7 +339,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `NtQueryVirtualMemory` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvirtualmemory) | – | Waits | Waits |
 | `NtQueryVolumeInformationFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile) | – | Waits | Waits |
 | `NtQueueApcThread` | ntdll.dll, ntdll.dll | implemented | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |
-| `NtQueueApcThreadEx` | ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
+| `NtQueueApcThreadEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtRaiseException` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtRaiseHardError` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `NtReadFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntreadfile) | 3 fields | Waits | Waits |
