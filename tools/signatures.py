@@ -4,6 +4,7 @@
 """signatures.py: makes everything that follows from the signature table.
 
   signatures.py build CLANG     stub images, thunks, wrappers, the API-set schema and the signature database
+  signatures.py sources         the runtime's sources that are made from it, which are in the repository: api.rt, sets.rt, narrow_tables.rt, exports
   signatures.py links           the addresses of the pages that describe the functions, one a line
   signatures.py provenance      docs/provenance and its list in PROVENANCE.md, from the table and from the last report of the
                                 conformance tests
@@ -617,16 +618,42 @@ def agree(functions):
                 sys.exit('%s::%s has %s arguments, and its row has %d' % (module, f.name, there.get(f.name), len(f.arguments)))
 
 
-def build(clang):
-    libraries, functions = read()
-    agree(functions)
-    code = guest_code(clang)
+def owned_functions():
     # The functions that 32-bit programs have of their own, and the module of each.
     owned = {}
     for module in ('narrow_own', 'narrow_cxx'):
         path = os.path.join(ROOT, 'runtime/src', module + '.rt')
         owned.update((name, module) for name in re.findall(r'^pub fn (\w+)<S: Sys>\(s: &S, _?at: u64\) -> Answer', open(path).read(), re.M))
-    owned = dict(sorted(owned.items()))
+    return dict(sorted(owned.items()))
+
+
+def sources(functions, owned, messages):
+    """The runtime's sources that are made from the table. They are in the repository, so a build changes nothing there."""
+    api, exports = wrappers(functions, owned)
+    made = {'runtime/src/api.rt': api, 'runtime/src/sets.rt': sets(), 'runtime/exports': open(os.path.join(ROOT, 'runtime/doors')).read() + exports,
+            'runtime/src/narrow_tables.rt': HOLDER + '\n//! What messages carry, for 32-bit programs, from signatures/messages.\n\n' + messages}
+    old = [n for n, text in made.items() if open(os.path.join(ROOT, n)).read() != text]
+    for name in old:
+        write(os.path.join(ROOT, name), made[name])
+    return old
+
+
+def generated():
+    libraries, functions = read()
+    agree(functions)
+    owned = owned_functions()
+    thin = narrow.Narrow()
+    thin.read()
+    thin.functions(libraries, functions, owned, Function)
+    old = sources(functions, owned, thin.messages())
+    print('made again, and to be committed: ' + ', '.join(old) if old else 'as the table says')
+
+
+def build(clang):
+    libraries, functions = read()
+    agree(functions)
+    code = guest_code(clang)
+    owned = owned_functions()
     thin = narrow.Narrow()
     thin.read()
     thin.functions(libraries, functions, owned, Function)
@@ -642,16 +669,12 @@ def build(clang):
             write(os.path.join(BUILD, 'resources/system/Windows/SysArm64', library.name), image(library, code_arm, arm=True))
     # Its files are the Mac's fonts, see runtime/src/file.rt.
     os.makedirs(os.path.join(BUILD, 'resources/system/Windows/Fonts'), exist_ok=True)
-    write(os.path.join(ROOT, 'runtime/src/narrow_tables.rt'), HOLDER + '\n//! What messages carry, for 32-bit programs, from signatures/messages.\n\n' + messages)
     for library in libraries.values():
         write(os.path.join(BUILD, 'resources/system/Windows/System32', library.name), image(library, code))
         names = ''.join('%s%s\n' % (n, ' DATA' if n in library.data else '') for n in list(library.exports) + list(library.data))
         write(os.path.join(BUILD, 'imports', library.name.rsplit('.', 1)[0] + '.def'), 'LIBRARY "%s"\nEXPORTS\n%s' % (library.name, names))
     write(os.path.join(BUILD, 'thunks.s'), assembly(functions) + thin.assembly(functions, owned))
-    api, exports = wrappers(functions, owned)
-    write(os.path.join(ROOT, 'runtime/src/api.rt'), api)
-    write(os.path.join(ROOT, 'runtime/exports'), open(os.path.join(ROOT, 'runtime/doors')).read() + exports)
-    write(os.path.join(ROOT, 'runtime/src/sets.rt'), sets())
+    sources(functions, owned, messages)
     write(os.path.join(BUILD, 'prototypes.h'), header(libraries))
     rows = []
     for library in libraries.values():
@@ -743,6 +766,8 @@ def provenance():
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == 'build':
         build(sys.argv[2])
+    elif sys.argv[1:] == ['sources']:
+        generated()
     elif sys.argv[1:] == ['provenance']:
         provenance()
     elif sys.argv[1:] == ['links']:
