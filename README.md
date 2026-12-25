@@ -16,10 +16,24 @@ ___
 <div align="center">
   
 Mast runs Windows programs on Apple silicon Macs with macOS 27 or later. It loads them as they are, translates
-their x86-64 code to arm64, and answers their Windows API calls with arm64 code of its own. It is a framework
-and a library, `mast.framework` and `libmast.dylib`. It uses no Wine code, and does not rely on FEX or Rosetta.
+their x86-64 code to arm64 with its own translator, and answers their Windows API calls with arm64 code written for Mast from
+public documentation. It is a framework and a library, `mast.framework` and `libmast.dylib`, with an app around them.
+A second build runs with Rosetta 2 on macOS 15 and later.
 
 </div>
+
+> [!IMPORTANT]
+> **Mast is in early development. Expect bugs, crashes and games that don't run yet.** What works today can break tomorrow. [Games that were tried](docs/games.md)
+> says how far each came, and a [report](https://github.com/aaf2tbz/mast/issues/new/choose) of what went wrong helps.
+
+## Get it
+
+| Your Mac | Download |
+| --- | --- |
+| Apple silicon, macOS 27 or later | `Mast-VERSION-arm64.dmg` |
+| Apple silicon, macOS 15 or 26 | `Mast-VERSION-x86_64.dmg`, which runs with Rosetta 2 |
+
+Both are on the [releases page](https://github.com/aaf2tbz/mast/releases). Open the image and drag Mast into Applications.
 
 ___
 
@@ -53,14 +67,16 @@ Every page is short and has pictures.
 - **[Installers and launchers](docs/installers.md)**: setups, Steam and the others
 - **[Kinds of programs](docs/programs.md)**: 64-bit, 32-bit, ARM and .NET
 - **[The translator](docs/translator.md)**: from x86 code to arm64
-- **[Speed](docs/speed.md)**: beside native code
+- **[Speed](docs/speed.md)** and **[Performance](docs/performance.md)**: beside native code, and beside Wine with FEX
 - **[Full Mast Specification](docs/specification.md)**: all of it in detail, section by section
 
 ### Work on Mast
 
+- **[Contributing](CONTRIBUTING.md)**: how a change gets in, and the clean-room rules in short
 - **[Building Mast](docs/technical.md)**: what you need, the commands, and what is where
 - **[Building and testing by command](docs/agents.md)**: `tools/dev`, the quick way
-- **[The build for Rosetta 2](docs/rosetta.md)**: for macOS 15 and later, without a certificate
+- **[The build for Rosetta 2](docs/rosetta.md)**: for macOS 15 and later, which anyone can build
+- **[Making a release](docs/releasing.md)**
 - **[Blood](docs/blood.md)**: the parts that are written in it
 - **[Signature table](signatures/README.md)**: how each Windows function is described
 - **[Platform facts](docs/platform-facts.md)** and **[differences from Windows](docs/deviations.md)**
@@ -73,5 +89,6 @@ Every page is short and has pictures.
 
 ## License
 
-The licence is AGPL-3.0 only: see [LICENSE](LICENSE). Nothing is published, neither source nor programs, before
-the first alpha is confirmed. Third party licensed packages are noted in `Third Party Licenses`.
+Mast is free software under the [GNU Affero General Public License, version 3 only](LICENSE). Whoever gives Mast or a changed Mast to
+others, or runs one for them over a network, gives them its source too. The parts by others keep their own licences, which
+[Third-party licensing](third_party_licensing.md) lists.

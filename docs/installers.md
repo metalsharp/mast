@@ -2,7 +2,10 @@
 
 # Installers and launchers
 
-**Double-click a setup, and it runs.** What it installs becomes a Mac app. Steam and its games need nothing else.
+**Double-click a setup, and it runs.** What it installs becomes a Mac app. Steam and its games work the same way.
+
+> [!IMPORTANT]
+> **Mast is in early development. Expect bugs, crashes and games that don't run yet.** [When something doesn't work](trouble.md) helps.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/installer-app-dark.svg">

@@ -3,8 +3,7 @@
 # The build for Rosetta 2
 
 **A second Mast, for macOS 15 and later, that anyone can build without a certificate.** The main build is arm64, translates x86 itself
-and needs macOS 27. This one is an x86-64 process that Rosetta 2 runs, and the program's code runs in it as it is, without Mast's
-translator. Console programs, windows, sound, media, sockets, 32-bit programs, Direct3D 3 to 12, Vulkan, OpenGL and OpenCL pass Mast's
+and needs macOS 27. This one is an x86-64 process that Rosetta 2 runs, and the program's code runs in it as it is. Console programs, windows, sound, media, sockets, 32-bit programs, Direct3D 3 to 12, Vulkan, OpenGL and OpenCL pass Mast's
 tests in it. No game was tried yet.
 
 <picture>
@@ -243,4 +242,4 @@ So about 400 lines and two weeks, with the risk in the last two rows.
 
 ---
 
-← [Building and testing by command](agents.md) · [Docs](../README.md#docs) · Next: [Blood](blood.md) →
+← [Building and testing by command](agents.md) · [Docs](../README.md#docs) · Next: [Making a release](releasing.md) →

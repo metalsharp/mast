@@ -16,7 +16,7 @@
 # repositories are public.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-wine=${METALSHARP_WINE:-/Volumes/AverySSD/MetalSharp-Wine}
+wine=${METALSHARP_WINE:-$(dirname "$PWD")/MetalSharp-Wine}
 # The folder in src/, the branch of its repository, and the names of its bridges.
 engines="mullion:metalsharp-2.1-main:Mullion metalvulkan:main:MetalVulkan,DXVK metalcl:main:MetalCL winemetalgl:source/winemetalgl:WineMetalGL d3dmetal-native:source/d3dmetal-native:D3DMetal"
 

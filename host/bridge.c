@@ -1281,7 +1281,7 @@ static uint64_t fetch(uint64_t t, uint64_t at) {
 
 static const void *own_image, *main_image;
 static void mark(uint64_t at, uint64_t end, uint8_t rights) {
-    uint64_t from = at & ~0xFFFull;
+    const uint64_t from __unused = at & ~0xFFFull;
     for (at &= ~0xFFFull; at < end; at += 4096) {
         if (guests(at) || at >> 47) continue;
         if (!bridge_pages[at >> 32]) bridge_pages[at >> 32] = calloc(1, 0x100000);

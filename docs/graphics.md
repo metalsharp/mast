@@ -4,6 +4,9 @@
 
 **A game's Direct3D, Vulkan or OpenGL is drawn by Metal.** An engine translates between them. Mast picks one by itself, and you can choose another.
 
+> [!IMPORTANT]
+> **Mast is in early development. Expect bugs, crashes and games that don't run yet.** [When something doesn't work](trouble.md) helps.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/graphics-dark.svg">
   <img src="../assets/docs/graphics-light.svg" width="100%" alt="Which engine draws what. Direct3D 9 to 12 go to Mullion, whose shaders become AIR, Metal's own code. VKD3D / DXVK / D7VK draws Direct3D 3 to 12, by SPIR-V and Metal's language. Vulkan goes to MetalVulkan, OpenGL to WineMetalGL, OpenCL to MetalCL. All end in Metal. If an engine can't start, the next one with the same DLL is tried. MAST_BRIDGES=DXVK chooses VKD3D / DXVK / D7VK, which by itself draws Direct3D 3 to 8. D3DMetal is for Direct3D 11 and 12 with a person's own copy of Apple's toolkit. All of them show an NVIDIA GeForce RTX 4080, so games offer DLSS, which runs on MetalFX.">

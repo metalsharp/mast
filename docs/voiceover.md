@@ -2,7 +2,7 @@
 
 # VoiceOver and other assistive apps
 
-**VoiceOver can read Windows programs and use them.** There is nothing to turn on. It was tested by program, not yet with VoiceOver itself.
+**VoiceOver can read Windows programs and use them.** It is on whenever VoiceOver is. So far it was tested by program; a report from someone who uses VoiceOver is very welcome.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/voiceover-dark.svg">

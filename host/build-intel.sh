@@ -75,7 +75,7 @@ for part in host signals; do compile -Wall -Werror -O2 -I . -c "host/intel/$part
 for part in ui input tray voice dock panel quit bundles launchers locale print bridge-ui remote frame; do
   compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c "host/$part.m" -o "$objects/$part.o"
 done
-for part in draw priority secure signer translations tls changes readers sockets confine share lock tape events logs bridge bridge-narrow bridge-structures; do
+for part in draw priority secure signer translations tls changes readers sockets confine share lock home tape events logs bridge bridge-narrow bridge-structures; do
   compile -Wall -Werror -Wno-deprecated-declarations -O2 -I . -I "$third/native/include" -c "host/$part.c" -o "$objects/$part.o"
 done
 
@@ -114,7 +114,7 @@ if [ -e "$root/src/mast-rattle/LICENSE" ] && [ -d "$root/src/wine-mono" ]; then 
 else echo "host/build-intel.sh: without Resources/Licenses, as src/mast-rattle or src/wine-mono isn't there: for tests only, not to be given to others"; fi
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
-cp resources/Info.plist resources/features LICENSE "$version/Resources/"
+cp resources/Info.plist resources/features resources/games.conf LICENSE "$version/Resources/"
 python3 -B tools/hive.py resources/registry.txt build/resources/system.hive
 python3 -B tools/hive.py resources/zones.txt build/resources/zones.hive
 cp -R build/resources/system build/resources/system.hive build/resources/zones.hive build/resources/signatures.db "$version/Resources/"
@@ -139,24 +139,27 @@ for name in mast Headers Libraries Helpers Resources Bridges; do ln -s "Versions
 
 # Everything gets an ad-hoc signature, which needs no certificate, no entitlement and nothing of the Keychain: under Rosetta memory that
 # is made into code needs no right of its own. MAST_SIGN_RELEASE names a certificate for a release. No other variable is looked at.
+# Apple notarizes only what has the hardened runtime, and that asks for the rights in host/intel/release.entitlements. They need no profile.
 cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace LSMinimumSystemVersion -string 15.0 "$app/Contents/Info.plist"
 xattr -cr "$framework"
-sign() { codesign --force --timestamp=none --sign "${MAST_SIGN_RELEASE:--}" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
+hardened=() rights=()
+[ -z "${MAST_SIGN_RELEASE:-}" ] || { hardened=(--options runtime) rights=(--entitlements "$tree/host/intel/release.entitlements"); }
+sign() { codesign --force ${hardened[@]+"${hardened[@]}"} --timestamp=none --sign "${MAST_SIGN_RELEASE:--}" "$@" 2>&1 | sed '/: replacing existing signature$/d' >&2; }
 # Apple's Metal Shader Converter keeps Apple's signature: its licence allows no change.
 find "$version/Libraries" "$version/Bridges" -name '*.dylib' ! -name libmetalirconverter.dylib -type f | while IFS= read -r library; do sign "$library"; done
-sign "$app"
+sign ${rights[@]+"${rights[@]}"} "$app"
 game=$version/Helpers/mast-host-game.app
 cp -R "$app" "$game"
 plutil -replace LSApplicationCategoryType -string public.app-category.games "$game/Contents/Info.plist"
 plutil -replace LSSupportsGameMode -bool true "$game/Contents/Info.plist"
-sign "$game"
+sign ${rights[@]+"${rights[@]}"} "$game"
 sign --identifier framework.mast.command "$version/Helpers/mast"
 sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
 sign "$framework"
 
-# Mast.app, beside the framework. This one is for tests: it doesn't tell the Mac that it opens Windows programs, which is the main
-# build's to say on a Mac that has both.
+# Mast.app, beside the framework. A release's opens Windows programs from Finder, as the main build's does. One for tests doesn't tell the
+# Mac so, which is the main build's to say on a Mac that has both.
 mastapp=$(dirname "$framework")/Mast.app
 rm -rf "$mastapp"
 mkdir -p "$mastapp/Contents/MacOS" "$mastapp/Contents/Resources"
@@ -165,7 +168,7 @@ cp "$work/Mast.icns" "$mastapp/Contents/Resources/Mast.icns"
 cp host/MastApp.plist "$mastapp/Contents/Info.plist"
 plutil -replace LSMinimumSystemVersion -string 15.0 "$mastapp/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string framework.mast.intel.app "$mastapp/Contents/Info.plist"
-for key in CFBundleDocumentTypes UTImportedTypeDeclarations; do plutil -remove $key "$mastapp/Contents/Info.plist"; done
+[ -n "${MAST_SIGN_RELEASE:-}" ] || for key in CFBundleDocumentTypes UTImportedTypeDeclarations; do plutil -remove $key "$mastapp/Contents/Info.plist"; done
 xattr -cr "$mastapp"
 sign "$mastapp"
 echo "$framework"

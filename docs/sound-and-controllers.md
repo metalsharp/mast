@@ -2,7 +2,7 @@
 
 # Sound, video and controllers
 
-**Sound goes to the Mac's output, controllers work as Xbox pads, and videos in games play.** All of it needs no setup.
+**Sound goes to the Mac's output, controllers work as Xbox pads, and videos in games play.** All of it is there from the first start.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/sound-video-controllers-dark.svg">

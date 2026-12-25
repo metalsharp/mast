@@ -15,6 +15,8 @@ team=$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p' || true)
 case $team in ''|'not set') fail "the app isn't signed yet" ;; esac
 if [ -n "${MAST_PROFILE:-}" ]; then
   for host in "$version"/Helpers/mast-host*.app; do
+    # The build for Rosetta 2 has no profile, as it needs no right that asks for one.
+    [ "$(lipo -archs "$version/Libraries/libmast.dylib")" != x86_64 ] || { [ ! -e "$host/Contents/embedded.provisionprofile" ] || fail "a profile in the x86_64 build"; continue; }
     cmp -s "$MAST_PROFILE" "$host/Contents/embedded.provisionprofile" || fail "$(basename "$host") was built with another profile"
   done
 fi

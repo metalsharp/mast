@@ -1,21 +1,28 @@
-# Signs and notarizes a build of Mast. It builds nothing: the full build needs Mast's own compiler and an hour, so it is made on a Mac
-# of ours and put into a draft release as Mast-build.zip. The signed Mast.zip takes its place there. Nothing is published: a person
-# looks at the draft and does that. See docs/releasing.md.
-name: Sign a release
-run-name: Sign ${{ inputs.tag }}
+# Makes a release of Mast's two builds: signs, notarizes and packs each as a disk image of its own. The programs are compiled before, on a
+# Mac of ours, as the core needs Mast's own compiler and most of an hour: `tools/release-pack.sh` puts them into four files, and a person
+# puts those into a draft release. When this is through the draft has
+#
+#   Mast-VERSION-arm64.dmg           Apple silicon with macOS 27
+#   Mast-VERSION-x86_64.dmg          the build for Rosetta 2, macOS 15 and later
+#   Mast-VERSION-dev-arm64.tar.gz    for working on Mast
+#   Mast-VERSION-dev-x86_64.tar.gz
+#
+# with a .sha256 for each. Nothing is published: a person looks at the draft and does that. See docs/releasing.md.
+name: Release
+run-name: Release ${{ inputs.tag }}
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The tag of the draft release that has Mast-build.zip
+        description: The tag of the draft release, such as v0.2.0
         required: true
       sha256:
-        description: SHA-256 of that Mast-build.zip, as it was where it was built
+        description: The number that tools/release-pack.sh said for the workflow, which is SHA256SUMS' own
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 defaults:
   run:
@@ -25,36 +32,82 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  TAG: ${{ inputs.tag }}
+  SHA256: ${{ inputs.sha256 }}
+  GH_REPO: ${{ github.repository }}
+
 jobs:
-  sign:
+  check:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-26
-    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write   # a draft can't be seen without it
+    outputs:
+      version: ${{ steps.files.outputs.version }}
     env:
-      TAG: ${{ inputs.tag }}
-      SHA256: ${{ inputs.sha256 }}
       GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check the four files
+        id: files
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ && $SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo "::error::A tag is like v0.2.0 or v0.2.0-alpha.1, and a SHA-256 has 64 digits"; exit 1; }
+          version=${TAG#v}
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ] || { echo "::error::$TAG isn't a draft"; exit 1; }
+          mkdir "$RUNNER_TEMP/files" && cd "$RUNNER_TEMP/files"
+          gh release download "$TAG"
+          echo "$SHA256  SHA256SUMS" | sha256sum --check
+          for file in Mast-build-arm64.zip Mast-build-x86_64.zip "Mast-$version-dev-arm64.tar.gz" "Mast-$version-dev-x86_64.tar.gz"; do
+            grep -q "^[0-9a-f]\{64\}  $file\$" SHA256SUMS || { echo "::error::SHA256SUMS doesn't have $file"; exit 1; }
+          done
+          sha256sum --strict --check SHA256SUMS
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 150
+    environment: release   # tools/protect-main.sh has a person say yes to each run of it
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - name: Get the scripts
         run: |
-          gh api "repos/$GH_REPO/contents/tools/release-sign.sh?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/release-sign.sh"
+          for script in release-sign.sh release-image.sh; do
+            gh api "repos/$GH_REPO/contents/tools/$script?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/$script"
+          done
 
       - name: Get the build
         run: |
-          [[ $TAG =~ ^v[0-9A-Za-z._-]+$ && $SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo "::error::A tag is like v0.2.0, and a SHA-256 has 64 digits"; exit 1; }
-          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ] || { echo "::error::$TAG isn't a draft"; exit 1; }
-          gh release download "$TAG" --pattern Mast-build.zip --dir "$RUNNER_TEMP"
-          echo "$SHA256  $RUNNER_TEMP/Mast-build.zip" | shasum -a 256 --check
-          mkdir "$RUNNER_TEMP/release"
-          ditto -x -k "$RUNNER_TEMP/Mast-build.zip" "$RUNNER_TEMP/release"
-          test -d "$RUNNER_TEMP/release/Mast.app"
+          mkdir "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP"
+          gh release download "$TAG" --pattern "Mast-build-$ARCH.zip" --pattern SHA256SUMS
+          echo "$SHA256  SHA256SUMS" | shasum -a 256 --check
+          grep "  Mast-build-$ARCH.zip\$" SHA256SUMS | shasum -a 256 --check
+          ditto -x -k "Mast-build-$ARCH.zip" release
+          rm "Mast-build-$ARCH.zip"
+          test -d release/Mast.app
+          has=$(lipo -archs release/Mast.app/Contents/Frameworks/mast.framework/Versions/A/Libraries/libmast.dylib)
+          [ "$has" = "$ARCH" ] || { echo "::error::That build is for $has"; exit 1; }
+          number=$(plutil -extract CFBundleShortVersionString raw -o - release/Mast.app/Contents/Info.plist)
+          [ "$number" = "$VERSION" ] || { echo "::error::The app says that it is $number"; exit 1; }
 
-      - name: Sign
+      - name: Sign, notarize and pack
         env:
           P12: ${{ secrets.MAST_CERTIFICATE_P12 }}
           P12_PASSWORD: ${{ secrets.MAST_CERTIFICATE_PASSWORD }}
           PROFILE: ${{ secrets.MAST_PROFILE_BASE64 }}
+          APPLE_ID: ${{ secrets.MAST_NOTARY_APPLE_ID }}
+          PASSWORD: ${{ secrets.MAST_NOTARY_PASSWORD }}
+          TEAM: ${{ secrets.MAST_NOTARY_TEAM_ID }}
         run: |
           umask 077
           keychain=$RUNNER_TEMP/release.keychain-db password=$(openssl rand -hex 24)
@@ -62,7 +115,7 @@ jobs:
           printf '%s' "$P12" | base64 -d > "$RUNNER_TEMP/certificate.p12"
           printf '%s' "$PROFILE" | base64 -d > "$RUNNER_TEMP/profile"
           security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 5400 "$keychain"
+          security set-keychain-settings -lut 9000 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
           security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign > /dev/null
           rm "$RUNNER_TEMP/certificate.p12"
@@ -71,39 +124,64 @@ jobs:
           identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
           [ -n "$identity" ] || { echo "::error::The certificate secret has no valid Developer ID Application identity"; exit 1; }
           echo "::add-mask::$identity"
-          MAST_IDENTITY=$identity MAST_PROFILE=$RUNNER_TEMP/profile bash "$RUNNER_TEMP/release-sign.sh" "$RUNNER_TEMP/release/Mast.app"
+          export MAST_IDENTITY=$identity
 
-      - name: Notarize
-        env:
-          APPLE_ID: ${{ secrets.MAST_NOTARY_APPLE_ID }}
-          PASSWORD: ${{ secrets.MAST_NOTARY_PASSWORD }}
-          TEAM: ${{ secrets.MAST_NOTARY_TEAM_ID }}
-        run: |
-          cd "$RUNNER_TEMP/release"
-          ditto -c -k --keepParent Mast.app ../notarize.zip
           account=(--apple-id "$APPLE_ID" --password "$PASSWORD" --team-id "$TEAM")
-          xcrun notarytool submit ../notarize.zip "${account[@]}" --wait --timeout 60m --output-format json > ../notary.json || true
-          status=$(jq -r '.status // "no answer"' ../notary.json) id=$(jq -r '.id // empty' ../notary.json)
-          echo "Apple says: $status"
-          if [ "$status" != Accepted ]; then
+          notarize() { # FILE
+            xcrun notarytool submit "$1" "${account[@]}" --wait --timeout 60m --output-format json > "$RUNNER_TEMP/notary.json" || true
+            local status id
+            status=$(jq -r '.status // "no answer"' "$RUNNER_TEMP/notary.json") id=$(jq -r '.id // empty' "$RUNNER_TEMP/notary.json")
+            echo "$(basename "$1"): Apple says $status"
+            [ "$status" != Accepted ] || return 0
             [ -z "$id" ] || xcrun notarytool log "$id" "${account[@]}" | jq -r '.issues[]? | "\(.severity): \(.path): \(.message)"' | head -100
-            exit 1
-          fi
-          xcrun stapler staple Mast.app
-          xcrun stapler validate Mast.app
-          spctl --assess --type execute --verbose Mast.app
-
-      - name: Put it into the draft
-        run: |
+            return 1
+          }
           cd "$RUNNER_TEMP/release"
-          ditto -c -k --keepParent Mast.app Mast.zip
-          shasum -a 256 Mast.zip | tee Mast.zip.sha256
-          gh release upload "$TAG" Mast.zip Mast.zip.sha256 --clobber
-          gh release delete-asset "$TAG" Mast-build.zip --yes
-          echo "Mast.zip is in the draft $TAG, signed and notarized. Nothing is published yet." >> "$GITHUB_STEP_SUMMARY"
+          MAST_PROFILE=$RUNNER_TEMP/profile bash "$RUNNER_TEMP/release-sign.sh" "$PWD/Mast.app"
+          # The app has Apple's ticket itself, so that it starts without a network once it is out of the image, which gets one of its own.
+          ditto -c -k --keepParent Mast.app "$RUNNER_TEMP/notarize.zip"
+          notarize "$RUNNER_TEMP/notarize.zip"
+          rm "$RUNNER_TEMP/notarize.zip"
+          xcrun stapler staple Mast.app
+          spctl --assess --type execute --verbose Mast.app
+          image=Mast-$VERSION-$ARCH.dmg
+          bash "$RUNNER_TEMP/release-image.sh" "$PWD/Mast.app" "$PWD/$image"
+          notarize "$PWD/$image"
+          xcrun stapler staple "$image"
+          spctl --assess --type open --context context:primary-signature --verbose "$image"
+          shasum -a 256 "$image" | tee "$image.sha256"
 
       - name: Forget the certificate
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2> /dev/null || true
           rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/profile"
+
+      - name: Put it into the draft
+        run: |
+          cd "$RUNNER_TEMP/release"
+          gh release upload "$TAG" "Mast-$VERSION-$ARCH.dmg" "Mast-$VERSION-$ARCH.dmg.sha256" --clobber
+
+  finish:
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Leave only what is for people
+        run: |
+          mkdir "$RUNNER_TEMP/files" && cd "$RUNNER_TEMP/files"
+          gh release download "$TAG" --pattern SHA256SUMS
+          echo "$SHA256  SHA256SUMS" | sha256sum --check
+          for arch in arm64 x86_64; do
+            file=Mast-$VERSION-dev-$arch.tar.gz
+            grep "  $file\$" SHA256SUMS > "$file.sha256"
+            gh release upload "$TAG" "$file.sha256" --clobber
+            gh release delete-asset "$TAG" "Mast-build-$arch.zip" --yes
+          done
+          gh release delete-asset "$TAG" SHA256SUMS --yes
+          echo "Both disk images are in the draft $TAG, signed and notarized, beside the two archives for developers. Nothing is published yet." >> "$GITHUB_STEP_SUMMARY"

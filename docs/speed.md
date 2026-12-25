@@ -37,8 +37,8 @@ Measure it yourself, on a quiet Mac:
 tests/speed/kernels.sh
 ```
 
-More: [Full Mast Specification, Speed](specification.md#18-speed).
+More: [Performance](performance.md), with the tables beside native code and beside Wine, and [Full Mast Specification, Speed](specification.md#18-speed).
 
 ---
 
-← [The translator](translator.md) · [Docs](../README.md#docs) · Next: [Full Mast Specification](specification.md) →
+← [The translator](translator.md) · [Docs](../README.md#docs) · Next: [Performance](performance.md) →

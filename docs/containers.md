@@ -2,7 +2,7 @@
 
 # Where a program's files are
 
-**Each Windows program gets a folder of its own, its container.** It sees a normal `C:` drive there. Nothing has to be set up.
+**Each Windows program gets a folder of its own, its container.** It sees a normal `C:` drive there, made at its first start.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/layers-dark.svg">

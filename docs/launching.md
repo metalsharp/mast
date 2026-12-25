@@ -4,6 +4,9 @@
 
 **Double-click a Windows program, and it runs.** It then has an app of its own, like any other on your Mac.
 
+> [!IMPORTANT]
+> **Mast is in early development. Expect bugs, crashes and games that don't run yet.** [When something doesn't work](trouble.md) helps.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/launching-app-dark.svg">
   <img src="../assets/docs/launching-app-light.svg" width="100%" alt="From a downloaded program to a Mac app. Open: a double click asks once who signed it, takes the container of its folder or its launcher, and runs it with the DLLs of mods beside it. App: in Applications, Mast, with its own name and icon; a game of a launcher starts through the launcher. Later: when the program is deleted its app goes and saved games stay, an app that is deleted stays away, a new download brings it back, and an app follows a program that is moved.">

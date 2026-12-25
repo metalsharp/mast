@@ -7,7 +7,7 @@
 | At a glance | |
 | --- | --- |
 | **Needs** | An Apple silicon Mac with macOS 27, Xcode's command-line tools, Homebrew, Rust, Lean |
-| **Builds** | `build/mast.framework`, signed with a certificate and a provisioning profile of your own |
+| **Builds** | `build/mast.framework`, signed with a certificate and a provisioning profile of your own. [The build for Rosetta 2](rosetta.md) takes free tools alone |
 | **Takes** | About 50 minutes for the runtime; `host/build.sh` alone is much quicker |
 | **Languages** | Rattle for the core, assembly for the lowest level, C, C++ and Objective-C for what faces the Mac |
 
@@ -48,6 +48,8 @@ git clone --recurse-submodules https://github.com/aaf2tbz/mast
 
 The tools, from Homebrew: `bash coreutils findutils gawk gmp gnu-sed grep elan-init llvm`, with Xcode's command-line tools
 and Rust. If Lean should not go to your home folder, set `ELAN_HOME` to another.
+
+**The quick way in** is the [archive for developers](../CONTRIBUTING.md#start-in-minutes) of a release, which has all that takes long to build.
 
 After the first build, [`tools/dev`](agents.md) is the short way: it checks a change in seconds, makes a package for tests in minutes and runs
 the suites that the change is for.
@@ -123,7 +125,8 @@ src/mast-rattle/arm64-model/litmus.sh               # and how its threads see ea
 | `readers/` | What is written in [Blood](blood.md) |
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
 | `src/` | Also the graphics engines, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
-| `tools/` | `dev`, the [command for builds and tests](agents.md), scripts to set up, and `drawings.py`, which draws the pictures of these pages |
+| `tools/` | `dev`, the [command for builds and tests](agents.md), `release-pack.sh` and the others for [a release](releasing.md), scripts to set up, and `drawings.py`, which draws the pictures of these pages |
+| `.github/` | The release workflow, the forms for issues, and who reviews |
 | `docs/` | These pages, and the [Full Mast Specification](specification.md) |
 | `assets/` | Pictures, each for light and for dark pages |
 | `build/` | All that is generated |

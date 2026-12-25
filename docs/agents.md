@@ -40,6 +40,9 @@ the lines of the `.rt` files.
 | `build host` | `build/mast.framework`, from the last full build with `host/`, `bridges/` and `resources/` as they are now | 1 to 2 minutes |
 | `build full` | The same, with the core compiled by Rattle. A job | About 50 minutes |
 | `build resume` | Goes on with a full build that was stopped | The rest |
+| `build rosetta` | `build/intel`: [the build for Rosetta 2](rosetta.md). Anyone can make it, with the Mac's own ad-hoc signature | 1 to 3 minutes |
+
+A [developer archive](../CONTRIBUTING.md#start-in-minutes) brings what all but `build full` need, so that a new checkout is ready in minutes.
 
 Rattle is stricter than rustc: what the quick build takes, the full one may refuse. So a change to `runtime/` or `cpu/` is finished only
 after a full build and the suites with it, `tools/dev test --all --with main`.
@@ -67,6 +70,7 @@ tools/dev test --list                  # every suite, and which ones want more t
 tools/dev test msi setups              # by name, side by side
 tools/dev test processes/mods.sh       # or by file, from tests/
 tools/dev test --all --with main       # all of them, with the package in build/
+tools/dev test --with rosetta intel    # what only the build for Rosetta 2 has
 ```
 
 A suite that fails shows its last telling lines; the whole log is in `build/dev/logs`. Suites that show windows run one at a time.
@@ -116,7 +120,8 @@ The rest are listed above `script_counts` in `host/ui.m`.
   [PROVENANCE.md](../PROVENANCE.md)'s tables.
 - **The core is written in Rattle**, `runtime/src` and `cpu/src`. What faces the Mac is in `host/` and `bridges/`.
 - **Other people's programs stay whole**: no patches, and nothing that gets around a protection.
-- **Nothing is published** without the owner's word.
+- **What gets into `main`** comes by a pull request that the owner reviews: [Contributing](../CONTRIBUTING.md).
+- **Releases** are the owner's to publish.
 
 ---
 

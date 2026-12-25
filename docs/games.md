@@ -2,8 +2,12 @@
 
 # Games and programs that were tried
 
-**What was started with Mast, and how far it came.** As of 24 December 2026, on one Mac: an M6 with 16 GB and macOS 27.4. The games were started
-through Steam. Nothing here is a promise for another Mac or a later version of a game.
+**What was started with Mast, and how far it came.** As of 25 December 2026, on one Mac: an M6 with 16 GB and macOS 27.4. The games were started
+through Steam.
+
+> [!IMPORTANT]
+> **Mast is in early development. Expect bugs, crashes and games that don't run yet.** Another Mac or a later version of a
+> game can behave differently.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/games-state-dark.svg">

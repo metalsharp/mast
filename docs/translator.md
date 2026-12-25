@@ -2,7 +2,7 @@
 
 # The translator
 
-**Windows programs are x86 code, and your Mac is arm64.** Mast turns one into the other, in small blocks, as the program runs. It doesn't use Rosetta.
+**Windows programs are x86 code, and your Mac is arm64.** Mast turns one into the other, in small blocks, as the program runs, with a translator of its own.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/translator-block-dark.svg">

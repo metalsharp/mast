@@ -2,7 +2,7 @@
 
 # What a program may do on your Mac
 
-**A Windows program sees its own files and those you give it, and nothing else.** Two switches limit it further.
+**A Windows program sees its own files and those you give it.** Two switches limit it further.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/sandbox-dark.svg">

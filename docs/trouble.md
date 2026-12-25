@@ -4,6 +4,10 @@
 
 **Four things to try, from quick to thorough.**
 
+> [!IMPORTANT]
+> **Mast is in early development. Expect bugs, crashes and games that don't run yet.** What you
+> [report](https://github.com/aaf2tbz/mast/issues/new/choose) gets looked at.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/trouble-dark.svg">
   <img src="../assets/docs/trouble-light.svg" width="100%" alt="What to do when a program fails, in four steps. Look, before it runs: mast check lists what the program needs and Mast lacks. Read, after it stopped: a crash report is in ~/Library/Logs/Mast, and says where it stopped, the calls that led there and what was missing. Watch, while it runs: mast trace writes every call to Windows to a file, mast debug has the Mac's lldb on the program, mast record keeps a run to play again. Try something else: another engine, or the options of a game.">

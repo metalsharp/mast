@@ -2,7 +2,7 @@
 
 # Kinds of programs: 64-bit, 32-bit, ARM and .NET
 
-**Mast sees what a program is and runs it the right way.** You don't choose anything.
+**Mast sees what a program is and runs it the right way,** by itself.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/runtimes-dark.svg">

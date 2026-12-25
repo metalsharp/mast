@@ -91,4 +91,4 @@ tests/models/run.sh
 
 ---
 
-← [The build for Rosetta 2](rosetta.md) · [Docs](../README.md#docs) · Next: [Signature table](../signatures/README.md) →
+← [Making a release](releasing.md) · [Docs](../README.md#docs) · Next: [Signature table](../signatures/README.md) →

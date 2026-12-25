@@ -17,7 +17,8 @@ runtime to install by hand, and no settings page that has to be visited.
 | **Runs** | 64-bit and 32-bit x86 programs, and ARM64 programs with some gaps |
 | **Windows API** | 10,873 functions in about 150 DLLs. 8,784 of them answer, 2,089 only fail as documented |
 | **Games** | [Those that were tried](games.md), with how far each came |
-| **Licence** | AGPL-3.0 only. Nothing is published before the [first alpha](#the-first-alpha) |
+| **State** | Early development, on the way to the [first alpha](#the-first-alpha): expect bugs |
+| **Licence** | AGPL-3.0 only |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/spec-state-dark.svg">
@@ -49,34 +50,33 @@ Six things that every part keeps to.
 | Principle | What it means | Today |
 | --- | --- | :-: |
 | **Only the program is translated** | Whatever Mast adds is arm64. x86 code is the program's own and that of the DLLs it brings | ● |
-| **No prefix** | Windows itself is signed, read-only data in the framework. A program's container has only what it wrote | ● |
-| **No step for the user** | Nothing that a Mac app wouldn't ask as well. Opening a file in Finder is enough | ● |
-| **No Wine, no Rosetta** | The core is written from public documentation. There is no x86 Mach-O code in the product, and Rosetta is never called, looked for or needed. [A second build](rosetta.md) runs under Rosetta 2, for Macs with macOS 15 and 26 and for working on Mast without a certificate; the product takes nothing from it | ● |
-| **Every request passes one place** | x86 code can't make a system call of macOS. Files, devices and processes go through Mast, which has the rules | ◐ |
+| **Windows is a layer that is only read** | Windows itself is signed, read-only data in the framework. A program's container has only what it wrote | ● |
+| **Starting is a double-click** | Mast asks what a Mac app would ask as well. Opening a file in Finder is enough | ● |
+| **The core is Mast's own** | It is written from public documentation, for arm64, with its own translator. [A second build](rosetta.md) runs with Rosetta 2, for Macs with macOS 15 and 26 and for working on Mast with a free toolchain | ● |
+| **Every request passes one place** | Files, devices and processes go through Mast, which has the rules | ◐ |
 | **A proved translator** | Each block of x86 code is shown to do the same on arm64, against formal models of both processors | ◐ |
 
-### What Mast doesn't do
+### What it covers
 
-- Kernel drivers, and what depends on them, such as kernel anti-cheat.
-- 16-bit programs, Intel Macs, Linux or iOS.
-- A Windows desktop with a taskbar and an Explorer. Programs are Mac apps.
-- Ship any file of Microsoft's.
-- Decode VC-1, WMV, WMA or ASF, as that would need a lawyer.
+| | |
+| --- | --- |
+| **Macs** | Apple silicon with macOS 27 or later; macOS 15 and 26 with the build for Rosetta 2 |
+| **Programs** | 64-bit and 32-bit x86, ARM64, .NET Framework with Mast's Mono, and .NET 5 and later with the runtime that the program brings |
+| **Desktop** | Each program is a Mac app, with Mac windows, the Mac's panels, clipboard, menu bar and Dock |
+| **Video and sound** | H.264, HEVC, AAC, MP3 and the others that [Video](#video) lists |
+| **Protection against cheating** | VAC, and others that run as ordinary programs. [Games](games.md) says how games with a kernel driver are started |
 
-### What sets it apart
+### How it is built
 
-| | Wine-based stacks on macOS | Windows in a virtual machine | Mast |
-| --- | --- | --- | --- |
-| **Windows API** | Wine's DLLs, translated with the program or run by a second emulator | Microsoft's, in the guest | arm64 code, never translated |
-| **Translation** | Rosetta 2 or FEX, tested | Microsoft's emulator in ARM Windows | Mast's own, tested, and proved in part |
-| **Setup** | A prefix that is made, changed and migrated | A disk image and a licence | A layer that is only read, and a folder for each program |
-| **Shared objects** | A server process | The guest's kernel | Memory that the processes map |
-| **Files** | Usually the whole Mac as a drive | What is shared with the guest | The program's container, its folder, and what the user picks |
-| **Windows on screen** | Drawn through a display driver | In one window | One Mac window for each, with the Mac's panels, clipboard and Dock |
-| **Before a start** | Trial and error | – | `mast check` lists what a program needs and what is there |
-
-Rosetta stays a general tool only [through macOS 27](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment).
-Wine has three decades of the Windows API behind it, so it runs more programs than Mast does today.
+| | |
+| --- | --- |
+| **Windows API** | arm64 code, which runs directly |
+| **Translation** | Mast's own translator: tested, and proved in part |
+| **Setup** | A layer that is only read, and a folder for each program |
+| **Shared objects** | Memory that the processes map |
+| **Files** | The program's container, its folder, and what the user picks |
+| **Windows on screen** | One Mac window for each |
+| **Before a start** | `mast check` lists what a program needs and what is there |
 
 ---
 
@@ -2206,4 +2206,4 @@ Pages that this specification rests on.
 
 No part of the core was specified from Wine's or ReactOS' source.
 
-← [Speed](speed.md) · [Docs](../README.md#docs) · Next: [Building Mast](technical.md) →
+← [Performance](performance.md) · [Docs](../README.md#docs) · Next: [Building Mast](technical.md) →
