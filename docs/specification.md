@@ -258,6 +258,10 @@ instruction has done anything, and the interpreter runs that instruction again f
   may change it.
 - **A value just stored** is taken from the register that still has it, not from memory. x86 gives a thread its own store before others see it, so that is
   right until the program loads something else, which might show it what another thread did later. `tests/threads/order.c` has two threads look for that.
+- **An address** that is a register and a constant isn't calculated: the check and the access both go by the register. It is made only if
+  something else needs it.
+- **Calls through a register** go past the safepoint of a function that only returns. The table of blocks has a bit for that, which returns and jumps
+  take off, so that a program which goes round by them alone can still be stopped. `cpu/test/changes.c` has four such programs.
 - **Small functions** are in the block of their call: up to 8 plain instructions and 32 bytes that go straight to a return. What the block knows
   stays known, and one that writes no memory needs no look where it returns to. The block goes when either code is written, and
   a file of translations has the function's bytes, which are compared before the block is taken.
@@ -1858,7 +1862,7 @@ Measured on an M6 with macOS 27.4, the only Mac at hand.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/speed-dark.svg">
-  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.88, doubles 0.97, branches and locked additions 0.99, ten threads 1.02, a call of a small function 1.07, following pointers 1.10, writing memory 1.45, floats in vectors 1.60, reading memory 1.72, a call through a pointer 3.03.">
+  <img src="../assets/docs/speed-light.svg" width="100%" alt="Translated code beside native code, as times for the same work with native code at 1. Integers 0.88, doubles 0.96, branches and locked additions 0.99, ten threads 1.02, a call of a small function 1.06, following pointers 1.10, writing memory 1.60, floats in vectors 1.61, reading memory 1.67, a call through a pointer 2.81.">
 </picture>
 
 `tests/speed/kernels.sh` compiles one C file for x86-64 and for arm64, runs the one in Mast and the other by itself, and compares both the times and the
@@ -1868,17 +1872,17 @@ results. Medians of five; the smallest numbers vary by a third from run to run.
 | --- | --: | --- |
 | Integers, each waiting for the last | 1.01× | |
 | Integers side by side | 0.88× | Copies, shifts and constants in the instruction that uses them; a compare and its jump as two instructions; several turns of a loop in one block |
-| Doubles | 0.97× | |
+| Doubles | 0.96× | |
 | Branches | 0.99× | A block goes on after jumps that mostly aren't taken |
 | Locked addition | 0.99× | One atomic instruction |
 | Following pointers | 1.10× | |
-| Floats in vectors | 1.60× | |
-| Writing 16 bytes at a time | 1.45× | One check for all accesses near each other |
-| Reading 16 bytes at a time | 1.72× | The same |
-| Writing, as GCC vectorized it | 1.80× | |
-| Reading, as GCC vectorized it | 3.89× | GCC's loop has additions that wait for each other |
-| A call of a small function | 1.07× | The function is in the block of the call; the return address is written all the same |
-| A call through a pointer | 3.03× | The return address is written, read back and compared, both accesses are checked, and the target is looked up in a table |
+| Floats in vectors | 1.61× | |
+| Writing 16 bytes at a time | 1.60× | One check for all accesses near each other |
+| Reading 16 bytes at a time | 1.67× | The same |
+| Writing, as GCC vectorized it | 1.63× | |
+| Reading, as GCC vectorized it | 3.92× | GCC's loop has additions that wait for each other |
+| A call of a small function | 1.06× | The function is in the block of the call; the return address is written all the same |
+| A call through a pointer | 2.81× | The return address is written, read back and compared, both accesses are checked, and the target is looked up in a table |
 
 A separate kernel splits the same integer work between threads: 1.02× with one, two and ten threads on the M6's 12 processors, and
 1.03× with four. Variables of a thread cost what they cost natively.

@@ -356,7 +356,8 @@ fn put_exits(r: u64, at: u64, exits: u64, table: u64) {
     c.put(memory(3, LOAD, 13, 30, 8));
     c.put(movz(true, false, 12, EXIT_STOP, 0));
     jump(&mut c, leave);
-    // The guest is at x9 and the interpreter goes on. The table has that of the first generation.
+    // The guest is at x9 and the interpreter goes on. The table has that of the first generation, at a multiple of 16, see `insert`.
+    while c.here() & 15 != 0 { c.put(0xD503201F); }
     if get(r.wrapping_add(HERE)) == 0 { set(r.wrapping_add(HERE), c.here()); }
     c.put(movz(true, false, 13, 0, 0));
     c.put(movz(true, false, 12, EXIT_INTERPRET, 0));
@@ -392,7 +393,8 @@ fn put_exits(r: u64, at: u64, exits: u64, table: u64) {
         c.put(branch_zero(from, next, 17, true));
         let from = c.here();
         c.put(branch_zero(from, miss, 13, false));
-        c.put(mov(true, 16, 13));
+        // A return or a jump looks whether the thread is to stop, see `insert`.
+        c.put(logic_mask(true, AND, 16, 13, mask(true, !PAST_SAFEPOINT)));
         c.put(branch_register(16));
         i = i.wrapping_add(1);
     }
@@ -448,11 +450,14 @@ fn entry(r: u64, rip: u64) -> u64 {
     0
 }
 
+/// The code that the table has at `e`.
+fn code_of(e: u64) -> u64 { get(e.wrapping_add(8)) & !PAST_SAFEPOINT }
+
 /// The code of the guest's address, or 0. Without the lock the place may become another address's meanwhile, and this one's
 /// again, so the address and the code are read at once: tests/models/entry_tests.blood.
 pub fn lookup(r: u64, rip: u64) -> u64 {
     let e = entry(r, rip);
-    if e == 0 { 0 } else { host::entry_code(e, rip) }
+    if e == 0 { 0 } else { host::entry_code(e, rip) & !PAST_SAFEPOINT }
 }
 
 /// A node for one more address of the table, its number and 1.
@@ -474,7 +479,10 @@ fn put_first(r: u64, list: u64, rip: u64, mine: u64) {
 }
 
 /// Puts the address in the table, with its node `mine`. That of a block's own address is in the block's record.
+/// All code is at multiples of 16. That of a block which only returns has PAST_SAFEPOINT added: a call through a register goes there,
+/// as a direct one does. What else takes code from the table takes that off, as a program may go round by returns alone.
 fn insert(r: u64, rip: u64, code: u64, mine: u64) {
+    let past = if code != get(r.wrapping_add(HERE)) && word_at(code) == translate::LEAF { PAST_SAFEPOINT } else { 0 };
     let table = get(r.wrapping_add(TABLE));
     let mut i = slot(r, rip);
     let mut tries = 0u64;
@@ -485,7 +493,7 @@ fn insert(r: u64, rip: u64, code: u64, mine: u64) {
             if key == GONE { set(r.wrapping_add(TOMBS), get(r.wrapping_add(TOMBS)).wrapping_sub(1)); }
             // What the code is made of is to be seen before it. Both words are written at once, as they are read.
             host::fence();
-            host::exchange_wide(e, key, get(e.wrapping_add(8)), rip, code);
+            host::exchange_wide(e, key, get(e.wrapping_add(8)), rip, code | past);
             put_first(r, bucket(r, page_of(r, rip, code)), rip, mine);
             // A table three quarters full is slow to search: the oldest generation goes.
             if get(r.wrapping_add(LOG_COUNT)).wrapping_add(get(r.wrapping_add(TOMBS))) > (ENTRIES >> 2).wrapping_mul(3) { set(r.wrapping_add(WANT), 1); }
@@ -814,7 +822,7 @@ pub fn alias(state: u64, address: u64, stub: u64) -> u64 {
     let fine = lookup(r, stub) == code;
     // The address may be there already, as one for the interpreter.
     let e = entry(r, address);
-    if fine && (e == 0 || get(e.wrapping_add(8)) != code) {
+    if fine && (e == 0 || code_of(e) != code) {
         if e != 0 { remove(r, address, e); }
         let n = get(r.wrapping_add(ALIAS_COUNT));
         if n < MOST_ALIASES {
@@ -907,7 +915,7 @@ fn unlink(r: u64, n: u64, list: u64) {
 
 /// Takes the address `rip`, which the table has at `e`, out of the table and its list.
 fn remove(r: u64, rip: u64, e: u64) {
-    let list = bucket(r, page_of(r, rip, get(e.wrapping_add(8))));
+    let list = bucket(r, page_of(r, rip, code_of(e)));
     let mut n = get(list);
     while n != 0 {
         let it = node(r, n.wrapping_sub(1));
@@ -987,8 +995,8 @@ fn forget_in(r: u64, list: u64, low: u64, high: u64) {
         let e = entry(r, rip & !INNER);
         if rip & INNER != 0 {
             // By the function within it. If the address has other code now, the block is gone, and `collect` takes this node away.
-            if e == 0 || get(e.wrapping_add(8)) == here { continue; }
-            let record = get(e.wrapping_add(8)).wrapping_sub(BLOCK_RECORD);
+            if e == 0 || code_of(e) == here { continue; }
+            let record = code_of(e).wrapping_sub(BLOCK_RECORD);
             if get(record.wrapping_add(BLOCK_INNER_NODE)) != mine || !has_within(record, low, high) { continue; }
             vacate(r, e);
             unlink(r, mine, list);
@@ -999,7 +1007,7 @@ fn forget_in(r: u64, list: u64, low: u64, high: u64) {
             continue;
         }
         if e == 0 { unlink(r, mine, list); continue; }
-        let code = get(e.wrapping_add(8));
+        let code = code_of(e);
         let record = code.wrapping_sub(BLOCK_RECORD);
         let (start, end) = if code == here { (rip, rip.wrapping_add(1)) } else { (get(record), get(record.wrapping_add(BLOCK_END))) };
         if (start >= high || end <= low) && (code == here || !has_within(record, low, high)) { continue; }
@@ -1156,7 +1164,7 @@ pub fn collect(_state: u64) -> u64 {
         let (address, code, mine) = (get(it), get(it.wrapping_add(8)), get(it.wrapping_add(16)));
         i = i.wrapping_add(1);
         let e = entry(r, address);
-        if e == 0 || get(e.wrapping_add(8)) != code { continue; }
+        if e == 0 || code_of(e) != code { continue; }
         if code >= low && code < high {
             unlink(r, mine, bucket(r, page_of(r, address, code)));
             close_gap(r, e);
@@ -1176,7 +1184,7 @@ pub fn collect(_state: u64) -> u64 {
     while place < end {
         let (start, next) = (get(place.wrapping_add(BLOCK_START)), get(place.wrapping_add(BLOCK_NEXT)));
         let e = entry(r, start);
-        if e != 0 && get(e.wrapping_add(8)) == place.wrapping_add(BLOCK_RECORD) {
+        if e != 0 && code_of(e) == place.wrapping_add(BLOCK_RECORD) {
             unlink(r, next >> 32, bucket(r, start >> 12));
             close_gap(r, e);
             dropped = dropped.wrapping_add(1);
@@ -1195,7 +1203,7 @@ pub fn collect(_state: u64) -> u64 {
             i = i.wrapping_add(1);
             let rip = get(node(r, i.wrapping_sub(1)));
             let e = if rip == GONE { 0 } else { entry(r, rip) };
-            if e != 0 && get(e.wrapping_add(8)) == here { unlink(r, i, bucket(r, rip >> 12)); close_gap(r, e); }
+            if e != 0 && code_of(e) == here { unlink(r, i, bucket(r, rip >> 12)); close_gap(r, e); }
         }
         set(r.wrapping_add(HERES), 0);
     }

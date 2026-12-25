@@ -4,6 +4,8 @@
 // Code that writes code: a loop changes the constant of a function in another page and calls it, many times, with
 // the translator. Each call has to see the constant just written. Then functions so small that a block has them within it.
 
+#include <pthread.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,6 +91,47 @@ static int functions(uint64_t *state, uint8_t *part, long rounds) {
     return wrong != 0 || left > 64;
 }
 
+// Programs that go round without a jump back, each until the thread is asked to stop: by a push and a return alone, by a jump through a
+// register between two such, and by calls through a register of a function that only returns. One that never looks hangs the runtime.
+static void *ask(void *state) {
+    usleep(30000);
+    __atomic_store_n((uint64_t *)state + 0x320 / 8, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+static int rounds_end(uint64_t *state) {
+    static const struct { const char *name; uint8_t code[32]; } all[] = {
+        // push rax; ret
+        {"push and ret", {0x50, 0xC3}},
+        // jmp rcx; at 10: push rax; ret
+        {"jmp, push and ret", {0xFF, 0xE1, [0x10] = 0x50, 0xC3}},
+        // call rcx; push rax; ret; at 10: lea edx, [rdx + 1]; ret
+        {"call, push and ret", {0xFF, 0xD1, 0x50, 0xC3, [0x10] = 0x8D, 0x52, 0x01, 0xC3}},
+        // at 0: push rcx; ret; at 10: push rax; ret
+        {"two of push and ret", {0x51, 0xC3, [0x10] = 0x50, 0xC3}}};
+    int wrong = 0;
+    for (int k = 0; k < 4; k++) {
+        uint64_t at = PLACE + 0x800;
+        memset((void *)at, 0xCC, 64);
+        memcpy((void *)at, all[k].code, 32);
+        x86_forget(state, at, 64);
+        state[0] = at;
+        state[1] = at + 0x10;
+        state[4] = DATA + 0xF00;
+        state[CPU_RIP / 8] = at;
+        state[0x320 / 8] = 0;
+        pthread_t other;
+        pthread_create(&other, NULL, ask, state);
+        alarm(10);
+        uint64_t stop = x86_run(state, 0);
+        alarm(0);
+        pthread_join(other, NULL);
+        state[0x320 / 8] = 0;
+        if (stop != STOP_SAFEPOINT) { printf("changes: %s: stop %llu\n", all[k].name, stop); wrong = 1; }
+    }
+    printf("changes: programs that go round by returns stop when asked\n");
+    return wrong;
+}
+
 int main(int argc, char **argv) {
     static uint64_t pages[0x8000];
     static uint8_t part[0x100000];
@@ -149,5 +192,5 @@ int main(int argc, char **argv) {
         printf("changes: after a call%s, sum %llu (%llu wanted), stop %llu\n", through ? " through a register" : "", state[8], want, stop);
         wrong |= !(state[8] == want && stop == STOP_BREAKPOINT);
     }
-    return wrong | functions(state, part, rounds * 40);
+    return wrong | functions(state, part, rounds * 40) | rounds_end(state);
 }
