@@ -1065,7 +1065,7 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 //   windows PREFIX     every window's picture, as `screen`, in PREFIX-process-number.png
 //   frames PREFIX      what the program's Metal layers last got, also while the Mac is locked, see host/frame.m
 //   more               goes on with lines that come to the file later, for as long as the program runs
-//   counts             with MAST_JIT_STATS, the operations that the interpreter ran most since the last time, on stderr
+//   counts             with MAST_JIT_STATS, the operations that the interpreter ran most since the last time, in Mast's log
 // MAST_INPUT_SCRIPT may name several files with '|' between them, for a program and the programs it starts, which
 // have its environment: a file whose first step is `program NAME` is for the process whose name (its FileDescription,
 // else its file's name, as the Dock shows it) has NAME, and a file without one is for every process. Each process
@@ -1073,9 +1073,19 @@ void mast_ui_prepare(void) { go = dispatch_semaphore_create(0); }
 // Each step waits 60 ms after it, for the program to take it. A step that fails ends the script with a line. The real
 // keyboard and mouse are ignored meanwhile, see `scripted`; a line `ignored N` has how many presses there were.
 extern uint64_t *x86_counts(void);
+// A line of Mast's log: standard error, or its file with MAST_TRACE_FILES, as for a game that Steam starts.
+static void tell_line(const char *format, ...) {
+    extern int64_t mast_log(const void *, int64_t);
+    char line[512];
+    va_list all;
+    va_start(all, format);
+    int n = vsnprintf(line, sizeof line, format, all);
+    va_end(all);
+    if (n > 0) mast_log(line, n < (int)sizeof line ? n : (int)sizeof line - 1);
+}
 static void script_counts(void) {
     extern uint64_t x86_cache(uint64_t);
-    fprintf(stderr, "mast: blocks %llu, translated %llu, from files %llu, dropped for a write %llu, as asked %llu, collected %llu times\n", x86_cache(3), x86_cache(6), x86_cache(5), x86_cache(7), x86_cache(8), x86_cache(0));
+    tell_line("mast: blocks %llu, translated %llu, from files %llu, dropped for a write %llu, as asked %llu, collected %llu times\n", x86_cache(3), x86_cache(6), x86_cache(5), x86_cache(7), x86_cache(8), x86_cache(0));
     uint64_t *now = x86_counts();
     static uint64_t before[256 * 256];
     if (!now) return;
@@ -1086,7 +1096,7 @@ static void script_counts(void) {
         int best = k < 24 ? 0 : 240 << 8;
         for (int i = best; i < (k < 24 ? 240 : 256) << 8; i++) if (since[i] > since[best]) best = i;
         if (!since[best]) continue;
-        fprintf(stderr, "mast: interpreted %d.%d %llu\n", best >> 8, best & 0xFF, since[best]);
+        tell_line("mast: interpreted %d.%d %llu\n", best >> 8, best & 0xFF, since[best]);
         since[best] = 0;
     }
     // Of x87's, where they are, see `sample` in x87.rt.
@@ -1098,7 +1108,7 @@ static void script_counts(void) {
         uint64_t *w = x87 + 4 * best, n = w[1] - had[best];
         if (n < 1000) break;
         had[best] = w[1];
-        fprintf(stderr, "mast: x87 at %llx %llu times: %02llX %02llX, control %llx, status %llx, tags %llx, page %llx, doubles %llx\n", w[0], n, w[2] >> 24 & 0xFF, w[2] >> 16 & 0xFF,
+        tell_line("mast: x87 at %llx %llu times: %02llX %02llX, control %llx, status %llx, tags %llx, page %llx, doubles %llx\n", w[0], n, w[2] >> 24 & 0xFF, w[2] >> 16 & 0xFF,
             w[2] & 0xFFFF, w[3] & 0xFFFF, w[3] >> 16 & 0xFF, w[2] >> 32, w[3] >> 32);
     }
     for (int i = 0; i < 4096; i++) had[i] = x87[4 * i + 1];

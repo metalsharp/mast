@@ -20,7 +20,7 @@
 
 | | |
 | --- | --- |
-| SSE to SSE4.2, AVX, AVX2, FMA, AES, SHA | ● |
+| SSE to SSE4.2, AVX, AVX2, FMA, AES, BMI | ● |
 | x87, the arithmetic of old games, exact to the last bit | ● |
 | Programs that write code while they run, such as browsers | ● |
 | AVX-512 | – |

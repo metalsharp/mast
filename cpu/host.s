@@ -1235,6 +1235,127 @@ Lwide_give:
     lsl x12, x12, #11
     orr x12, x12, #0x8000000000000000
     ret
+
+    // Goes to \many if the mask in x7 has 8 runs of ones or more, with the operands in d24 and d25.
+.macro RUNS many
+    bic x14, x7, x7, lsl #1
+    fmov d26, x14
+    cnt v26.8b, v26.8b
+    addv b26, v26.8b
+    fmov w14, s26
+    fmov d24, x6
+    fmov d25, x7
+    lsr x14, x14, #3
+    cbnz x14, \many
+.endm
+    // The bits of the mask in d26 that have an odd number of zeros below them, of those that d27 marks, in d31: they move by
+    // 1, 2, 4 and so on to 32 places, one turn for each. d27 has the zeros that count for the next turn then, and d26 the mask
+    // moved. d30 is all ones, times which without carries each bit is the parity of all up to it.
+.macro MOVERS places
+    pmull v28.1q, v27.1d, v30.1d
+    and v31.8b, v28.8b, v26.8b
+    bic v27.8b, v27.8b, v28.8b
+    eor v26.8b, v26.8b, v31.8b
+    ushr d28, d31, #\places
+    orr v26.8b, v26.8b, v28.8b
+.endm
+.macro CLOSE places
+    MOVERS \places
+    and v31.8b, v31.8b, v24.8b
+    eor v24.8b, v24.8b, v31.8b
+    ushr d31, d31, #\places
+    orr v24.8b, v24.8b, v31.8b
+.endm
+.macro OPEN places, movers
+    fmov d31, \movers
+    shl d28, d24, #\places
+    bit v24.8b, v28.8b, v31.8b
+.endm
+Lgather_many:
+    and v24.8b, v24.8b, v25.8b
+    fmov d26, d25
+    mvn v27.8b, v25.8b
+    shl d27, d27, #1
+    movi d30, #0xFFFFFFFFFFFFFFFF
+    CLOSE 1
+    CLOSE 2
+    CLOSE 4
+    CLOSE 8
+    CLOSE 16
+    CLOSE 32
+    fmov x12, d24
+    ret
+Ldeposit_many:
+    fmov d26, d25
+    mvn v27.8b, v25.8b
+    shl d27, d27, #1
+    movi d30, #0xFFFFFFFFFFFFFFFF
+    MOVERS 1
+    fmov x6, d31
+    MOVERS 2
+    fmov x7, d31
+    MOVERS 4
+    fmov x12, d31
+    MOVERS 8
+    fmov x13, d31
+    MOVERS 16
+    fmov x14, d31
+    MOVERS 32
+    fmov x15, d31
+    OPEN 32, x15
+    OPEN 16, x14
+    OPEN 8, x13
+    OPEN 4, x12
+    OPEN 2, x7
+    OPEN 1, x6
+    and v24.8b, v24.8b, v25.8b
+    fmov x12, d24
+    ret
+
+    // pext: the bits of x6 that the mask in x7 has, side by side in x12. One turn for each run of ones in the mask, which goes
+    // to its bottom first. These two change nothing but x6, x7, x12 to x15 and v24 to v31 without v29, and not the flags.
+Lwide_gather:
+    RUNS Lgather_many
+    mov x12, #0
+    mov x13, #0
+    cbz x7, 2f
+1:  rbit x14, x7
+    clz x14, x14
+    lsr x7, x7, x14
+    lsr x6, x6, x14
+    add x15, x7, #1
+    bic x14, x7, x15
+    and x14, x6, x14
+    lsl x14, x14, x13
+    orr x12, x12, x14
+    and x7, x7, x15
+    rbit x15, x15
+    clz x15, x15
+    add x13, x13, x15
+    cbnz x7, 1b
+2:  ret
+    // pdep: the lowest bits of x6 where the mask in x7 has ones, in x12.
+Lwide_deposit:
+    RUNS Ldeposit_many
+    mov x12, #0
+    cbz x7, 2f
+1:  rbit x13, x7
+    clz x13, x13
+    lsl x14, x6, x13
+    neg x15, x7
+    and x15, x15, x7
+    // Past the run, whose ones the sum hasn't.
+    add x15, x15, x7
+    and x14, x14, x7
+    bic x14, x14, x15
+    orr x12, x12, x14
+    and x7, x7, x15
+    rbit x15, x15
+    clz x15, x15
+    sub x15, x15, x13
+    lsr x6, x6, x15
+    cbnz x7, 1b
+2:  ret
 Lwide_end:
 
 .p2align 3
@@ -1244,7 +1365,8 @@ _x86_wide_table:
     .long Lwide_divide - _x86_wide, Lwide_divide_q - _x86_wide, Lwide_divide_from - _x86_wide
     .long Lwide_compare - _x86_wide, Lwide_compare_q - _x86_wide
     .long Lwide_float - _x86_wide, Lwide_double - _x86_wide, Lwide_whole - _x86_wide
-    .long Lwide_take - _x86_wide, Lwide_give - _x86_wide, Lwide_root - _x86_wide, Lwide_end - _x86_wide
+    .long Lwide_take - _x86_wide, Lwide_give - _x86_wide, Lwide_root - _x86_wide
+    .long Lwide_gather - _x86_wide, Lwide_deposit - _x86_wide, Lwide_end - _x86_wide
 .p2align 2
 
 // x86_host_wide(): the routines, and x86_host_wide_at(i): where the one of number `i` starts, or their end.

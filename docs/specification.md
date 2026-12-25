@@ -222,7 +222,7 @@ It takes x86 code block by block and writes arm64 code for it.
 | **On disk** | One file for each image, for every address it may load at, each block with a digest and the whole with a key from the Keychain. At most 1 GB | ● |
 | **Interpreter** | Takes what has no template. `MAST_INTERPRET=1` runs everything in it | ● |
 | **Instructions** | General ones, x87, MMX, SSE to SSE4.2, POPCNT and CRC32, in 64 and 32 bits | ● |
-| **AVX, AVX2, FMA, AES, SHA, BMI** | Translated, and `cpuid` says that they are there. No AVX-512 | ● |
+| **AVX, AVX2, FMA, AES, BMI** | Translated, and `cpuid` says that they are there. `pdep` and `pext`, which arm64 has nothing like, are routines that take 1 to 11 ns by the mask. No SHA and no AVX-512, and `cpuid` says so | ● |
 | **Code that writes code** | Written pages lose their blocks. V8, LuaJIT and PyPy run | ● |
 | **Regions** | Hot blocks joined, with flags followed across them | ○ |
 
