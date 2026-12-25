@@ -52,6 +52,7 @@ typedef struct Types {
     uint8_t count, plain;           // plain: only integers and pointers, with nothing to look at before or after
     uint8_t before, after;          // whether arguments or results have interfaces to look at
     uint8_t cdecl;
+    uint8_t windows;                // native code has x64 Windows' convention for it: only in the build for Rosetta 2
     uint16_t stack;                 // bytes of arguments on the Mac's stack, a multiple of 16
     uint16_t far;                   // and what all take there
     uint16_t slots;                 // of 4 bytes on the stack of a 32-bit program

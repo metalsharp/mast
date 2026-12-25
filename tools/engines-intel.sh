@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # tools/engines-intel.sh [ENGINE...]: builds the graphics engines' bridges for the build for Rosetta 2 (docs/rosetta.md), all of
-# them or those named, of mullion, metalvulkan, dxvk, winemetalgl and metalcl. The engines' own checkouts, src/ or ENGINES,
+# them or those named, of mullion, metalvulkan, dxvk, winemetalgl, metalcl and d3dmetal-native. The engines' own checkouts, src/ or ENGINES,
 # are only read: this makes a copy of each one's sources in build/intel/engines, changes the processor and the oldest
 # system in the copy, and runs the engine's own tools/build-mast-*.sh there. What is changed is in `turn`, and each
 # change has to be found. What the engine's source itself needs is in third_party/patches/engines.
@@ -89,8 +89,16 @@ build_metalcl() {
   tools/build-mast-bridge.sh "$root/include" "${LLVM_INTEL:?names a static LLVM for x86-64}"
   take MetalCL
 }
+# Apple's D3DMetal has x86-64 code in every version, and isn't needed to build this.
+build_d3dmetal-native() {
+  copy d3dmetal-native subprojects/directx-native; cd "$work/d3dmetal-native"
+  script tools/build-mast-bridge.sh "s/setup build-mast \\./setup build-mast . --cross-file build-macos-$arch.txt/"
+  turn "build-macos-$arch.txt" "s/min=14\\.0/min=$minimum/"
+  MAST_NGX_CORE="$engines/mullion/artifacts-ngx/x86_64-windows/nvngx.dll" tools/build-mast-bridge.sh "$root/include"
+  take D3DMetal
+}
 
-[ $# -gt 0 ] || set -- mullion metalvulkan dxvk winemetalgl metalcl
+[ $# -gt 0 ] || set -- mullion metalvulkan dxvk winemetalgl metalcl d3dmetal-native
 for engine in "$@"; do
   declare -f "build_$engine" > /dev/null || fail "no engine $engine"
   echo "$(date +%H:%M:%S) $engine"

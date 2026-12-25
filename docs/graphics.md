@@ -26,7 +26,7 @@
 **VKD3D / DXVK / D7VK is one engine.** D7VK draws Direct3D 3 to 7, DXVK 8 to 11 and VKD3D-Proton 12, all on MetalVulkan. Its name in commands and files is `DXVK`.
 
 **Several versions of D3DMetal** can be kept, and the app's page **D3DMetal** says which one games use. Mast takes 4.0 beta 4 and later: Apple's
-earlier ones have no code for Apple silicon.
+earlier ones have no code for Apple silicon. The version for Rosetta 2 takes the same copy.
 
 **Mullion uses Metal 4 for Direct3D 12 from macOS 26 on**, and Metal 3 below it. `MULLION_D3D12_METAL4=0` chooses Metal 3 there too.
 

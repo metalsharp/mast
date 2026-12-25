@@ -47,6 +47,9 @@ extern void mast_runtime_lock(void);
 extern void mast_runtime_unlock(void);
 extern uint64_t mast_bridge_ask(uint64_t thread, uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 extern void mast_native_invoke(void *function, uint64_t *registers, const void *stack, size_t size);
+#if defined(__x86_64__)
+extern void mast_windows_invoke(void *function, uint64_t *registers, const void *stack, size_t size);
+#endif
 extern void mast_guest_entry(void);
 extern void mast_on_stack(void *top, void (*function)(void *), void *argument);
 void mast_from_native(uint64_t function, uint64_t *registers);
@@ -424,6 +427,12 @@ static const Types *types_of(const char *text, const void *const *refs, Scope *s
     int x = 0, d = 0, stack = 0, far = 0, ref = 0;
     const char *c = text;
     if (*c == '_') { t->cdecl = 1; c++; }
+    else if (*c == '%') {
+        c++;
+#if defined(__x86_64__)
+        t->windows = !bridge_narrow;
+#endif
+    }
     t->result = *c;
     t->plain = 1;
     if (!strchr("vbBhHiIlLfdpOzZkSW", *c) || !*c) goto wrong;
@@ -477,6 +486,16 @@ static const Types *types_of(const char *text, const void *const *refs, Scope *s
         t->slots += a->kind == 's' ? (a->structure ? (structure_size(a->structure, 0) + 3) / 4 : (a->size + 3) / 4)
             : a->kind == 'l' || a->kind == 'L' ? 2 : reals && align == 8 ? 2 * reals : reals ? reals : 1;
 #if defined(__x86_64__)
+        // Each argument has its place there: of four registers, and past them 8 bytes on the stack, above the 32 that the caller leaves.
+        // What doesn't fit is passed by its address, and structures as whole numbers.
+        if (t->windows) {
+            int i = t->count - 1;
+            t->plain = 0;
+            a->where = i > 3 ? 2 : a->kind == 'f' || a->kind == 'd';
+            a->at = i > 3 ? 8 * i : i;
+            stack = 8 * (i > 3 ? i + 1 : 4);
+            continue;
+        }
         // The x86-64 convention: six registers for whole numbers, and eight for real ones, two floats of a structure in each. A structure
         // of more than 16 bytes is on the stack itself, all there takes 8 bytes or more, and what is on the stack ends nothing.
         int large = a->kind == 's' && a->size > 16, of = (size + 7) / 8;
@@ -506,6 +525,7 @@ static const Types *types_of(const char *text, const void *const *refs, Scope *s
         far += (size + 7) & ~7;
     }
     t->far = far;
+    if (t->windows && stack < 32) stack = 32;
     // The frame of a call of the program's has room for so many.
     if (bridge_narrow && t->slots > 250) goto wrong;
     t->stack = (stack + 15) & ~15;
@@ -564,9 +584,11 @@ static const mbi_interface *interface_of(const uint8_t *iid) {
 // between a program and an engine, as NVIDIA's Streamline, passes such a question on and holds the object that comes back.
 static const mbi_function unknown_methods[] = { { "QueryInterface", "ipqQ", 0 }, { "AddRef", "Ip", 0 }, { "Release", "Ip", 0 } };
 static const mbi_interface unknown = { { 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 }, "IUnknown", unknown_methods, 3 };
-static const mbi_interface *asked_for(const uint8_t *iid) {
+static const mbi_function unknown_windows_methods[] = { { "QueryInterface", "%ipqQ", 0 }, { "AddRef", "%Ip", 0 }, { "Release", "%Ip", 0 } };
+static const mbi_interface unknown_windows = { { 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 }, "IUnknown", unknown_windows_methods, 3 };
+static const mbi_interface *asked_for(const uint8_t *iid, const Types *types) {
     const mbi_interface *of = interface_of(iid);
-    return of ? of : &unknown;
+    return of ? of : types->windows ? &unknown_windows : &unknown;
 }
 const mbi_interface *bridge_interface(const uint8_t *iid) {
     bridge_lock();
@@ -964,6 +986,15 @@ static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Na
             registers[(a->where == 1 ? 8 : 0) + a->at] = *v;
             if (a->where == 3) registers[a->at + 1] = two[1];
         }
+#if defined(__x86_64__)
+    } else if (types->windows) {
+        for (int i = 0; i < types->count; i++) {
+            const Argument *a = &types->a[i];
+            uint64_t v = a->where == 1 ? FIELD(t, XMM0 + 16 * i) : slot_of(t, types, stack, i);
+            if (a->kind == 'c' || (a->kind == 'p' && guests(v) && (page_of(v) & (PAGE_EXECUTE | PAGE_WRITE)) == PAGE_EXECUTE)) v = door_in(v);
+            if (a->where == 2) room[a->at / 8] = v; else registers[(a->where == 1 ? 8 : 0) + a->at] = v;
+        }
+#endif
     } else if (types->plain) {
         for (int i = 0; i < types->count; i++) {
             const Argument *a = &types->a[i];
@@ -1074,8 +1105,8 @@ static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Na
             }
             else if ((kind == 'o' || kind == 'Q') && v && count < 4) {
                 gives[count] = v;
-                iid[count++] = (kind == 'o' ? (uint64_t)types->a[i].ref : (uint64_t)(last ? asked_for((const uint8_t *)last) : NULL));
-                if (kind == 'Q' && last && iid[count - 1] == (uint64_t)&unknown && bridge_level >= MBI_LOG_INFO && memcmp((const void *)last, unknown.iid, 16)) {
+                iid[count++] = (kind == 'o' ? (uint64_t)types->a[i].ref : (uint64_t)(last ? asked_for((const uint8_t *)last, types) : NULL));
+                if (kind == 'Q' && last && (iid[count - 1] == (uint64_t)&unknown || iid[count - 1] == (uint64_t)&unknown_windows) && bridge_level >= MBI_LOG_INFO && memcmp((const void *)last, unknown.iid, 16)) {
                     const uint32_t *g = (const uint32_t *)last;
                     bridge_say("%s of %s was asked for an interface that the bridge doesn't describe: %08x-%04x-%04x-%08x%08x",
                         n->name, n->module, g[0], g[1] & 0xFFFF, g[1] >> 16, __builtin_bswap32(g[2]), __builtin_bswap32(g[3]));
@@ -1090,6 +1121,9 @@ static inline __attribute__((always_inline)) uint64_t call_native(uint64_t t, Na
             uint64_t at = arrays[i] + 8 * k;
             had[i][k] = k < lengths[i] && guests(at) && (page_of(at) & PAGE_READ) ? *(uint64_t *)at : 0;
         }
+#if defined(__x86_64__)
+    if (types->windows) mast_windows_invoke(n->function, registers, room, types->stack); else
+#endif
     mast_native_invoke(n->function, registers, room, types->stack);
     uint64_t result = registers[0];
 #if defined(__x86_64__)
@@ -1231,6 +1265,14 @@ static void see_newer_ones(uint64_t object, uint64_t vtable, uint32_t count) {
     os_unfair_lock_unlock(&tables);
     for (int i = 0; i < found; i++) {
         void *it = NULL;
+#if defined(__x86_64__)
+        if (newer[i]->methods[0].types[0] == '%') {
+            if (((int32_t (__attribute__((ms_abi)) *)(uint64_t, const uint8_t *, void **))((void **)vtable)[0])(object, newer[i]->iid, &it) < 0 || !it) continue;
+            if ((uint64_t)it == object) see_object(object, newer[i], NULL);
+            ((uint32_t (__attribute__((ms_abi)) *)(void *))(*(void ***)it)[2])(it);
+            continue;
+        }
+#endif
         if (((int32_t (*)(uint64_t, const uint8_t *, void **))((void **)vtable)[0])(object, newer[i]->iid, &it) < 0 || !it) continue;
         if ((uint64_t)it == object) see_object(object, newer[i], NULL);
         ((uint32_t (*)(void *))(*(void ***)it)[2])(it);
@@ -1332,6 +1374,17 @@ static uint64_t attach(void);
 void bridge_values(const Types *types, const uint64_t *registers, uint64_t *values, uint64_t (*wholes)[4]) {
     const uint8_t *stack = (const uint8_t *)registers[16];
     if (!types) memcpy(values, registers, 64);
+#if defined(__x86_64__)
+    if (types && types->windows) {
+        // rcx, rdx, r8 and r9 among those of the Mac's convention.
+        static const uint8_t place[4] = { 3, 2, 4, 5 };
+        for (int i = 0; i < types->count; i++) {
+            const Argument *a = &types->a[i];
+            values[i] = a->where == 2 ? *(const uint64_t *)(stack + a->at) : registers[a->where == 1 ? 8 + a->at : place[a->at]];
+        }
+        return;
+    }
+#endif
     for (int i = 0; types && i < types->count; i++) {
         const Argument *a = &types->a[i];
         const uint8_t *from = a->where == 2 ? stack + a->at : (const uint8_t *)&registers[a->where == 1 ? 8 + a->at : a->at];
@@ -1382,7 +1435,7 @@ static void see_given(const Types *types, const uint64_t *values, uint64_t resul
         char kind = types->a[i].kind;
         if (kind == 'q') last = values[i];
         else if ((kind == 'o' || (kind == '{' && types->a[i].ref && types->a[i].way != 'i')) && values[i]) see_guest_object(*(uint64_t *)values[i], types->a[i].ref, types->scope);
-        else if (kind == 'Q' && values[i] && last) see_guest_object(*(uint64_t *)values[i], asked_for((const uint8_t *)last), types->scope);
+        else if (kind == 'Q' && values[i] && last) see_guest_object(*(uint64_t *)values[i], asked_for((const uint8_t *)last, types), types->scope);
     }
 }
 static void from_native(uint64_t function, uint64_t *registers) {
@@ -1761,6 +1814,7 @@ static void called(void *at) {
 #endif
 }
 static uint64_t host_call_program(mbi_addr function, const char *types, const uint64_t *arguments) {
+    if (types && *types == '%') types++;    // it says how native code is called
     Calling c = { bridge_door_out(function), types, arguments, 0, bridge_narrow || DOORED ? CALLERS_SCOPE() : NULL };
     return bridge_enter(called, &c) ? c.result : 0;
 }

@@ -46,6 +46,40 @@ _mast_native_invoke:
     pop rbp
     ret
 
+// The same for a function with x64 Windows' convention, whose stack has 32 bytes for it below the arguments: registers[0..4] and
+// registers[8..12].
+.globl _mast_windows_invoke
+.p2align 4
+_mast_windows_invoke:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    mov rbx, rsi
+    mov rax, rdi
+    sub rsp, rcx
+1:  sub rcx, 8
+    js 2f
+    mov r11, [rdx + rcx]
+    mov [rsp + rcx], r11
+    jmp 1b
+2:
+.irp n, 0, 1, 2, 3
+    movsd xmm\n, qword ptr [rbx + 64 + 8 * \n]
+.endr
+    mov rcx, [rbx]
+    mov rdx, [rbx + 8]
+    mov r8, [rbx + 16]
+    mov r9, [rbx + 24]
+    call rax
+    mov [rbx], rax
+    movsd qword ptr [rbx + 64], xmm0
+    lea rsp, [rbp - 16]
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
 // The arguments as they are at a call of the Mac's convention, for mast_from_native and mast_from_face: registers[0..6] and [8..16] as
 // above, and in registers[16] where those on the stack are.
 .macro taken
@@ -78,8 +112,22 @@ _mast_native_invoke:
 .p2align 4
 _mast_guest_entry:
     taken
+    // The caller may have x64 Windows' convention, see `%` in mbi.h, which only the function's types tell. It keeps more registers.
+    sub rsp, 176
+.irp n, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    movaps [rsp + 16 * (\n - 6)], xmm\n
+.endr
+    mov [rsp + 160], rdi
+    mov rax, [rbp - 136]
+    mov [rsp + 168], rax
     mov rdi, r10
     call _mast_from_native
+.irp n, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    movaps xmm\n, [rsp + 16 * (\n - 6)]
+.endr
+    mov rdi, [rsp + 160]
+    mov rsi, [rsp + 168]
+    add rsp, 176
     given
 
 // mast_on_stack(top, function, argument): calls function(argument) on another stack.

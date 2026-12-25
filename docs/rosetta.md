@@ -69,10 +69,14 @@ the patches of `third_party/patches/engines` on it and runs the engine's own scr
 | VKD3D / DXVK / D7VK | Direct3D 3 to 12, DLSS | A method's place in a vtable; private data in Direct3D 8 and 9 |
 | WineMetalGL | OpenGL, GLU | A 64-bit number that is too large for `glGet` becomes the largest and not the smallest |
 | MetalCL | OpenCL | None |
+| D3DMetal | Direct3D 11 and 12, NVAPI, DLSS, with your own copy of Apple's Game Porting Toolkit 4 | None |
 
 An engine may run a function of the program's that nothing told Mast of. The main build notices that. Here the function would just run, with its arguments in
 the wrong places. So an engine has to say so first, with `object_from_program` or `call_program` of `mbi.h`: that is what the patches about
 private data and debug functions do.
+
+**D3DMetal's x86-64 code has Windows' calling convention**, unlike the other engines'. Its bridge says so with a `%` before a function's types, see
+[`mbi.h`](../include/mbi.h), and Mast passes the arguments that way in both directions.
 
 **DLSS and Apple's shader converter work here.** The engines' core for NVIDIA's NGX, which their CI signs, is a Windows DLL for x86-64, and Apple signed Metal Shader Converter for both
 processors. Both go into the package as they are, with their signatures. MetalVulkan's own converter from DXBC has an x86-64 part too.
@@ -160,6 +164,9 @@ Direct3D 3 to 7 draw their frames in both widths, and the triangles of Direct3D 
 than enlarging, by both engines, with the bridges' own core. With the signed core `dlss11` and `dlss12` stop at a check of an unknown parameter's
 name, as they do in the main build.
 
+On 25 December 2026, D3DMetal 4.0 beta 4 in this build: the triangles of Direct3D 11 and 12 have the right colours, ray tracing's too. The card's name, Reflex
+and hooked methods are as they should be, all calls of `calls12` pass, and DLSS gives the same picture as in the main build, by both versions of Direct3D.
+
 In cxx, the part with Microsoft's own redistributables was skipped, as they weren't there. With the shared gs these passed at the first stage: audio, gdiplus, net and services in
 64 bits, broker, crash, crt32, cxx, debug, locale, msi, offline, processes, readers, setups, sockets and threads, and conformance with the same two
 differences.
@@ -187,7 +194,6 @@ Found by tests of its behaviour, `tests/intel/facts.c` among them:
 | --- | --- |
 | **macOS 15** | A Mac with it. The compiler finds no function that is too new for it without a check, but nothing was run there. Files opened inside a folder only (`O_RESOLVE_BENEATH`) and the search for the Mac's thread block are the first to look at |
 | **Games** | None was tried. What a [call costs](#what-a-call-costs) shows most in games with many small calls, so the shared gs matters there |
-| **D3DMetal** | Not built here. Apple decides about its x86-64 part and its licence |
 | **.NET Framework** | Mono's own part for the Mac |
 | **ARM64 programs** | Never: Rosetta is for x86-64 processes only |
 | **A Mac with an Intel processor** | Not a goal, and not tried |

@@ -398,6 +398,20 @@ static const void *const every[] = { "lbHlfdZpkSW{in:Item*=2}{out:Item}{by:IThin
 static const void *const named[] = { "Ip" }, *const summing[] = { "lpl" };
 
 static const void *const typed[] = { "didfpif" };
+// Native code with x64 Windows' convention, as Apple's D3DMetal has under Rosetta 2. It means nothing on arm64.
+#if defined(__x86_64__)
+#define AS_WINDOWS __attribute__((ms_abi))
+#else
+#define AS_WINDOWS
+#endif
+typedef double(AS_WINDOWS *Windowed)(int32_t a, double b, uint8_t c, float d, int64_t e, double f, int32_t g);
+static AS_WINDOWS double as_windows(Windowed of, int32_t a, double b, float c, int64_t d, double e, uint8_t f, float g) {
+    double sum = 0;
+    for (int i = 0; i < 3; i++) sum += of(a + i, b, f, c, d, e, i) + g;
+    return sum;
+}
+static const void *const windowed[] = { "%didBfldi" };
+
 static const mbi_export exports[] = {
     { "Many", many, "LbBhHiIlLbBhHilB", 0, 0 }, { "Mixed", mixed, "didflfdidfdddf", 0, 0 }, { "Half", half, "ff", 0, 0 },
     { "Structures", structures, "ls8;s3;s12;s16;s24;s8;s16;", 0, 0 }, { "Reals", reals, "fF4F2fF4", 0, 0 },
@@ -420,6 +434,7 @@ static const mbi_export exports[] = {
     { "UseMaker", use_maker, "iOO", to_maker_and_thing, 0 }, { "CallAndLeave", call_and_leave, "IcpI{in:Item}", named, 0 },
     { "SumOnThreads", sum_on_threads, "lcp", summing, 0 }, { "CallNamed", call_named, "LpId", 0, 0 }, { "ByHand", by_hand, "iZZ", 0, 0 },
     { "IsNarrow", is_narrow, "I", 0, 0 }, { "MakeSignal", make_event, "k", 0, 0 }, { "WaitForHandle", wait_for, "ikI", 0, 0 },
+    { "AsWindows", as_windows, "%dcidfldBf", windowed, 0 },
 };
 static const mbi_export others[] = { { "Added", added, "lll", 0, 0 } };
 static const mbi_module modules[] = { { "mbiecho.dll", exports, sizeof exports / sizeof *exports, "3.1.4.1" }, { "mbiother.dll", others, 1, NULL } };

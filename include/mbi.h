@@ -122,6 +122,9 @@ enum {
 // A `_` before all of them says that the function has C's calling convention, __cdecl, in a 32-bit program. Without it
 // it is __stdcall, which nearly everything is.
 //
+// A `%` before all of them says that the bridge's own code has x64 Windows' convention for this function instead of the
+// Mac's, as Apple's D3DMetal does. It only means something in the build for Rosetta 2.
+//
 // In a 64-bit process z and Z are as l and L, and k, S, W and {…} as p, but for {out:NAME*…} of an interface: Mast
 // learns of the objects there as from an 'o'. A version of Mast whose mbi_host ends before `narrow` doesn't know these.
 //

@@ -34,6 +34,7 @@ typedef int64_t (*Plain)(void *, int64_t);
 
 #define IMPORT __declspec(dllimport)
 IMPORT uint64_t Many(int8_t, uint8_t, int16_t, uint16_t, int32_t, uint32_t, int64_t, uint64_t, int8_t, uint8_t, int16_t, uint16_t, int32_t, int64_t, uint8_t);
+IMPORT double AsWindows(double (*)(int32_t, double, uint8_t, float, int64_t, double, int32_t), int32_t, double, float, int64_t, double, uint8_t, float);
 IMPORT double Mixed(int32_t, double, float, int64_t, float, double, int32_t, double, float, double, double, double, float);
 IMPORT float Half(float);
 IMPORT int64_t Structures(Two, Three, Twelve, Sixteen, Large, Two, Sixteen);
@@ -98,6 +99,7 @@ static DWORD WINAPI in_parallel(void *at) {
     return 0;
 }
 
+static double as_windows(int32_t a, double b, uint8_t c, float d, int64_t e, double f, int32_t g) { return a + b + c + d + e + f + 10 * g; }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     // Arguments of every size, on the stack too, with what is above a small one's bits left as it is.
@@ -105,6 +107,8 @@ int main(void) {
     uint64_t sum = 0;
     for (int i = 0; i < 15; i++) sum = sum * 31 + (uint64_t)v[i];
     CHECK(Many(-5, 200, -30000, 60000, -2000000000, 4000000000u, -5000000000000, 6000000000000, -7, 250, -8, 65000, -9, -10, 255) == sum);
+    double windows = AsWindows(as_windows, -5, 0.5, 0.25f, 5000000000, 0.125, 200, 1000);
+    CHECK(windows == 3 * 5000000195.875 + 33 + 3000, "%f", windows);
     CHECK(Mixed(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13) == 1 + 4 + 9 + 16 + 25 + 36 + 49 + 64 + 81 + 100 + 121 + 144 + 169);
     CHECK(Half(5) == 2.5f);
     CHECK(Small(0x1FF) == -1 && Small(0x17F) == 127);
