@@ -77,6 +77,7 @@ typedef struct {
     int dropped;                    // it let go of the screen while another program was in front, see `let_go`
     int64_t x, y, width, height;
     int full, moving, leaving, left, low;   // it is so; the Mac is changing it, for the program out of it; the person left it; the program minimized it
+    int small, shrinks;             // the program wants it in the Dock; the Mac is putting it there because of that, see `shrink`
     BOOL docked;                    // it is shown and one that a program is in the Dock for, see `enter_dock`
 } Slot;
 static Slot slots[SLOTS];
@@ -382,6 +383,18 @@ static void take_key(int i) {
     if (scripted) { [w orderFront:nil]; if ([w canBecomeKeyWindow]) script_make_key(i); return; }
     [w makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+}
+// The program minimizes its window. The Mac takes a while for that and does nothing else with the window meanwhile, and some games
+// minimize theirs and restore it at once, to come to the front. So it begins a moment later, if the program still wants it.
+static void shrink(int i) {
+    uint64_t id = slots[i].id;
+    slots[i].small = 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        Slot *s = &slots[i];
+        if (!s->used || s->id != id || !s->window || !s->small || s->shrinks || [s->window isMiniaturized]) return;
+        s->shrinks = 1;
+        [s->window miniaturize:nil];
+    });
 }
 // Whether an event of the real keyboard or mouse is to be ignored; presses are counted, for the script's log.
 static BOOL script_own;
@@ -975,8 +988,22 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0);
 }
 - (void)windowDidResignKey:(NSNotification *)n { if (scripted) return; hold_pointer(); int i = slot_of([n object]); if (i >= 0) to_runtime(EV_ACTIVATE, slots[i].id, 0, 0, 0, 0); }
-- (void)windowDidMiniaturize:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_MINIMIZE, slots[i].id, 1, 0, 0, 0); }
-- (void)windowDidDeminiaturize:(NSNotification *)n { int i = slot_of([n object]); if (i >= 0) to_runtime(EV_MINIMIZE, slots[i].id, 0, 0, 0, 0); }
+// The program hears only of what the person did: of its own it knows, and may have changed its mind since.
+- (void)windowDidMiniaturize:(NSNotification *)n {
+    int i = slot_of([n object]);
+    if (i < 0) return;
+    mast_log_display("window %d is in the Dock", i + 1);
+    if (!slots[i].shrinks) { slots[i].small = 1; to_runtime(EV_MINIMIZE, slots[i].id, 1, 0, 0, 0); }
+    else if (!slots[i].small) [slots[i].window deminiaturize:nil];
+    slots[i].shrinks = 0;
+}
+- (void)windowDidDeminiaturize:(NSNotification *)n {
+    int i = slot_of([n object]);
+    if (i < 0) return;
+    mast_log_display("window %d is out of the Dock", i + 1);
+    if (slots[i].small) { slots[i].small = 0; to_runtime(EV_MINIMIZE, slots[i].id, 0, 0, 0, 0); }
+    full_step(i);
+}
 // The runtime asks the windows to close, and looks each second whether the program goes, see runtime/src/quit.rt.
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
     static uint64_t asked;
@@ -1990,15 +2017,23 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             if (how != 0 && how != 3 && !(kind & (W_TOOL | W_QUIET)) && (!(kind & W_POPUP) || how != 2)) { slots[i].docked = YES; enter_dock(); }
             if (how == 0) { slots[i].docked = NO; window_gone(); }
             switch (how) {
-            case 0: let_go(i); [w orderOut:nil]; script_key_gone(i); break;
+            case 0: slots[i].small = 0; let_go(i); [w orderOut:nil]; script_key_gone(i); break;
             case 1: take_key(i); full_step(i); break;
             case 2: [w orderFront:nil]; full_step(i); break;
             // One that fills the screen has a space of its own to be left in; the program's window comes back when
             // the person comes back to it.
             // So does one that the Mac can't put into the Dock.
-            case 3: if (slots[i].full_width || !([w styleMask] & NSWindowStyleMaskMiniaturizable)) slots[i].low = 1; else [w miniaturize:nil]; break;
+            case 3: if (slots[i].full_width || !([w styleMask] & NSWindowStyleMaskMiniaturizable)) slots[i].low = 1; else shrink(i); break;
             case 4: if (![w isZoomed]) [w zoom:nil]; take_key(i); break;
-            case 5: if (slots[i].low) slots[i].low = 0; else if ([w isMiniaturized]) [w deminiaturize:nil]; else if ([w isZoomed]) [w zoom:nil]; break;
+            case 5: {
+                int was = slots[i].small;
+                slots[i].small = 0;
+                if (slots[i].low) slots[i].low = 0;
+                else if ([w isMiniaturized]) [w deminiaturize:nil];
+                else if (was && !slots[i].shrinks) { if (![w isVisible]) [w orderFront:nil]; full_step(i); }
+                else if (!was && [w isZoomed]) [w zoom:nil];
+                break;
+            }
             }
         });
         return 1;

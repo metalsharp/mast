@@ -256,6 +256,10 @@ The table is the last 32 GB of the addresses that macOS gives a process. An addr
 past the end, where nothing can be. That look faults, and Mast's handler goes on as if the byte were 0 (`x86_host_table` in `cpu/host.s`). So such an address costs
 2 microseconds and all others nothing. If those 32 GB are taken, the address's upper bits are looked at before each access, which made JavaScript in Node.js a tenth slower.
 
+Windows' clocks at `0x7FFE0000` are a page that Mast fills when somebody looks. A program that looks more than 64 times in 10 ms, as
+Overwatch 2 does 245,000 times a second, gets a thread that writes the times every half millisecond for as long as it goes on looking, and
+reads the page as any other: half a nanosecond rather than 27 (`x86_host_clock_page` in `host/tape.c`).
+
 If a check fails, the block is left before the instruction has done anything, and the interpreter runs that instruction again from the exact state and raises the fault.
 
 ### Jumps, calls and flags

@@ -66,6 +66,9 @@ for c in x86_64 i686; do
   MAST_DOCK_LOG="$PWD/$out/dock.log" MAST_FULL_SCREEN=window MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/dock-$c.exe" || code=$((code + 1))
   want="flash until active|flash no more|flash once|progress 1 0|progress 2 750|mark 32x32|progress 4 750|progress 4 500|progress 0 500|no mark|ramp on|ramp off|"
   [ "$(tr '\n' '|' < "$out/dock.log")" = "$want" ] || { echo "FAIL: the Dock had $(cat "$out/dock.log")"; code=$((code + 1)); }
+  # A window that is minimized and restored at once covers the screen after that.
+  $c-w64-mingw32-gcc -O1 -Wall "$here/again.c" -o "$out/program/again-$c.exe" -lgdi32
+  MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/again-$c.exe" || code=$((code + 1))
   # The tiles of minimized windows are taken away before a process leaves the Dock, by itself and when it is ended.
   $c-w64-mingw32-gcc -O1 -Wall "$here/tile.c" -o "$out/program/tile-$c.exe"
   rm -f "$out/tile.log"

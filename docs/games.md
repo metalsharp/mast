@@ -27,7 +27,7 @@ through Steam. Nothing here is a promise for another Mac or a later version of a
 | DOOM (2016) | OpenGL | ● | Played. 60 frames a second in its menu | The pointer beside a second display |
 | Dead Cells | Direct3D 11, 32-bit | ● | Played | |
 | Combat Master | Direct3D 11 | ● | Played, an online match too | |
-| Overwatch 2 | Direct3D 11 | ◐ | Starts, signs in and plays | Slow in busy scenes, and its full screen to be seen again |
+| Overwatch 2 | Direct3D 11 | ◐ | Starts, signs in and plays | Keeps running and connected behind other windows since 25 December 2026; its full screen and busy scenes to be seen again |
 | DREDGE | Direct3D 11, 32-bit | ● | Played | |
 | Goat Simulator | Direct3D 9, 32-bit, with .NET | ◐ | Loads into the game | The first start stands still for about a minute while its shaders are built |
 | Rain World | Direct3D 11 | ● | Played | |
