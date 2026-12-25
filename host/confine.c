@@ -99,12 +99,64 @@ static void granted(Text *t, const char *container) {
 // Where the program's files are, for the menu that shows them in the Finder.
 char mast_own_container[PATH_MAX];
 
-// At the process's start: 0, or which of the two can't be kept from the program: 1 the network, 2 the files.
+// How much of a program's path is the folder that it sees as D:, with the slash. That is its own folder, but for one that only holds
+// programs, as Binaries/Win64: what the game reads lies beside that, and it asks for it as `..`. It is never the user's home, one of the
+// folders there, or a whole disk.
+static int is_code(const char *name, size_t size) {
+    static const char *const names[] = { "binaries", "bin", "bin32", "bin64", "win32", "win64", "win_x86", "win_x64", "x86", "x64", "wingdk", "system" };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (strlen(names[i]) == size && !strncasecmp(names[i], name, size)) return 1;
+    return 0;
+}
+static size_t above(const char *path, size_t size) { // the folder over the one whose path with its slash has `size`, or 0
+    if (size < 2) return 0;
+    size--;
+    while (size && path[size - 1] != '/') size--;
+    size_t parts = 0;
+    for (size_t i = 1; i < size; i++) parts += path[i] == '/';
+    const char *home = getenv("HOME");
+    size_t own_home = home ? strlen(home) : 0;
+    while (own_home && home[own_home - 1] == '/') own_home--;
+    if (own_home && size > own_home && !strncmp(path, home, own_home) && path[own_home] == '/') {
+        size_t below = 0;
+        for (size_t i = own_home + 1; i < size; i++) below += path[i] == '/';
+        return below >= 2 ? size : 0;
+    }
+    return path[0] == '/' && parts >= 3 ? size : 0;
+}
+static size_t root_of(const char *program) {
+    const char *slash = strrchr(program, '/');
+    if (!slash) return 0;
+    size_t size = (size_t)(slash - program) + 1, steps = 0;
+    int binaries = 0;
+    while (steps < 3) {
+        size_t start = size - 1;
+        while (start && program[start - 1] != '/') start--;
+        if (!is_code(program + start, size - 1 - start)) break;
+        size_t up = above(program, size);
+        if (!up) break;
+        binaries = size - 1 - start == 8 && !strncasecmp(program + start, "binaries", 8);
+        size = up;
+        steps++;
+    }
+    // Unreal Engine 4 and 5: Game/Binaries/Win64, with Engine beside Game.
+    size_t up = binaries ? above(program, size) : 0;
+    if (up) {
+        char engine[PATH_MAX];
+        struct stat st;
+        snprintf(engine, sizeof engine, "%.*sEngine", (int)up, program);
+        if (!stat(engine, &st) && S_ISDIR(st.st_mode)) size = up;
+    }
+    return size;
+}
+
+// At the process's start: 0, or which of the two can't be kept from the program: 1 the network, 2 the files. Above those eight bits is
+// what `root_of` says.
 int64_t mast_confine(const char *container, const char *resources, const char *program, const char *work) {
     const char *network = getenv("MAST_NETWORK"), *box = getenv("MAST_SANDBOX");
     int without = network && !strcmp(network, "off"), boxed = box && !strcmp(box, "on");
     snprintf(mast_own_container, sizeof mast_own_container, "%s", container);
     alone = boxed;
+    size_t root = root_of(program);
     if (boxed) {
         char path[PATH_MAX + 32];
         snprintf(own, sizeof own, "%s/.mast.own", container);
@@ -139,8 +191,7 @@ int64_t mast_confine(const char *container, const char *resources, const char *p
             allow(&t, path, 0);
             granted(&t, container);
             snprintf(path, sizeof path, "%s", program);
-            char *slash = strrchr(path, '/');
-            if (slash) *slash = 0; else snprintf(path, sizeof path, ".");
+            if (root) path[root > 1 && root < sizeof path ? root - 1 : 1] = 0; else snprintf(path, sizeof path, ".");
             allow(&t, path, 1);
             allow(&t, work, 1);
             allow_in_home(&t, "Library/Logs/Mast", 1);
@@ -159,7 +210,7 @@ int64_t mast_confine(const char *container, const char *resources, const char *p
         free(t.at);
     }
     offline = without;
-    return without && !shut() ? 1 : boxed && !closed() ? 2 : 0;
+    return (without && !shut() ? 1 : boxed && !closed() ? 2 : 0) | (int64_t)root << 8;
 }
 int64_t mast_offline(void) { return offline; }
 // Whether this build carries no developer's certificate, as those that people build for themselves. The Keychain knows an app by its

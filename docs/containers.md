@@ -35,7 +35,7 @@ mast containers path ID
 | Drive | What it is |
 | --- | --- |
 | `C:` | Its container, with Windows' own files below it |
-| `D:` | The folder that the program is in |
+| `D:` | The folder that the program is in. For one in a folder of programs, as `Game/Binaries/Win64`, it is the game's folder over that |
 | `E:` | The folder that it was started in |
 | `F:` to `Y:` | Folders you picked in a file dialog. The program keeps access to them |
 

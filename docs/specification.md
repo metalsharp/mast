@@ -125,7 +125,7 @@ A program sees a whole `C:` and a whole registry. Both are put together from two
 | Drive | What it is |
 | --- | --- |
 | `C:` | The container over the system layer. A container's file hides the one below it; a deletion leaves a mark, `.wh.NAME` |
-| `D:` | The program's own folder |
+| `D:` | The program's own folder, or the game's over it where that one only holds programs, as `Binaries/Win64`; never the user's home, a folder at its top, or a whole disk |
 | `E:` | A folder that the caller names: `working_dir` in the C API, `mast run --in` |
 | `F:` to `Y:` | What the user picked. A picked file's folder is a drive, `F:\notes.txt`; a picked folder is a folder on its drive, `G:\SteamLibrary`, as programs such as Steam take no drive's root |
 

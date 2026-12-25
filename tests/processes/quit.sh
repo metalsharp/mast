@@ -6,7 +6,7 @@
 # program. The keys themselves can't be pressed here; the word that they send is. MAST_FRAMEWORK names another package to test.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-out=$PWD/build/tests/processes/quit framework=${MAST_FRAMEWORK:-$PWD/build/mast.framework} failed=0
+out=$PWD/build/tests/quit framework=${MAST_FRAMEWORK:-$PWD/build/mast.framework} failed=0
 mkdir -p "$out"/{containers,translations,caches,apps,app,lib/steamapps/common/One,"lib/Steam",other}
 x86_64-w64-mingw32-gcc -O2 -Wall tests/processes/quit.c -o "$out/quit.exe" || exit 1
 cp "$out/quit.exe" "$out/lib/steamapps/common/One/game.exe"

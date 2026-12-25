@@ -6,7 +6,7 @@
 # alone, which its first process would start anew. See runtime/src/quit.rt. It shows a small window five times, and takes a minute.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-out=$PWD/build/tests/processes/together framework=${MAST_FRAMEWORK:-$PWD/build/mast.framework} failed=0
+out=$PWD/build/tests/together framework=${MAST_FRAMEWORK:-$PWD/build/mast.framework} failed=0
 mkdir -p "$out"/{containers,translations,caches,apps,program/bin}
 x86_64-w64-mingw32-gcc -O2 -Wall tests/processes/together.c -o "$out/program/client.exe" -mconsole || exit 1
 cp "$out/program/client.exe" "$out/program/bin/helper.exe"
