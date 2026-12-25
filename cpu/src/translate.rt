@@ -54,6 +54,8 @@ const FIXED_PLACE: u64 = 16;
 const PAIR_PLACE: u64 = 17;
 const PAIRS: u64 = 4;
 const PLACES: u64 = 21;
+/// How many stored values a block remembers, see `T::reuse`.
+const KEPT: u64 = 4;
 const NOWHERE: u64 = 32;
 const BIAS: u64 = 1 << 40;
 
@@ -195,6 +197,12 @@ pub struct T {
     /// Whether the template may be on one of two ways, and whether its constants added to registers are added once.
     forked: bool,
     steady: bool,
+    /// What the block stored last and still has in registers, see `reuse`: 0, or the register, that of the address << 8, how many bytes
+    /// << 16, and 1 << 32; and the offset. `kept_next` goes next. And whether a template is on one of two ways of its own.
+    kept: [u64; 4],
+    kept_at: [u64; 4],
+    kept_next: u64,
+    split: bool,
     /// Whether no instruction reads the flags that this one makes before the block sets them all again, see
     /// `flags_dead`. Then its template need not make them.
     pub flags_dead: bool,
@@ -418,7 +426,7 @@ impl T {
     pub fn new(at: u64, end: u64, exits: u64) -> T {
         T { c: Code { at: at, end: end }, first: at, exits: exits, sites: [0u64; 160], rips: [0u64; 160], kinds: [0u64; 160], stacks: [0u64; 160], lasts: [0u64; 160], stubs: 0, targets: [0u64; 12], target_count: 0, fail: false, ended: 0,
             fixed: false, image: 0, places: 0, relocations: [0u64; 64], relocation_count: 0, mxcsr_plain: false, low: false, stack: float_stack::nothing(), wide: false, mmx: 0, flags_dead: false, parity: true, carry: true, fused: false, condition: 0, borrowed: false, returns: false, inner: 0, inner_end: 0, inner_bytes: [0u64; 4], unlocked: false, image_end: 0, held: [0u64; 32], lazy: false, cpu: 0, next: 0, left: 0, hold: 0, single: 0, turned: false, early: false, owes: [0u64; MOST_STUBS as usize], values: [0u64; MOST_STUBS as usize], late: false, owed: 0, owed_a: 0, owed_b: 0, owed_value: 0, owed_wide: false,
-            read_from: [0u64; 21], read_to: [0u64; 21], write_from: [0u64; 21], write_to: [0u64; 21], lasts_of: [0u64; 21], at_place: NOWHERE, at_offset: 0, forked: false, steady: false,
+            read_from: [0u64; 21], read_to: [0u64; 21], write_from: [0u64; 21], write_to: [0u64; 21], lasts_of: [0u64; 21], at_place: NOWHERE, at_offset: 0, forked: false, steady: false, kept: [0u64; 4], kept_at: [0u64; 4], kept_next: 0, split: false,
             pairs: [0u64; 4], pair: 0, wants: [0u64; 160], backs: [0u64; 160], reached: [UNREACHED; 48], surveyed: 0, number: 0,
             alternate: crate::host::alternate() != 0, uppers: [wide::NONE; 8], cleared: 0, turn: 0, busy: 0 }
     }
@@ -534,6 +542,7 @@ impl T {
 
     /// Back to `mark`, where the instruction being translated began, and `stubs`.
     fn back(&mut self, mark: u64, stubs: u64) {
+        self.kept = [0u64; 4];
         self.c.at = mark;
         self.stubs = stubs;
     }
@@ -545,7 +554,7 @@ impl T {
             let one = folded(self.c.last(), word);
             if one != 0 {
                 self.c.at = before;
-                self.put(one);
+                self.reuse(one);
                 self.at_place = NOWHERE;
                 return;
             }
@@ -557,18 +566,76 @@ impl T {
             self.c.at = before;
             self.at_place = NOWHERE;
         }
-        self.put(if one != 0 { one } else { word });
+        self.reuse(if one != 0 { one } else { word });
     }
 
     /// A load or store at AT that isn't the only one there: AT stays. By the register that AT was made of, with its constant, if it
     /// was: the processor gives what was just stored to a load by the same register at once, and by another after five cycles.
     pub fn through(&mut self, word: u64) {
         let one = if self.single != 0 && self.single & 0xFFE0001F != 0x8B000009 { folded(self.single, word) } else { 0 };
-        self.put(if one != 0 { one } else { word });
+        self.reuse(if one != 0 { one } else { word });
+    }
+
+    /// Puts a load or store, but takes what the block itself stored there last, if a register still has it. x86 gives a thread its own
+    /// store before others see it, as if the load came right after the store. So that is right only as long as no other load of
+    /// the program is between, which might see what another thread did later: then this one would have to see that too. A
+    /// store between may be anywhere else, as loads go before it anyway. See `kept_through` for what ends it.
+    fn reuse(&mut self, word: u64) {
+        let (base, at, bytes, kind) = plain_access(word);
+        if kind == 2 && !self.split && place(base) != NOWHERE {
+            let mut i = 0u64;
+            while i < KEPT {
+                let k = self.kept[i as usize];
+                if k != 0 && (k >> 8) & 0xFF == base && self.kept_at[i as usize] == at && (k >> 16) & 0xFF >= bytes {
+                    let (d, v) = (word & 31, k & 0xFF);
+                    if bytes < 4 { self.put(extract(false, false, d, v, 0, bytes << 3)); }
+                    else if bytes == 4 || d != v { self.put(mov(bytes == 8, d, v)); }
+                    return;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        self.put(word);
+    }
+    /// The register `h` has something else.
+    fn not_kept(&mut self, h: u64) {
+        if h == ZR { return; }
+        let mut i = 0u64;
+        while i < KEPT {
+            let k = self.kept[i as usize];
+            if k & 0xFF == h || (k >> 8) & 0xFF == h { self.kept[i as usize] = 0; }
+            i = i.wrapping_add(1);
+        }
+    }
+    /// What a load or store leaves of `kept`.
+    fn kept_through(&mut self, word: u64) {
+        // One from the code, and those of the thread's record and the table of pages, aren't the program's.
+        if word & 0x3B000000 == 0x18000000 { return; }
+        let n = (word >> 5) & 31;
+        if n == STATE || n == PLAIN { return; }
+        let (base, at, bytes, kind) = plain_access(word);
+        if kind != 1 && kind != 3 { self.kept = [0u64; 4]; return; }
+        let mut free = KEPT;
+        let mut i = 0u64;
+        while i < KEPT {
+            let k = self.kept[i as usize];
+            // Two views of the same memory are 64 KB from each other at least, which offsets from one register aren't.
+            let by = at.wrapping_sub(self.kept_at[i as usize]).wrapping_add(BIAS);
+            let apart = (k >> 8) & 0xFF == base && (by >= BIAS + ((k >> 16) & 0xFF) || by + bytes <= BIAS);
+            if k != 0 && !apart { self.kept[i as usize] = 0; }
+            if self.kept[i as usize] == 0 { free = i; }
+            i = i.wrapping_add(1);
+        }
+        let v = word & 31;
+        if kind != 1 || self.split || place(base) == NOWHERE || v == HIGH_A || v == HIGH_B { return; }
+        if free == KEPT { free = self.kept_next; self.kept_next = free.wrapping_add(1) & (KEPT - 1); }
+        self.kept[free as usize] = v | (base << 8) | (bytes << 16) | (1 << 32);
+        self.kept_at[free as usize] = at;
     }
 
     /// Nothing is known of what is at offsets from the register `h` any more.
     fn lost(&mut self, h: u64) {
+        self.not_kept(h);
         if h == AT { self.at_place = NOWHERE; }
         let g = place(h);
         if h == AT { self.single = 0; }
@@ -607,12 +674,23 @@ impl T {
         self.pairs = [0u64; 4];
         self.single = 0;
         self.at_place = NOWHERE;
+        self.kept = [0u64; 4];
     }
     /// The register `d` is now `n` and `more`.
     fn moved(&mut self, d: u64, n: u64, more: u64) {
         let (to, from) = (place(d), place(n));
-        self.single = 0;
         if to == NOWHERE || from == NOWHERE { self.lost(d); return; }
+        self.single = 0;
+        if d != n { self.not_kept(d); }
+        else if more != 0 {
+            let mut i = 0u64;
+            while i < KEPT {
+                let k = self.kept[i as usize];
+                if k & 0xFF == d { self.kept[i as usize] = 0; }
+                else if (k >> 8) & 0xFF == d { self.kept_at[i as usize] = self.kept_at[i as usize].wrapping_sub(more); }
+                i = i.wrapping_add(1);
+            }
+        }
         if to != from || more != 0 { self.parted(to); }
         let (to, from) = (to as usize, from as usize);
         self.lasts_of[to] = if self.lasts_of[from] == 0 { 0 } else { self.lasts_of[from].wrapping_add(more) & 15 | 16 };
@@ -626,12 +704,14 @@ impl T {
     fn note(&mut self, word: u64) {
         let (d, n, class) = (word & 31, (word >> 5) & 31, (word >> 25) & 15);
         // Where a branch goes later.
-        if word == 0 { self.forked = true; return; }
+        if word == 0 { self.forked = true; self.split = true; return; }
         if class & 14 == 10 {
             // Branches and the system's. A call may do anything.
+            if word == BARRIER { self.kept = [0u64; 4]; }
             if word >> 24 == 0xD5 { self.lost(d); return; }
             if word >> 26 == 0x25 || word & 0xFFFFFC1F == 0xD63F0000 { self.all_lost(); }
             self.forked = true;
+            self.split = true;
             return;
         }
         let once = self.steady && !self.forked;
@@ -654,6 +734,7 @@ impl T {
             return;
         }
         if class & 5 == 4 {
+            self.kept_through(word);
             let vector = (word >> 26) & 1 != 0;
             if (word >> 28) & 3 != 3 {
                 // Two at a time, or atomic.
@@ -692,9 +773,10 @@ impl T {
         self.owes[self.stubs as usize] = 0;
         self.stubs = self.stubs.wrapping_add(1);
         // It doesn't come back here, but for a check's, which leaves all as it was: what is known stays.
-        let forked = self.forked;
+        let (forked, split) = (self.forked, self.split);
         self.put(word);
         self.forked = forked;
+        self.split = split;
     }
     pub fn slow_zero(&mut self, t: u64, nonzero: bool, rip: u64) { self.to_stub(branch_zero(0, 0, t, nonzero), rip, EXIT_INTERPRET); }
 
@@ -3284,6 +3366,7 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
         } };
         t.number = count.wrapping_sub(base);
         t.forked = false;
+        t.split = false;
         t.steady = false;
         if branches(insn.op) { t.release(); }
         // One more turn, if as many instructions fit again.

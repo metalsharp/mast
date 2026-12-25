@@ -6,7 +6,7 @@
 # jumps skip ahead within a run, and some instructions are ones that the translator leaves to the interpreter. With
 # `each`, every line has one instruction and its name, COUNT for each form that FORMS and WHOLE have, and now and then
 # others after it that show what it did. `frames` instead of it, for 32-bit code, makes functions' prologues, accesses at
-# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps, `copies` calculations with many copies and shifts, `within` calls of small functions. With NARROW set in the environment the code is 32-bit code.
+# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps, `copies` calculations with many copies and shifts, `within` calls of small functions, `kept` loads of what was just stored. With NARROW set in the environment the code is 32-bit code.
 import os
 import random
 import sys
@@ -941,6 +941,60 @@ def copies(r, regs=None):
     return code
 
 
+def kept(r, regs=None):
+    """Loads of what the code stored just before, of all sizes and by registers that point near each other, with what may be between:
+    stores over all or part of it, other values in the register that was stored or that has the address, and jumps."""
+    bases = [3, 3, 3, 5, 6]
+    if regs is not None:
+        for b in (5, 6):
+            regs[b] = DATA + r.randrange(0, 0x40, 4) if r.random() < 0.9 else r.choice([DATA + 0xFD0, CODE + 0x100])
+    offsets = [r.randrange(0, 0x30)] + [r.randrange(0, 0x30, 8)] * 2
+    data = lambda: r.choice([0, 1, 2, 7, 6] if NARROW else [0, 1, 2, 7, 8, 9, 12])
+
+    def at(reg, b, imm=()):
+        disp = r.choice(offsets) + r.choice([0] * 12 + [1, 2, 4, 8, -8])
+        return ([0x40 | (reg & 7) << 3 | b, disp & 0xFF] if r.random() < 0.8 else [0x80 | (reg & 7) << 3 | b] + list((disp & 0xFFFFFFFF).to_bytes(4, "little"))) + list(imm)
+
+    def move(opcode, size, b):
+        d = not_bh(data(), size)
+        return size_prefix(size) + rex(size == 3, d, b, size == 0 and 4 <= d <= 7) + [opcode - (size == 0)] + at(d, b)
+
+    code = []
+    for _ in range(r.randrange(4, 30)):
+        b, size, k = r.choice(bases), r.choice([0, 1, 2, 2, 3, 3, 3]), r.random()
+        if k < 0.27:
+            code += move(0x89, size, b)
+        elif k < 0.54:
+            code += move(0x8B, size, b)
+        elif k < 0.6:
+            code += move(r.choice([0x01, 0x03, 0x29, 0x31, 0x33, 0x39, 0x3B]), size, b)
+        elif k < 0.65:
+            d = data()
+            code += rex(size == 3, d, b) + [0x0F, r.choice([0xB6, 0xB7, 0xBE, 0xBF])] + at(d, b)
+        elif k < 0.69:
+            code += size_prefix(size) + rex(size == 3, 0, b) + [0xFE + (size != 0)] + at(r.randrange(2), b)
+        elif k < 0.73:
+            code += size_prefix(size) + rex(size == 3, 0, b) + [0xC6 + (size != 0)] + at(0, b, [r.getrandbits(8) for _ in range([1, 2, 4, 4][size])])
+        elif k < 0.79:
+            # movups, movdqu, movss and movsd, either way.
+            code += r.choice([[0x0F, 0x10], [0x0F, 0x11], [0xF3, 0x0F, 0x7F], [0xF3, 0x0F, 0x11], [0xF2, 0x0F, 0x11], [0xF3, 0x0F, 0x10]]) + at(r.randrange(4), b)
+        elif k < 0.87:
+            code += with_constant(r, r.choice([0, 1, 4, 5, 6]), r.choice([size, 3 - NARROW]), r.choice([data(), data(), b]))
+        elif k < 0.91:
+            a, c = r.choice([data(), b]), data()
+            code += rex(True, a, c) + [r.choice([0x89, 0x8B, 0x87])] + direct(a, c)
+        elif k < 0.94:
+            code += r.choice([[0x50 | r.choice([0, 1, 2, b])], [0x58 | r.choice([0, 1, 2])], rex(True, 0, 4) + [0x89, 0x44, 0x24, 8], rex(True, 1, 4) + [0x8B, 0x4C, 0x24, 8]])
+        elif k < 0.96:
+            code += r.choice([[0x0F, 0xAE, 0xF0], [0xF0] + rex(size == 3, 0, b) + [0x01] + at(0, b), rex(size == 3, 1, b) + [0x87] + at(1, b)])
+        elif k < 0.98:
+            jump = move(r.choice([0x89, 0x8B]), size, b)
+            code += [0x70 + r.randrange(16), len(jump)] + jump
+        else:
+            code += instruction(r)
+    return code
+
+
 def within(r, regs=None):
     """A loop that calls small functions, which the translator has within the block of the call: flags are set in one and seen after
     its return or the other way round, some write memory, and a few the address that they return to."""
@@ -1033,10 +1087,10 @@ def main():
         WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
     WHOLE.update({"vex%d.%d.%02x%s.%s" % (it[0], it[1], it[5], "" if it[6] is None else "/%d" % it[6], it[2]): lambda r, regs, it=it: vex(r, it) for it in VEX})
     WHOLE.update({"beside%x.%s" % (it[0] or 0, bytes(it[1]).hex()): lambda r, regs, it=it: beside(r, it) for it in BESIDE})
-    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies, "within": within})
+    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies, "within": within, "kept": kept})
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
-    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared", "copies", "within") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
+    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared", "copies", "within", "kept") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
     if sys.argv[3:] == ["shuffles"]:
         for code in shuffles():
             print("".join("%02x" % b for b in code + [0xCC]), " ".join("%x" % v for v in [0, 0, 0, DATA, DATA + 0xF00] + [0] * 11), "202")
@@ -1050,7 +1104,7 @@ def main():
         elif name[0] == "frames":
             code, sites = frames(r, regs)
             code, name = code + [0xCC], None
-        elif name[0] in ("compared", "copies", "within") and sys.argv[3] == name[0]:
+        elif name[0] in ("compared", "copies", "within", "kept") and sys.argv[3] == name[0]:
             code, sites, name = WHOLE[name[0]](r, regs) + [0xCC], [], None
         else:
             code, sites = (WHOLE[name[0]](r, regs) if name[0] in WHOLE else form(r, *name[1:])) + [0xCC], []

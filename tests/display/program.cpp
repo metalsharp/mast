@@ -144,7 +144,8 @@ static void switched() {
     take_screen(w);
     before_switched = (WNDPROC)SetWindowLongPtrW(w, GWLP_WNDPROC, (LONG_PTR)switched_procedure);
     SetWindowTextW(w, L"In front");
-    pump(5500);
+    // Longer than the script takes, whose pictures may be slow.
+    pump(8500);
     RECT r; GetWindowRect(w, &r);
     IS(goings, 1); IS(comings, 1); CHECK(!IsIconic(w)); IS(r.left, 0); IS(r.right, 1280); IS(r.bottom, 720);
     ChangeDisplaySettingsW(NULL, 0);

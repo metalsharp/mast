@@ -17,7 +17,7 @@
 #include <unistd.h>
 
 #define LOW_AT 0x900000000ull
-#define LOW_SLOTS 4096
+#define LOW_SLOTS 65536
 
 static uint32_t *low_write, *low_run;
 static uint64_t low_from, low_was, low_accesses;
@@ -43,7 +43,7 @@ static void low_fault(int number, siginfo_t *info, void *context) {
         write(2, text, (size_t)n);
         _exit(3);
     }
-    uint32_t word = *(uint32_t *)pc, i = (word * 0x9E3779B1u) >> 20;
+    uint32_t word = *(uint32_t *)pc, i = (word * 0x9E3779B1u) >> 16;
     while (low_write[2 * i] != 0 && low_write[2 * i] != word) i = (i + 1) % LOW_SLOTS;
     if (low_write[2 * i] == 0) {
         low_write[2 * i] = word;
@@ -61,12 +61,12 @@ static void low_fault(int number, siginfo_t *info, void *context) {
 }
 
 static void open_low_memory(void) {
-    low_write = mmap(0, 0x8000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    low_write = mmap(0, 0x80000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     mach_vm_address_t run = 0;
     vm_prot_t now, most;
-    kern_return_t bad = mach_vm_remap(mach_task_self(), &run, 0x8000, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (uint64_t)low_write,
+    kern_return_t bad = mach_vm_remap(mach_task_self(), &run, 0x80000, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (uint64_t)low_write,
                                       0, &now, &most, VM_INHERIT_NONE);
-    if (bad != KERN_SUCCESS || mprotect((void *)run, 0x8000, PROT_READ | PROT_EXEC) != 0) {
+    if (bad != KERN_SUCCESS || mprotect((void *)run, 0x80000, PROT_READ | PROT_EXEC) != 0) {
         fprintf(stderr, "low.h: no memory for its slots\n");
         exit(3);
     }

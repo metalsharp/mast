@@ -256,6 +256,8 @@ instruction has done anything, and the interpreter runs that instruction again f
 - **Chaining.** A block ends in a jump to the next one. Until that is known it goes through a table of blocks.
 - **Calls and returns** are `bl` and `ret`, which the processor pairs. The return address is also on the program's stack, is read back and compared, as a program
   may change it.
+- **A value just stored** is taken from the register that still has it, not from memory. x86 gives a thread its own store before others see it, so that is
+  right until the program loads something else, which might show it what another thread did later. `tests/threads/order.c` has two threads look for that.
 - **Small functions** are in the block of their call: up to 8 plain instructions and 32 bytes that go straight to a return. What the block knows
   stays known, and one that writes no memory needs no look where it returns to. The block goes when either code is written, and
   a file of translations has the function's bytes, which are compared before the block is taken.
