@@ -45,6 +45,10 @@ public struct Places: Sendable, Equatable {
 
     public var settings: URL { support.appending(path: "App/settings.json") }
     public var updates: URL { support.appending(path: "App/Updates") }
+    /// Where the app was, and which one, when it last put in order what points to it: Surroundings.swift.
+    public var place: URL { support.appending(path: "App/place.json") }
+    /// The job of launchd's that renews the apps of Windows programs: host/launchers.m.
+    public var job: URL { home.appending(path: "Library/LaunchAgents/framework.mast.apps.plist") }
     public var choices: URL { support.appending(path: "choices.conf") }
     public var lastGame: URL { support.appending(path: "last-game.conf") }
     public var nextUsed: URL { support.appending(path: "next-used.conf") }

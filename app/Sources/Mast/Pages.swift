@@ -218,7 +218,7 @@ struct UpdatesPage: View {
         case .newest: Row(title: L("updates.newest"), mark: .full) { check }
         case .offline: Row(title: L("updates.offline"), text: L("updates.offline.text"), mark: .empty) { check }
         case .found(let release):
-            Row(title: L("updates.found", release.version?.description ?? ""), text: release.archive?.size.asSize, mark: .half) {
+            Row(title: L("updates.found", release.version?.description ?? ""), text: release.image(for: .running)?.size.asSize, mark: .half) {
                 Button(L("updates.load")) { model.load(release) }.buttonStyle(SkeletonButton(kind: .main))
             }
         case .loading(let done):
@@ -233,6 +233,7 @@ struct UpdatesPage: View {
                 Button(L("updates.install")) { Task { await model.install() } }.buttonStyle(SkeletonButton(kind: .main))
             }
         case .installing(let version): Loading(text: L("updates.installing", version)).padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        case .waiting: EmptyView()
         case .failed(let problem): Row(title: L("updates.failed"), text: L(Self.text(problem)), mark: .empty) { check }
         }
     }
@@ -248,7 +249,7 @@ struct UpdatesPage: View {
         case .notWritable, .translocated: "problem.place"
         case .gameRunning: "problem.game"
         case .notStarted: "problem.notstarted"
-        case .files: "problem.files"
+        case .files, .wrongBuild, .needsMacOS, .noSpace, .busy: "problem.files"
         }
     }
 }

@@ -42,9 +42,45 @@ public enum Files {
     /// Puts `new` in the place of `old` in one step of the file system. If there was an `old`, it is where `new` was afterwards.
     public static func exchange(_ new: URL, with old: URL) throws {
         let flags = FileManager.default.fileExists(atPath: old.path) ? UInt32(RENAME_SWAP) : UInt32(RENAME_EXCL)
-        guard renamex_np(new.path, old.path, flags) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        if renamex_np(new.path, old.path, flags) == 0 { return }
+        let code = errno
+        guard code == ENOTSUP || code == EINVAL, flags == UInt32(RENAME_SWAP) else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        // A volume whose format can't exchange, such as ExFAT: three renames, of which each that fails is taken back.
+        let aside = new.deletingLastPathComponent().appending(path: ".Mast-\(UUID().uuidString).app")
+        func move(_ from: URL, _ to: URL) throws { if rename(from.path, to.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) } }
+        try move(old, aside)
+        do { try move(new, old) } catch { try? move(aside, old); throw error }
+        try move(aside, new)
+    }
+
+    /// How many bytes a file or a folder takes on its disk.
+    public static func size(_ url: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .isRegularFileKey]
+        func one(_ url: URL) -> Int64 {
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return 0 }
+            return Int64(values.totalFileAllocatedSize ?? 0)
         }
+        guard isFolder(url) else { return one(url) }
+        let all = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys))
+        var sum: Int64 = 0
+        while let next = all?.nextObject() as? URL { sum += one(next) }
+        return sum
+    }
+
+    /// How much fits on the disk of a folder, or of the nearest one above it that is there. nil if macOS doesn't say.
+    public static func free(at folder: URL) -> Int64? {
+        var place = folder
+        while !isFolder(place), place.path != "/" { place.deleteLastPathComponent() }
+        guard let values = try? place.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else { return nil }
+        // Only the Mac's own format knows what it could make free.
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+        return values.volumeAvailableCapacity.map(Int64.init)
+    }
+
+    /// Whether a place is on a disk that can only be read, as a disk image is.
+    public static func isReadOnly(_ url: URL) -> Bool {
+        var info = statfs()
+        return statfs(url.path, &info) == 0 && info.f_flags & UInt32(MNT_RDONLY) != 0
     }
 
     /// A folder as it is: links stay links, and nothing is left out.
@@ -82,7 +118,7 @@ public enum Files {
 
     public static func real(_ url: URL) -> URL {
         guard let path = realpath(url.path, nil) else { return url.standardizedFileURL }
-        defer { free(path) }
+        defer { Darwin.free(path) }
         return URL(filePath: String(cString: path))
     }
 }

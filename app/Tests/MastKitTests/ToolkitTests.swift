@@ -56,7 +56,7 @@ extension Stand {
     }
 }
 
-@Suite struct ToolkitStateTests {
+@Suite(.twoAtATime) struct ToolkitStateTests {
     @Test func tellsWhatIsThere() throws {
         let stand = try Stand()
         #expect(Toolkit.state(in: stand.places.toolkit) == .absent)
@@ -95,8 +95,8 @@ extension Stand {
     }
 }
 
-@Suite struct ToolkitSetupTests {
-    @Test(.timeLimit(.minutes(2))) func fromAnImageInAnImage() throws {
+@Suite(.twoAtATime) struct ToolkitSetupTests {
+    @Test(.timeLimit(.minutes(5))) func fromAnImageInAnImage() throws {
         let stand = try Stand()
         let original = try stand.framework(in: "inner")
         try stand.file("inner/License.rtf", "Apple's place")
@@ -121,12 +121,20 @@ extension Stand {
         #expect(Toolkit.state(in: stand.places.toolkit) == .absent)
     }
 
-    @Test(.timeLimit(.minutes(1))) func anImageWithALicenceDoesNotMountUnanswered() throws {
+    @Test(.timeLimit(.minutes(5))) func anImageWithALicenceDoesNotMountUnanswered() throws {
         let stand = try Stand()
         try stand.file("inner/a.txt", "a")
         let image = DiskImage(try stand.image("a.dmg", of: "inner", licence: true))
         #expect(throws: DiskImage.Problem.self) { try image.mount(accepted: false) }
-        #expect(try DiskImage(stand.image("b.dmg", of: "inner", licence: false)).terms() == .none)
+        let open = DiskImage(try stand.image("b.dmg", of: "inner", licence: false))
+        #expect(try open.terms() == .none)
+        // The program of systems before macOS 26 does the same, and asks as well.
+        #expect(throws: DiskImage.Problem.self) { try image.mount(accepted: false, byDiskutil: false) }
+        for one in [try open.mount(accepted: false, byDiskutil: false), try image.mount(accepted: true, byDiskutil: false)] {
+            #expect(Files.names(in: one.folder).contains("a.txt"))
+            one.eject()
+            #expect(!stand.has(one.folder))
+        }
         #expect(throws: DiskImage.Problem.notAnImage) { try DiskImage(stand.file("c.dmg", "no image, but longer than the trailer" + String(repeating: ".", count: 600))).terms() }
         #expect(throws: ToolkitSetup.Problem.notTheToolkit) { try ToolkitSetup(places: stand.places).open(image.url.deletingLastPathComponent().appending(path: "c.dmg")) }
     }

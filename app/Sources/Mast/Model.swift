@@ -15,6 +15,8 @@ enum Section: String, CaseIterable, Identifiable {
 enum UpdateState: Equatable {
     case idle, asking, noRelease, newest, offline
     case found(Release), loading(Double), checking, ready(String), installing(String), failed(UpdateProblem)
+    /// The version, and the programs that have to end first.
+    case waiting(String, [String])
 }
 
 enum ToolkitStep: Equatable {
@@ -72,8 +74,10 @@ final class Model {
     var toolkitStep = ToolkitStep.idle
     private(set) var watchesDownloads = false
     var update = UpdateState.idle
-    private(set) var updated: String?
-    private(set) var release: Release?
+    var updated: String?
+    var release: Release?
+    /// What was done for what is outside the app, after an update or a move.
+    var around: Surroundings.Result?
 
     var picker: PickerRequest?
 
@@ -95,7 +99,8 @@ final class Model {
     @ObservationIgnored var signIn: FolderWatcher?
     @ObservationIgnored let stopsMoving = Flag()
     @ObservationIgnored private var handled = Set<String>()
-    @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored var loading: Task<Void, Never>?
+    @ObservationIgnored var ends: ProcessWatcher?
     @ObservationIgnored private var looking = false
     @ObservationIgnored private var lookAgain = false
 
@@ -571,90 +576,5 @@ final class Model {
             toolkitStep = .idle
             look()
         }
-    }
-
-    // Updates.
-
-    private var feed: ReleaseFeed { ReleaseFeed(environment["MAST_APP_FEED"].flatMap(URL.init(string:)) ?? ReleaseFeed.github) }
-
-    private func afterUpdate() {
-        guard let installer else { return }
-        Task {
-            switch (try? await Command.aside { installer.recover() }) ?? .nothing {
-            case .updated(_, let to): updated = to
-            case .ready(let version):
-                update = .ready(version)
-                // Loaded and checked while the app ran before. Now is when it disturbs least.
-                if settings.automaticUpdates { await install() }
-                return
-            case .wentBack: update = .failed(.notStarted); return
-            case .nothing: break
-            }
-            if settings.automaticUpdates { await checkForUpdates(quiet: true) }
-        }
-    }
-
-    func checkForUpdates(quiet: Bool = false) async {
-        guard let installer, let current = Version(appVersion) else { return }
-        switch update { case .asking, .loading, .checking, .installing, .ready: return; default: break }
-        update = .asking
-        do {
-            let all = try await feed.releases()
-            guard let new = Release.newest(of: all, after: current) else { update = all.isEmpty ? .noRelease : .newest; return }
-            release = new
-            update = .found(new)
-            // A build that can't replace itself says so at the button, and loads nothing.
-            if quiet, settings.automaticUpdates, (try? installer.canUpdate()) != nil { load(new) }
-        } catch { update = quiet ? .idle : .offline }
-    }
-
-    func load(_ release: Release) {
-        guard let installer, let asset = release.archive, let version = release.version else { return }
-        do { try installer.canUpdate() } catch { update = .failed(error as? UpdateProblem ?? .files); return }
-        update = .loading(0)
-        let feed = feed, place = installer.archive(version)
-        loading = Task {
-            do {
-                try await feed.download(asset, to: place) { done in
-                    Task { @MainActor in
-                        // A bar needs no more steps than this.
-                        if case .loading(let shown) = self.update, done - shown >= 0.01 || done >= 1 { self.update = .loading(done) }
-                    }
-                }
-                update = .checking
-                try await Command.aside { try installer.prepare(place, version: version) }
-                update = .ready(version.description)
-            } catch { update = Task.isCancelled ? .found(release) : .failed(error as? UpdateProblem ?? .files) }
-        }
-    }
-
-    func stopLoading() { loading?.cancel() }
-
-    /// Puts the new version in place, starts it, and ends this one only when that one says that it runs. If it doesn't, this one goes back.
-    func install() async {
-        guard let installer, case .ready(let version) = update else { return }
-        update = .installing(version)
-        do { try await Command.aside { try installer.exchange() } } catch {
-            update = error as? UpdateProblem == .gameRunning ? .failed(.gameRunning) : .failed(error as? UpdateProblem ?? .files)
-            return
-        }
-        let (events, tell) = AsyncStream.makeStream(of: Bool.self)
-        let watcher = FolderWatcher(pause: 0.1) { if installer.hasStarted { tell.yield(true) } }
-        watcher.watch([places.updates])
-        let plan = NSWorkspace.OpenConfiguration()
-        plan.createsNewApplicationInstance = true
-        plan.environment = environment.filter { $0.key.hasPrefix("MAST_") }
-        let new = try? await NSWorkspace.shared.openApplication(at: installer.app.bundle, configuration: plan)
-        let ends = new?.observe(\.isTerminated) { app, _ in if app.isTerminated { tell.yield(false) } }
-        let limit = Task { try await Task.sleep(for: .seconds(45)); tell.yield(false) }
-        var started = false
-        if new != nil { for await answer in events { started = answer; break } }
-        limit.cancel()
-        ends?.invalidate()
-        withExtendedLifetime(watcher) {}
-        if started { NSApp.terminate(nil); return }
-        new?.forceTerminate()
-        _ = try? await Command.aside { try installer.goBack() }
-        update = .failed(.notStarted)
     }
 }

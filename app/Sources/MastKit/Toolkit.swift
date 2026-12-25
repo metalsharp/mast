@@ -13,7 +13,7 @@ public struct Toolkit: Sendable {
         case absent
         case ready(version: String)
         case tooOld(version: String)
-        /// It has code for Intel's processors only.
+        /// It has code for the other build's processor only.
         case noArm(version: String)
     }
 
@@ -30,27 +30,14 @@ public struct Toolkit: Sendable {
         ["Versions/A/D3DMetal", "Versions/Current/D3DMetal"].map { framework.appending(path: $0) }.first { Files.isFile($0) }
     }
 
-    public static func state(in folder: URL) -> State {
+    /// `build` is the one whose processor the framework has to have code for.
+    public static func state(in folder: URL, for build: Build = .running) -> State {
         guard let framework = framework(in: folder), let binary = binary(framework) else { return .absent }
         let info = binary.deletingLastPathComponent().appending(path: "Resources/Info.plist")
         let list = (try? Data(contentsOf: info)).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
         let version = list?["CFBundleShortVersionString"] as? String ?? "?"
         guard (Int(version.prefix { $0.isASCII && $0.isNumber }) ?? 0) >= firstVersion else { return .tooOld(version: version) }
-        return hasArm(binary) ? .ready(version: version) : .noArm(version: version)
-    }
-
-    /// Whether a Mach-O file, with one part or with several, has one for arm64.
-    static func hasArm(_ binary: URL) -> Bool {
-        guard let file = try? FileHandle(forReadingFrom: binary), let start = try? file.read(upToCount: 4096), start.count >= 8 else { return false }
-        try? file.close()
-        let bytes = [UInt8](start), arm: UInt32 = 0x0100000C
-        func big(_ at: Int) -> UInt32 { at + 4 <= bytes.count ? bytes[at..<at + 4].reduce(0) { $0 << 8 | UInt32($1) } : 0 }
-        switch big(0) {
-        case 0xCFFAEDFE: return big(4).byteSwapped == arm
-        case 0xCAFEBABE: return (0..<min(Int(big(4)), 32)).contains { big(8 + 20 * $0) == arm }
-        case 0xCAFEBABF: return (0..<min(Int(big(4)), 32)).contains { big(8 + 32 * $0) == arm }
-        default: return false
-        }
+        return Build.all(in: binary).contains(build) ? .ready(version: version) : .noArm(version: version)
     }
 }
 

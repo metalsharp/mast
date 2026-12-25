@@ -10,7 +10,8 @@ enum Main {
     static func main() {
         // From launchd, see mast_watch_update in host/launchers.m: brings the apps of Windows programs up to date, without a window.
         if CommandLine.arguments.dropFirst().elementsEqual(["--update-apps"]) {
-            guard let framework = Framework.find(named: nil, app: Bundle.main.bundleURL), let result = try? Command.run(framework.command.path, ["apps", "update"]) else { exit(1) }
+            let named = PreferencesFile(Places.standard().settings).load().framework
+            guard let framework = Framework.find(named: named, app: Bundle.main.bundleURL), let result = try? Command.run(framework.command.path, ["apps", "update"]) else { exit(1) }
             exit(result.code)
         }
         #if DEBUG
