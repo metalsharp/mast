@@ -223,7 +223,7 @@ int main(void) {
     check(lesson[3] > 1, "the other blocks weren't noted");
     for (uint64_t k = 1; k < lesson[1]; k++) check(list[k] != 0x100, "a block was noted twice");
     // Without room for guesses there is only what is known to run.
-    uint64_t what[] = {(uint64_t)starts, 1, 1, CODE, CODE + SIZE, (uint64_t)out, sizeof out, 0};
+    uint64_t what[] = {(uint64_t)starts, 1, 1, CODE, CODE + SIZE, (uint64_t)out, sizeof out, 0, 0};
     check(x86_ahead(state, what) != 0 && out[3] == 1 && START(0) == 0, "blocks were made that nobody ran or asked for");
     size = translate_ahead(state, starts, 1, CODE, CODE + SIZE, out, sizeof out, 1);
     // What the program is known to run is said in the table, and nothing else.

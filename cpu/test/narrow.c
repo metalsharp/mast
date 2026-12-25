@@ -117,21 +117,32 @@ static void by_hand(int translate) {
         good &= stop == STOP_BREAKPOINT && state[4] == TOP && state[CPU_RIP / 8] == IMAGE + 10;
         say(good, direct ? "the stub's syscall, with a direct call refused" : "the stub's syscall");
     }
-    // Addresses wrap: base and displacement, base and index, and FS's base. mov eax, [esi + 0x10]; add eax,
+    // Addresses wrap: base and displacement, base and index, and FS's base. mov eax, [esi + 0x10010]; add eax,
     // [esi + edi * 8]; add eax, fs:[ecx]; int3
-    static const uint8_t wrap[] = {0x8B, 0x46, 0x10, 0x03, 0x04, 0xFE, 0x64, 0x03, 0x01, 0xCC};
+    static const uint8_t wrap[] = {0x8B, 0x86, 0x10, 0x00, 0x01, 0x00, 0x03, 0x04, 0xFE, 0x64, 0x03, 0x01, 0xCC};
     prepare(IMAGE);
     for (int i = 0; i < 64; i++) ((uint32_t *)low(STACK + 0x2000))[i] = (uint32_t)(i * i + 1);
-    allow(0, 0x1000, PAGE_READ);
-    low_map(0, 0x4000);
-    *(uint32_t *)low(8) = 1000;
+    allow(0x10000, 0x1000, PAGE_READ);
+    low_map(0x10000, 0x4000);
+    *(uint32_t *)low(0x10008) = 1000;
     state[6] = 0xFFFFFFF8;
     state[7] = (STACK + 0x2000 + 8) >> 3;
     state[1] = 0xFFFF0000;
     state[CPU_FS / 8] = STACK + 0x2000 + 0x10000 + 12;
     uint64_t stop = run(wrap, sizeof wrap, translate);
     say(stop == STOP_BREAKPOINT && state[0] == 1000 + 1 + 10, "addresses that wrap at 4 GB");
-    allow(0, 0x1000, 0);
+    allow(0x10000, 0x1000, 0);
+    // By less than 4 KB they wrap to where no process has memory, the first 64 KB and the last, and fault there: mov eax, [esi + 0x10] and
+    // add [ebx - 8], eax.
+    static const uint8_t up[] = {0x8B, 0x46, 0x10, 0xCC}, down[] = {0x01, 0x43, 0xF8, 0xCC};
+    prepare(IMAGE);
+    state[6] = 0xFFFFFFF8;
+    stop = run(up, sizeof up, translate);
+    say(stop == STOP_ACCESS && state[CPU_FAULT_AT / 8] == 8 && state[CPU_RIP / 8] == IMAGE, "a load that wraps to the first page faults there");
+    prepare(IMAGE);
+    state[3] = 4;
+    stop = run(down, sizeof down, translate);
+    say(stop == STOP_ACCESS && state[CPU_FAULT_AT / 8] == 0xFFFFFFFC && state[CPU_RIP / 8] == IMAGE, "a store that wraps to the last page faults there");
     // Far jumps and SYSENTER: to 23 is one, to 33 is none for now.
     static const struct { const char *what; uint8_t code[12]; uint64_t stop, rip; } ends[] = {
         {"a far jump to 23", {0xEA, 8, 0, 0, 0x40, 0x23, 0, 0xF4, 0xCC}, STOP_BREAKPOINT, 9},

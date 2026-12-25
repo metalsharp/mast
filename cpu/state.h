@@ -28,7 +28,7 @@
 #define CPU_SHADOW_EPOCH 0x2C0
 #define CPU_DIRECT 0x2C8
 #define CPU_DIRECT_FRAME 0x2D0
-// 0x2D8 and 0x2E0 are the translator's own.
+// 0x2D8, 0x2E0 and 0x2E8 are the translator's own.
 // The upper halves of ymm0 to ymm15, after the shadow stack that the translator has from 0x800 to 0x1000.
 #define CPU_UPPERS 0x1000
 #define CPU_SIZE 0x300
@@ -71,13 +71,18 @@ uint64_t x86_run(uint64_t *state, uint64_t count);
 uint64_t x86_translated(uint64_t *state, uint64_t count);
 // Translates an image's code ahead of running it, from `count` addresses and what direct branches reach, into
 // `out`. How many bytes, or 0. x86_load copies such blocks into the code cache for an image at `low`.
-// The first `first` of the addresses are known to be run. `what` has these seven in this order, and then how many bytes of
-// code to make that aren't known to run.
+// The first `first` of the addresses are known to be run. `what` has these in this order, and then how many bytes of
+// code to make that aren't known to run, and a bit for each byte of the image, set where an address of 8 bytes begins that moves
+// with it, or 0.
 uint64_t x86_ahead(uint64_t *state, const uint64_t *what);
+static inline uint64_t translate_moving(uint64_t *state, const uint64_t *starts, uint64_t count, uint64_t low, uint64_t high,
+                                        void *out, uint64_t size, uint64_t first, const uint32_t *places) {
+    uint64_t what[] = {(uint64_t)starts, count, first, low, high, (uint64_t)out, size, 32 << 20, (uint64_t)places};
+    return x86_ahead(state, what);
+}
 static inline uint64_t translate_ahead(uint64_t *state, const uint64_t *starts, uint64_t count, uint64_t low, uint64_t high,
                                        void *out, uint64_t size, uint64_t first) {
-    uint64_t what[] = {(uint64_t)starts, count, first, low, high, (uint64_t)out, size, 32 << 20};
-    return x86_ahead(state, what);
+    return translate_moving(state, starts, count, low, high, out, size, first, 0);
 }
 uint64_t x86_load(uint64_t *state, const void *at, uint64_t size, uint64_t low, const void *blocks, uint64_t bytes);
 // Blocks that have to be translated in the image of `extent` bytes at `low` are noted in the `size` bytes at `at`.

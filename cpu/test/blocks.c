@@ -287,7 +287,10 @@ int main(void) {
                 high = DATA + BY + 0x1000;
             }
             uint64_t start = low;
-            uint64_t size = translate_ahead(two, &start, 1, low, high, saved, sizeof saved, 0);
+            static uint32_t places[0x20000 / 32];
+            memset(places, 0, sizeof places);
+            if (moved) for (int i = 0; i < site_count; i++) places[sites[i] / 32] |= 1u << sites[i] % 32;
+            uint64_t size = translate_moving(two, &start, 1, low, high, saved, sizeof saved, 0, places);
             x86_forget(two, CODE, 0x1000);
             if (size != 0) loaded += load_all(two, (const uint64_t *)saved, CODE);
         }
