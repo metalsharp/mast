@@ -27,6 +27,7 @@ through Steam. Nothing here is a promise for another Mac or a later version of a
 | DOOM (2016) | OpenGL | ● | Played. 60 frames a second in its menu | The pointer beside a second display |
 | Dead Cells | Direct3D 11, 32-bit | ● | Played | |
 | Combat Master | Direct3D 11 | ● | Played, an online match too | |
+| Goat Simulator | Direct3D 9, 32-bit, with .NET | ◐ | Loads into the game | The first start stands still for about a minute while its shaders are built |
 | Rain World | Direct3D 11 | ● | Played | |
 | Nidhogg 2 | Direct3D 11 | ● | Played. A script also goes from its start into a match, and checks picture and sound | |
 | CONTROL Resonant | Direct3D 12 | ◐ | Its menu, at 120 frames a second. Offers FSR and DLSS | Nobody has started a game in it |
