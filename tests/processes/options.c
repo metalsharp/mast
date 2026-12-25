@@ -10,6 +10,48 @@ __declspec(dllexport) int Own(void) { return 1; }
 #else
 typedef LONG(WINAPI *get_version)(OSVERSIONINFOEXW *);
 static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b) { return DefWindowProcA(w, m, a, b); }
+// What the program's memory is like: whether a new block has what an earlier one left, whether a freed one is given out again soon
+// and still has its contents, and whether blocks lie above what VirtualAlloc gives. For small, middle and large blocks, each of the
+// process's heap and one of its own.
+static void memory(void) {
+    HANDLE heaps[] = { GetProcessHeap(), HeapCreate(0, 0, 0) };
+    static const SIZE_T sizes[] = { 24, 1000, 5000, 700000 };
+    printf("\nmemory");
+    for (int h = 0; h < 2; h++) for (int k = 0; k < 4; k++) {
+        SIZE_T n = sizes[k];
+        volatile unsigned char *old = HeapAlloc(heaps[h], 0, n), *many[20];
+        int dirty = 0, again = 0, lost = 0, sound = 1;
+        for (SIZE_T i = 0; i < n; i++) old[i] = 0x5A;
+        sound &= HeapFree(heaps[h], 0, (void *)old);
+        for (int i = 0; i < 20; i++) {
+            many[i] = HeapAlloc(heaps[h], 0, n);
+            if (!many[i]) { sound = 0; continue; }
+            if (many[i] == old) again = 1;
+            for (SIZE_T j = 0; j < n; j++) dirty |= many[i][j];
+        }
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((void *)old, &m, sizeof m) || m.State != MEM_COMMIT) lost = 1;
+        else for (SIZE_T j = 0; j < n; j++) if (old[j] != 0x5A) lost = 1;
+        // Grown, the new part counts as new memory.
+        many[0] = HeapReAlloc(heaps[h], 0, (void *)many[0], n + 6);
+        for (SIZE_T j = n; many[0] && j < n + 6; j++) dirty |= many[0][j];
+        void *other = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_READWRITE);
+        int high = (char *)many[1] > (char *)other;
+        VirtualFree(other, 0, MEM_RELEASE);
+        for (int i = 0; i < 20; i++) sound &= HeapFree(heaps[h], 0, (void *)many[i]);
+        printf(" %s%s%s%s", dirty ? "d" : "z", again ? "a" : "n", lost ? "l" : "k", high ? "h" : "-");
+        if (!sound) printf("!");
+    }
+    // Many blocks more than are held back, of all sizes: none is given out twice, and none is lost.
+    enum { MANY = 20000 };
+    static unsigned *all[MANY];
+    int wrong = 0;
+    for (int round = 0; round < 4; round++) {
+        for (unsigned i = 0; i < MANY; i++) { all[i] = HeapAlloc(heaps[1], 0, 8 + i * 7 % 3000); if (all[i]) { all[i][0] = i; all[i][1] = ~i; } else wrong++; }
+        for (unsigned i = 0; i < MANY; i++) { if (all[i] && (all[i][0] != i || all[i][1] != ~i)) wrong++; if (!HeapFree(heaps[1], 0, all[i])) wrong++; }
+    }
+    printf(", %d wrong, %d", wrong, HeapDestroy(heaps[1]));
+}
 int main(int count, char **words) {
     if (count > 2 && !strcmp(words[1], "start")) {
         char line[1000] = "";
@@ -40,6 +82,7 @@ int main(int count, char **words) {
     SYSTEM_INFO s;
     GetSystemInfo(&s);
     printf("\ncores %lu %llx", s.dwNumberOfProcessors, (unsigned long long)s.dwActiveProcessorMask);
+    memory();
     DEVMODEA now = { .dmSize = sizeof now }, mode = { .dmSize = sizeof mode };
     EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &now);
     int listed = 0;

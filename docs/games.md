@@ -94,6 +94,7 @@ offline yes
 | `offline yes` | It runs only without its servers, and the app says so |
 | `anticheat yes` | It can't run, because of its protection, and the app says so |
 | `bridges`, `arguments`, `variable`, `set`, `override` | As in [`choices.conf`](launching.md#options-of-a-game-and-which-engine-draws-it) |
+| `memory zeroed`, `memory kept`, `memory high` | For a game that reads memory it never set, or gave back already, or that wants high addresses. It makes the game's memory calls slower |
 | `edit FILE OLD NEW WHOLE` | Changes OLD to NEW in a settings file of the game's before it starts, with tabs between the four |
 
 Test: `tools/dev test rules`.

@@ -121,6 +121,7 @@ These words need `options 1` in [`features`](#what-the-framework-can-do). They s
 | `screen` | `1600x900`, the size of the screen that the game sees, from 320x200 to 16384x16384. A full-screen picture is fitted to the display |
 | `display` | `window`: a full-screen game in a window. `full`: a windowed one over the whole screen |
 | `retina` | `yes`: the program's screen has the display's real pixels. `no`: no size above its points is offered. `screen` counts more |
+| `memory` | For a program with mistakes that Windows hides. `zeroed`: each new block of its heaps is all zero. `kept`: a freed one stays as it was until 4,096 more, or 16 MB, are freed. `high`: blocks are at high addresses. Each makes the heaps slower |
 | `log` | `yes`: writes `~/Library/Logs/Mast/PROGRAM.exe-display.log` |
 
 **Two kinds of variables.** The app has one list for both. A name that begins as the engines' do goes to `set`, any other to `variable`.

@@ -12,6 +12,7 @@
 //! it stays as it was. The runtime fills a list that is empty and halves one that is full.
 
 use crate::effects::*;
+use crate::options;
 use crate::own::{copy, fill, give_back, keep, Wide};
 use crate::state::*;
 use crate::vm;
@@ -36,6 +37,16 @@ const STOCK: u64 = 96;
 /// Whether a new block is never all zero, see `as_used`.
 const LEFTOVERS: u64 = 104;
 const USED: u64 = 88;
+/// What the options say of the program's memory, see options.rt. Such a heap has no stock, so each call comes here.
+const MEMORY: u64 = 112;
+/// With KEPT the blocks that were freed last, see `retire`: how many bytes they are, how many blocks, which is the oldest, and for
+/// each its place and size.
+const HELD: u64 = 120;
+const HELD_COUNT: u64 = 8;
+const HELD_FIRST: u64 = 16;
+const HELD_BLOCKS: u64 = 24;
+const MOST_HELD: u64 = 4096;
+const MOST_HELD_BYTES: u64 = 0x1000000;
 /// For each class of size the free blocks: a list, its length and room.
 const CLASSES: u64 = 128;
 const CLASS_COUNT: u64 = 112;
@@ -202,7 +213,8 @@ pub fn create<S: Sys>(s: &S, flags: u64, limit: u64) -> Option<u64> {
     poke(heap + LIMIT, limit);
     s.random(heap + COOKIE, 8);
     if s.narrow() { poke(heap + COOKIE, peek32(heap + COOKIE)); }
-    if limit == 0 {
+    poke(heap + MEMORY, options::memory(s));
+    if limit == 0 && peek(heap + MEMORY) == 0 {
         // The first stock that no heap has.
         let mut i = 0u64;
         while i < stocks(s) {
@@ -240,15 +252,22 @@ pub fn as_used<S: Sys>(s: &S, program: Wide) {
     while i < CARELESS.len() { if name.is(CARELESS[i]) { poke(s.p(HEAP) + LEFTOVERS, 1); } i += 1; }
 }
 
+/// Memory from the system for blocks.
+fn piece<S: Sys>(s: &S, heap: u64, size: u64) -> Option<(u64, u64)> {
+    let high = if peek(heap + MEMORY) == options::HIGH { vm::MEM_TOP_DOWN } else { 0 };
+    match vm::allocate(s, 0, size, vm::MEM_COMMIT | vm::MEM_RESERVE | high, protection(peek(heap + FLAGS)), 0) { Ok(p) => Some(p), Err(_) => None }
+}
+
 /// Memory for a block, or 0.
 pub fn allocate<S: Sys>(s: &S, heap: u64, size: u64, zero: bool) -> u64 {
+    let zero = zero || peek(heap + MEMORY) == options::ZEROED;
     if size > 0x7FFFFFFFFFFF { return 0; }
     if peek(heap + LIMIT) != 0 && peek(heap + USED) + size > peek(heap + LIMIT) { return 0; }
     let (number, room) = if size > LARGE { (0, 0) } else { class(size) };
     let at;
     if size > LARGE {
         // Its region is found again by the block's address, which is 16 bytes after its start.
-        let Ok((base, _)) = vm::allocate(s, 0, size + 16, vm::MEM_COMMIT | vm::MEM_RESERVE, protection(peek(heap + FLAGS)), 0) else { return 0; };
+        let Some((base, _)) = piece(s, heap, size + 16) else { return 0; };
         push(heap + PIECES, base);
         at = base + 16;
     } else {
@@ -260,7 +279,7 @@ pub fn allocate<S: Sys>(s: &S, heap: u64, size: u64, zero: bool) -> u64 {
         } else {
             if peek(heap + AT) + room + 16 > peek(heap + END) {
                 let growth = most(peek(heap + GROWTH), room + 16);
-                let Ok((base, whole)) = vm::allocate(s, 0, growth, vm::MEM_COMMIT | vm::MEM_RESERVE, protection(peek(heap + FLAGS)), 0) else { return 0; };
+                let Some((base, whole)) = piece(s, heap, growth) else { return 0; };
                 push(heap + PIECES, base);
                 poke(heap + AT, base);
                 poke(heap + END, base + whole);
@@ -289,6 +308,30 @@ pub fn size<S: Sys>(s: &S, heap: u64, at: u64) -> Option<u64> {
 pub fn free<S: Sys>(s: &S, heap: u64, at: u64) -> bool {
     let Some(size) = size(s, heap, at) else { return false; };
     poke(heap + USED, peek(heap + USED) - size);
+    if peek(heap + MEMORY) == options::KEPT && size <= MOST_HELD_BYTES { retire(s, heap, at, size); return true; }
+    put_back(s, heap, at, size)
+}
+/// Keeps a freed block as it is, for a program that still reads it, and gives back those that were freed long before it.
+fn retire<S: Sys>(s: &S, heap: u64, at: u64, size: u64) {
+    if peek(heap + HELD) == 0 { poke(heap + HELD, keep(HELD_BLOCKS + 16 * MOST_HELD)); }
+    let held = peek(heap + HELD);
+    poke(at - 8, check_of(heap, at, size, false));
+    while peek(held + HELD_COUNT) != 0 && (peek(held + HELD_COUNT) == MOST_HELD || peek(held) + size > MOST_HELD_BYTES) {
+        let first = peek(held + HELD_FIRST);
+        let oldest = held + HELD_BLOCKS + 16 * first;
+        poke(held + HELD_FIRST, (first + 1) % MOST_HELD);
+        poke(held + HELD_COUNT, peek(held + HELD_COUNT) - 1);
+        poke(held, peek(held) - peek(oldest + 8));
+        put_back(s, heap, peek(oldest), peek(oldest + 8));
+    }
+    let new = held + HELD_BLOCKS + 16 * ((peek(held + HELD_FIRST) + peek(held + HELD_COUNT)) % MOST_HELD);
+    poke(new, at);
+    poke(new + 8, size);
+    poke(held + HELD_COUNT, peek(held + HELD_COUNT) + 1);
+    poke(held, peek(held) + size);
+}
+/// Makes a block's memory free. Only its size from before counts, as a kept one's header may have been written over.
+fn put_back<S: Sys>(s: &S, heap: u64, at: u64, size: u64) -> bool {
     if size > LARGE {
         let mut i = 0u64;
         while i < peek(heap + PIECE_COUNT) && peek(peek(heap + PIECES) + 8 * i) != at - 16 { i += 1; }
@@ -299,7 +342,9 @@ pub fn free<S: Sys>(s: &S, heap: u64, at: u64) -> bool {
         }
         return vm::release(s, at - 16, 0, vm::MEM_RELEASE).is_ok();
     }
-    poke(at - 8, check_of(heap, at, size, false));
+    let Ok(h) = s.span(at - 16, 16, WRITE) else { return false; };
+    poke(h, size);
+    poke(h + 8, check_of(heap, at, size, false));
     let (number, _) = class(size);
     push(heap + CLASSES + 24 * number, at);
     true
@@ -311,13 +356,14 @@ pub fn resize<S: Sys>(s: &S, heap: u64, at: u64, size_now: u64, zero: bool, in_p
     let room = if old > LARGE { round_up(old + 16, 4096) - 16 } else { class(old).1 };
     let same_class = size_now <= room && (size_now > LARGE) == (old > LARGE) && (size_now > LARGE || class(size_now).1 == room);
     if same_class {
-        if zero && size_now > old { fill(at + old, 0, size_now - old); }
+        if (zero || peek(heap + MEMORY) == options::ZEROED) && size_now > old { fill(at + old, 0, size_now - old); }
         poke(at - 16, size_now);
         poke(at - 8, check_of(heap, at, size_now, true));
         poke(heap + USED, peek(heap + USED) - old + size_now);
         return at;
     }
     if in_place { return 0; }
+    let zero = zero || peek(heap + MEMORY) == options::ZEROED;
     let new = allocate(s, heap, size_now, zero);
     if new == 0 { return 0; }
     copy(new, at, least(old, size_now));
@@ -393,5 +439,6 @@ pub fn destroy<S: Sys>(s: &S, heap: u64) {
         if peek(heap + CLASSES + 24 * k + 16) != 0 { give_back(peek(heap + CLASSES + 24 * k)); }
         k += 1;
     }
+    if peek(heap + HELD) != 0 { give_back(peek(heap + HELD)); }
     give_back(heap);
 }

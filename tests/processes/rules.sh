@@ -58,6 +58,6 @@ awk 'function end() { if (name != "" && !how) { print "no steam or program: " na
   $1 == "game" { end(); name = $0; how = 0; if (seen[$0]++) { print "twice: " $0; bad = 1 } next }
   $1 == "steam" { how = 1; if ($2 !~ /^[0-9]+$/ || number[$2]++) { print "number: " $0; bad = 1 } next }
   $1 == "program" { how = 1; next }
-  $1 !~ /^(bridges|set|variable|without|override|arguments|windows|cores|priority|screen|display|retina|instead|edit|offline|anticheat)$/ { print "word: " $0; bad = 1 }
+  $1 !~ /^(bridges|set|variable|without|override|arguments|windows|cores|priority|screen|display|retina|memory|instead|edit|offline|anticheat)$/ { print "word: " $0; bad = 1 }
   END { end(); exit bad }' resources/games.conf || bad=1
 [ $bad = 0 ] && echo "rules: passed" || { echo "rules: failed"; exit 1; }

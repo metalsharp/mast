@@ -50,6 +50,16 @@ for c in x86_64:64 i686:32; do
   printf 'choices 1\nlibrary %s\n\ngame %s/One\nstart ../Two/two.exe\n' "$lib" "$lib" > "$MAST_CHOICES"
   play "$one"; says "outside of the game" "program game.exe"
 
+  # Each block: d or z, whether new ones have anything in them; a or n, whether a freed one is given out again; l or k, whether it lost
+  # its contents; and h, whether they are high.
+  for m in "zeroed z..." "kept .nk." "high ...h"; do
+    printf 'choices 1\nlibrary %s\n\ngame %s/One\nmemory %s\n' "$lib" "$lib" "${m% *}" > "$MAST_CHOICES"
+    play "$one"
+    grep -qE "^memory( ${m#* }){8}, 0 wrong, 1$" <<< "$got" || { echo "$bits memory ${m% *}: $(grep ^memory <<< "$got")"; bad=1; }
+  done
+  printf 'choices 1\n' > "$MAST_CHOICES"; play "$one"
+  grep -qE "^memory( da..){3} .{4}( da..){3} .{4}, 0 wrong, 1$" <<< "$got" || { echo "$bits memory: $(grep ^memory <<< "$got")"; bad=1; }
+
   rm -f "$log"
   printf 'choices 1\nlibrary %s\n\ngame\nscreen 1600x900\ndisplay full\npriority low\nlog yes\n' "$lib" > "$MAST_CHOICES"
   play "$one" window
