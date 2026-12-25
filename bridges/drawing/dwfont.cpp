@@ -8,6 +8,8 @@
 #include <cmath>
 #include <fcntl.h>
 #include <ImageIO/ImageIO.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <set>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -17,10 +19,39 @@ namespace dw {
 
 // Files.
 
+// The pages that these bytes are in. A process that runs a program for x86 has pages of 4 KB, and what follows a program's
+// view of a file may not be readable.
+static std::pair<uintptr_t, uintptr_t> pages(const void *at, size_t size) {
+    uintptr_t last = uintptr_t(getpagesize()) - 1;
+    return { uintptr_t(at) & ~last, (uintptr_t(at) + size + last) & ~last };
+}
 FileData::~FileData() {
     if (!mapped) return;
-    host->conceal(at, (size + 0x3FFF) & ~size_t(0x3FFF));
-    munmap(const_cast<uint8_t *>(at), size);
+    auto [from, end] = pages(at, size);
+    host->conceal(reinterpret_cast<void *>(from), end - from);
+    munmap(reinterpret_cast<void *>(from), end - from);
+}
+FilePtr FileData::of(const void *start, size_t size) {
+    auto d = std::make_shared<FileData>();
+    d->size = size;
+    // Less than this is quicker to copy.
+    if (size >= 0x20000) {
+        auto [from, end] = pages(start, size);
+        mach_vm_address_t to = 0;
+        vm_prot_t now, most;
+        if (mach_vm_remap(mach_task_self(), &to, end - from, 0, VM_FLAGS_ANYWHERE, mach_task_self(), from, TRUE, &now, &most, VM_INHERIT_NONE) == KERN_SUCCESS) {
+            void *base = reinterpret_cast<void *>(to);
+            if (now & VM_PROT_READ && !mprotect(base, end - from, PROT_READ) && host->expose(base, end - from, MBI_READ) == MBI_OK) {
+                d->at = reinterpret_cast<const uint8_t *>(to + (uintptr_t(start) - from));
+                d->mapped = true;
+                return d;
+            }
+            munmap(base, end - from);
+        }
+    }
+    d->own.assign(static_cast<const uint8_t *>(start), static_cast<const uint8_t *>(start) + size);
+    d->at = d->own.data();
+    return d;
 }
 FilePtr FileData::open(const std::string &path) {
     static std::mutex lock;
@@ -36,7 +67,7 @@ FilePtr FileData::open(const std::string &path) {
     d->size = size_t(s.st_size);
     d->time = time;
     void *at = mmap(nullptr, d->size, PROT_READ, MAP_PRIVATE, f, 0);
-    if (at != MAP_FAILED && host->expose(at, (d->size + 0x3FFF) & ~size_t(0x3FFF), MBI_READ) == MBI_OK) {
+    if (at != MAP_FAILED && host->expose(at, pages(at, d->size).second - uintptr_t(at), MBI_READ) == MBI_OK) {
         d->at = static_cast<const uint8_t *>(at);
         d->mapped = true;
     } else {
@@ -156,11 +187,8 @@ HRESULT FontFile::load(FilePtr &out) {
     void *context = nullptr;
     if (r = stream->ReadFileFragment({ &at }, 0, size, { &context }); r < 0) return r;
     if (!at) return DWRITE_E_FILEACCESS;
-    auto d = std::make_shared<FileData>();
-    d->own.assign(static_cast<const uint8_t *>(at), static_cast<const uint8_t *>(at) + size);
+    FilePtr d = FileData::of(at, size);
     stream->ReleaseFileFragment(context);
-    d->at = d->own.data();
-    d->size = size;
     if (stream->GetLastWriteTime(&d->time) < 0) d->time = 0;
     out = data = std::move(d);
     return S_OK;
@@ -291,20 +319,27 @@ UINT faces_of(const FileData &file, UINT &type, UINT &face_type) {
     face_type = cff ? 0 : 1;
     return count;
 }
+// A file's bytes where they are, which stay as long as someone has them.
+static CF<CFDataRef> bytes_of(const FilePtr &file) {
+    CFAllocatorContext c = { 0, new FilePtr(file), nullptr, nullptr, nullptr, nullptr, nullptr, [](void *, void *info) { delete static_cast<FilePtr *>(info); }, nullptr };
+    CF<CFAllocatorRef> free = CFAllocatorCreate(nullptr, &c);
+    return CFDataCreateWithBytesNoCopy(nullptr, file->at, CFIndex(file->size), free);
+}
 // One font of a file by itself, as a file of its own.
 static CF<CFDataRef> single(const FilePtr &file, UINT index) {
     Table t = whole(*file);
     size_t at = font_start(t, index);
     if (at == ~0u) return {};
-    if (t.u32(0) != tag("ttcf")) {
-        CFAllocatorContext c = { 0, new FilePtr(file), nullptr, nullptr, nullptr, nullptr, nullptr, [](void *, void *info) { delete static_cast<FilePtr *>(info); }, nullptr };
-        CF<CFAllocatorRef> free = CFAllocatorCreate(nullptr, &c);
-        return CFDataCreateWithBytesNoCopy(nullptr, file->at, CFIndex(file->size), free);
-    }
+    if (t.u32(0) != tag("ttcf")) return bytes_of(file);
     UINT tables = t.u16(at + 4);
     size_t head = 12 + 16 * size_t(tables);
     if (at + head > t.size) return {};
-    Bytes b(t.at + at, t.at + at + head);
+    size_t room = head;
+    for (UINT i = 0; i < tables; i++) room += (size_t(t.u32(at + 24 + 16 * size_t(i))) + 3) & ~size_t(3);
+    if (room > 2 * t.size + head) return {};
+    Bytes b;
+    b.reserve(room);
+    b.insert(b.end(), t.at + at, t.at + at + head);
     for (UINT i = 0; i < tables; i++) {
         size_t r = 12 + 16 * size_t(i);
         uint32_t from = t.u32(at + r + 8), size = t.u32(at + r + 12);
@@ -325,10 +360,21 @@ FontPtr open_font(const FilePtr &file, UINT index, const std::vector<DWRITE_FONT
     }
     UINT type, kind;
     if (index >= faces_of(*file, type, kind)) return nullptr;
-    CF<CFDataRef> data = single(file, index);
-    if (!data) return nullptr;
+    // A collection's fonts are read from the collection, whose tables they share. One that Core Text doesn't open that way,
+    // or finds another number of fonts in, is taken apart.
+    CF<CTFontDescriptorRef> d;
+    CF<CFDataRef> data;
+    if (UINT count = faces_of(*file, type, kind); count > 1) {
+        CF<CFArrayRef> all = CTFontManagerCreateFontDescriptorsFromData(bytes_of(file));
+        if (all && CFArrayGetCount(all) == CFIndex(count)) d = CTFontDescriptorRef(CFRetain(CFArrayGetValueAtIndex(all, CFIndex(index))));
+    }
+    if (!d) {
+        data = single(file, index);
+        if (!data) return nullptr;
+        d = CTFontManagerCreateFontDescriptorFromData(data);
+    }
     CF<CTFontRef> f;
-    if (CF<CTFontDescriptorRef> d = CTFontManagerCreateFontDescriptorFromData(data)) {
+    if (d) {
         if (!axes.empty()) {
             CF<CFMutableDictionaryRef> v = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
             for (auto &a : axes) {
@@ -343,6 +389,7 @@ FontPtr open_font(const FilePtr &file, UINT index, const std::vector<DWRITE_FONT
         f = CTFontCreateWithFontDescriptor(d, 100, nullptr);
     }
     if (!f) {
+        if (!data && !(data = single(file, index))) return nullptr;
         CF<CGDataProviderRef> p = CGDataProviderCreateWithCFData(data);
         CF<CGFontRef> g = CGFontCreateWithDataProvider(p);
         if (!g) return nullptr;
@@ -377,17 +424,22 @@ FontPtr FontData::of(CTFontRef any) {
     if (!f) f = make(any, nullptr);
     return f;
 }
-FontData::~FontData() { for (auto &t : tables) free(const_cast<uint8_t *>(t.second.at)); }
+FontData::~FontData() = default;
 
 Table FontData::table(uint32_t t) {
     std::lock_guard hold(lock);
     if (auto at = tables.find(t); at != tables.end()) return at->second;
     Table made;
     if (CF<CFDataRef> d = CTFontCopyTable(font, t, kCTFontTableOptionNoOptions)) {
+        const uint8_t *from = CFDataGetBytePtr(d);
         made.size = size_t(CFDataGetLength(d));
-        auto *copy = static_cast<uint8_t *>(malloc(made.size + 1));
-        memcpy(copy, CFDataGetBytePtr(d), made.size);
-        made.at = copy;
+        if (file && made.size && from >= file->at && from + made.size <= file->at + file->size) made.at = from;     // the program can read the file
+        else {
+            FilePtr copy = FileData::of(from, made.size);
+            static const uint8_t none = 0;
+            made.at = made.size ? copy->at : &none;
+            kept.push_back(std::move(copy));
+        }
     }
     return tables[t] = made;
 }

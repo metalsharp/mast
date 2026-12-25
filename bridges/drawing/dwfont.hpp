@@ -26,6 +26,8 @@ struct FileData {
     bool mapped = false;
     ~FileData();
     static std::shared_ptr<FileData> open(const std::string &path);
+    // What is at `from` now, which stays as it is when that changes or goes. Of a mapped file it takes no memory.
+    static std::shared_ptr<FileData> of(const void *from, size_t size);
 };
 using FilePtr = std::shared_ptr<FileData>;
 
@@ -63,6 +65,7 @@ struct FontData : std::enable_shared_from_this<FontData> {
 private:
     std::mutex lock;
     std::map<uint32_t, Table> tables;
+    std::vector<FilePtr> kept;                          // what those tables lie in that are not in the file
     std::unordered_map<uint16_t, CF<CGPathRef>> outlines;
     std::unordered_map<uint16_t, float> advances;
     std::map<double, CF<CTFontRef>> sizes;

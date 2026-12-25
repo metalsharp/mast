@@ -23,7 +23,7 @@ cd "$out"
 wanted() { [ ${#only[@]} -eq 0 ] || [[ " ${only[*]} " == *" $1 "* ]]; }
 result() { if [ "$2" = 0 ]; then echo "  ok"; else echo "  FAILED ($1)"; failed=$((failed + 1)); fi; }
 compile() { # NAME: a program of this folder
-  [ -e "$1.exe" ] || $kind-g++ -std=c++20 -O1 -Wall -Wno-missing-field-initializers -Wno-unknown-pragmas ${real[@]+"${real[@]}"} -static "$here/$1.cpp" -o "$1.exe" -ld2d1 -ldwrite -lwindowscodecs -lgdi32 -lole32 -luuid -lshlwapi -loleaut32
+  [ -e "$1.exe" ] || $kind-g++ -std=c++20 -O1 -Wall -Wno-missing-field-initializers -Wno-unknown-pragmas ${real[@]+"${real[@]}"} -static "$here/$1.cpp" -o "$1.exe" -ld2d1 -ldwrite -lwindowscodecs -lgdi32 -lole32 -luuid -lshlwapi -loleaut32 -lpsapi
 }
 run() { # NAME PROGRAM ARGUMENTS... : it has to end well and to say how many checks failed: none
   local name=$1 code=0; shift
@@ -43,7 +43,7 @@ if wanted tables; then
   result tables $c
 fi
 if wanted effects; then echo effects; python3 "$here/effects.py" "$source/d2effects.cpp" "$out" $kind-g++ | sed 's/^/  /' && run effects effects.exe && c=0 || c=1; result effects $c; fi
-for name in text images rest reach; do if wanted $name; then echo $name; compile $name; run $name $name.exe && c=0 || c=1; result $name $c; fi; done
+for name in text images rest reach memory; do if wanted $name; then echo $name; compile $name; run $name $name.exe && c=0 || c=1; result $name $c; fi; done
 if wanted draw; then
   echo draw; compile draw
   run draw draw.exe all 'C:\pictures' && c=0 || c=1
