@@ -28,6 +28,7 @@ build() { # name, source, libraries
     x86_64-w64-mingw32-$gnu -O1 -Wall -static "$2" -o "$out/apps/$1-64.exe" $3 && i686-w64-mingw32-$gnu -O1 -Wall -static "$2" -o "$out/apps/$1-32.exe" $3 || { bad "$1" "it doesn't compile"; return; }
     [ ! -x "$arm/aarch64-w64-mingw32-$clang" ] || "$arm/aarch64-w64-mingw32-$clang" -O1 -Wall -static "$2" -o "$out/apps/$1-arm64.exe" $3 || bad "$1" "it doesn't compile for ARM64"
 }
+case "${TARGET:-}" in x86_64*) arm=/none;; esac    # Rosetta is for x86-64 processes only
 [ ! -x "$arm/aarch64-w64-mingw32-clang++" ] && echo "no compiler for ARM64 in $arm: x64 and x86 alone" || widths="64 32 arm64"
 build controls tests/voice/controls.c "-lcomctl32 -lgdi32"
 build accessible tests/voice/accessible.cpp "-lole32 -loleaut32 -luuid"

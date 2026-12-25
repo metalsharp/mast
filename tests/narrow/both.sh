@@ -25,6 +25,8 @@ for name in "${names[@]}"; do
 done
 for name in "${names[@]}"; do
   for kind in ${KINDS:-x86_64 i686}; do
+    # Rosetta lets no 32-bit code switch to 64-bit code by itself, see docs/rosetta.md.
+    case "$name $kind ${TARGET:-}" in "gate i686 x86_64"*) echo "gate i686: not under Rosetta"; continue ;; esac
     program=$out/$name-$kind.exe code=0
     timeout 120 "$mast" run "$program" > "$out/$name-$kind.out" 2> "$out/$name-$kind.err" || code=$?
     tr -d '\r' < "$out/$name-$kind.out" > "$out/$name-$kind.txt"

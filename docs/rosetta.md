@@ -182,6 +182,8 @@ Found by tests of its behaviour, `tests/intel/facts.c` among them:
 - **32-bit code can't switch to 64-bit code by itself.** A far jump, call or return to selector 33h ends the process, as does loading
   a segment register with Windows' usual numbers, such as 2Bh or 53h. Some protections and tools do that. Mast can't catch it.
 - **Real numbers raise no exceptions.** A program that unmasks division by zero gets no exception, from x87 or from SSE.
+- **The debug registers don't stop a program.** Rosetta ends the process at a breakpoint for data, so Mast sets none, and a debugger's or a protection's wait in vain.
+- **The time stamp counter runs at 1 GHz,** while the registry says 3.2 GHz, as games compare that with what they need.
 - **Data that isn't aligned** doesn't fault where x86 says that it must, as with `movaps`.
 - **AVX and AVX2 are there only if asked for,** by a variable of Rosetta's that Mast sets for each program. On macOS 15 this wasn't tried.
 - **It has an end.** Apple keeps Rosetta as a general tool

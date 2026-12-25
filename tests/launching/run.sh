@@ -52,7 +52,9 @@ opens "$game"
 grep -q "Downloads" "$MAST_AGENTS/framework.mast.apps.plist" || fail "the folder isn't watched"
 
 # As the Finder does it: the file comes as an event, ahead of the app's own start.
-if launchctl print "gui/$(id -u)" > /dev/null 2>&1; then
+if ! plutil -extract CFBundleDocumentTypes raw "${app%/MacOS/*}/Info.plist" > /dev/null 2>&1; then
+  echo "launching: this Mast.app leaves programs to another, as the one for tests of the build for Rosetta 2 does: not opened as the Finder does it"
+elif launchctl print "gui/$(id -u)" > /dev/null 2>&1; then
   for f in "$game"; do
     rm -f "$MAST_APP_LOG"
     set --; for v in MAST_CONTAINERS MAST_BUNDLES MAST_AGENTS MAST_TRANSLATIONS MAST_CACHES MAST_AUDIO MAST_LOGS MAST_CHOICES MAST_APP_LOG MAST_NO_TRASH MAST_TRASH MAST_BUNDLES_LOG; do set -- "$@" --env "$v=${!v}"; done

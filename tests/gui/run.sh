@@ -24,7 +24,8 @@ x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/embedded.c" -o "$out/progr
 x86_64-w64-mingw32-gcc -O1 -municode "$here/rich.c" -lgdi32 -o "$out/program/rich.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/classes.c" -lgdi32 -o "$out/program/classes.exe"
 x86_64-w64-mingw32-gcc -O1 "$here/gone.c" -o "$out/program/gone.exe"
-clang -fno-objc-arc -Wall -F build -framework mast -framework AppKit -framework QuartzCore -Wl,-rpath,"$PWD/build" "$here/embed.m" -o "$out/embed"
+place=$(cd "${mast%/mast.framework/*}" && pwd)
+clang -fno-objc-arc -Wall -F "$place" -framework mast -framework AppKit -framework QuartzCore -Wl,-rpath,"$place" "$here/embed.m" -o "$out/embed"
 x86_64-w64-mingw32-gcc -O1 -municode -mwindows "$here/m4.c" -lole32 -luuid -lshell32 -lshlwapi -lbcrypt -lwininet -lsensapi -lgdi32 -o "$out/program/m4.exe"
 # A pasteboard of its own, so the test doesn't touch the user's.
 code=0

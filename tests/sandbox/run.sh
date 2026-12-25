@@ -20,10 +20,10 @@ cp build/tests/framework/programs/exits.exe "$out/given/exits.exe"
 printf granted > "$out/given/a.txt"
 printf secret > "$out/other.txt"
 
-flags=(-target arm64-apple-macos27.0 -fno-objc-arc -Wall -Werror -I include -framework Foundation)
+flags=(-target "${TARGET:-arm64-apple-macos27.0}" -fno-objc-arc -Wall -Werror -I include -framework Foundation)
 clang "${flags[@]}" -DPROBE_APP "$here/probe.m" -o "$app/Contents/MacOS/probe"
 clang "${flags[@]}" -DPROBE_SERVICE "$here/probe.m" -o "$service/Contents/MacOS/session"
-ditto build/mast.framework "$app/Contents/Frameworks/mast.framework"
+ditto "${MAST_FRAMEWORK:-build/mast.framework}" "$app/Contents/Frameworks/mast.framework"
 
 info=$app/Contents/Info.plist
 plutil -create xml1 "$info"
@@ -52,7 +52,7 @@ codesign --force --sign - "$service"
 codesign --force --sign - --entitlements "$ents" "$app"
 codesign --verify --strict "$app"
 
-result=$(MAST_CONTAINERS="$out/containers" MAST_PASTEBOARD="mast.sandbox.$$" "$app/Contents/MacOS/probe" "$out/given/exits.exe" "$out/given/a.txt" "$out/other.txt" 2>&1)
+result=$(MAST_CONTAINERS="$out/containers" MAST_PASTEBOARD="mast.sandbox.$$" "$app/Contents/MacOS/probe" "$out/given/exits.exe" "$out/given/a.txt" "$out/other.txt" 2>&1) || { echo "$result"; echo "FAIL: the probe ended with an error"; exit 1; }
 echo "$result"
 fail=0
 expect() { grep -q "$1" <<<"$result" || { echo "FAIL: $2"; fail=1; }; }
