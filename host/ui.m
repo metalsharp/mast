@@ -2018,9 +2018,17 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
         return 1;
     }
     case UI_FULL: {
-        // a: the slot; b: width | height << 32 of the program's screen, which the window fills, or 0.
+        // a: the slot; b: width | height << 32 of the program's screen, which the window fills, or 0. With c the window, whose styles
+        // are d and e, lies over the screen without filling it, which is for the log.
         int i = (int)a - 1;
         if (i < 0 || i >= SLOTS || !slots[i].used || i == embedded_slot) return 0;
+        if (c) {
+            static uint64_t told[SLOTS];
+            uint64_t now = d << 32 | (e & 0xFFFFFFFF);
+            if (told[i] != now) mast_log_display("window %d lies over the screen and doesn't fill it: style %08x, extended %08x", i + 1, (unsigned)d, (unsigned)e);
+            told[i] = now;
+            return 1;
+        }
         on_main(^{
             Slot *s = &slots[i];
             int64_t w = (int64_t)(b & 0xFFFFFFFF), h = (int64_t)(b >> 32);

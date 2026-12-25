@@ -15,6 +15,8 @@ x86_64-w64-mingw32-g++ -O2 -Wall -static "$here/program.cpp" -o "$out/program.ex
 export MAST_CONTAINERS="$out/containers" MAST_TRANSLATIONS="$out/translations" MAST_CACHES="$out/caches" MAST_AUDIO=null MAST_LOGS=none
 [ -n "${MAST_REAL_SCREEN:-}" ] || export MAST_FULL_SCREEN=window
 printf 'window Covers\nwait 1500\nscreen %s\nwindow Framed again\nwait 1000\nscreen %s\n' "$out/covers.png" "$out/framed.png" > "$out/full.script"
+printf 'window Frame outside\nwait 1500\nscreen %s\n' "$out/outside.png" > "$out/outside.script"
+printf 'window Solid\nwait 1500\nscreen %s\n' "$out/solid.png" > "$out/solid.script"
 printf 'window Layered\nwait 1200\nscene %s\n' "$out/layered.png" > "$out/layered.script"
 printf 'window In front\nwait 800\nscreen %s\naway\nwait 1200\nscreen %s\nback\nwait 2200\nscreen %s\n' "$out/front.png" "$out/behind.png" "$out/again.png" > "$out/switched.script"
 printf 'wait 1\n' > "$out/modes.script"
@@ -37,6 +39,8 @@ one() { # NAME [PICTURE X,Y=COLOR...]...
 one modes
 # The white square in the far corner is where it is only if the whole window is there, at its right size.
 one full "covers.png .5,.5=ff0000 .02,.12=ff0000 .02,.07=000000 .985,.93=ffffff" "framed.png .5,.5=ff0000 .96,.95=ffffff"
+one outside "outside.png .5,.5=ff0000 .02,.12=ff0000 .02,.07=000000 .985,.93=ffffff"
+one solid "solid.png .5,.5=ff0000 .02,.12=ff0000 .02,.07=000000 .985,.93=ffffff"
 # While another program is in front it stays where it was, with its picture, and it is the same afterwards.
 one switched "front.png .5,.5=ff0000 .02,.07=000000 .985,.93=ffffff" "behind.png .5,.5=ff0000 .02,.07=000000 .985,.93=ffffff" "again.png .5,.5=ff0000 .02,.07=000000 .985,.93=ffffff"
 # Green shows half through the red, whole beside it, and through the hole of the window at the far corner.

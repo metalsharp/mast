@@ -687,7 +687,7 @@ Where Mast's windows differ from Microsoft's pages on purpose is in [Differences
 
 A program that changes the display's mode changes its own idea of the screen; the Mac's display stays as it is, and the
 picture is scaled to it. All of the Mac's displays are there, with their places, work areas, names and modes; only the
-primary one's mode can be changed. A window that covers the program's screen goes into a full-screen space. Layered windows have
+primary one's mode can be changed. A window whose client area covers the program's screen goes into a full-screen space, as Windows has it, also with a frame that lies outside, or layered with nothing seen through it. With `log yes`, the game's log names a window that covers the screen and isn't taken for one. Layered windows have
 opacity, a color that is seen through, or a picture with alpha. `tests/display/run.sh` checks them, and photographs the windows.
 
 A picture that a program draws itself goes to its window as an IOSurface, whose colors the graphics chip matches, and only
@@ -1886,6 +1886,22 @@ results. Medians of five; the smallest numbers vary by a third from run to run.
 
 A separate kernel splits the same integer work between threads: 1.02× with one, two and ten threads on the M6's 12 processors, and
 1.03× with four. Variables of a thread cost what they cost natively.
+
+### Opening a window
+
+`tests/speed/window.py` starts one small program for each way to draw, and takes the time from the launch. Medians of five on 25 December 2026,
+with a development build, after two launches that don't count; memory is of all of Mast's processes while the window is idle.
+
+| Draws with | Its code runs | Window shown | First present | Memory |
+| --- | --: | --: | --: | --: |
+| GDI | 28 ms | 52 ms | 65 ms | 43 MB |
+| Direct3D 9, Mullion | 43 ms | 72 ms | 199 ms | 97 MB |
+| Direct3D 11, Mullion | 46 ms | 74 ms | 190 ms | 58 MB |
+| Direct3D 12, Mullion | 45 ms | 74 ms | 195 ms | 66 MB |
+| Direct3D 11, DXVK | 44 ms | 74 ms | 194 ms | 72 MB |
+| Direct3D 12, VKD3D | 48 ms | 76 ms | 228 ms | 134 MB |
+| Vulkan | 48 ms | 75 ms | 189 ms | 53 MB |
+| OpenGL | 49 ms | 80 ms | 191 ms | 79 MB |
 
 ### Calls of Windows
 

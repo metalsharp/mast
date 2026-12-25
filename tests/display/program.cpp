@@ -125,6 +125,27 @@ static void full() {
     DestroyWindow(w);
 }
 
+// Windows goes by the client area: a window whose frame lies outside of the screen fills it, and so does one that is layered with
+// nothing seen through it.
+static void client(const wchar_t *title, DWORD ex, DWORD style) {
+    DEVMODEW m = {}; m.dmSize = sizeof m; m.dmPelsWidth = 1280; m.dmPelsHeight = 720; m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    IS(ChangeDisplaySettingsW(&m, CDS_FULLSCREEN), DISP_CHANGE_SUCCESSFUL);
+    RECT r = { 0, 0, 1280, 720 };
+    AdjustWindowRectEx(&r, style, FALSE, ex);
+    HWND w = window(title, ex, style, 100, 100, 500, 400, RGB(255, 0, 0));
+    if (ex & WS_EX_LAYERED) CHECK(SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA));
+    ShowWindow(w, SW_SHOW);
+    SetWindowPos(w, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+    pump(2500);
+    RECT now; GetWindowRect(w, &now); CHECK(EqualRect(&r, &now));
+    GetClientRect(w, &now); IS(now.right, 1280); IS(now.bottom, 720);
+    POINT p = { 0, 0 }; ClientToScreen(w, &p); IS(p.x, 0); IS(p.y, 0);
+    ChangeDisplaySettingsW(NULL, 0);
+    DestroyWindow(w);
+}
+static void outside() { client(L"Frame outside", 0, WS_OVERLAPPEDWINDOW); }
+static void solid() { client(L"Solid", WS_EX_LAYERED, WS_POPUP); }
+
 // As the Source engine does it: the window has the screen only while the program is in front.
 static int comings, goings;
 static void take_screen(HWND w) {
@@ -231,7 +252,7 @@ static void pipes() {
 }
 
 int main(int count, char **a) {
-    static const struct { const char *name; void (*run)(); } all[] = { { "modes", modes }, { "full", full }, { "switched", switched }, { "layered", layered }, { "adapter", adapter }, { "pipes", pipes } };
+    static const struct { const char *name; void (*run)(); } all[] = { { "modes", modes }, { "full", full }, { "outside", outside }, { "solid", solid }, { "switched", switched }, { "layered", layered }, { "adapter", adapter }, { "pipes", pipes } };
     for (auto &t : all) if (count > 1 && !strcmp(a[1], t.name)) { t.run(); printf("%s: done, %d failed\n", t.name, failures); }
     return failures != 0;
 }
