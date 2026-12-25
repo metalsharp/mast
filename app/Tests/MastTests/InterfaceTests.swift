@@ -65,6 +65,8 @@ struct InterfaceTests {
         for theme in Preferences.Theme.allCases { #expect(english["theme.\(theme.rawValue)"] != nil) }
         for kind in ShaderCaches.Kind.allCases { #expect(english["cache.\(kind.rawValue).text"] != nil) }
         for section in Section.allCases { #expect(english["section.\(section.rawValue)"] != nil) }
+        for group in GamePage.Group.allCases { #expect(english["group.\(group.rawValue).text"] != nil) }
+        for build in [Build.arm64, .x86_64] { #expect(english["updates.build.\(build.rawValue)"] != nil) }
     }
 
     @Test("Names and numbers go in their places")

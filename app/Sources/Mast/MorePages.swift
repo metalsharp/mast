@@ -37,9 +37,8 @@ struct EnginesPage: View {
 
     var body: some View {
         Page(title: L("engines.title"), text: L("engines.text")) {
-            Trouble()
             if let framework = model.framework, !framework.readsEngines { Note(title: L("honest.engine"), text: L("honest.engine.text")) }
-            ForEach(model.own) { OwnEngineView(engine: $0) }
+            if !model.own.isEmpty { VStack(spacing: 10) { ForEach(model.own) { OwnEngineView(engine: $0) } } }
             Part(title: L("engines.new"), text: L("engines.new.text")) {
                 Field(title: L("engines.name"), text: $name)
                 DropFrame(title: L("engines.dlls"), text: files.isEmpty ? L("engines.dlls.text") : files.map(\.lastPathComponent).joined(separator: ", "), press: pick) { add($0) }
@@ -89,13 +88,11 @@ struct OwnEngineView: View {
     @Held private var name: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let chosen = model.settings.engine == .own(engine.id)
+        Fold(id: "engine \(engine.id)", title: engine.name, text: engine.missing.isEmpty ? L("engine.own") : L("engine.own.missing", engine.missing.joined(separator: ", ")), note: chosen ? L("engines.chosen") : nil) {
             Table {
-                Row(title: engine.name, text: engine.missing.isEmpty ? L("engine.own") : L("engine.own.missing", engine.missing.joined(separator: ", ")),
-                    mark: model.settings.engine == .own(engine.id) ? .full : .empty) {
-                    if model.settings.engine == .own(engine.id) {
-                        Text(verbatim: L("engines.chosen")).font(Face.small).foregroundStyle(paint.path)
-                    } else {
+                if !chosen {
+                    Row(title: L("graphics.all"), text: L("graphics.all.text")) {
                         Button(L("engines.use")) { model.settings.engine = .own(engine.id) }.buttonStyle(SkeletonButton(kind: .main)).disabled(!engine.missing.isEmpty)
                     }
                 }
@@ -163,7 +160,6 @@ struct ToolkitPage: View {
 
     var body: some View {
         Page(title: L("toolkit.title"), text: L("toolkit.text")) {
-            Trouble()
             state
             if version == nil || adds || model.toolkitStep != .idle && model.toolkitStep != .done {
                 VStack(spacing: 0) {
@@ -198,7 +194,6 @@ struct ToolkitPage: View {
                 }
             }
             if model.toolkitStep == .done, adds { Button(L("toolkit.close")) { adds = false; model.toolkitStep = .idle }.buttonStyle(SkeletonButton()) }
-            Part(title: L("toolkit.keeps")) { Note(title: L("toolkit.keeps.title"), text: L("toolkit.keeps.text")) }
         }
     }
 
@@ -278,19 +273,31 @@ struct SettingsPage: View {
     var body: some View {
         @Bindable var model = model
         Page(title: L("settings.title"), text: L("settings.text")) {
-            Trouble()
-            Part(title: L("settings.theme")) {
+            Part(title: L("settings.look")) {
                 HStack(spacing: 12) { ForEach(Preferences.Theme.allCases, id: \.self) { swatch($0) } }.fixedSize(horizontal: false, vertical: true)
-            }
-            Part(title: L("settings.appearance")) {
-                Cells(options: Preferences.Appearance.allCases.map { .init(id: $0.rawValue, title: L("appearance.\($0.rawValue)")) }, selected: model.settings.appearance.rawValue) {
-                    if let appearance = Preferences.Appearance(rawValue: $0) { model.settings.appearance = appearance }
+                Table {
+                    choice(L("settings.appearance")) {
+                        Chips(label: L("settings.appearance"), options: Preferences.Appearance.allCases.map { .init(id: $0.rawValue, title: L("appearance.\($0.rawValue)")) }, selected: model.settings.appearance.rawValue) {
+                            if let appearance = Preferences.Appearance(rawValue: $0) { model.settings.appearance = appearance }
+                        }
+                    }
+                    choice(L("settings.language")) {
+                        Chips(label: L("settings.language"), options: [.init(id: "", title: L("language.mac"))] + Language.all.map { .init(id: $0.id, title: $0.name) }, selected: model.settings.language ?? "") {
+                            model.setLanguage($0.isEmpty ? nil : $0)
+                        }
+                    }
                 }
             }
-            Part(title: L("settings.language")) {
-                Cells(options: [.init(id: "", title: L("language.mac"))] + Language.all.map { .init(id: $0.id, title: $0.name) }, selected: model.settings.language ?? "") {
-                    model.setLanguage($0.isEmpty ? nil : $0)
+            Part(title: L("section.games")) {
+                Table {
+                    Toggle(isOn: $model.settings.loadPictures) { Words(title: L("settings.pictures"), text: L("settings.pictures.text")) }.padding(14)
+                    if model.framework?.hasRules == true {
+                        Toggle(isOn: $model.settings.rules) { Words(title: L("rules.all"), text: L("rules.all.text")) }.padding(14)
+                        Toggle(isOn: $model.settings.makesApps) { Words(title: L("apps.auto"), text: L("apps.auto.text")) }.padding(14)
+                    }
+                    Toggle(isOn: $model.settings.showHidden) { Words(title: L("settings.hidden"), text: L("settings.hidden.text", model.settings.hidden.count.asNumber)) }.padding(14)
                 }
+                .toggleStyle(SkeletonToggle())
             }
             Part(title: L("settings.libraries"), text: L("settings.libraries.text")) {
                 if let libraries = model.libraries, !libraries.isEmpty {
@@ -298,7 +305,7 @@ struct SettingsPage: View {
                         ForEach(libraries) { library in
                             Row(title: L(library.onOtherDrive ? "games.drive" : "games.mac"), text: library.folder.path) {
                                 if let named = model.settings.libraries.first(where: { Files.real(URL(filePath: $0)).path == library.folder.path }) {
-                                    Button(L("remove")) { model.settings.libraries.removeAll { $0 == named } }.buttonStyle(SkeletonButton())
+                                    Button(L("remove")) { model.settings.libraries.removeAll { $0 == named } }.buttonStyle(SkeletonButton(kind: .light))
                                 }
                             }
                         }
@@ -307,34 +314,29 @@ struct SettingsPage: View {
                 Button(L("games.add")) { model.addLibrary() }.buttonStyle(SkeletonButton())
             }
             MigratePart()
-            Part(title: L("section.games")) {
+            Part(title: L("help.title")) {
+                EarlyNote()
                 Table {
-                    Toggle(isOn: $model.settings.showHidden) { Words(title: L("settings.hidden"), text: L("settings.hidden.text", model.settings.hidden.count.asNumber)) }.padding(14)
-                    if model.framework?.hasRules == true {
-                        Toggle(isOn: $model.settings.makesApps) { Words(title: L("apps.auto"), text: L("apps.auto.text")) }.padding(14)
-                        Toggle(isOn: $model.settings.rules) { Words(title: L("rules.all"), text: L("rules.all.text")) }.padding(14)
-                    }
-                    Toggle(isOn: $model.settings.loadPictures) { Words(title: L("settings.pictures"), text: L("settings.pictures.text")) }.padding(14)
-                }
-                .toggleStyle(SkeletonToggle())
-            }
-            Part(title: L("settings.framework"), text: L("settings.framework.text")) {
-                Table {
-                    if let framework = model.framework {
-                        Row(title: L("framework.version", model.version ?? "…"), text: framework.folder.path, mark: .full) {
-                            Button(L("change")) { chooseFramework() }.buttonStyle(SkeletonButton())
-                        }
-                        Row(title: L("framework.choices"), text: L(framework.readsChoices ? "framework.yes" : "framework.notyet"), mark: framework.readsChoices ? .full : .empty) {}
-                        Row(title: L("framework.engines"), text: L(framework.readsEngines ? "framework.yes" : "framework.notyet"), mark: framework.readsEngines ? .full : .empty) {}
-                    } else {
-                        Row(title: L("framework.none"), text: L("framework.none.text"), mark: .empty) { Button(L("choose")) { chooseFramework() }.buttonStyle(SkeletonButton(kind: .main)) }
-                    }
+                    Row(title: L("report.title"), text: L("report.text")) { Button(L("report.button")) { model.saveReport() }.buttonStyle(SkeletonButton()) }
+                    Row(title: L("stop.title"), text: L("stop.text")) { SureButton(title: L("stop.button"), sure: L("stop.sure")) { model.stopPrograms() }.disabled(model.framework == nil) }
                 }
             }
-            Part(title: L("settings.start")) {
+            Fold(id: "settings", title: L("settings.more"), text: L("settings.more.text")) {
                 Table {
                     Toggle(isOn: $model.settings.openingAnimation) { Words(title: L("settings.opening"), text: L("settings.opening.text")) }.toggleStyle(SkeletonToggle()).padding(14)
                     Row(title: L("settings.welcome"), text: L("settings.welcome.text")) { Button(L("show")) { model.welcomes = true }.buttonStyle(SkeletonButton()) }
+                }
+                Words(title: L("settings.framework"), text: L("settings.framework.text"))
+                Table {
+                    if let framework = model.framework {
+                        Row(title: L("framework.version", model.version ?? "…"), text: framework.folder.path, mark: .full) {
+                            Button(L("change")) { model.chooseFramework() }.buttonStyle(SkeletonButton())
+                        }
+                        if !framework.readsChoices { Row(title: L("framework.choices"), text: L("framework.notyet"), mark: .empty) {} }
+                        if !framework.readsEngines { Row(title: L("framework.engines"), text: L("framework.notyet"), mark: .empty) {} }
+                    } else {
+                        Row(title: L("framework.none"), text: L("framework.none.text"), mark: .empty) { Button(L("choose")) { model.chooseFramework() }.buttonStyle(SkeletonButton(kind: .main)) }
+                    }
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
@@ -344,13 +346,12 @@ struct SettingsPage: View {
         }
     }
 
-    private func chooseFramework() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.treatsFilePackagesAsDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard Framework(url) != nil else { model.trouble = L("framework.not", url.lastPathComponent); return }
-        model.settings.framework = url.path
+    private func choice(_ title: String, @ViewBuilder _ chips: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(verbatim: title).font(Face.title).foregroundStyle(paint.ink)
+            chips()
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// A theme as a small drawing of the app in its colours.
@@ -378,5 +379,17 @@ struct SettingsPage: View {
         }
         .buttonStyle(PlainPress())
         .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+}
+
+extension Model {
+    func chooseFramework() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard Framework(url) != nil else { fail(L("framework.not", url.lastPathComponent)); return }
+        trouble = nil
+        settings.framework = url.path
     }
 }

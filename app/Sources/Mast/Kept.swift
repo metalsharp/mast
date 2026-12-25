@@ -44,10 +44,17 @@ struct MoreRows: View {
 
     var body: some View {
         let one = general != nil
-        ChoiceRow(title: L("hud.shows"), values: Self.huds, value: more.hud, general: general?.hud ?? .usual, forGame: one) { v in set { $0.hud = v } }
-        ChoiceRow(title: L("limit.title"), values: Self.limits, value: more.frameLimit, general: general?.frameLimit ?? 0, forGame: one) { v in set { $0.frameLimit = v } }
         ChoiceRow(title: "MetalFX", text: L("metalfx.text"), values: Self.factors, value: more.metalFX, general: general?.metalFX ?? 0, forGame: one) { v in set { $0.metalFX = v } }
         ChoiceRow(title: "Metal Reflex", text: L("reflex.text"), values: Self.reflexes, value: more.reflex, general: general?.reflex ?? .game, forGame: one) { v in set { $0.reflex = v } }
+    }
+}
+
+struct HUDRow: View {
+    let general: More?
+    let more: More
+    let set: ((inout More) -> Void) -> Void
+    var body: some View {
+        ChoiceRow(title: L("hud.shows"), values: MoreRows.huds, value: more.hud, general: general?.hud ?? .usual, forGame: general != nil) { v in set { $0.hud = v } }
     }
 }
 
@@ -66,9 +73,10 @@ struct MullionRows: View {
 struct Chevron: View {
     @Environment(\.paint) private var paint
     var open = false
+    var back = false
     var body: some View {
         Path { p in p.move(to: CGPoint(x: 0, y: 0)); p.addLine(to: CGPoint(x: 4, y: 4)); p.addLine(to: CGPoint(x: 0, y: 8)) }
-            .stroke(paint.path, lineWidth: 1.5).frame(width: 4, height: 8).rotationEffect(.degrees(open ? 90 : 0)).flipsForRightToLeftLayoutDirection(!open)
+            .stroke(paint.path, lineWidth: 1.5).frame(width: 4, height: 8).rotationEffect(.degrees(open ? 90 : back ? 180 : 0)).flipsForRightToLeftLayoutDirection(!open)
             .accessibilityHidden(true)
     }
 }
@@ -86,7 +94,7 @@ struct SureButton: View {
     }
 }
 
-/// The shader caches by engine, each with its size and a button.
+/// What the engines keep, all at once, and each engine's part in a box of its own.
 struct CacheTable: View {
     @Environment(\.paint) private var paint
     @Environment(Model.self) private var model
@@ -94,21 +102,28 @@ struct CacheTable: View {
 
     var body: some View {
         if let programs = model.caches {
-            let kinds = ShaderCaches.Kind.allCases.filter { kind in game == nil || programs.contains { $0.sizes[kind] != nil } }
-            if kinds.isEmpty { Note(title: L("cache.none")) } else {
-                Table {
-                    ForEach(kinds) { kind in
-                        let there = programs.contains { $0.sizes[kind] != nil }
-                        Row(title: Self.name(kind), text: L("cache.\(kind.rawValue).text"), mark: there ? .full : .empty) {
-                            size(programs.reduce(0) { $0 + ($1.sizes[kind] ?? 0) })
-                            SureButton(title: L("cache.clear"), sure: L("cache.sure")) { model.clear([kind], of: game) }.accessibilityLabel(Text(verbatim: L("cache.clear") + ", " + Self.name(kind))).disabled(!there || model.clearing)
+            let kinds = ShaderCaches.Kind.allCases.filter { kind in programs.contains { $0.sizes[kind] != nil } }
+            Table {
+                Row(title: L(game == nil ? "cache.title" : "cache.total"), text: L(game == nil ? "cache.text" : kinds.isEmpty ? "cache.none" : "cache.game.text")) {
+                    size(kinds.reduce(0) { $0 + sum($1, programs) })
+                    SureButton(title: L("cache.clear"), sure: L("cache.sure")) { model.clear(Set(ShaderCaches.Kind.allCases), of: game) }.disabled(kinds.isEmpty || model.clearing)
+                }
+            }
+            if !kinds.isEmpty {
+                Fold(id: game == nil ? "caches" : "game caches", title: L("cache.kinds"), text: L("cache.kinds.text")) {
+                    Table {
+                        ForEach(kinds) { kind in
+                            Row(title: Self.name(kind), text: L("cache.\(kind.rawValue).text")) {
+                                size(sum(kind, programs))
+                                SureButton(title: L("cache.clear"), sure: L("cache.sure")) { model.clear([kind], of: game) }.accessibilityLabel(Text(verbatim: L("cache.clear") + ", " + Self.name(kind))).disabled(model.clearing)
+                            }
                         }
                     }
                 }
-                SureButton(title: L("cache.all"), sure: L("cache.sure")) { model.clear(Set(ShaderCaches.Kind.allCases), of: game) }.disabled(programs.isEmpty || model.clearing)
             }
         } else { Loading(text: L("cache.counting")) }
     }
+    private func sum(_ kind: ShaderCaches.Kind, _ programs: [ShaderCaches.Program]) -> Int64 { programs.reduce(0) { $0 + ($1.sizes[kind] ?? 0) } }
     private func size(_ bytes: Int64) -> some View { Text(verbatim: bytes.asSize).font(Face.mono).foregroundStyle(paint.soft).fixedSize() }
 
     static func name(_ kind: ShaderCaches.Kind) -> String {
@@ -119,5 +134,5 @@ struct CacheTable: View {
 /// What the last clearing did.
 struct Said: View {
     @Environment(Model.self) private var model
-    var body: some View { if let said = model.said { Note(title: said) } }
+    var body: some View { if let said = model.said { Note(title: said).transition(.opacity) } }
 }

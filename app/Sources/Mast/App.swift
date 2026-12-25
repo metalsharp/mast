@@ -21,19 +21,22 @@ struct MastApp: App {
                 Button(L("run.button")) { model.runProgram() }.keyboardShortcut("o").disabled(model.framework == nil)
             }
             CommandGroup(replacing: .appSettings) {
-                Button(L("menu.settings")) { model.section = .settings }.keyboardShortcut(",")
+                Button(L("menu.settings")) { model.open(.settings) }.keyboardShortcut(",")
                 Button(L("updates.check")) {
-                    model.section = .updates
+                    model.open(.updates)
                     Task { await model.checkForUpdates() }
                 }
             }
             CommandGroup(replacing: .sidebar) {
-                ForEach(Array(Section.allCases.enumerated()), id: \.element) { n, section in
+                ForEach(Array(model.sections.enumerated()), id: \.element) { n, section in
                     Button(section.title) { model.open(section) }.keyboardShortcut(KeyEquivalent(Character("\(n + 1)")))
                 }
             }
             CommandGroup(replacing: .toolbar) {}
-            CommandGroup(replacing: .help) {}
+            CommandGroup(replacing: .help) {
+                Button(L("trouble.report")) { NSWorkspace.shared.open(EarlyNote.issues) }
+                Button(L("report.button")) { model.saveReport() }
+            }
         }
     }
 }
@@ -57,21 +60,26 @@ struct Root: View {
                 HStack(spacing: 0) {
                     Sidebar()
                     Line(vertical: true)
-                    page.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 0) {
+                        page.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if let starting = model.starting { StartingBar(starting: starting).transition(still ? .opacity : .move(edge: .bottom).combined(with: .opacity)) }
+                    }
+                    .clipped()
+                    .animation(still ? nil : .easeOut(duration: 0.2), value: model.starting?.id)
                 }
             }
             if let request = model.picker { PickerLayer(request: request) }
-            if !model.opened {
-                Opening(text: opening) {
-                    withAnimation(still ? nil : .easeOut(duration: 0.3)) { model.opened = true }
+            if !model.opened || opening != nil {
+                Opening(text: opening, ready: model.isReady) {
+                    withAnimation(still ? nil : .easeOut(duration: 0.25)) { model.opened = true }
                 }
                 .transition(.opacity)
             }
         }
         .coordinateSpace(.named("window"))
+        .frame(minWidth: 860, minHeight: 560)
         .ignoresSafeArea()
         .background(paint.paper.ignoresSafeArea())
-        .frame(minWidth: 860, minHeight: 560)
         .environment(\.paint, paint)
         .environment(\.locale, Language.locale)
         // Chinese and Japanese have the same signs in different forms.
@@ -127,7 +135,7 @@ struct Sidebar: View {
                 Text(verbatim: "Mast").font(.system(size: 17, weight: .semibold)).foregroundStyle(paint.ink)
             }
             .padding(.horizontal, 18).padding(.top, 52).padding(.bottom, 22)
-            ForEach(Section.allCases) { section in
+            ForEach(model.sections) { section in
                 if section == .updates { Line().padding(.horizontal, 18).padding(.vertical, 10) }
                 item(section)
             }
@@ -156,6 +164,6 @@ struct Sidebar: View {
     }
 
     private var waits: Bool {
-        switch model.update { case .found, .ready: true; default: false }
+        switch model.update { case .found, .ready, .waiting: true; default: false }
     }
 }

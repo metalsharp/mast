@@ -1,10 +1,11 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import CoreGraphics
 import Darwin
 import Foundation
 
-/// The processes that run Windows programs now. Asked for when a person wants something of them, never by a timer.
+/// The processes that run Windows programs now. Asked for when a person wants something of them, and while something starts.
 public enum Hosts {
     public struct Host: Sendable, Equatable {
         public let id: pid_t
@@ -24,6 +25,17 @@ public enum Hosts {
             guard let path = path(of: id), path.contains("/Helpers/mast-host") else { return nil }
             return Host(id: id, game: path.contains("/mast-host-game.app/"), files: files(of: id))
         }
+    }
+
+    /// The windows of Windows programs that are on the screen, by their numbers. What is in them isn't asked for, so macOS asks nobody.
+    public static func windows() -> Set<Int> {
+        let ids = Set(Processes.all().filter { path(of: $0)?.contains("/Helpers/mast-host") == true })
+        guard !ids.isEmpty, let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] else { return [] }
+        return Set(all.compactMap { window in
+            guard let owner = window[kCGWindowOwnerPID] as? pid_t, ids.contains(owner), let number = window[kCGWindowNumber] as? Int,
+                  let bounds = (window[kCGWindowBounds] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }), bounds.width >= 64, bounds.height >= 64 else { return nil }
+            return number
+        })
     }
 
     /// Whether a program runs in a container: one with a file open in it, or started from it.

@@ -27,7 +27,7 @@ enum ToolkitStep: Equatable {
 }
 
 /// Everything that the pages show. It works only when something happens: a click, a change in a watched folder, a drive that comes or
-/// goes. There is no timer.
+/// goes. Only while something starts does it look by itself, see Starting.swift.
 @MainActor @Observable
 final class Model {
     let places: Places
@@ -53,8 +53,13 @@ final class Model {
     private(set) var steams: [URL] = []
     /// The game whose page is open.
     var game: String?
-    /// What couldn't be saved, or started.
-    var trouble: String?
+    /// What couldn't be saved, or started, and what helps.
+    var trouble: String? { didSet { remedy = nil } }
+    var remedy: Remedy?
+    var starting: Starting?
+    /// The boxes that a person opened, and the launchers whose installers they went to get.
+    var unfolded: Set<String> = []
+    var fetched: Set<Launcher> = []
     /// The programs that the app started and that haven't ended.
     var runs: [Run] = []
     /// The Steam game that starts when somebody is signed in to Steam.
@@ -62,6 +67,12 @@ final class Model {
     private(set) var launchers: [Launcher.Installed] = []
     private(set) var known: Set<String> = []
     private var stores: [Game] = []
+    #if DEBUG
+    /// For a picture of the page while games are looked for.
+    func looksAgain() { libraries = nil }
+    #endif
+    /// Everything that the first page shows was looked for.
+    var isReady: Bool { libraries != nil }
 
     /// The app whose games are being taken over, and what it has: nil while it is looked for.
     var old: OldApp?
@@ -120,11 +131,12 @@ final class Model {
     func open(_ new: Section) {
         game = nil
         old = moving == nil ? nil : old
-        said = nil
+        (said, trouble) = (nil, nil)
         section = new
         if new == .games { look() }
     }
 
+    var build: Build { installer?.app.build ?? .running }
     var environment: [String: String] { ProcessInfo.processInfo.environment }
     var appVersion: String { installer.map { _ in Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "" } ?? "" }
 
@@ -203,7 +215,7 @@ final class Model {
     private func settingsChanged(from old: Preferences) {
         do {
             try file.save(settings)
-            trouble = nil
+            if trouble == L("trouble.save") { trouble = nil }
         } catch { trouble = L("trouble.save") }
         writeChoices()
         if old.libraries != settings.libraries { look() }
@@ -235,7 +247,10 @@ final class Model {
     // Engines.
 
     /// The engines that can be chosen, Mast's first.
-    var choices: [Engine] { [.mullion, .dxvk, .d3dMetal, .openGL] + own.map { .own($0.id) } }
+    var choices: [Engine] { [.mullion, .dxvk] + (offersD3DMetal ? [.d3dMetal] : []) + [.openGL] + own.map { .own($0.id) } }
+    /// The build for Rosetta 2 has no bridge to it, and then nothing in the app speaks of it.
+    var offersD3DMetal: Bool { Build.running == .arm64 || framework?.bridges.contains("D3DMetal") == true }
+    var sections: [Section] { Section.allCases.filter { $0 != .toolkit || offersD3DMetal } }
 
     func name(_ engine: Engine) -> String {
         switch engine {
@@ -329,18 +344,24 @@ final class Model {
         panel.prompt = L("run.open")
         if let folder { panel.directoryURL = folder }
         guard panel.runModal() == .OK, let framework, let program = panel.url else { return }
+        begins(program.lastPathComponent, phase: .window)
         run(framework.process(for: program, settings: settings, places: places), name: program.lastPathComponent)
     }
 
     /// `ended` hears of the end. A launcher's exit code says nothing to a person, but for those of a program that wasn't started.
-    func run(_ process: Process, name: String, launcher: Launcher? = nil, ended: (@MainActor () -> Void)? = nil) {
-        let run = Run(name: name, launcher: launcher)
+    func run(_ process: Process, name: String, launcher: Launcher? = nil, game: Game? = nil, ended: (@MainActor () -> Void)? = nil) {
+        let run = Run(name: name, launcher: launcher), began = ContinuousClock.now
         process.terminationHandler = { [weak self] process in
             let code = process.terminationStatus
             Task { @MainActor in
                 guard let self else { return }
                 self.runs.removeAll { $0.id == run.id }
-                if launcher == nil ? code != 0 : code == 126 || code == 127 { self.trouble = L("run.ended", name, String(code)) }
+                if launcher == nil ? code != 0 : code == 126 || code == 127 {
+                    let early = ContinuousClock.now - began < .seconds(30)
+                    self.fail(L(early && game != nil ? "run.early" : "run.ended", name, String(code)), game.map { .engine($0.id) })
+                }
+                // A launcher hands its order over to the one that runs, and ends.
+                if launcher == nil || code != 0, self.starting?.name == name { self.starting = nil }
                 // An installer or a launcher may have changed what there is.
                 self.look()
                 ended?()
@@ -352,7 +373,10 @@ final class Model {
             runs.append(run)
             // The core says for itself when it has used it.
             if framework?.readsChoices == false, settings.next != nil { settings.next = nil }
-        } catch { trouble = L("run.failed", name) }
+        } catch {
+            starting = nil
+            fail(L("run.failed", name), .framework)
+        }
     }
 
     /// The games that aren't Steam's: those that launchers in Mast installed, and those that the person added or took over.
