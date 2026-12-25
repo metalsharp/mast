@@ -32,6 +32,11 @@ rules make that statement one that can be defended. They bind everyone who write
 - Microsoft's published metadata of the Windows Runtime, the `.winmd` files of its NuGet package Microsoft.Windows.SDK.Contracts:
   the names, identifiers, order and types of interfaces and the values of enumerations alone, which are facts and no code. The owner allowed it
   on 24 December 2026. The files are neither in the repository nor in the package.
+- The first eight bytes of ntdll's KiUserExceptionDispatcher, `cld` and a load of a function's address relative to the instruction, as
+  a fact for interoperability: Overwatch's loader reads them and ends if they differ. That it reads them was seen by watching the
+  loader's reads of Mast's own ntdll; what it wants there was known before to the language model that wrote it, from public descriptions
+  of Windows, which themselves come from its machine code. The owner let this one form in on 24 December 2026. What follows it
+  is Mast's own.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

@@ -363,6 +363,11 @@ def image(library, code, place=None, tables32=None, arm=False):
         row = library.exports.get(name)
         target[ordinal[name] - 1] = (data_at + places['data ' + name] if name in library.data else forwards[name] if name in forwards
                                      else places[row.key])
+    if 'MastExceptionHook' in library.data and place is None and not arm:
+        # The distance from the end of KiUserExceptionDispatcher's second instruction, which is at its byte 8.
+        at = places[library.exports['KiUserExceptionDispatcher'].key]
+        assert text[at - 0x1000:at - 0xFF8] == bytes.fromhex('fc488b0500000000')
+        struct.pack_into('<i', text, at - 0x1000 + 4, data_at + places['data MastExceptionHook'] - at - 8)
     exports = struct.pack('<IIHHIIIIIII', 0, 0, 0, 0, exports_at + tables, 1, slots, count, exports_at + 40, exports_at + 40 + 4 * slots,
                           exports_at + 40 + 4 * slots + 4 * count)
     exports += (struct.pack('<%dI' % slots, *target) + struct.pack('<%dI' % count, *name_at)

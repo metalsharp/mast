@@ -73,6 +73,55 @@ MastConsolidateReturn:
 "\name\()@quick":
 .endm
 
+// Where an exception enters the program, with its CONTEXT at the stack pointer and its record 0x4F0 bytes behind. A program may set a
+// function that sees both first, in MastExceptionHook: it finds that place by the first instructions, whose form some check. See
+// CLEANROOM.md on where that form is from. tools/signatures.py puts the place's distance in.
+QUICK KiUserExceptionDispatcher
+    cld
+    mov rax, [rip + 0]
+    test rax, rax
+    jz 1f
+    lea rcx, [rsp + 0x4F0]
+    mov rdx, rsp
+    call rax
+1:
+// The registers as the caller has them after the call, each of which it finds as it was: functions that see every system service's end
+// call this, and count on that. A CONTEXT that isn't aligned is the runtime's to deal with.
+QUICK RtlCaptureContext
+    pushfq
+    test cl, 15
+    jnz 8f
+    mov [rcx + 0x78], rax
+    mov [rcx + 0x80], rcx
+    mov [rcx + 0x88], rdx
+    mov [rcx + 0x90], rbx
+    mov [rcx + 0xA0], rbp
+    mov [rcx + 0xA8], rsi
+    mov [rcx + 0xB0], rdi
+    mov [rcx + 0xB8], r8
+    mov [rcx + 0xC0], r9
+    mov [rcx + 0xC8], r10
+    mov [rcx + 0xD0], r11
+    mov [rcx + 0xD8], r12
+    mov [rcx + 0xE0], r13
+    mov [rcx + 0xE8], r14
+    mov [rcx + 0xF0], r15
+    mov dword ptr [rcx + 0x30], 0x10001F
+    stmxcsr [rcx + 0x34]
+    mov dword ptr [rcx + 0x38], 0x2B0033
+    mov dword ptr [rcx + 0x3C], 0x53002B
+    mov dword ptr [rcx + 0x40], 0x2B002B
+    mov eax, [rsp]
+    mov [rcx + 0x44], eax
+    mov rax, [rsp + 8]
+    mov [rcx + 0xF8], rax
+    lea rax, [rsp + 16]
+    mov [rcx + 0x98], rax
+    fxsave [rcx + 0x100]
+    mov rax, [rcx + 0x78]
+    popfq
+    ret
+8:  popfq
 QUICK GetCurrentThreadId
     mov eax, gs:[0x48]
     ret

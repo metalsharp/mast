@@ -91,12 +91,28 @@ __attribute__((used)) static void *old_way;
 __attribute__((used)) static void came_by(CONTEXT *c, EXCEPTION_RECORD *r) { came++; code_seen = r->ExceptionCode; if (c->Rip != (DWORD64)r->ExceptionAddress) code_seen = 0; }
 __asm__(".text\nmy_way:\n cld\n mov %rsp, %rcx\n lea 0x4F0(%rsp), %rdx\n mov %rsp, %rbx\n sub $0x20, %rsp\n and $-16, %rsp\n call came_by\n mov %rbx, %rsp\n jmp *old_way(%rip)\n");
 extern char my_way[];
+static volatile int told_of;
+static volatile DWORD told_code;
+static void told(EXCEPTION_RECORD *r, CONTEXT *c) { told_of++; told_code = c->Rip == (DWORD64)r->ExceptionAddress ? r->ExceptionCode : 0; }
 static void led(void) {
-    unsigned char kept[32], *at = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "KiUserExceptionDispatcher"), *room = VirtualAlloc(0, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    unsigned char kept[32], *at = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "KiUserExceptionDispatcher");
     DWORD was;
-    CHECK(at && room);
-    if (!at || !room) return;
-    memcpy(kept, at, 32); memcpy(room, at, 32); old_way = room;
+    CHECK(at != 0);
+    if (!at) return;
+    // Its first instructions load a function of the program's from a place in ntdll, which sees each exception too.
+    CHECK(at[0] == 0xFC && at[1] == 0x48 && at[2] == 0x8B && at[3] == 0x05);
+    void **place = (void **)(at + 8 + *(int *)(at + 4));
+    CHECK(*place == 0 && VirtualProtect(place, 8, PAGE_READWRITE, &was));
+    *place = (void *)told;
+    mode = 2;
+    __asm__ volatile("int3");
+    CHECK(told_of == 1 && told_code == EXCEPTION_BREAKPOINT);
+    *place = 0;
+    memcpy(kept, at, 32); old_way = 0;
+    // What is behind that load goes on in any case.
+    for (int i = 0; i < 64 && !old_way; i++) if (!memcmp(at + i, "\x4C\x8B\xD1", 3)) old_way = at + i;
+    CHECK(old_way != 0);
+    if (!old_way) return;
     CHECK(VirtualProtect(at, 32, PAGE_EXECUTE_READWRITE, &was));
     void *to = my_way;
     memcpy(at, "\xFF\x25\0\0\0\0", 6); memcpy(at + 6, &to, 8);
@@ -109,6 +125,40 @@ static void led(void) {
     mode = 4;
     int (*volatile none)(void) = 0;
     CHECK(none() == 77 && came == 2);
+}
+#endif
+
+#ifdef _WIN64
+// ProcessInstrumentationCallback: a program goes on there after each system service, with the address behind its `syscall` in R10.
+// Such code calls RtlCaptureContext, which leaves every register as it was, and goes on by the CONTEXT that it made.
+static volatile LONG seen_services;
+static CONTEXT kept_context __attribute__((aligned(16)));
+static unsigned long long after[4];
+extern char every_service[];
+__attribute__((used)) static void service_seen(void) { seen_services++; }
+__asm__(".text\nevery_service:\n push %rax\n push %r10\n pushfq\n sub $0x28, %rsp\n call service_seen\n add $0x28, %rsp\n popfq\n pop %r10\n pop %rax\n jmp *%r10\n");
+static void services(void) {
+    unsigned long long a = 0x1122334455667788, b = 0x99AABBCCDDEEFF00, c = (unsigned long long)&kept_context, d = 0x0123456789ABCDEF;
+    void (*capture)(CONTEXT *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCaptureContext");
+    __asm__ volatile("mov %5, %%rax\n mov %6, %%r10\n mov %7, %%rcx\n mov %8, %%r11\n sub $0x28, %%rsp\n call *%4\n add $0x28, %%rsp\n mov %%rax, %0\n mov %%r10, %1\n mov %%rcx, %2\n mov %%r11, %3\n"
+        : "=m"(after[0]), "=m"(after[1]), "=m"(after[2]), "=m"(after[3]) : "S"(capture), "m"(a), "m"(b), "m"(c), "m"(d) : "rax", "rcx", "r10", "r11", "memory", "cc");
+    CHECK(after[0] == a && after[1] == b && after[2] == c && after[3] == d);
+    CHECK(kept_context.Rax == a && kept_context.R10 == b && kept_context.Rcx == c && kept_context.R11 == d);
+    CHECK((kept_context.ContextFlags & CONTEXT_FULL) == CONTEXT_FULL && kept_context.SegCs == 0x33 && kept_context.MxCsr == 0x1F80);
+    LONG (NTAPI *set)(HANDLE, int, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationProcess");
+    struct { ULONG version, reserved; void *callback; } on = {0, 0, every_service}, off = {0, 0, 0};
+    CHECK(set(GetCurrentProcess(), 40, &on, sizeof on) == 0);
+    // A breakpoint and what goes on after it come by services too, and by functions of Mast's that have no name.
+    mode = 4;
+    int (*volatile none)(void) = 0;
+    CHECK(none() == 77);
+    HANDLE h = CreateEventA(0, 0, 1, 0);
+    CHECK(h && WaitForSingleObject(h, 1000) == 0);
+    LONG (NTAPI *yield)(void) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtYieldExecution");
+    LONG had = seen_services;
+    yield();
+    CHECK(seen_services == had + 1);
+    CHECK(set(GetCurrentProcess(), 40, &off, sizeof off) == 0);
 }
 #endif
 
@@ -176,6 +226,7 @@ int main(void) {
 
 #ifdef _WIN64
     led();
+    services();
 #endif
 
     // The speed, by the clock, CPUID and the registry.

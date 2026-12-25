@@ -336,6 +336,7 @@ RtlUserThreadStart void(ptr,ptr) implemented -
 LdrInitializeThunk void(ptr,ptr) partial -
 module exception
 KiUserExceptionDispatcher void() partial -
+data MastExceptionHook 16
 module nt
 KiUserApcDispatcher void() partial -
 KiUserCallbackDispatcher void() partial -
