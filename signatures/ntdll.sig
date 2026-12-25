@@ -284,7 +284,6 @@ NtShutdownSystem status(u32) stub 0xC0000061 -
 # Each Nt function has its second name. This line comes last, since it is about those above it.
 module native_start
 NtCreateUserProcess status(ptr,ptr,u32,u32,ptr,ptr,u32,u32,ptr,ptr,ptr) partial -
-alias Zw Nt
 
 module net_rest ip2string
 RtlIpv4StringToAddressW status(wstr,u8,ptr,ptr) implemented
@@ -552,3 +551,5 @@ RtlNormalizeProcessParams ptr(ptr) implemented -
 RtlDeNormalizeProcessParams ptr(ptr) implemented -
 RtlDestroyProcessParameters status(ptr) implemented -
 RtlCreateUserProcess status(ptr,u32,ptr,ptr,ptr,handle,u32,handle,handle,ptr) partial -
+# At the end, as it takes the rows above it.
+alias Zw Nt

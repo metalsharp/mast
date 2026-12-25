@@ -495,19 +495,11 @@ EncodeSystemPointer = ntdll.RtlEncodePointer
 DecodeSystemPointer = ntdll.RtlDecodePointer
 AddVectoredExceptionHandler = ntdll.RtlAddVectoredExceptionHandler
 RemoveVectoredExceptionHandler = ntdll.RtlRemoveVectoredExceptionHandler
-RtlCaptureContext = ntdll.RtlCaptureContext
-RtlLookupFunctionEntry = ntdll.RtlLookupFunctionEntry
-RtlVirtualUnwind = ntdll.RtlVirtualUnwind
-RtlUnwindEx = ntdll.RtlUnwindEx
-RtlUnwind = ntdll.RtlUnwind
-RtlPcToFileHeader = ntdll.RtlPcToFileHeader
-RtlRaiseException = ntdll.RtlRaiseException
-RtlRestoreContext = ntdll.RtlRestoreContext
-RtlCaptureStackBackTrace = ntdll.RtlCaptureStackBackTrace
+# Code of their own and no forwarders: a program that looks through the exports by itself, as Overwatch's loader does, takes what
+# it finds for the function, and ran the forwarder's text.
+same ntdll.dll RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind RtlUnwindEx RtlUnwind RtlPcToFileHeader
+same ntdll.dll RtlRaiseException RtlRestoreContext RtlCaptureStackBackTrace RtlAddFunctionTable RtlDeleteFunctionTable RtlCompareMemory
 CaptureStackBackTrace = ntdll.RtlCaptureStackBackTrace
-RtlAddFunctionTable = ntdll.RtlAddFunctionTable
-RtlDeleteFunctionTable = ntdll.RtlDeleteFunctionTable
-RtlCompareMemory = ntdll.RtlCompareMemory
 DebugBreak = ntdll.DbgBreakPoint
 
 module k_base securitybaseapi

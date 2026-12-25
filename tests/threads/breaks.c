@@ -173,7 +173,47 @@ static void services(void) {
 }
 #endif
 
+// What a program finds that looks through the exports of a DLL by itself and knows no forwarders.
+static void *found(const char *dll, const char *name) {
+    char *base = (char *)GetModuleHandleA(dll);
+    IMAGE_NT_HEADERS *head = (void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *at = &head->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    IMAGE_EXPORT_DIRECTORY *e = (void *)(base + at->VirtualAddress);
+    DWORD *names = (void *)(base + e->AddressOfNames), *places = (void *)(base + e->AddressOfFunctions);
+    WORD *numbers = (void *)(base + e->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < e->NumberOfNames; i++) {
+        if (strcmp(base + names[i], name)) continue;
+        DWORD place = places[numbers[i]];
+        return place >= at->VirtualAddress && place < at->VirtualAddress + at->Size ? 0 : base + place;
+    }
+    return 0;
+}
+static void own_loader(void) {
+    static const char *const names[] = { "RtlCaptureContext", "RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwindEx", "RtlUnwind", "RtlPcToFileHeader",
+        "RtlRaiseException", "RtlRestoreContext", "RtlCaptureStackBackTrace", "RtlAddFunctionTable", "RtlDeleteFunctionTable", "RtlCompareMemory" };
+    for (int i = 0; i < 12; i++) {
+        if (sizeof(void *) == 4 && !GetProcAddress(GetModuleHandleA("ntdll.dll"), names[i])) continue;
+        CHECK(found("kernel32.dll", names[i]) && found("kernel32.dll", names[i]) == (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), names[i]));
+        CHECK(found("kernelbase.dll", names[i]) != 0);
+    }
+    void *base = 0;
+    void *(WINAPI *file)(void *, void **) = (void *)found("kernel32.dll", "RtlPcToFileHeader");
+    CHECK(file && file((void *)own_loader, &base) == (void *)GetModuleHandleA(0) && base == (void *)GetModuleHandleA(0));
+#ifdef __x86_64__
+    // The unwinder by that way: from the depths of a function back to its middle.
+    void (WINAPI *unwind)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *) = (void *)found("kernel32.dll", "RtlUnwindEx");
+    RUNTIME_FUNCTION *(WINAPI *entry)(DWORD64, DWORD64 *, void *) = (void *)found("kernel32.dll", "RtlLookupFunctionEntry");
+    DWORD64 image = 0;
+    CHECK(entry && entry((DWORD64)own_loader, &image, 0) && image == (DWORD64)GetModuleHandleA(0));
+    static CONTEXT here, scratch;
+    static volatile int back;
+    RtlCaptureContext(&here);
+    if (!back++) unwind((void *)here.Rsp, (void *)here.Rip, 0, (void *)7, &scratch, 0);
+    CHECK(back == 2);
+#endif
+}
 int main(void) {
+    own_loader();
     setvbuf(stdout, 0, _IONBF, 0);
     AddVectoredExceptionHandler(1, handler);
     HANDLE me = GetCurrentThread();
