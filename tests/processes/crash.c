@@ -8,6 +8,11 @@
 #include <string.h>
 
 static DWORD WINAPI idle(void *p) { (void)p; Sleep(100000); return 0; }
+#ifdef FAR_AWAY
+// 21 MB before the place where it stops: an offset there has seven digits.
+__asm__(".section .text$y, \"xr\"\n.space 0x1500000, 0xCC\n.text\n");
+__attribute__((section(".text$z")))
+#endif
 __declspec(noinline) void third(int *volatile *p) { **p = 7; }
 __declspec(noinline) void second(int *volatile *p) { third(p); Sleep(0); }
 int main(int argc, char **argv) {

@@ -26,6 +26,11 @@ for c in x86_64 i686; do
   want "$report" 'kernel32.dll$'
   "$mast" run "$c.exe" raise 2> /dev/null || true
   want "$(ls logs/*-"$c.exe"-*.mast.crash | tail -1)" '^With +1 2 abc'
+  # Far into a large module no digit of the place is lost, neither in the report nor in what is printed.
+  $c-w64-mingw32-gcc -O1 -Wall -static -DFAR_AWAY ../../../tests/processes/crash.c -o "far-$c.exe"
+  "$mast" run "far-$c.exe" 2> "far-$c.txt" || true
+  want "far-$c.txt" "far-$c.exe \+ 0x015[0-9a-f]{5}\."
+  want "$(ls logs/*-"far-$c.exe"-*.mast.crash)" "^At +[0-9a-f]+  far-$c.exe \+ 015[0-9a-f]{5}"
 done
 # A program's way there: third, second and main.
 [ "$(sed -n '/^Calls/,/^$/p' "$(ls logs/*-x86_64.exe-*.mast.crash | head -1)" | grep -c 'x86_64.exe + ')" -ge 5 ] || { echo "FAIL: the calls"; failed=$((failed + 1)); }
