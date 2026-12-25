@@ -267,7 +267,8 @@ BOOL mast_is_gone(NSString *path) {
 
 // A container's list, one process at a time.
 static int lock_list(NSString *place) {
-    int f = open([[place stringByAppendingPathComponent:@".mast.bundles.lock"] fileSystemRepresentation], O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int f = -1;
+    for (int i = 0; f < 0 && i < 8; i++) f = open([[place stringByAppendingPathComponent:@".mast.bundles.lock"] fileSystemRepresentation], O_RDWR | O_CREAT | O_CLOEXEC, 0600); // see `opened` in tape.c
     if (f >= 0) flock(f, LOCK_EX);
     return f;
 }

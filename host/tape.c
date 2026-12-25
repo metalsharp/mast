@@ -1024,8 +1024,16 @@ static u64 from_code(u64 what, u64 *safepoint) {
 
 #define PATH2(name, id, args, first, second, call) u64 tape_##name args { return off() ? (u64)(int64_t)(call) : ANSWER32(id, first, second, call); }
 extern u64 mast_open(u64 path, u64 flags, u64 mode), mast_openat(u64 fd, u64 path, u64 flags, u64 mode), mast_fcntl(u64 fd, u64 what, u64 a), mast_ioctl(u64 fd, u64 what, u64 a);
-PATH2(open, T_OPENFILE, (u64 path, u64 flags, u64 mode), flags, 0, mast_open(path, flags, mode))
-PATH2(openat, T_OPENAT, (u64 fd, u64 path, u64 flags, u64 mode), fd, flags, mast_openat(fd, path, flags, mode))
+// Of several processes that make one file at the same moment, macOS tells some that there is no such file, though it is there then:
+// with O_CREAT and without O_EXCL they ask again. In a folder that is gone that stays the answer.
+static u64 opened(u64 at, u64 path, u64 flags, u64 mode, int there) {
+    for (int i = 0;; i++) {
+        u64 r = there ? mast_openat(at, path, flags, mode) : mast_open(path, flags, mode);
+        if ((int32_t)r != -1 || errno != ENOENT || (flags & (O_CREAT | O_EXCL)) != O_CREAT || i == 8) return r;
+    }
+}
+PATH2(open, T_OPENFILE, (u64 path, u64 flags, u64 mode), flags, 0, opened(0, path, flags, mode, 0))
+PATH2(openat, T_OPENAT, (u64 fd, u64 path, u64 flags, u64 mode), fd, flags, opened(fd, path, flags, mode, 1))
 PATH2(close, T_CLOSE, (u64 fd), fd, 0, close((int)fd))
 PATH2(dup, T_DUP, (u64 fd), fd, 0, dup((int)fd))
 PATH2(ftruncate, T_FTRUNCATE, (u64 fd, u64 size), fd, size, ftruncate((int)fd, (off_t)size))

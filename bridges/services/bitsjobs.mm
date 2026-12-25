@@ -31,10 +31,16 @@ static const std::string &folder() {
 }
 static std::string file_of(const GUID &id, const char *kind) { return folder() + "/" + narrow(guid_text(id).c_str()) + kind; }
 
+// A file for a lock. Of several processes that make it at the same moment macOS tells some that there is none, so they ask again.
+static int lock_file(const char *path) {
+    int f = -1;
+    for (int i = 0; f < 0 && i < 8; i++) f = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    return f;
+}
 // One lock for all jobs, held for the moment of a change.
 struct Lock {
     int f;
-    Lock() : f(open((folder() + "/jobs.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644)) { if (f >= 0) while (flock(f, LOCK_EX) && errno == EINTR); }
+    Lock() : f(lock_file((folder() + "/jobs.lock").c_str())) { if (f >= 0) while (flock(f, LOCK_EX) && errno == EINTR); }
     ~Lock() { if (f >= 0) close(f); }
 };
 
@@ -427,11 +433,11 @@ static void queue() {
             if (!wants) continue;
             { std::lock_guard g(running_lock); if (running.count(key(j.id))) { active += j.priority != 0; continue; } }
             if (j.priority && active) continue;
-            int job_lock = open(file_of(j.id, ".run").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644), background = -1;
+            int job_lock = lock_file(file_of(j.id, ".run").c_str()), background = -1;
             if (job_lock < 0) continue;
             if (flock(job_lock, LOCK_EX | LOCK_NB)) { close(job_lock); active += j.priority != 0; continue; }
             if (j.priority) {
-                background = open((folder() + "/background.run").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+                background = lock_file((folder() + "/background.run").c_str());
                 if (background < 0 || flock(background, LOCK_EX | LOCK_NB)) { if (background >= 0) close(background); close(job_lock); active++; continue; }
                 active++;
             }

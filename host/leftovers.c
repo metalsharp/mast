@@ -66,7 +66,8 @@ static void *leftovers(void *now) {
     int parent = open(place && *place && strlen(place) < 56 ? place : "/tmp/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (parent < 0) return NULL;
     // The time of this file says when it was done last, and its lock that someone is at it.
-    int last = openat(parent, "mast-leftovers", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int last = -1;
+    for (int i = 0; last < 0 && i < 8; i++) last = openat(parent, "mast-leftovers", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600); // see `opened` in tape.c
     struct stat s;
     if (last >= 0 && !flock(last, LOCK_EX | LOCK_NB) && !fstat(last, &s) && s.st_uid == getuid() && (now || !s.st_size || time(NULL) - s.st_mtimespec.tv_sec >= EVERY)) {
         pwrite(last, "1", 1, 0);
