@@ -384,9 +384,25 @@ static void termination(void) {
     CHECK(finish(&pi) == 7);
 }
 
+static DWORD WINAPI lent(void *more) { return 2 + (DWORD)(ULONG_PTR)more; }
 static void suspended(void) {
     PROCESS_INFORMATION pi;
     CHECK(start(L"exit 5", CREATE_SUSPENDED, NULL, FALSE, NULL, NULL, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 300) == WAIT_TIMEOUT);
+    // A launcher starts a thread in it before it lets it go on: that runs to its end, and the program goes on waiting.
+    PROCESS_BASIC_INFORMATION basic;
+    char *base = NULL;
+    SIZE_T had = 0;
+    DWORD given = 0;
+    CHECK(!NtQueryInformationProcess(pi.hProcess, ProcessBasicInformation, &basic, sizeof basic, NULL));
+    CHECK(ReadProcessMemory(pi.hProcess, (char *)basic.PebBaseAddress + 2 * sizeof(void *), &base, sizeof base, &had) && base);
+    HANDLE t = CreateRemoteThread(pi.hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)(void *)(base + ((char *)lent - (char *)GetModuleHandleW(NULL))), (void *)40, 0, NULL);
+    CHECK(t != NULL);
+    CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(t, &given));
+    if (given != 42) printf("  the thread gave %#lx\n", given);
+    CHECK(given == 42);
+    CloseHandle(t);
     CHECK(WaitForSingleObject(pi.hProcess, 300) == WAIT_TIMEOUT);
     CHECK(ResumeThread(pi.hThread) == 1);
     CHECK(finish(&pi) == 5);
