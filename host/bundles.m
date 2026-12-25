@@ -104,7 +104,11 @@ static NSDictionary *info_for(const entry *e, NSString *name, NSString *containe
         @"CFBundleInfoDictionaryVersion": @"6.0",
         @"CFBundleShortVersionString": @"1.0",
         @"CFBundleVersion": @"1",
+        #if defined(__x86_64__)
+        @"LSMinimumSystemVersion": @"15.0",
+#else
         @"LSMinimumSystemVersion": @"27.0",
+#endif
         @"LSUIElement": @YES,
         @"NSHighResolutionCapable": @YES,
         // The program's own words for the privacy prompts, whose app name is this app's.

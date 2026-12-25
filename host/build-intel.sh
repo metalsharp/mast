@@ -21,7 +21,7 @@ app=$version/Helpers/mast-host.app
 third=$work/third_party; [ -f "$third/bundle.txt" ] || third=$inputs/third_party
 third=${MAST_THIRD_PARTY:-$third}
 target=x86_64-apple-macos15.0
-compile() { clang -target $target -Wunguarded-availability "$@"; }
+compile() { clang -target $target -Wunguarded-availability ${MAST_VERSION:+"-DMAST_VERSION_TEXT=\"$MAST_VERSION\""} "$@"; }
 
 # What has to be there, all of it asked for before anything is built.
 missing=0
@@ -115,6 +115,8 @@ else echo "host/build-intel.sh: without Resources/Licenses, as src/mast-rattle o
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist resources/features resources/games.conf LICENSE "$version/Resources/"
+[ -z "${MAST_VERSION:-}" ] || plutil -replace CFBundleShortVersionString -string "$MAST_VERSION" "$version/Resources/Info.plist"
+plutil -replace LSMinimumSystemVersion -string 15.0 "$version/Resources/Info.plist"
 python3 -B tools/hive.py resources/registry.txt build/resources/system.hive
 python3 -B tools/hive.py resources/zones.txt build/resources/zones.hive
 cp -R build/resources/system build/resources/system.hive build/resources/zones.hive build/resources/signatures.db "$version/Resources/"
@@ -138,7 +140,7 @@ ln -s A "$framework/Versions/Current"
 for name in mast Headers Libraries Helpers Resources Bridges; do ln -s "Versions/Current/$name" "$framework/$name"; done
 
 # Everything gets an ad-hoc signature, which needs no certificate, no entitlement and nothing of the Keychain: under Rosetta memory that
-# is made into code needs no right of its own. MAST_SIGN_RELEASE names a certificate for a release. No other variable is looked at.
+# is made into code needs no right of its own. MAST_SIGN_RELEASE names a certificate for a release, and MAST_VERSION its number.
 # Apple notarizes only what has the hardened runtime, and that asks for the rights in host/intel/release.entitlements. They need no profile.
 cp host/Info.plist "$app/Contents/Info.plist"
 plutil -replace LSMinimumSystemVersion -string 15.0 "$app/Contents/Info.plist"
@@ -166,6 +168,7 @@ mkdir -p "$mastapp/Contents/MacOS" "$mastapp/Contents/Resources"
 compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include host/app.m -o "$mastapp/Contents/MacOS/Mast" -framework AppKit -framework UniformTypeIdentifiers
 cp "$work/Mast.icns" "$mastapp/Contents/Resources/Mast.icns"
 cp host/MastApp.plist "$mastapp/Contents/Info.plist"
+[ -z "${MAST_VERSION:-}" ] || plutil -replace CFBundleShortVersionString -string "$MAST_VERSION" "$mastapp/Contents/Info.plist"
 plutil -replace LSMinimumSystemVersion -string 15.0 "$mastapp/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string framework.mast.intel.app "$mastapp/Contents/Info.plist"
 [ -n "${MAST_SIGN_RELEASE:-}" ] || for key in CFBundleDocumentTypes UTImportedTypeDeclarations; do plutil -remove $key "$mastapp/Contents/Info.plist"; done

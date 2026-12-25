@@ -150,7 +150,10 @@ uint64_t mast_format_double(char *to, uint64_t room, uint64_t letter, uint64_t p
     return (uint64_t)(int64_t)snprintf(to, room, form, (int)precision, number);
 #pragma clang diagnostic pop
 }
-const char *mast_version(void) { return "0.1"; }
+#ifndef MAST_VERSION_TEXT
+#define MAST_VERSION_TEXT "0.1"
+#endif
+const char *mast_version(void) { return MAST_VERSION_TEXT; }
 const char *mast_strerror(uint32_t status) {
     static const char *const messages[] = {
         "There is no error.", "An argument isn't valid.", "There is no such file or folder.", "macOS doesn't allow access to a file or folder.",

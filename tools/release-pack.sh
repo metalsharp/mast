@@ -14,6 +14,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD number=${1:?which version, 0.2.0 for example}; shift
+export MAST_VERSION=$number
 [ $# -gt 0 ] || set -- arm64 x86_64
 : "${MAST_IDENTITY:?the signing certificate}"
 fail() { echo "release-pack.sh: $*" >&2; exit 1; }
@@ -32,10 +33,10 @@ whole() {
     diff -rq --exclude .blood "$part" "$tree/$part" > /dev/null || fail "$part changed since the full build: tools/dev build full"
   done
 }
-app() { # ARCH FRAMEWORK
-  MAST_BUILD=$1 MAST_FRAMEWORK=$2 MAST_VERSION=$number bash app/build.sh
-  codesign --verify --strict --deep build/app/Mast.app
-  ditto -c -k --keepParent build/app/Mast.app "$out/Mast-build-$1.zip"
+app() { # ARCH FRAMEWORK APP
+  MAST_BUILD=$1 MAST_FRAMEWORK=$2 bash app/build.sh
+  codesign --verify --strict --deep "$3"
+  ditto -c -k --keepParent "$3" "$out/Mast-build-$1.zip"
 }
 # Mono is in the framework and in third_party alike: as hard links it is in the archive once.
 mono() { # FRAMEWORK FOLDER
@@ -54,8 +55,8 @@ for arch in "$@"; do
   case $arch in
   arm64)
     whole
-    codesign --verify --strict --deep build/mast.framework
-    app arm64 "$root/build/mast.framework"
+    tools/dev build host    # the same core, with the release's number
+    app arm64 "$root/build/mast.framework" build/app/Mast.app
     cp -Rc build/mast.framework build/Mast.app "$to/"
     # The package without the core can be made again from these, by `tools/dev build host`.
     mkdir -p "$to/tree/build" "$to/third_party" "$to/engines"
@@ -73,7 +74,7 @@ for arch in "$@"; do
     mkdir -p "$release"
     MAST_SIGN_RELEASE=$MAST_IDENTITY bash host/build-intel.sh "$release/mast.framework" > /dev/null
     codesign --verify --strict --deep "$release/mast.framework"
-    app x86_64 "$release/mast.framework"
+    app x86_64 "$release/mast.framework" build/intel/app/Mast.app
     # For developers without a certificate, as the build is made to be.
     bash host/build-intel.sh > /dev/null
     mkdir -p "$to/intel/third_party"

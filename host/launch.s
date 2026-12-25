@@ -77,7 +77,10 @@ _mast_strerror:
     ret
 
 .cstring
-Lversion: .asciz "0.1"
+#ifndef MAST_VERSION_TEXT      // host/build.sh says it for a release
+#define MAST_VERSION_TEXT "0.1"
+#endif
+Lversion: .asciz MAST_VERSION_TEXT
 L0: .asciz "There is no error."
 L1: .asciz "An argument isn't valid."
 L2: .asciz "There is no such file or folder."

@@ -43,7 +43,7 @@ The script looks for all that it needs before it begins, and says what is missin
 | `tools/engines-intel.sh` | [Direct3D, Vulkan, OpenGL and OpenCL](#libraries-and-engines) | The package builds, without them |
 | mingw-w64, for x86-64 and i686 | Most suites' programs | The package builds, and those suites stop at once |
 
-Every binary gets an ad-hoc signature. `MAST_SIGN_RELEASE` names a certificate for a release, and no other variable is looked at. Memory that
+Every binary gets an ad-hoc signature. For a release `MAST_SIGN_RELEASE` names a certificate and `MAST_VERSION` its number. Memory that
 becomes code needs no entitlement under Rosetta, and the main build's one use of the Keychain, the key of its
 [translation cache](translator.md), isn't in this build, which translates nothing. `tests/intel/plain.sh` checks both.
 

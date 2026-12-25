@@ -19,6 +19,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "include/mast.h"
@@ -294,6 +296,9 @@ void mast_watch_update(void) {
     Dl_info self;
     if (!dladdr((void *)mast_watch_update, &self) || !self.dli_fname) return;
     NSString *framework = [[[NSString stringWithUTF8String:self.dli_fname] stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    // A Mast that runs from its disk image, or from the copy that macOS makes of what was downloaded, is gone soon.
+    struct statfs disk;
+    if (!test && ([framework containsString:@"/AppTranslocation/"] || (statfs([framework fileSystemRepresentation], &disk) == 0 && disk.f_flags & MNT_RDONLY))) return;
 
     // Mast.app, which has the framework in its Contents/Frameworks, or beside it in a build. macOS asks who may read a disk or the
     // Downloads folder for each program, and that one is the program the user knows. Without it the command does.

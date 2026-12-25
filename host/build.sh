@@ -16,7 +16,8 @@ version=$framework/Versions/A
 app=$version/Helpers/mast-host.app
 # What third_party/build.sh made: GnuTLS, SDL, FFmpeg and the others, see third_party_licensing.md.
 third=${MAST_THIRD_PARTY:-$root/build/third_party}
-compile() { clang -target arm64-apple-macos27.0 "$@"; }
+# MAST_VERSION is a release's number, for `mast version` and the framework's Info.plist.
+compile() { clang -target arm64-apple-macos27.0 ${MAST_VERSION:+"-DMAST_VERSION_TEXT=\"$MAST_VERSION\""} "$@"; }
 
 rm -rf build/host "$framework"
 mkdir -p build/host "$app/Contents/MacOS" "$version"/{Libraries,Headers,Resources,Helpers}
@@ -91,6 +92,7 @@ bash third_party/bundle.sh "$third" "$version"
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist resources/features resources/games.conf LICENSE "$version/Resources/"
+[ -z "${MAST_VERSION:-}" ] || plutil -replace CFBundleShortVersionString -string "$MAST_VERSION" "$version/Resources/Info.plist"
 bash third_party/licences.sh "$version/Resources/Licenses"
 python3 tools/hive.py resources/registry.txt build/resources/system.hive
 python3 tools/hive.py resources/zones.txt build/resources/zones.hive
@@ -157,6 +159,7 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -I include host/app.m -o "
   -framework AppKit -framework UniformTypeIdentifiers
 cp "$version/Resources/Mast.icns" "$mastapp/Contents/Resources/Mast.icns"
 cp host/MastApp.plist "$mastapp/Contents/Info.plist"
+[ -z "${MAST_VERSION:-}" ] || plutil -replace CFBundleShortVersionString -string "$MAST_VERSION" "$mastapp/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "${identifier#*.}.app" "$mastapp/Contents/Info.plist"
 xattr -cr "$mastapp"
 sign "$mastapp"
