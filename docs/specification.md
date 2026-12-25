@@ -787,6 +787,11 @@ monitor's, also for one thread or window (`look.rt`, `k_actctx.rt`). `tests/gui/
   word with `notify`; each game hears it on a thread of its own, so also while the others hang, and ends as by `TerminateProcess`. A game is
   what `choices.rt` takes for one, but for the launchers' own folders. The panel that names the keys lets clicks through and never
   becomes the key window. `tests/processes/quit.sh`.
+- **Quit ends the whole program** (`quit.rt`). A program can be several processes, and its window a helper's, as Steam's is. The windows are asked
+  to close; once none is left, the first process of the program is told that the session ends, and what still runs after 20 seconds is ended,
+  the first process before its helpers, since it would start those anew. `tests/processes/together.sh`.
+- **Shared memory of programs that were force quit** goes from the temporary folder by itself (`host/leftovers.c`): a program's start looks for it,
+  once an hour at most, and takes away what no process has open. `tests/processes/leftovers.sh`.
 
 ### Copying and choosing files
 

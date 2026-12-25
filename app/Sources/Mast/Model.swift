@@ -57,6 +57,8 @@ final class Model {
     var trouble: String? { didSet { remedy = nil } }
     var remedy: Remedy?
     var starting: Starting?
+    /// Steam is being quit for something that can't be done while it runs.
+    var quitsSteam = false
     /// The boxes that a person opened, and the launchers whose installers they went to get.
     var unfolded: Set<String> = []
     var fetched: Set<Launcher> = []

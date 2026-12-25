@@ -1,6 +1,7 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -39,13 +40,34 @@ public enum Hosts {
     }
 
     /// Whether a program runs in a container: one with a file open in it, or started from it.
-    static func use(_ container: URL, id: String) -> Bool {
+    static func use(_ container: URL, id: String) -> Bool { !running(in: container, id: id).isEmpty }
+
+    static func running(in container: URL, id: String) -> [Host] {
         let root = Files.real(container).path + "/"
-        return running().contains { host in
+        return running().filter { host in
             // Where macOS doesn't say what a process has open, it may be this container's.
             guard let files = host.files else { return true }
             return files.contains { $0.hasPrefix(root) } || arguments(of: host.id).contains { $0.hasPrefix(root) || $0 == id }
         }
+    }
+
+    /// The path in Windows of the program that a process runs, from the record that each keeps of itself for the others: `R_PATH` in
+    /// runtime/src/peers.rt. A record that an earlier process with the same number left is older than this one.
+    static func program(of id: pid_t, in temporary: URL = FileManager.default.temporaryDirectory) -> String? {
+        var info = proc_bsdinfo()
+        guard proc_pidinfo(id, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { return nil }
+        let name = "r" + String(format: "%08x", id), started = info.pbi_start_tvsec
+        return Files.names(in: temporary).filter { $0.hasPrefix("mast-") }.compactMap { folder in
+            Files.data(temporary.appending(path: "\(folder)/\(name)"), limit: 4096).flatMap { record($0, id: id, started: started) }
+        }.first
+    }
+    static func record(_ data: Data, id: pid_t, started: UInt64) -> String? {
+        guard data.count >= 64 else { return nil }
+        let word = { (at: Int) in data.dropFirst(at).prefix(8).reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) } }
+        // Units of 100 ns since 1601. The process that starts another writes its record a moment before.
+        guard word(0) == 0x43_5250_5453_414D, word(8) == UInt64(id), word(32) == 0, word(48) / 10_000_000 + 30 >= started + 11_644_473_600 else { return nil }
+        let text = data.dropFirst(64).prefix(2 * Int(min(word(56), 1000)))
+        return text.isEmpty ? nil : String(data: text, encoding: .utf16LittleEndian)
     }
 
     static func path(of id: pid_t) -> String? {
@@ -104,7 +126,21 @@ public enum Hosts {
         }
         // The path is asked for again before each signal, as a number can belong to another process by then.
         func ours(_ id: pid_t) -> Bool { path(of: id).map { of($0) } ?? false }
-        let ids = running().map(\.id).filter(ours)
+        return end(running().map(\.id).filter(ours), while: ours)
+    }
+
+    /// Quits the programs of a container as the Dock would, so that they can still write what they keep, and ends what is left after a
+    /// while. Says whether nothing of it runs any more.
+    static func quit(in container: URL, id: String, patience: Int = 26) -> Bool {
+        let all = { running(in: container, id: id).map(\.id) }
+        for host in all() { NSRunningApplication(processIdentifier: host)?.terminate() }
+        for _ in 0..<patience * 5 where !all().isEmpty { usleep(200_000) }
+        // One that another starts meanwhile is there at the next look.
+        for _ in 0..<3 where !all().isEmpty { _ = end(all()) { path(of: $0)?.contains("/Helpers/mast-host") ?? false } }
+        return all().isEmpty
+    }
+
+    private static func end(_ ids: [pid_t], while ours: (pid_t) -> Bool) -> Int {
         for id in ids where ours(id) { kill(id, SIGTERM) }
         for _ in 0..<20 where ids.contains(where: ours) { usleep(100_000) }
         for id in ids where ours(id) { kill(id, SIGKILL) }

@@ -135,11 +135,17 @@ extension Model {
     func addToSteam(_ library: URL) {
         guard let steam = launcher(.steam) else { return }
         Task {
+            if let running = await steamInTheWay(steam) { return fail(running, .quitSteam(.library(library))) }
             let problem = await giveSteam(library, steam)
             trouble = problem
             if problem == nil { said = L("library.added") }
             look()
         }
+    }
+
+    /// What to say if something runs in Steam's container.
+    private func steamInTheWay(_ steam: Launcher.Installed) async -> String? {
+        switch (try? await Command.aside { SteamState(steam).use() }) ?? .none { case .steam: L("library.running"); case .other: L("library.busy"); case .none: nil }
     }
 
     /// Gives what went wrong as a text.
@@ -230,6 +236,11 @@ extension Model {
         (moved, trouble) = ([], nil)
         moving = ("", 0)
         Task {
+            // Asked before anything is copied, so that nothing is done by halves.
+            if let steam, !libraries.isEmpty || games.contains(where: { $0.store == .steam }), let running = await steamInTheWay(steam) {
+                moving = nil
+                return fail(running, .quitSteam(.takeOver))
+            }
             var count = 0, notes: [String] = [], changed = settings, own: [OwnGame] = [], added: [String] = []
             @MainActor func keep(_ game: OldGame, _ folder: URL) {
                 count += 1

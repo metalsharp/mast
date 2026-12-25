@@ -196,4 +196,22 @@ struct Hive {
         #expect(Hosts.arguments(of: child.processIdentifier).last == "20")
         #expect(Hosts.arguments(of: -5).isEmpty)
     }
+
+    /// Each process keeps a record of the program that it runs, see runtime/src/peers.rt.
+    @Test func readsWhichProgramAProcessRuns() throws {
+        func record(_ words: [Int: UInt64], _ path: String) -> Data {
+            var data = Data(count: 64)
+            for (at, word) in words { for k in 0..<8 { data[at + k] = UInt8(truncatingIfNeeded: word >> (8 * UInt64(k))) } }
+            return data + path.data(using: .utf16LittleEndian)! + Data(count: 100)
+        }
+        let path = "C:\\Program Files (x86)\\Steam\\steam.exe", started: UInt64 = 1_800_000_000, born = (started + 11_644_473_600) * 10_000_000
+        let words: [Int: UInt64] = [0: 0x43_5250_5453_414D, 8: 77, 32: 0, 48: born, 56: UInt64(path.utf16.count)]
+        #expect(Hosts.record(record(words, path), id: 77, started: started) == path)
+        #expect(Hosts.record(record(words, path), id: 78, started: started) == nil)
+        // What a process left that had the same number long before, one that ended, and no record.
+        #expect(Hosts.record(record(words.merging([48: born - 600_000_000]) { $1 }, path), id: 77, started: started) == nil)
+        #expect(Hosts.record(record(words.merging([32: 1]) { $1 }, path), id: 77, started: started) == nil)
+        #expect(Hosts.record(Data(count: 4096), id: 0, started: 0) == nil)
+        #expect(Hosts.record(Data(), id: 77, started: started) == nil)
+    }
 }

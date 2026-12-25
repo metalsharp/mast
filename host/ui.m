@@ -1052,7 +1052,7 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     static uint64_t asked;
     uint64_t now = ++asked;
     to_runtime(EV_QUIT, 0, 0, 0, 0, 0);
-    for (uint64_t turn = 1; turn <= 40; turn++)
+    for (uint64_t turn = 1; turn <= 45; turn++)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(turn * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (now == asked) to_runtime(EV_QUIT, 0, turn, 0, 0, 0); });
     return NSTerminateCancel;
 }
@@ -1715,8 +1715,9 @@ volatile int mast_trace_waits;
 
 void mast_ui_main(void) {
     // MAST_JIT_STATS=N tells the translator's counts every N seconds, for programs that show no window yet too.
-    extern void mast_count_frames(void);
+    extern void mast_count_frames(void), mast_leftovers(void);
     mast_count_frames();
+    mast_leftovers();
     const char *every = getenv("MAST_JIT_STATS");
     if (every && atoi(every) > 1) { pthread_t t; pthread_create(&t, NULL, tell_counts, (void *)(intptr_t)atoi(every)); pthread_detach(t); }
     // Before the program's own thread shows a window, which looks at it.

@@ -142,6 +142,9 @@ Mullion's detailed log and the display log go to `~/Library/Logs/Mast`. D3DMetal
 Settings has "Migrate from MetalSharp-Wine", "Migrate from CrossOver" and "Another folder". The app lists what is there with sizes, and
 the person chooses. The old app's folder is only read: nothing in it is changed, moved or deleted, and a test compares it before and after.
 
+Steam in Mast has to be closed for it, as it writes its own list of libraries when it ends. If it still runs, also without a window, the app says
+so before it copies anything, and "Quit and continue" closes it and goes on.
+
 | What | What becomes of it |
 | --- | --- |
 | A Steam library outside the old app's folder | Stays where it is and becomes a library of the Steam in Mast |

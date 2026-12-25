@@ -54,6 +54,7 @@ compile -Wall -Werror -O2 -I . -c host/lock.c -o build/host/lock.o
 compile -Wall -Werror -Wno-deprecated-declarations -O2 -I . -c host/tape.c -o build/host/tape.o
 compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 compile -Wall -Werror -O2 -I . -c host/logs.c -o build/host/logs.o
+compile -Wall -Werror -O2 -c host/leftovers.c -o build/host/leftovers.o
 compile -Wall -Werror -O2 -c host/home.c -o build/host/home.o
 compile -Wall -Werror -O2 -I . -c host/arm.c -o build/host/arm-signals.o
 compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o

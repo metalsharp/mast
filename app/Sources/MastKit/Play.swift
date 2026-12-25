@@ -55,7 +55,11 @@ public struct SteamState: Sendable {
 
     public func runs() -> Bool {
         let folder = Files.real(steam.program.deletingLastPathComponent()).path + "/", program = Files.real(steam.program).path
-        return Hosts.running().contains { host in
+        let root = Files.real(steam.root).path + "/"
+        // A game that Steam started has Steam's arguments, and may still run when Steam doesn't.
+        let known = folder.hasPrefix(root) ? "c:\\" + folder.dropFirst(root.count).replacingOccurrences(of: "/", with: "\\").lowercased() : nil
+        return Hosts.running(in: steam.root, id: steam.container).contains { host in
+            if let known, let runs = Hosts.program(of: host.id)?.lowercased() { return runs.hasPrefix(known) && !runs.hasPrefix(known + "steamapps\\") }
             if (host.files ?? []).contains(where: { $0.hasPrefix(folder) && !$0.hasPrefix(folder + "steamapps/") }) { return true }
             return Hosts.arguments(of: host.id).contains { $0.caseInsensitiveCompare(program) == .orderedSame }
         }
@@ -66,6 +70,9 @@ public struct SteamState: Sendable {
         if runs() { return .steam }
         return Hosts.use(steam.root, id: steam.container) ? .other : .none
     }
+
+    /// Quits Steam and what else runs in its container. It takes up to half a minute, so it isn't for the main thread.
+    public func quit() -> Bool { Hosts.quit(in: steam.root, id: steam.container) }
 
     /// Steam writes the number of who is signed in to the registry, and 0 when nobody is. Only whether there is one is looked at. One that
     /// was there before `date` can be from a Steam that was stopped.

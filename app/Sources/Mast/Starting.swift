@@ -19,6 +19,9 @@ struct Starting: Equatable, Identifiable {
 /// The next step when something failed.
 enum Remedy: Equatable {
     case engine(String), launcher(Launcher), library(URL), framework
+    /// Steam and what else runs in its container is quit, and then what it was in the way of goes on.
+    case quitSteam(Then)
+    enum Then: Equatable { case library(URL), takeOver }
 }
 
 extension Model {
@@ -47,12 +50,31 @@ extension Model {
     func fail(_ text: String, _ next: Remedy? = nil) { (trouble, remedy) = (text, next) }
 
     func follow(_ remedy: Remedy) {
+        if case .quitSteam(let then) = remedy { return quitSteam(then) }
         trouble = nil
         switch remedy {
         case .engine(let id): section = .games; game = id
         case .launcher(let launcher): open(.games); settings.shelf = launcher.rawValue
         case .library(let library): addToSteam(library)
         case .framework: open(.settings); unfolded.insert("settings")
+        case .quitSteam: break
+        }
+    }
+
+    /// The message stays until Steam is gone, which takes some seconds.
+    private func quitSteam(_ then: Remedy.Then) {
+        guard let steam = launcher(.steam), !quitsSteam else { return }
+        quitsSteam = true
+        stopWaiting()
+        Task {
+            let gone = (try? await Command.aside { SteamState(steam).quit() }) ?? false
+            quitsSteam = false
+            guard gone else { return fail(L("library.stays"), .quitSteam(then)) }
+            trouble = nil
+            switch then {
+            case .library(let library): addToSteam(library)
+            case .takeOver: takeOver()
+            }
         }
     }
 }
@@ -97,7 +119,8 @@ struct Trouble: View {
     var body: some View {
         if let trouble = model.trouble {
             StateCard(title: L("trouble.title"), text: trouble, sign: .mark(.empty), lit: true) {
-                if let remedy = model.remedy { Button(title(remedy)) { model.follow(remedy) }.buttonStyle(SkeletonButton(kind: .main)) }
+                if model.quitsSteam { Spinner() }
+                if let remedy = model.remedy { Button(title(remedy)) { model.follow(remedy) }.buttonStyle(SkeletonButton(kind: .main)).disabled(model.quitsSteam) }
                 Button(L("trouble.close")) { model.trouble = nil }.buttonStyle(SkeletonButton(kind: .light))
             }
         }
@@ -108,6 +131,7 @@ struct Trouble: View {
         case .launcher(let launcher): L("store.absent", launcher.name)
         case .library: L("library.add")
         case .framework: L("framework.choose")
+        case .quitSteam: L("library.quit")
         }
     }
 }
