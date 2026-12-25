@@ -102,7 +102,7 @@ static void tell(const char *name, long fast, long slow) {
     else if (fast == 0) printf("%s: never by a template\n", name);
 }
 
-// For 32-bit code: x87 as each line starts, in the order of the state from CPU_X87_CONTROL. Mostly a few doubles or
+// x87 as each line starts, in the order of the state from CPU_X87_CONTROL. Mostly a few doubles or
 // floats, as its instructions leave them, with the precision that Windows, Direct3D or a C runtime sets.
 static uint64_t x87[24];
 static int all_wide;
@@ -167,7 +167,8 @@ static void prepare(uint64_t *state, const uint8_t *code, size_t size, const uin
     state[CPU_FLAGS / 8] = flags;
     state[CPU_MXCSR / 8] = mxcsr;
     state[CPU_X87_CONTROL / 8] = 0x37F;
-    if (up) memcpy(state + CPU_X87_CONTROL / 8, x87, sizeof x87);
+    memcpy(state + CPU_X87_CONTROL / 8, x87, sizeof x87);
+    state[CPU_X87_FORMS / 8] = 0;
     memcpy((uint8_t *)state + VECTORS, vectors, 0x100);
     state[CPU_PAGES / 8] = (uint64_t)pages;
     state[CPU_OPCODES / 8] = (uint64_t)x86_opcodes;
@@ -181,10 +182,10 @@ int main(void) {
     long each = getenv("EACH") ? atol(getenv("EACH")) : 0, left = 0, fast = 0, slow = 0;
     char name[32] = "", before[32] = "";
     long loaded = 0;
+    // WIDE has every instruction of x87 translated in the form for numbers that aren't doubles.
+    extern uint64_t x86_wide_from(uint64_t all);
+    if (getenv("WIDE")) x86_wide_from(1), all_wide = 1;
     if (getenv("NARROW")) {
-        // WIDE has every instruction of x87 translated in the form for numbers that aren't doubles.
-        extern uint64_t x86_wide_from(uint64_t all);
-        if (getenv("WIDE")) x86_wide_from(1), all_wide = 1;
         open_low_memory();
         x86_mode(1);
         CODE = 0x40001000;
@@ -241,7 +242,7 @@ int main(void) {
         uint64_t mxcsr = controls[rand() % (sizeof controls / sizeof controls[0])];
         // For ldmxcsr, and one with a bit that has to be 0.
         for (int i = 0; i < 16; i++) { uint32_t v = i == 15 ? 0x11F80 : (uint32_t)controls[i % (sizeof controls / sizeof controls[0])]; memcpy(data + 0x1100 + 4 * i, &v, 4); }
-        if (up) {
+        {
             // For fldcw.
             static const uint16_t words[16] = {0x27F, 0x27F, 0x27F, 0x7F, 0x7F, 0x7F, 0x37F, 0x37F, 0xE7F, 0xE7F, 0xC7F, 0x67F, 0xA7F, 0x17F, 0x27E, 0x27F};
             memcpy(data + 0x1140, words, sizeof words);
@@ -316,7 +317,7 @@ int main(void) {
         bad |= other_flags != 0;
         bad |= one[CPU_MXCSR / 8] != two[CPU_MXCSR / 8];
         // All of x87 but C1, and but what empty registers had.
-        for (int i = 0; up && i < 24; i++) {
+        for (int i = 0; i < 24; i++) {
             int at = CPU_X87_CONTROL / 8 + i;
             uint64_t other = one[at] ^ two[at];
             if (i == 1) other &= ~0x200ull;

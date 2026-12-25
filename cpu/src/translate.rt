@@ -1027,7 +1027,7 @@ impl T {
 
     /// An address that was reckoned from where the guest's code is, in register `d`: with `fixed` in four words that move to
     /// another base with it. It needn't be in the image: protected code makes some far outside, and adds the rest.
-    fn guest_constant(&mut self, d: u64, value: u64) {
+    pub fn guest_constant(&mut self, d: u64, value: u64) {
         if !self.fixed || self.low { self.constant(d, value); return; }
         if self.relocation_count >= 64 { self.fail = true; return; }
         // The four words stay together, and where it says.
@@ -1099,12 +1099,14 @@ impl T {
         if insn.base == RIP_BASE {
             self.guest_constant(AT, insn.displacement);
         } else if insn.base != NO_REGISTER {
-            if insn.index != NO_REGISTER { self.put(add_sub(true, false, false, AT, host(insn.base), host(insn.index), LSL, insn.scale)); }
-            else if insn.displacement == 0 { self.put(mov(true, AT, host(insn.base))); }
-            else { self.add_constant(AT, host(insn.base), insn.displacement, T1); }
+            let base = float_stack::unparked(self, insn.base, AT);
+            if insn.index != NO_REGISTER { let index = float_stack::unparked(self, insn.index, T2); self.put(add_sub(true, false, false, AT, base, index, LSL, insn.scale)); }
+            else if insn.displacement == 0 { self.put(mov(true, AT, base)); }
+            else { self.add_constant(AT, base, insn.displacement, T1); }
             if insn.index != NO_REGISTER && insn.displacement != 0 { self.add_constant(AT, AT, insn.displacement, T1); }
         } else if insn.index != NO_REGISTER {
-            self.put(logic(true, ORR, false, AT, ZR, host(insn.index), LSL, insn.scale));
+            let index = float_stack::unparked(self, insn.index, T2);
+            self.put(logic(true, ORR, false, AT, ZR, index, LSL, insn.scale));
             if insn.displacement != 0 { self.add_constant(AT, AT, insn.displacement, T1); }
         } else if segment && insn.seg != 0 && insn.displacement < 0x1000 {
             // A field of the thread's block.
@@ -1297,11 +1299,13 @@ impl T {
     /// see `SPILL` in `host.s`, or MXCSR changes, so a later block sees by that that it is set.
     pub fn plain_mxcsr(&mut self, rip: u64) {
         if self.mxcsr_plain { return; }
-        if self.low { float_stack::disclaim(self); }
+        if self.low || !self.alternate { float_stack::disclaim(self); }
         if self.alternate {
             self.put(read_control(T1));
             let at = self.c.here();
             self.put(0);
+            // x87's arithmetic in 64-bit code leaves FPCR 0, so nothing else has to look for that.
+            if !self.low { float_stack::disclaim(self); }
             self.put(memory(3, LOAD, T1, STATE, MXCSR));
             self.put(movz(true, false, T2, 0x1F80, 0));
             self.put(logic(true, AND, true, T2, T2, T1, LSL, 0));
@@ -1651,9 +1655,15 @@ pub fn instruction(t: &mut T, insn: &Insn) -> bool { if insn.vex != 0 { wide::tr
 /// The same for one without a VEX prefix, or for one that does with it what it does without, but for the upper half, which
 /// is `wide`'s, and with a first source of its own.
 pub fn unprefixed(t: &mut T, insn: &Insn) -> bool {
-    if insn.op == ops::X87 { t.mmx = 0; return insn.low && !shortened(insn) && float_stack::translate(t, insn); }
-    if insn.mmx { return insn.low && !shortened(insn) && float_stack::mmx(t, insn); }
-    if insn.op == ops::EMMS { return insn.low && float_stack::emms(t, insn); }
+    if insn.op == ops::X87 || insn.mmx {
+        // Their registers are where the upper halves are, see `wide`.
+        t.uppers = [wide::NONE; 8];
+        if shortened(insn) { return false; }
+        if insn.mmx { return float_stack::mmx(t, insn); }
+        t.mmx = 0;
+        return float_stack::translate(t, insn);
+    }
+    if insn.op == ops::EMMS { return float_stack::emms(t, insn); }
     if !operands_fit(insn) { return high_bytes(t, insn); }
     let size = insn.size;
     let wide = size == 3;
@@ -1828,7 +1838,7 @@ pub fn unprefixed(t: &mut T, insn: &Insn) -> bool {
             true
         }
         ops::LDMXCSR => {
-            if t.low { float_stack::disclaim(t); }
+            float_stack::disclaim(t);
             t.address(insn, true);
             t.check(insn, 2, READ);
             t.through(memory(2, LOAD, T3, AT, 0));
@@ -1848,7 +1858,7 @@ pub fn unprefixed(t: &mut T, insn: &Insn) -> bool {
             true
         }
         ops::STMXCSR => {
-            if t.low { float_stack::disclaim(t); }
+            float_stack::disclaim(t);
             t.address(insn, true);
             t.check(insn, 2, WRITE);
             // With what the host's arithmetic raised so far, as `SPILL` in `host.s` has it.
@@ -3235,13 +3245,10 @@ pub fn ending(t: &mut T, insn: &Insn) -> bool {
             t.put(memory(3, LOAD, 16, STATE, DIRECT));
             let none = t.here();
             t.put(0);
-            let mut full = 0u64;
-            if insn.low {
-                // The runtime sees numbers of 80 bits in x87, which they have outside `x86_run`.
-                t.put(memory(3, LOAD, T1, STATE, X87_TAGS));
-                full = t.here();
-                t.put(0);
-            }
+            // The runtime sees numbers of 80 bits in x87, which they have outside `x86_run`.
+            t.put(memory(3, LOAD, T1, STATE, if insn.low { X87_TAGS } else { crate::state::X87_FORMS }));
+            let full = t.here();
+            t.put(0);
             t.guest_constant(AT, next);
             t.put(branch_link_register(16));
             let refused = t.here();
@@ -3249,7 +3256,7 @@ pub fn ending(t: &mut T, insn: &Insn) -> bool {
             t.leave(next, EXIT_BRANCH);
             let slow = t.here();
             patch(none, branch_zero(none, slow, 16, false));
-            if full != 0 { patch(full, branch_zero(full, slow, T1, true)); }
+            patch(full, branch_zero(full, slow, T1, true));
             patch(refused, branch_zero(refused, slow, 16, true));
             t.stop(next, crate::state::SYSCALL);
             true
@@ -3463,6 +3470,7 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
         t.split = false;
         t.at_held = 0;
         t.steady = false;
+        if t.stack.parked && insn.op != ops::X87 { t.settle(); }
         if branches(insn.op) { t.release(); }
         // One more turn, if as many instructions fit again.
         let again = insn.op == ops::JCC && insn.wrap(insn.next.wrapping_add(insn.imm)) == rip && turns < MOST_TURNS

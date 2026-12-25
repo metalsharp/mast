@@ -322,6 +322,8 @@ exact:
 - **How an instruction gets its wide form.** It starts with doubles. If it goes to the interpreter 1,024 times within a tenth of a
   second, its address is noted and its block is translated again, with the wide form from there on. `x86_wide_from` does that for all, for
   tests.
+- **64-bit programs** have it too, with MMX, though few use it: Microsoft's compiler has neither there, others do for `long double`. The
+  templates need the places of r8 to r12, so a run of such instructions puts those aside and brings them back after it.
 - **SSE's rounding.** The Mac's processor has one rounding mode for both units. A program may set SSE's to *toward zero* for its
   conversions and leave it so, while x87 goes on rounding to the nearest. Mast switches the mode as one unit follows the
   other. Mirror's Edge is such a program.
@@ -338,6 +340,9 @@ Nanoseconds a pass of small loops, on an M6 (`fsin` and `fpatan`: one call):
 | `fsin` | 286 | 80 | | 80 | 282 | 81 |
 | `fpatan` | 2,053 | 111 | | 111 | 2,050 | 111 |
 | `pow` of a C runtime | 1,452 | 392 | | 380 | 1,526 | 374 |
+
+In a 64-bit program, where all of it went to the interpreter until 25 December 2026: an x87 loop took 96 ns a round and takes 12, a
+round of five MMX instructions 95 and 10, and x87 that takes turns with SSE 109 and 11.
 
 The functions are series in fixed point with 126 bits behind the point, so what they give is the true result rounded once, but for
 about one number in 2^50. With 24 bits the matrix took 218 ns and takes 35. The matrix with 64 bits became slower: few of its numbers aren't doubles, but its

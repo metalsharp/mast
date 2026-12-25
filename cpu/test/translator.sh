@@ -45,6 +45,13 @@ SHORT=1 "$out/blocks" < "$out/kept.txt"
 python3 "$here/blocks.py" 1 1 shuffles > "$out/shuffles.txt"
 "$out/blocks" < "$out/shuffles.txt"
 MAST_NO_AFP=1 EACH=50 "$out/blocks" < "$out/each.txt"
+# x87 in the form for numbers that aren't doubles, which otherwise only comes after a while.
+WIDE=1 "$out/blocks" < "$out/blocks.txt"
+WIDE=1 AHEAD=1 MOVED=1 "$out/blocks" < "$out/blocks.txt"
+grep -E '=(f|x87|mm_)' "$out/each.txt" > "$out/x87.txt"
+EACH=60 "$out/blocks" < "$out/x87.txt"
+WIDE=1 EACH=60 "$out/blocks" < "$out/x87.txt"
+MAST_NO_AFP=1 EACH=40 "$out/blocks" < "$out/x87.txt"
 MAST_CODE_CACHE=4 "$out/changes" 5000
 "$out/ahead"
 "$out/atomics" 10000
@@ -63,7 +70,6 @@ python3 "$here/blocks.py" $((count * 4)) "$seed" kept > "$out/kept.txt"
 "$out/blocks" < "$out/kept.txt"
 python3 "$here/blocks.py" 10 "$seed" each > "$out/narrow-each.txt"
 EACH=10 "$out/blocks" < "$out/narrow-each.txt"
-# The same with x87 in the form for numbers that aren't doubles, which otherwise only comes after a while.
 WIDE=1 "$out/blocks" < "$out/narrow.txt"
 WIDE=1 AHEAD=1 "$out/blocks" < "$out/narrow.txt"
 grep -E '=(f|x87)' "$out/narrow-each.txt" > "$out/narrow-x87.txt"

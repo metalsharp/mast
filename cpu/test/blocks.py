@@ -640,12 +640,18 @@ X87_LEFT = {"fld_m80": (0xDB, "m", 5, 10, 1), "fstp_m80": (0xDB, "m", 7, 10, -1)
             "fxam": (0xD9, "r", 0xE5, 0, 0), "ffree": (0xDD, "i", 0xC0, 0, 0), "fincstp": (0xD9, "r", 0xF7, 0, 0), "fninit": (0xDB, "r", 0xE3, 0, 0)}
 
 
-def x87(r, name, used=8):
+# In 64-bit code: r9 and r12 as rbx, and r10 0, for addresses made of registers whose places x87's templates use.
+OTHER_BASES = [0x49, 0x89, 0xD9, 0x49, 0x89, 0xDC, 0x41, 0xBA, 0, 0, 0, 0]
+
+
+def x87(r, name, used=8, others=False):
     op, kind, number, size, _ = X87.get(name) or X87_LEFT[name]
     if kind == "m":
         disp = r.randrange(0, 0x70) & ~((size - 1 if size != 10 else 1) if r.random() < 0.9 else 0)
         # C1, bit 9 of the status word, isn't kept: and byte [ebx + disp + 1], FD.
-        return [op] + at_data(number, disp) + ([0x80] + at_data(4, disp + 1) + [0xFD] if name == "fnstsw_m16" else [])
+        how = r.randrange(5) if others else 4
+        first, tail = [([0x41], [1]), ([0x41], [4, 0x24]), ([0x42], [4, 0x13]), ([0x43], [4, 0x11]), ([], [3])][how]
+        return first + [op, 0x40 | number << 3 | tail[0]] + tail[1:] + [disp] + ([0x80] + at_data(4, disp + 1) + [0xFD] if name == "fnstsw_m16" else [])
     if name == "fnstsw_ax":
         return [op, number, 0x80, 0xE4, 0xFD]
     return [op, number + (r.randrange(max(1, min(8, used))) if kind == "i" else 0)]
@@ -691,8 +697,10 @@ def mmx(r, name):
     opcode, constant = MMX[name]
     general = name.startswith("mm_movd")
     memory = r.random() < 0.35
+    # Now and then all 64 bits of a register, or of memory.
+    wide = [0x48] if general and not NARROW and r.random() < 0.4 else []
     tail = at_data(r.randrange(8), r.randrange(0x70)) if memory else direct(r.randrange(8), r.choice([0, 1, 2, 5, 6, 7]) if general else r.randrange(8))
-    return [0x0F] + opcode + tail + (count if constant else [])
+    return wide + [0x0F] + opcode + tail + (count if constant else [])
 
 
 def mmx_run(r):
@@ -774,7 +782,8 @@ def beside(r, it):
 
 def x87_run(r):
     """A few of them, with as many registers in use as each needs, but for one now and then."""
-    code, used = [], 2
+    others = not NARROW and r.random() < 0.5
+    code, used = list(OTHER_BASES) if others else [], 2
     for _ in range(r.randrange(1, 14)):
         if r.random() < 0.04:
             # fldcw of one of the words that blocks.c has there, and fwait.
@@ -784,7 +793,10 @@ def x87_run(r):
         change = (X87.get(name) or X87_LEFT[name])[4]
         if (not 0 <= used + change <= 7 or used < 1 and change < 1) and r.random() < 0.95:
             continue
-        code += x87(r, name, used)
+        code += x87(r, name, used, others)
+        if not NARROW and r.random() < 0.15:
+            # r8 to r12 between them, which are to be there again: add r8, r9; mov r11, r12; lea r12, [r12]; xor r8, r11.
+            code += r.choice([[0x4D, 0x01, 0xC8], [0x4D, 0x89, 0xE3], [0x4D, 0x8D, 0x24, 0x24], [0x4D, 0x31, 0xD8]])
         used += change
     return code
 
@@ -1069,7 +1081,7 @@ def shuffles():
 
 
 def run(r):
-    parts = [compared(r) if r.random() < 0.12 else x87_run(r) if NARROW and r.random() < 0.2 else mmx_run(r) if NARROW and r.random() < 0.1 else (narrow_only(r) if NARROW else addressing(r)) if r.random() < (0.3 if NARROW else 0.1) else vex(r, r.choice(VEX)) if r.random() < 0.2 else beside(r, r.choice(BESIDE)) if r.random() < 0.03 else instruction(r) for _ in range(r.randrange(4, 40))]
+    parts = [compared(r) if r.random() < 0.12 else x87_run(r) if r.random() < (0.2 if NARROW else 0.1) else mmx_run(r) if r.random() < (0.1 if NARROW else 0.05) else (narrow_only(r) if NARROW else addressing(r)) if r.random() < (0.3 if NARROW else 0.1) else vex(r, r.choice(VEX)) if r.random() < 0.2 else beside(r, r.choice(BESIDE)) if r.random() < 0.03 else instruction(r) for _ in range(r.randrange(4, 40))]
     size = lambda part: len(part(0)) if callable(part) else len(part)
     code = []
     sites = []
@@ -1082,9 +1094,8 @@ def run(r):
 
 
 def main():
-    if NARROW:
-        WHOLE.update({n: lambda r, regs, n=n: x87(r, n) for n in X87})
-        WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
+    WHOLE.update({n: lambda r, regs, n=n: x87(r, n) for n in X87})
+    WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
     WHOLE.update({"vex%d.%d.%02x%s.%s" % (it[0], it[1], it[5], "" if it[6] is None else "/%d" % it[6], it[2]): lambda r, regs, it=it: vex(r, it) for it in VEX})
     WHOLE.update({"beside%x.%s" % (it[0] or 0, bytes(it[1]).hex()): lambda r, regs, it=it: beside(r, it) for it in BESIDE})
     WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies, "within": within, "kept": kept})

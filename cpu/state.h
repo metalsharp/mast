@@ -31,6 +31,8 @@
 // 0x2D8, 0x2E0 and 0x2E8 are the translator's own.
 // The upper halves of ymm0 to ymm15, after the shadow stack that the translator has from 0x800 to 0x1000.
 #define CPU_UPPERS 0x1000
+// Whether x87's registers may have doubles in the state, within 64-bit code: 0 for a state whose registers are set anew.
+#define CPU_X87_FORMS 0x1128
 #define CPU_SIZE 0x300
 
 #define STOP_SYSCALL 1

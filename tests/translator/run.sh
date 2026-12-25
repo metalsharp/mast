@@ -47,6 +47,11 @@ for kind in x86_64 i686; do
   MAST_INTERPRET=1 "$mast" run "$out/avx-$kind.exe" 6
 done
 
+# x87's registers across exceptions, system calls and other threads' contexts.
+x86_64-w64-mingw32-gcc -O1 -Wall -static "$here/x87.c" -o "$out/x87.exe"
+"$mast" run "$out/x87.exe"
+MAST_INTERPRET=1 "$mast" run "$out/x87.exe"
+
 # The cache: the first run translates ahead and waits for it, the second takes what it wrote.
 rm -rf "$MAST_TRANSLATIONS"
 for program in work.exe changes.exe; do

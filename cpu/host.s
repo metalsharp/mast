@@ -653,7 +653,7 @@ _x86_code_epoch:
     ldr x0, [x0, #176]
 1:  ret
 
-// The numbers of 80 bits of x87 in translated 32-bit code, for where they aren't doubles: see "Wide" in
+// The numbers of 80 bits of x87 in translated code, for where they aren't doubles: see "Wide" in
 // `src/float_stack.rt`. `x86_wide` is copied behind the exits of each part of the code store, so it has only branches
 // within itself, and `x86_wide_table` says where each routine starts.
 //

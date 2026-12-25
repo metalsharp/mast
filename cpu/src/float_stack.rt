@@ -1,7 +1,11 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Templates for x87, in 32-bit code alone: 64-bit code hardly has any, and has no free registers.
+//! Templates for x87, and for MMX.
+//!
+//! 32-bit code leaves the host's registers of r8 to r12 to them. 64-bit code hardly has any x87, and mostly some of its instructions
+//! in a row: before the first the five go to the state, and after the last they are back, see `start` and `flush`. An address made
+//! of one of them takes it from there, see `unparked`.
 //!
 //! The registers of x87 have 80 bits, but most of the numbers in them are doubles, or floats, and with the precision
 //! set to 53 or 24 bits, as Windows and Direct3D set it, what comes of those are doubles again. So a register of the
@@ -72,21 +76,27 @@ pub struct Stack {
     fit: bool,
     nearest: bool,
     pub claimed: bool,
-    /// The last instruction on numbers: its address, and its opcode from bit 32. Bit 63 says that there was one.
+    /// The last instruction on numbers: its address, and its opcode from bit 48. Bit 63 says that there was one.
     last: u64,
+    /// Whether the guest's r8 to r12 are in the state.
+    pub parked: bool,
 }
+
+/// Of what `Stack::packed` gives.
+const HAS_PARKED: u64 = 1 << 60;
 
 pub fn nothing() -> Stack {
     Stack { on: false, depth: 0, places: 0o76543210, held: 0, dirty: 0, valid: 0, empty: 0, moved: 0, short: 0, status: false, cleared: false,
-        fit: false, nearest: false, claimed: false, last: 0 }
+        fit: false, nearest: false, claimed: false, last: 0, parked: false }
 }
 
 impl Stack {
     /// All that `flush` needs, 0 if there is nothing for it to do.
     pub fn packed(&self) -> u64 {
         let dirty = self.dirty & !self.empty;
-        if dirty == 0 && self.moved == 0 && self.depth == 0 && !self.status { return 0; }
-        self.places | (dirty << 24) | ((self.valid & self.moved) << 32) | ((self.empty & self.moved) << 40) | (self.moved << 48)
+        let parked = if self.parked { HAS_PARKED } else { 0 };
+        if dirty == 0 && self.moved == 0 && self.depth == 0 && !self.status { return parked; }
+        parked | self.places | (dirty << 24) | ((self.valid & self.moved) << 32) | ((self.empty & self.moved) << 40) | (self.moved << 48)
             | (self.depth << 56) | ((self.status as u64) << 59)
     }
     pub fn last(&self) -> u64 { self.last }
@@ -131,6 +141,8 @@ fn slot_address(t: &mut T, k: u64) {
 
 /// Brings the state up to date with what the block did, as `Stack::packed` and `Stack::last` have it. The flags stay.
 pub fn flush(t: &mut T, packed: u64, last: u64) {
+    let parked = packed & HAS_PARKED != 0;
+    let packed = packed & !HAS_PARKED;
     if packed != 0 {
         let field = |at: u32| (packed >> at) & 0xFF;
         let (dirty, valid, empty, moved, depth) = (field(24), field(32), field(40), field(48), field(56) & 7);
@@ -163,16 +175,30 @@ pub fn flush(t: &mut T, packed: u64, last: u64) {
         t.put(memory(3, STORE, STATUS, STATE, X87_STATUS));
     }
     if last != 0 {
-        t.constant(T1, last & 0xFFFFFFFF);
+        t.guest_constant(T1, last & 0xFFFFFFFFFFFF);
         t.put(memory(3, STORE, T1, STATE, X87_IP));
-        t.constant(T1, (last >> 32) & 0x7FF);
+        t.constant(T1, (last >> 48) & 0x7FF);
         t.put(memory(3, STORE, T1, STATE, X87_OPCODE));
     }
+    if parked { let mut i = 0u64; while i < 5 { t.put(memory(3, LOAD, host(8 + i), STATE, PARKED + 8 * i)); i += 1; } }
+}
+/// The host's register that has the guest's `g`: `spare`, which gets it here, while it is parked.
+pub fn unparked(t: &mut T, g: u64, spare: u64) -> u64 {
+    if !t.stack.parked || g < 8 || g > 12 { return host(g); }
+    t.put(memory(3, LOAD, spare, STATE, PARKED + 8 * (g - 8)));
+    spare
 }
 
 /// Once a block: the words of x87 in registers. With every exception masked none waits to be reported.
 fn start(t: &mut T, insn: &Insn) {
     if t.stack.on { return; }
+    if !t.low && !t.stack.parked {
+        let mut i = 0u64;
+        while i < 5 { t.put(memory(3, STORE, host(8 + i), STATE, PARKED + 8 * i)); i += 1; }
+        t.stack.parked = true;
+        t.put(movz(true, false, T1, 1, 0));
+        t.put(memory(3, STORE, T1, STATE, X87_FORMS));
+    }
     t.put(memory(3, LOAD, CONTROL, STATE, X87_CONTROL));
     t.put(movz(true, false, T1, 0x3F, 0));
     t.put(logic(true, AND, true, T1, T1, CONTROL, LSL, 0));
@@ -217,7 +243,8 @@ fn claim(t: &mut T, insn: &Insn) {
     t.put(0);
     t.put(memory(3, LOAD, T1, STATE, MXCSR));
     if t.alternate {
-        t.put(extract(true, false, T2, T1, 13, 2));
+        // In 64-bit code always, see `plain_mxcsr`.
+        t.put(if t.low { extract(true, false, T2, T1, 13, 2) } else { read_control(T2) });
         let at = t.here();
         t.put(branch_zero(at, at + 8, T2, false));
         t.put(write_control(ZR));
@@ -411,7 +438,7 @@ fn done(t: &mut T, insn: &Insn, clears: bool) -> bool {
         t.stack.status = true;
     }
     if !insn.direct { t.put(memory(3, STORE, AT, STATE, X87_DATA)); }
-    t.stack.last = (1u64 << 63) | ((((insn.opcode & 7) << 8) | insn.modrm) << 32) | insn.at;
+    t.stack.last = (1u64 << 63) | ((((insn.opcode & 7) << 8) | insn.modrm) << 48) | insn.at;
     true
 }
 
@@ -1031,6 +1058,16 @@ fn wide_registers(t: &mut T, insn: &Insn, op: u64, digit: u64, i: u64, clears: b
             if op == 0xDE { t.stack.pop(); }
             true
         }
+        (0xDA, 0..=3) | (0xDB, 0..=3) => {
+            if !has_number(t, insn, 0) || !has_number(t, insn, i) { return false; }
+            t.holds(match digit { 0 => 2, 1 => 4, 2 => 6, _ => 10 } | (op & 1));
+            let at = t.here();
+            t.put(0);
+            let (from, to) = (t.stack.slot(i), t.stack.slot(0));
+            copy_register(t, from, to);
+            patch(at, branch_zero(at, t.c.here(), T2, false));
+            done(t, insn, clears)
+        }
         (0xD9, 4..=7) => wide_function(t, insn, m),
         _ => false,
     }
@@ -1088,7 +1125,7 @@ fn wide_function(t: &mut T, insn: &Insn, m: u64) -> bool {
     done(t, insn, true)
 }
 
-// MMX in 32-bit code. Its registers stay in the state, where x87's are: each template loads what it takes into v16 and
+// MMX. Its registers stay in the state, where x87's are: each template loads what it takes into v16 and
 // v17, does what SSE's does to those, and stores the low half. x87's own are out of the way first.
 
 /// The registers that a template loads the operands into.
@@ -1174,12 +1211,12 @@ pub fn mmx(t: &mut T, insn: &Insn) -> bool {
         ops::MOVNTQ => { if insn.direct { return false; } enter(t, insn); return moved(t, insn, 3, true); }
         ops::FROM_GPR | ops::TO_GPR => {
             // movd, and movq with memory. Between registers movq has another number.
-            if insn.size != 2 && (insn.size != 3 || insn.direct) { return false; }
+            if insn.size != 2 && (insn.size != 3 || (insn.direct && t.low)) { return false; }
             enter(t, insn);
             let out = insn.op == ops::TO_GPR;
             if !insn.direct { return moved(t, insn, insn.size, out); }
-            if out { load(t, insn, insn.reg, M); entered(t); t.put(fp_to(false, host(insn.rm), M)); }
-            else { entered(t); t.put(fp_from(false, M, host(insn.rm))); keep(t, insn.reg, M); }
+            if out { load(t, insn, insn.reg, M); entered(t); t.put(fp_to(insn.size == 3, host(insn.rm), M)); }
+            else { entered(t); t.put(fp_from(insn.size == 3, M, host(insn.rm))); keep(t, insn.reg, M); }
             return true;
         }
         // Between the low halves of an xmm register and of one of these.
