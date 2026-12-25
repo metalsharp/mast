@@ -463,6 +463,121 @@ _x86_host_memory:
     mov x5, #0
     b _mmap
 
+// x86_host_table(size): zeros at the very end of what a process of macOS may have, up to MACH_VM_MAX_ADDRESS. What lies past
+// them can't be memory, so a load from there faults, and x86_fault goes on as if it had given 0: that is what translated code
+// finds for an address that is none of a program's, see `check_bytes`. If something is there already, or with
+// MAST_NO_TABLE_END, which tests set, it is memory anywhere.
+.globl _x86_host_table
+_x86_host_table:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    mov x19, x0
+    adrp x0, Lno_end@PAGE
+    add x0, x0, Lno_end@PAGEOFF
+    bl _getenv
+    cbnz x0, 1f
+    movz x20, #0x7FFF, lsl #32
+    movk x20, #0xFE00, lsl #16
+    sub x20, x20, x19
+    mov x0, x20
+    mov x1, x19
+    mov x2, #3
+    mov x3, #0x1042
+    mov x4, #-1
+    mov x5, #0
+    bl _mmap
+    cmp x0, x20
+    b.eq 2f
+    cmn x0, #1
+    b.eq 1f
+    mov x1, x19
+    bl _munmap
+1:  mov x0, x19
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    b _x86_host_memory
+    // SIGBUS and SIGSEGV, with who had them before.
+2:  mov w0, #10
+    adrp x1, _x86_answers@PAGE
+    add x1, x1, _x86_answers@PAGEOFF
+    adrp x2, _x86_before@PAGE
+    add x2, x2, _x86_before@PAGEOFF
+    bl _sigaction
+    mov w0, #11
+    adrp x1, _x86_answers@PAGE
+    add x1, x1, _x86_answers@PAGEOFF
+    adrp x2, _x86_before@PAGE
+    add x2, x2, _x86_before@PAGEOFF
+    add x2, x2, #16
+    bl _sigaction
+    mov x0, x20
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    ret
+
+// x86_host_ends(): whether the table is there.
+.globl _x86_host_ends
+_x86_host_ends:
+    adrp x9, _x86_plains@PAGE
+    ldr x9, [x9, _x86_plains@PAGEOFF]
+    movz x10, #0x7FF7, lsl #32
+    movk x10, #0xFE00, lsl #16
+    cmp x9, x10
+    cset x0, eq
+    ret
+
+// x86_fault(ucontext): 1 if the thread was looking past the table's end, and goes on now. Who sets a handler for SIGSEGV or
+// SIGBUS after x86_host_table asks this first. The one instruction that looks is ldrb w12, [x29, x12, lsl #0]. x29 is the table only in
+// translated code; there the instruction itself can be read.
+.globl _x86_fault
+_x86_fault:
+    ldr x9, [x0, #48]
+    mov x0, #0
+    adrp x10, _x86_plains@PAGE
+    ldr x10, [x10, _x86_plains@PAGEOFF]
+    cbz x10, 1f
+    ldr x11, [x9, #248]
+    cmp x10, x11
+    b.ne 1f
+    ldr x10, [x9, #272]
+    ldr w11, [x10]
+    movz w12, #0x7BAC
+    movk w12, #0x386C, lsl #16
+    cmp w11, w12
+    b.ne 1f
+    str xzr, [x9, #112]
+    add x10, x10, #4
+    str x10, [x9, #272]
+    mov x0, #1
+1:  ret
+
+_x86_answer:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x0, x1, [sp, #16]
+    str x2, [sp, #32]
+    mov x0, x2
+    bl _x86_fault
+    mov x9, x0
+    ldp x0, x1, [sp, #16]
+    ldr x2, [sp, #32]
+    ldp x29, x30, [sp], #48
+    cbnz x9, 1f
+    adrp x9, _x86_before@PAGE
+    add x9, x9, _x86_before@PAGEOFF
+    cmp w0, #11
+    add x10, x9, #16
+    csel x9, x10, x9, eq
+    ldr x9, [x9]
+    cmp x9, #1
+    b.ls 2f
+    br x9
+    // Nobody had it: the instruction faults again, and that ends the process.
+2:  mov x1, #0
+    b _signal
+1:  ret
+
 .globl _x86_host_release
 _x86_host_release:
     b _munmap
@@ -612,11 +727,16 @@ Linterpret: .asciz "MAST_INTERPRET"
 Lbudget: .asciz "MAST_CODE_CACHE"
 Lcounting: .asciz "MAST_JIT_STATS"
 Lplain: .asciz "MAST_NO_AFP"
+Lno_end: .asciz "MAST_NO_TABLE_END"
 
 .data
 .p2align 3
 _x86_translator: .quad 0
 _x86_plains: .quad 0
+// struct sigaction: the handler, no other signals held back, and SA_SIGINFO with SA_ONSTACK.
+_x86_answers: .quad _x86_answer
+    .long 0, 0x41
+_x86_before: .quad 0, 0, 0, 0
 // PTHREAD_MUTEX_INITIALIZER
 _x86_translator_lock: .quad 0x32AAABA7
     .space 56

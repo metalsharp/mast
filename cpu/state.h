@@ -104,6 +104,8 @@ uint64_t x86_breaks(uint64_t *state, const uint64_t *list, uint64_t count);
 // Has to follow every change of the table of pages from `address` on, but for a new page that nothing reached yet: tells
 // translated code what it may go to without a further look.
 uint64_t x86_plain(uint64_t *state, uint64_t address, uint64_t size);
+// What a handler of SIGSEGV or SIGBUS asks first, with its third argument: 1 if translated code faulted as it may, and goes on.
+uint64_t x86_fault(void *context);
 extern const uint16_t x86_opcodes[];
 extern const uint64_t x86_forms[];
 #endif

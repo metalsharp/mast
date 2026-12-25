@@ -47,6 +47,12 @@ for kind in x86_64 i686; do
   MAST_INTERPRET=1 "$mast" run "$out/avx-$kind.exe" 6
 done
 
+# Addresses that no program can have, also with the table of pages elsewhere than at the end of the process's addresses.
+x86_64-w64-mingw32-gcc -O1 -Wall -Wno-format -static "$here/addresses.c" -o "$out/addresses.exe"
+"$mast" run "$out/addresses.exe"
+MAST_NO_TABLE_END=1 "$mast" run "$out/addresses.exe"
+MAST_INTERPRET=1 "$mast" run "$out/addresses.exe"
+
 # x87's registers across exceptions, system calls and other threads' contexts.
 x86_64-w64-mingw32-gcc -O1 -Wall -static "$here/x87.c" -o "$out/x87.exe"
 "$mast" run "$out/x87.exe"

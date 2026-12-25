@@ -189,6 +189,8 @@ One Windows process is one Mac process. The loader puts the program into it.
 | --- | --- | --- |
 | Below 4 GB | 32-bit programs, and the page with Windows' clocks at `0x7FFE0000` | Its memory |
 | Above | Images, heaps, stacks and mappings of 64-bit programs | Its memory |
+| `0x7FF000000000` to `0x7FF7FE000000` | Its DLLs, from the top down | Its memory |
+| The last 32 GB | The translator's table of pages | Reserved, without access |
 | Elsewhere | Mast, the Mac's libraries, translated code | Reserved, without access |
 
 A table with one byte for each 4 KB says what the program may do with a page. Translated code and the API both ask it, so a
@@ -247,9 +249,14 @@ x18, x29 and sp are never touched. The templates use x6, x7, x9 and x12 to x15, 
 
 ### Memory
 
-Mast has no handler for faults, so each access asks a table first. It has one byte for each page, which says that this page and the next have nothing against it, at an
-address that a register holds. Accesses at offsets from one register are checked together at the first. If a check fails, the block is left before the
-instruction has done anything, and the interpreter runs that instruction again from the exact state and raises the fault.
+Each access asks a table first. It has one byte for each page, which says that this page and the next have nothing against it, at an
+address that a register holds: three instructions. Accesses at offsets from one register are checked together at the first.
+
+The table is the last 32 GB of the addresses that macOS gives a process. An address that no program can have, as one with a bit set above the 47th, would have its byte
+past the end, where nothing can be. That look faults, and Mast's handler goes on as if the byte were 0 (`x86_host_table` in `cpu/host.s`). So such an address costs
+2 microseconds and all others nothing. If those 32 GB are taken, the address's upper bits are looked at before each access, which made JavaScript in Node.js a tenth slower.
+
+If a check fails, the block is left before the instruction has done anything, and the interpreter runs that instruction again from the exact state and raises the fault.
 
 ### Jumps, calls and flags
 

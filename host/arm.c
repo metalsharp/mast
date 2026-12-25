@@ -210,7 +210,7 @@ int mast_arm_signal(int number, siginfo_t *info, void *context) {
     return 1;
 }
 static void on_signal(int number, siginfo_t *info, void *context) {
-    if (!mast_arm_signal(number, info, context)) signal(number, SIG_DFL);
+    if (!x86_fault(context) && !mast_arm_signal(number, info, context)) signal(number, SIG_DFL);
 }
 
 // Before the first thread runs the guest.

@@ -16,8 +16,8 @@ SYMBOLS = {'posix_spawnattr_set_4k_page_size_np': 'mast_intel_4k'}
 
 CHANGES = [
     # The addresses that programs have: from 0x7FF700000000 on they are the Mac's own libraries.
-    ('runtime/src/vm.rt', '(0x7FF600000000, 0x7FFF00000000)', '(0x7FF600000000, 0x7FF700000000)'),
-    ('runtime/src/vm.rt', 'const LIBRARIES_END: u64 = 0x7FFEE0000000;', 'const LIBRARIES_END: u64 = 0x7FF6E0000000;'),
+    ('runtime/src/vm.rt', '(0x7FF000000000, 0x7FF7FE000000)', '(0x7FF600000000, 0x7FF700000000)'),
+    ('runtime/src/vm.rt', 'const LIBRARIES_END: u64 = 0x7FF7DE000000;', 'const LIBRARIES_END: u64 = 0x7FF6E0000000;'),
     # Memory has the protection that the program gave it.
     ('runtime/src/vm.rt', 'if !s.arm() || may & WRITE != 0 { poke(at, value); return; }', 'if may & WRITE != 0 { poke(at, value); return; }'),
     ('runtime/src/mac.rt', '        // Translated code looks at a table of its own first.\n        if !self.arm() { host::x86_plain(self.thread, at, size); return; }\n        // PROT_READ and PROT_WRITE. What may run is made to when it does.\n', '        // PROT_READ, PROT_WRITE and PROT_EXEC.\n'),

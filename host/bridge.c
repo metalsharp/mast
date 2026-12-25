@@ -598,7 +598,7 @@ static int guests(uint64_t at) {
 #if defined(__x86_64__)
         || (at >= 0x7FF600000000 && at < 0x7FF700000000);    // tools/intel.py
 #else
-        || (at >= 0x7FF600000000 && at < 0x7FFF00000000);
+        || (at >= 0x7FF000000000 && at < 0x7FF7FE000000);
 #endif
 }
 static uint8_t page_of(uint64_t at) {
@@ -1417,6 +1417,7 @@ static uint64_t attach(void) {
 // other fault ends the process as it would without this.
 static void on_fault(int number, siginfo_t *info, void *context) {
     ucontext_t *u = context;
+    if (x86_fault(context)) return;
     if (bridge_arm && mast_arm_signal(number, info, context)) return;
     uint64_t pc = arm_thread_state64_get_pc(u->uc_mcontext->__ss);
     // An ARM64 program's function that native code called by its own address runs as native code does, without a TEB. The
