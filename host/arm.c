@@ -256,26 +256,15 @@ uint64_t mast_arm_view(uint64_t at) {
     return view;
 }
 // KUSER_SHARED_DATA. A program reads the time there as often as it likes, and Windows changes it with each tick of its clock.
-static void triple(uint64_t at, uint64_t value) {
-    // The high half again first, the low one, and the high one: a reader sees that both are the same.
-    __atomic_store_n((uint32_t *)(at + 8), (uint32_t)(value >> 32), __ATOMIC_RELEASE);
-    __atomic_store_n((uint32_t *)at, (uint32_t)value, __ATOMIC_RELEASE);
-    __atomic_store_n((uint32_t *)(at + 4), (uint32_t)(value >> 32), __ATOMIC_RELEASE);
-}
-static void tick(uint64_t k) {
-    uint64_t ticks = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100;
-    triple(k + 0x08, ticks);
-    triple(k + 0x14, clock_gettime_nsec_np(CLOCK_REALTIME) / 100 + 116444736000000000);
-    triple(k + 0x320, ticks / 156250);
-}
+extern void mast_write_clocks(uint64_t page);   // host/tape.c
 static void *keep_time(void *view) {
     pthread_setname_np("clock of the shared page");
-    for (;;) { tick((uint64_t)view); usleep(1000); }
+    for (;;) { mast_write_clocks((uint64_t)view); usleep(1000); }
     return NULL;
 }
 uint64_t mast_arm_clocks(uint64_t at, uint64_t view) {
     static int runs;
-    tick(view);
+    mast_write_clocks(view);
     mprotect((void *)at, 4096, PROT_READ);
     pthread_t t;
     if (!runs && !pthread_create(&t, NULL, keep_time, (void *)view)) { runs = 1; pthread_detach(t); }

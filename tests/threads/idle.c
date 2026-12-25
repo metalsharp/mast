@@ -91,6 +91,14 @@ static void beside(void) {
     int back = 0;
     for (ULONGLONG at = GetTickCount64(); GetTickCount64() - at < 50;) { ULONGLONG now = *(volatile ULONGLONG *)0x7FFE0008; if (now < last) back++; last = now; }
     CHECK(!back && last - first > 400000 && last - first < 5000000);
+    // Also when somebody has looked all the time, and then nobody for a while.
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < 100000; k++) last = *(volatile ULONGLONG *)0x7FFE0008;
+        Sleep(120);
+        first = last;
+        last = *(volatile ULONGLONG *)0x7FFE0008;
+        CHECK(last - first > 1100000);
+    }
     // One that another thread closes meanwhile isn't a socket any more.
     enough = 0;
     HANDLE t = CreateThread(NULL, 0, asks, NULL, 0, NULL);

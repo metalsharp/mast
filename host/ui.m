@@ -711,14 +711,16 @@ void mast_log_display(const char *format, ...) {
     static FILE *file;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static int told = -1;
-    if (told < 0) { const char *l = getenv("MAST_LOG"); told = l && !strcmp(l, "info"); }
+    if (told < 0) { const char *l = getenv("MAST_LOG"); told = (l && !strcmp(l, "info")) || getenv("MAST_TRACE_FILES") != NULL; }
     if (told) {
-        char line[600];
+        extern int64_t mast_log(const void *at, int64_t size);
+        char text[600], line[700];
         va_list with;
         va_start(with, format);
-        vsnprintf(line, sizeof line, format, with);
+        vsnprintf(text, sizeof text, format, with);
         va_end(with);
-        fprintf(stderr, "mast: %d: %s\n", getpid(), line);
+        int n = snprintf(line, sizeof line, "mast: %d: %s\n", getpid(), text);
+        mast_log(line, n);
     }
     if (state == 2) return;
     pthread_mutex_lock(&lock);
@@ -806,6 +808,14 @@ static void show_icon(void) {
 // helper that waits for messages, has none on Windows' taskbar either. It leaves before it ends, or the Dock would keep it among the
 // recent apps, under the name of its bundle.
 static BOOL in_dock;
+// Windows lets a program behind others go on as before. The Mac would slow its timers and its network down after a while (App Nap),
+// and a game would lose its server.
+static void stay_awake(BOOL on) {
+    static id<NSObject> activity;
+    if (on == (activity != nil)) return;
+    if (on) activity = [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"A Windows program has a window"] retain];
+    else { [[NSProcessInfo processInfo] endActivity:activity]; [activity release]; activity = nil; }
+}
 extern void (*mast_at_end)(void);
 static int dock_word = -1;       // of notify's: its state is 1 while the process is in the Dock, for mast_out_of_dock
 // A minimized window has a tile of its own there. The Dock would keep that for good once the process has left it.
@@ -835,6 +845,7 @@ static void leave_dock(void) {
 static void enter_dock(void) {
     if (in_dock) return;
     in_dock = YES;
+    stay_awake(YES);
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     mast_at_end = leave_dock;
     if (dock_word < 0) {
@@ -852,6 +863,7 @@ static void window_gone(void) {
         if (!in_dock || [NSApp modalWindow]) return;
         for (int i = 0; i < SLOTS; i++) if (slots[i].used && slots[i].docked) return;
         in_dock = NO;
+        stay_awake(NO);
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if (dock_word >= 0) notify_set_state(dock_word, 0);
     });

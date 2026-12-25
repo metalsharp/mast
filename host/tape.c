@@ -26,6 +26,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,6 +35,8 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <mach/thread_policy.h>
 #include <mach-o/dyld.h>
 #include <malloc/malloc.h>
 #include <net/if.h>
@@ -466,11 +469,108 @@ static void acquire_turn(void) { acquire(0); if (mast_tape == TAPE_ENDED && hold
 // x86_host_clock_page(state, page): the interpreter, which runs without the lock, is about to read the page of the clocks.
 // Windows writes the clocks there once in a millisecond at most, so what is younger than half of one stays: a thread that looks
 // at them all the time then needs the lock only so often. With a tape each look counts.
+//
+// The runtime fills the page the first time. From then on only the times are written, for which nobody waits. While a program looks
+// all the time, as games do between frames, a thread writes them as Windows does, and translated code reads the page like any other.
 extern u64 mast_clock_page(u64 state, u64 page);
+static void write_time(u64 at, uint64_t value) {
+    // KSYSTEM_TIME: the low half, the high one, and that again. Who reads both halves apart compares the two high ones.
+    typedef uint64_t __attribute__((aligned(4))) both;
+    *(volatile uint32_t *)(at + 8) = (uint32_t)(value >> 32);
+    atomic_thread_fence(memory_order_release);
+    *(volatile both *)at = value;
+}
+void mast_write_clocks(u64 page) {
+    uint64_t ticks = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 100;
+    write_time(page + 0x08, ticks);
+    write_time(page + 0x14, clock_gettime_nsec_np(CLOCK_REALTIME) / 100 + 116444736000000000);
+    write_time(page + 0x320, ticks / 156250);
+}
+#if defined(__aarch64__)
+extern u64 *x86_host_plain(void);
+enum { TICK = 500000, OFTEN = 64, ROUNDS = 100 };   // nanoseconds; looks in 10 ms; ticks until it asks whether anybody still looks
+static os_unfair_lock clocks_lock = OS_UNFAIR_LOCK_INIT;
+static int clocks_kept, clocks_looked, clocks_never;
+static dispatch_semaphore_t clocks_wanted;
+static void clocks_plain(u64 page, int on) { u64 table = *x86_host_plain(); if (table) atomic_store((_Atomic uint8_t *)(table + (page >> 12)), on ? 1 : 0); }
+static void *keep_clocks(void *page) {
+    pthread_setname_np("Windows' clocks");
+    mach_timebase_info_data_t t;
+    mach_timebase_info(&t);
+    uint64_t tick = (uint64_t)TICK * t.denom / t.numer;
+    thread_time_constraint_policy_data_t often = { (uint32_t)tick, (uint32_t)(tick / 20), (uint32_t)(tick / 4), TRUE };
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&often, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    for (;;) {
+        dispatch_semaphore_wait(clocks_wanted, DISPATCH_TIME_FOREVER);
+        for (int round = 1;; round++) {
+            mach_wait_until(mach_absolute_time() + tick);
+            mast_write_clocks((u64)page);
+            if (round % ROUNDS == 0) {
+                // The next look comes here again, and says that somebody does.
+                os_unfair_lock_lock(&clocks_lock);
+                clocks_looked = 0;
+                clocks_plain((u64)page, 0);
+                os_unfair_lock_unlock(&clocks_lock);
+            } else if (round % ROUNDS == 10 && round > ROUNDS) {
+                os_unfair_lock_lock(&clocks_lock);
+                int over = !clocks_looked;
+                if (over) clocks_kept = 0;
+                os_unfair_lock_unlock(&clocks_lock);
+                if (over) break;
+            }
+        }
+    }
+    return NULL;
+}
+// One check of translated code serves accesses up to a page further, so what comes after the page has to be readable.
+static int clocks_followed(u64 page) {
+    void *next = (void *)(page + 4096);
+    // Nothing is there, or what Mast keeps from everybody: no program gets memory there.
+    mach_vm_address_t at = page + 4096;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object;
+    int above = mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
+    if (!above && at < page + 8192 && info.max_protection != PROT_NONE) return info.protection & PROT_READ;
+    return mmap(next, 4096, PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == next;
+}
+// Whether the thread writes the times, or does from now on.
+static int clocks_keep(u64 page, uint64_t now) {
+    static uint64_t since;
+    static int looks;
+    int start = 0;
+    if (!os_unfair_lock_trylock(&clocks_lock)) return 0;
+    if (!clocks_kept && !clocks_never) {
+        if (now - since > 10000000) { since = now; looks = 0; }
+        if (++looks >= OFTEN) {
+            pthread_t t;
+            if (!clocks_wanted) {
+                clocks_wanted = dispatch_semaphore_create(0);
+                if (!clocks_followed(page) || pthread_create(&t, NULL, keep_clocks, (void *)page)) clocks_never = 1; else pthread_detach(t);
+            }
+            looks = 0;
+            if (!clocks_never) { mast_write_clocks(page); clocks_kept = start = 1; }
+        }
+    }
+    int kept = clocks_kept;
+    if (kept) { clocks_looked = 1; clocks_plain(page, 1); }
+    os_unfair_lock_unlock(&clocks_lock);
+    if (start) dispatch_semaphore_signal(clocks_wanted);
+    return kept;
+}
+#endif
 u64 x86_host_clock_page(u64 state, u64 page) {
     static _Atomic uint64_t written;
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_load_explicit(&written, memory_order_acquire);
-    if (!mast_tape && last && now - last < 500000) return 0;
+    if (!mast_tape && last) {
+#if defined(__aarch64__)
+        if (clocks_keep(page, now)) return 0;
+#endif
+        // One writes, the others find what is there.
+        if (now - last >= 500000 && atomic_compare_exchange_strong(&written, &last, now)) mast_write_clocks(page);
+        return 0;
+    }
     mast_runtime_lock();
     mast_clock_page(state, page);
     atomic_store_explicit(&written, now, memory_order_release);
