@@ -19,5 +19,7 @@ done
 if grep -nE 'impl Fn(Mut|Once)?\(.*&|: Fn(Mut|Once)?\([^)]*&' *.rt; then echo "Rattle doesn't take these closures"; bad=1; fi
 # Nor does it compile a list made on the spot of parts of another one, or of slices that need `as`. It says so only at the very end.
 if grep -nE '&\[[A-Z_]+\[|in \[b"[^]]*as &\[u8\]' *.rt; then echo "Rattle doesn't compile these lists"; bad=1; fi
+# Nor a pointer made into a u64 in one step. By way of usize it does.
+if grep -nE 'as_(mut_)?ptr\(\) as u64' *.rt; then echo "Rattle doesn't compile these casts: as usize as u64"; bad=1; fi
 [ $bad = 0 ] && echo "runtime: only$allowed name host"
 exit $bad
