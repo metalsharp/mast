@@ -390,6 +390,11 @@ ret
 
 A call such as `GetSystemMetrics` takes 21 ns in all, `SetEvent` 24.
 
+The lock goes to whoever asks first, which is fast, and a thread that has waited a millisecond for it goes before all who come later
+(`host/lock.c`). Without that a thread that calls without a pause keeps the others out: `SetEvent` and `WaitForSingleObject` took up to 5 seconds
+beside four threads that changed the protection of memory, and take a millisecond or two. What waits for a drive or a pipe, flushes, and reads and writes much
+gives the lock back meanwhile. `tests/threads/fair.c` checks both.
+
 ### Thunks
 
 Each shape of arguments gets one thunk, generated, that all functions of that shape share.

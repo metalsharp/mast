@@ -75,7 +75,7 @@ for part in host signals; do compile -Wall -Werror -O2 -I . -c "host/intel/$part
 for part in ui input tray voice dock panel bundles launchers locale print bridge-ui remote frame; do
   compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declarations -I . -c "host/$part.m" -o "$objects/$part.o"
 done
-for part in draw priority secure signer translations tls changes readers sockets confine share tape events logs bridge bridge-narrow bridge-structures; do
+for part in draw priority secure signer translations tls changes readers sockets confine share lock tape events logs bridge bridge-narrow bridge-structures; do
   compile -Wall -Werror -Wno-deprecated-declarations -O2 -I . -I "$third/native/include" -c "host/$part.c" -o "$objects/$part.o"
 done
 

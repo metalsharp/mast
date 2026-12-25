@@ -52,6 +52,9 @@ for compiler in x86_64 i686; do
   $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/files.c -o "$out/files-$compiler.exe"
   echo "one file read by many threads, $compiler"
   (cd "$out" && "$mast" run "files-$compiler.exe") || failed=$((failed + 1))
+  $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/fair.c -o "$out/fair-$compiler.exe"
+  echo "a turn for everyone, $compiler"
+  (cd "$out" && "$mast" run "fair-$compiler.exe") || failed=$((failed + 1))
   $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/heap.c -o "$out/heap-$compiler.exe"
   echo "heap, $compiler"
   (cd "$out" && "$mast" run "heap-$compiler.exe" 20000 times) || failed=$((failed + 1))

@@ -668,6 +668,8 @@ pub const END: u64 = 0xFFFFFFFFFFFFFFFF;
 
 /// From this size on a read of a file goes without the runtime's lock.
 pub const APART: u64 = 4096;
+/// From how many bytes on a write lets other threads run: about 10 microseconds of copying.
+const WRITE_APART: u64 = 65536;
 
 /// Reads into memory that was checked. END_OF_FILE is an error, as NtReadFile has it.
 pub fn read<S: Sys>(s: &S, o: u64, to: u64, count: u64, offset: Option<u64>) -> Result<u64, u64> {
@@ -727,14 +729,35 @@ pub fn write<S: Sys>(s: &S, o: u64, from: u64, count: u64, offset: Option<u64>) 
         return if hosts && n < count { Err(DISK_FULL) } else { Ok(n) };
     }
     let at = match offset { Some(x) => if x == HERE { position(s, o) } else { x }, None => position(s, o) };
-    let at = if at == END || access & WRITE_DATA == 0 { s.stat_open(peek(o + FD)).map_err(from_host)?.size } else { at };
+    let added = at == END || access & WRITE_DATA == 0;
+    let at = if added { s.stat_open(peek(o + FD)).map_err(from_host)?.size } else { at };
     if negative(at) { return Err(INVALID_PARAMETER); }
+    // As with `read`. What is added to the end stays with the lock: two threads that add would choose the same place.
+    if count >= WRITE_APART && !added {
+        let along = at == position(s, o) && peek(o + STATE) & (STANDARD_STREAM | HOST_POSITION) == 0;
+        poke(o + COUNT, peek(o + COUNT) + 1);
+        if along { poke(o + POSITION, at + count); }
+        let got = s.write_apart(peek(o + FD), from, count, at);
+        let whole = got == Ok(count);
+        if along { if !whole && peek(o + POSITION) == at + count { poke(o + POSITION, at); } } else if whole { set_position(s, o, at + count); }
+        object::release(s, o);
+        return if got.map_err(from_host)? < count { Err(DISK_FULL) } else { Ok(count) };
+    }
     let n = s.write(peek(o + FD), from, count, Some(at)).map_err(from_host)?;
     if n < count { return Err(DISK_FULL); }
     set_position(s, o, at + n);
     Ok(n)
 }
 
+/// What was written to an open file reaches the drive, which takes milliseconds: other threads run meanwhile, and one may close it.
+pub fn flush<S: Sys>(s: &S, o: u64) -> Result<(), u64> {
+    if peek(o + STATE) & SEEKS == 0 { return Ok(()); }
+    poke(o + COUNT, peek(o + COUNT) + 1);
+    let r = s.flush_apart(peek(o + FD));
+    object::release(s, o);
+    r.map_err(from_host)?;
+    Ok(())
+}
 /// A file that the process got as input or output keeps the host's position, which others may share.
 pub fn position<S: Sys>(s: &S, o: u64) -> u64 {
     if peek(o + STATE) & (STANDARD_STREAM | HOST_POSITION) != 0 {

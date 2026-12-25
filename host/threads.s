@@ -5,60 +5,53 @@
 //
 // A thread holds the runtime's lock while it runs the runtime's code and lets it go while it runs the guest's, see
 // `dispatch.s`, or sleeps, see `runtime/src/mac.rt`. It is an os_unfair_lock, which costs no system call while no
-// other thread wants it. Most calls hold it for less time than the Mac takes to put a thread to sleep and wake it, so who finds
-// it taken looks again for a moment first, and then lets the kernel wait on the core while the holder runs.
+// other thread wants it. Who finds it taken, or others asleep for it, goes to `mast_lock_wait` in host/lock.c.
 
 #include "host/state.h"
 
 .text
 .p2align 2
 
-#define LOOKS 128
-.globl _mast_runtime_lock
-_mast_runtime_lock:
+// Takes the lock if it is free and nobody sleeps for it, or goes to `tape` or `mast_lock_wait`. Never by os_unfair_lock_lock: a thread
+// that comes too late there by a moment sleeps without being counted, and others go before it without end.
+.set SLEEPERS, 136
+.macro TAKE tape
     adrp x0, Lruntime@PAGE
     add x0, x0, Lruntime@PAGEOFF
     ldr w1, [x0]
+    ldr w2, [x0, #SLEEPERS]
+    and w2, w2, #0xfff
+    orr w1, w1, w2
     cbnz w1, 1f
-    b _os_unfair_lock_lock
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl _os_unfair_lock_trylock
+    mov w1, w0
+    ldp x29, x30, [sp], #16
+    tbz w1, #0, 2f
+    ret
+2:  adrp x0, Lruntime@PAGE
+    add x0, x0, Lruntime@PAGEOFF
+    adrp x1, _mast_tape@PAGE
+    ldr w1, [x1, _mast_tape@PAGEOFF]
+    cbnz w1, 4f
+    b _mast_lock_missed
     // With a tape the lock is always taken here, and who comes gets the tape's.
 1:  adrp x1, _mast_tape@PAGE
     ldr w1, [x1, _mast_tape@PAGEOFF]
-    cbz w1, 5f
-    b _mast_tape_lock
-5:  stp x29, x30, [sp, #-32]!
-    mov x29, sp
-    stp x19, x20, [sp, #16]
-    mov x19, x0
-    mov w20, #LOOKS
-2:  isb
-    ldr w1, [x19]
-    cbnz w1, 3f
-    mov x0, x19
-    bl _os_unfair_lock_trylock
-    tbnz w0, #0, 4f
-3:  subs w20, w20, #1
-    b.ne 2b
-    mov x0, x19
-    // OS_UNFAIR_LOCK_FLAG_ADAPTIVE_SPIN.
-    mov w1, #0x40000
-    bl _os_unfair_lock_lock_with_flags
-4:  ldp x19, x20, [sp, #16]
-    ldp x29, x30, [sp], #32
-    ret
+    cbz w1, 3f
+4:  b \tape
+3:  b _mast_lock_wait
+.endm
+
+.globl _mast_runtime_lock
+_mast_runtime_lock:
+    TAKE _mast_tape_lock
 
 // Where the program's code begins and ends: the lock goes, and comes back. With a tape the thread keeps it, see host/tape.c.
 .globl _mast_guest_lock
 _mast_guest_lock:
-    adrp x0, Lruntime@PAGE
-    add x0, x0, Lruntime@PAGEOFF
-    ldr w1, [x0]
-    cbnz w1, 1f
-    b _os_unfair_lock_lock
-1:  adrp x1, _mast_tape@PAGE
-    ldr w1, [x1, _mast_tape@PAGEOFF]
-    cbz w1, 5b
-    b _mast_tape_guest_lock
+    TAKE _mast_tape_guest_lock
 .globl _mast_guest_unlock
 _mast_guest_unlock:
     adrp x8, _mast_tape@PAGE
@@ -233,9 +226,12 @@ Lorder:
 Lorder_end:
 
 .data
-// OS_UNFAIR_LOCK_INIT, alone in its line of the cache.
+// A `struct mast_lock` of host/lock.h, alone in its line of the cache.
 .p2align 7
 Lruntime: .long 0
+.p2align 7
+    .long 0, 0
+    .quad 0
 .p2align 7
 // Whether a tape records or plays, see host/tape.c: then its lock is the runtime's.
 .globl _mast_tape

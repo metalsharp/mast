@@ -23,24 +23,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "host/lock.h"
 #include "host/state.h"
 
 // The runtime's lock.
 
-static os_unfair_lock runtime = OS_UNFAIR_LOCK_INIT;
+static struct mast_lock runtime;
 extern uint32_t mast_waking;
 extern void mast_unlock_waking(void);
 
 void mast_runtime_lock(void) {
-    enum { LOOKS = 128 };
-    if (!*(volatile uint32_t *)&runtime) { os_unfair_lock_lock(&runtime); return; }
-    for (int i = 0; i < LOOKS; i++) {
-        __builtin_ia32_pause();
-        if (!*(volatile uint32_t *)&runtime && os_unfair_lock_trylock(&runtime)) return;
-    }
-    os_unfair_lock_lock_with_flags(&runtime, OS_UNFAIR_LOCK_FLAG_ADAPTIVE_SPIN);
+    if (*(volatile uint32_t *)&runtime.lock || *(volatile uint64_t *)&runtime.sleepers & 0xFFF || !os_unfair_lock_trylock(&runtime.lock)) mast_lock_wait(&runtime);
 }
-void mast_plain_unlock(void) { os_unfair_lock_unlock(&runtime); }
+void mast_plain_unlock(void) { os_unfair_lock_unlock(&runtime.lock); }
 void mast_runtime_unlock(void) { if (mast_waking) mast_unlock_waking(); else mast_plain_unlock(); }
 
 uint64_t mast_try_lock(uint64_t *word, uint64_t value) {
