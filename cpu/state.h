@@ -28,7 +28,7 @@
 #define CPU_SHADOW_EPOCH 0x2C0
 #define CPU_DIRECT 0x2C8
 #define CPU_DIRECT_FRAME 0x2D0
-// 0x2D8 is the translator's own.
+// 0x2D8 and 0x2E0 are the translator's own.
 // The upper halves of ymm0 to ymm15, after the shadow stack that the translator has from 0x800 to 0x1000.
 #define CPU_UPPERS 0x1000
 #define CPU_SIZE 0x300

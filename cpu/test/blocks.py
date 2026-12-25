@@ -6,7 +6,7 @@
 # jumps skip ahead within a run, and some instructions are ones that the translator leaves to the interpreter. With
 # `each`, every line has one instruction and its name, COUNT for each form that FORMS and WHOLE have, and now and then
 # others after it that show what it did. `frames` instead of it, for 32-bit code, makes functions' prologues, accesses at
-# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps. With NARROW set in the environment the code is 32-bit code.
+# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps, `copies` calculations with many copies and shifts. With NARROW set in the environment the code is 32-bit code.
 import os
 import random
 import sys
@@ -908,6 +908,39 @@ def compared(r, regs=None):
     return sets() + (moves(3, False) if r.random() < 0.3 else []) + [0x70 + r.randrange(16), len(one)] + one + two
 
 
+def copies(r, regs=None):
+    """Runs of what only calculates, among few registers: copies, shifts and rotations of them, what uses both, and now and then
+    something that may leave the block or fault. The translator lets copies and shifts wait for what uses them."""
+    some = r.sample(FREE, r.randrange(2, 5))
+    code = []
+    for _ in range(r.randrange(4, 30)):
+        a, b, wide, k = r.choice(some), r.choice(some), r.random() < 0.7, r.random()
+        if k < 0.3:
+            code += rex(wide, a, b) + [0x89] + direct(a, b)
+        elif k < 0.55:
+            by = r.choice([1, 2, 3, 4, 5, 7, 8, 13, 31, 32, 33, 40, 63])
+            how = r.choice([0, 1, 4, 5, 7, 4, 5, 7])
+            code += rex(wide, 0, b) + ([0xD1] + direct(how, b) if by == 1 else [0xC1] + direct(how, b) + [by])
+        elif k < 0.8:
+            code += rex(wide, a, b) + [r.choice([0, 1, 4, 5, 6]) * 8 + r.choice([1, 3])] + direct(a, b)
+        elif k < 0.85:
+            code += rex(wide, a, b) + [0x0F, 0xAF] + direct(a, b)
+        elif k < 0.89:
+            code += rex(wide, 0, b) + [0x83] + direct(r.choice([0, 1, 4, 5, 6]), b) + [r.randrange(256)]
+        elif k < 0.95:
+            # lea with a base alone, with a displacement or an index.
+            code += rex(wide, a, b) + [0x8D] + ([0x44 | (a & 7) << 3, 0x24, r.choice([0, 9])] if b & 7 == 4 else [0x40 | (a & 7) << 3 | b & 7, r.choice([0, 0, 9])])
+        elif k < 0.98:
+            code += rex(wide, a, b, True) + [0x0F, r.choice([0xB6, 0xB7, 0xBE, 0xBF])] + direct(a, b if not NARROW else b & 3)
+        elif k < 0.99:
+            code += [0x90]
+        else:
+            code += rex(True, a, 3) + [r.choice([0x89, 0x8B])] + at_data(a, r.randrange(0, 0x70))
+        if r.random() < 0.05:
+            code += compared(r)
+    return code
+
+
 def shuffles():
     """Every constant of shufps, shufpd, pshufd, pshuflw and pshufhw and of their forms with three registers, with the registers alike and not."""
     for d, a, b in ((0, 0, 1), (0, 0, 0), (2, 3, 4), (2, 3, 2), (2, 2, 3), (2, 3, 3)):
@@ -940,10 +973,10 @@ def main():
         WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
     WHOLE.update({"vex%d.%d.%02x%s.%s" % (it[0], it[1], it[5], "" if it[6] is None else "/%d" % it[6], it[2]): lambda r, regs, it=it: vex(r, it) for it in VEX})
     WHOLE.update({"beside%x.%s" % (it[0] or 0, bytes(it[1]).hex()): lambda r, regs, it=it: beside(r, it) for it in BESIDE})
-    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r)})
+    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies})
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
-    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
+    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared", "copies") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
     if sys.argv[3:] == ["shuffles"]:
         for code in shuffles():
             print("".join("%02x" % b for b in code + [0xCC]), " ".join("%x" % v for v in [0, 0, 0, DATA, DATA + 0xF00] + [0] * 11), "202")
@@ -957,8 +990,8 @@ def main():
         elif name[0] == "frames":
             code, sites = frames(r, regs)
             code, name = code + [0xCC], None
-        elif name[0] == "compared" and sys.argv[3] == "compared":
-            code, sites, name = WHOLE["compared"](r, regs) + [0xCC], [], None
+        elif name[0] in ("compared", "copies") and sys.argv[3] == name[0]:
+            code, sites, name = WHOLE[name[0]](r, regs) + [0xCC], [], None
         else:
             code, sites = (WHOLE[name[0]](r, regs) if name[0] in WHOLE else form(r, *name[1:])) + [0xCC], []
         flags = 0x202 | (r.getrandbits(12) & 0x8D5) | (0x400 if r.random() < 0.02 else 0)

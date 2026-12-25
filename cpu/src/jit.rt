@@ -31,7 +31,7 @@ use crate::memory::{EXECUTE, GUARD, allowed, peek};
 use crate::state::{Cpu, FAULT_AT, PAGES, RIP, Stop};
 use crate::translate::{self, PAST_SAFEPOINT, CHECK_KINDS, WIDE_KINDS, EXIT_BRANCH, EXIT_CALL, EXIT_CALL_ONWARD, EXIT_INDIRECT, EXIT_INTERPRET, EXIT_ONWARD, EXIT_RETURN, EXIT_SAFEPOINT, EXIT_TAKEN, EXIT_TAKEN_ONWARD, EXIT_STOP, LAST_EXIT, T, exit_slot};
 
-const ENTRY_BITS: u64 = 22;
+const ENTRY_BITS: u64 = translate::LOOKUP_BITS;
 const ENTRIES: u64 = 1 << ENTRY_BITS;
 const CACHE: u64 = 512 << 20;
 /// A branch reaches 128 MB, and each generation begins with exits of its own, so none may be bigger.
@@ -868,8 +868,10 @@ fn loosen(r: u64, record: u64, low: u64, high: u64) {
             host::flush(site, 4);
             if taken {
                 let before = condition_of(site);
-                put_word(before, retarget(word_at(before), before, site));
-                host::flush(before, 4);
+                if before != 0 {
+                    put_word(before, retarget(word_at(before), before, site));
+                    host::flush(before, 4);
+                }
             }
         }
         let next = get(c.wrapping_add(8));
@@ -885,7 +887,7 @@ fn cut(record: u64) {
     let end = record.wrapping_add(get(record.wrapping_add(BLOCK_NEXT)) & 0xFFFFFFFF);
     let mut at = code.wrapping_add(40);
     while at.wrapping_add(8) < end {
-        if word_at(at) == translate::RETURN_KEPT && word_at(at.wrapping_add(4)) >> 26 == 0x25 {
+        if word_at(at) == translate::RETURN_KEPT && (word_at(at.wrapping_add(4)) >> 26 == 0x25 || word_at(at.wrapping_add(4)) == branch_link_register(16)) {
             // The load of the return address is one of the nine words before.
             let mut load = at;
             while load > at.wrapping_sub(40) && word_at(load) & 0xFF00001F != 0x58000000 | translate::T4 { load = load.wrapping_sub(4); }
@@ -1200,6 +1202,7 @@ pub fn template(state: u64, to: u64, size: u64) -> u64 {
 /// a collection may have dropped the code its pairs name. Collections happen only while no thread runs translated
 /// code, so a look as a thread starts to is enough. `always` empties it anyway.
 pub fn fresh_shadow(cpu: Cpu, r: u64, always: bool) {
+    cpu.set(translate::LOOKUP, get(r.wrapping_add(TABLE)));
     let epoch = get(r.wrapping_add(COLLECTIONS)).wrapping_add(1);
     if !always && cpu.get(translate::SHADOW_EPOCH) == epoch { return; }
     let mut i = 0u64;
@@ -1232,6 +1235,7 @@ pub fn translated(state: u64, count: u64) -> u64 {
     host::unlock();
     if stop == 0 { return 0; }
     cpu.set(crate::state::PLAIN, crate::memory::plain_table());
+    cpu.set(translate::LOOKUP, get(r.wrapping_add(TABLE)));
     // The test area is used again, so no pair may name it later.
     fresh_shadow(cpu, r, true);
     if cpu.narrow() { crate::x87::gather(cpu); }
@@ -1739,8 +1743,11 @@ fn take_some(cpu: Cpu, r: u64, shelf: u64, i: u64, rip: u64) -> u64 {
     code
 }
 
-/// The conditional jump whose way out is at `site`: the word before says how far back it is.
-fn condition_of(site: u64) -> u64 { site.wrapping_sub(word_at(site.wrapping_sub(4))) }
+/// The conditional jump or call whose way out is at `site`: the word before says how far back it is. 0 if it has to come by there.
+fn condition_of(site: u64) -> u64 {
+    let by = word_at(site.wrapping_sub(4));
+    if by == translate::STAYS { 0 } else { site.wrapping_sub(by) }
+}
 /// Makes the jump at `site` go to the block at `target`, which remembers it, if there is room for that. One that is too
 /// far away is looked for in the table each time, and needn't remember. The cache is writable, and the lock held.
 fn straighten(r: u64, site: u64, target: u64) -> bool {
@@ -1765,12 +1772,12 @@ fn straighten(r: u64, site: u64, target: u64) -> bool {
     set(c, site | (taken as u64) | ((onward as u64) << 1) | (serial(r, site) << 48));
     set(c.wrapping_add(8), get(record.wrapping_add(BLOCK_CHAINS)));
     set(record.wrapping_add(BLOCK_CHAINS), c);
-    let calls = call || (taken && word_at(condition_of(site)) >> 26 == 0x25);
+    let before = if taken { condition_of(site) } else { 0 };
+    let calls = call || (before != 0 && word_at(before) >> 26 == 0x25);
     let to = if onward || (calls && word_at(target) == translate::LEAF) { target.wrapping_add(PAST_SAFEPOINT) } else { target };
     put_word(site, branch(site, to, call));
     // The conditional branch goes there without this one, if it reaches that far.
-    if taken {
-        let before = condition_of(site);
+    if before != 0 {
         if if calls { reaches(before, to) } else { reaches_near(before, to) } { put_word(before, retarget(word_at(before), before, to)); host::flush(before, 4); }
     }
     true

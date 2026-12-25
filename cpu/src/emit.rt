@@ -158,18 +158,57 @@ pub fn load_near(t: u64, at: u64, from: u64) -> u64 { 0x58000000 | (((from.wrapp
 pub fn memory(size: u64, kind: u64, t: u64, n: u64, offset: u64) -> u64 {
     (size << 30) | (0x39 << 24) | (kind << 22) | (((offset >> (size as u32)) & 0xFFF) << 10) | (n << 5) | t
 }
+/// Which registers a word that only calculates reads, a bit for each of its fields: 1 for bits 5 to 9, 2 for 16 to 20, 4 for 10 to
+/// 14, and 8 for 0 to 4, which it writes. OTHER for every other word: one that isn't known here to do just that.
+pub const OTHER: u64 = 16;
+pub fn reads(word: u64) -> u64 {
+    match (word >> 23) & 0x3F {
+        // add and sub, and, orr and eor with a constant.
+        0x22 | 0x24 => 1,
+        // movz and movn, and movk.
+        0x25 => if (word >> 29) & 3 == 3 { 8 } else { 0 },
+        // Moves of a field, and into one.
+        0x26 => if (word >> 29) & 3 == 1 { 9 } else { 1 },
+        // One of two registers in a row; and those with a second register, shifted.
+        0x27 | 0x14 | 0x15 => 3,
+        0x16 | 0x17 => if (word >> 21) & 1 == 0 { 3 } else { OTHER },
+        // Shifts by a register and divisions, madd and msub.
+        _ => if word & 0x7FE00000 == 0x1AC00000 { 3 } else if word & 0x7FE00000 == 0x1B000000 { 7 } else { OTHER },
+    }
+}
+/// What `word` copies, if it is a mov between registers, or shifts by a constant: the register, the kind and by how much. 32 as the
+/// register if it is neither.
+pub fn shifted(word: u64) -> (u64, u64, u64) {
+    let none = (32, 0, 0);
+    if word & 0x7FE0FFE0 == 0x2A0003E0 { return ((word >> 16) & 31, LSL, 0); }
+    if (word >> 23) & 0x3F != 0x26 || (word >> 22) & 1 != word >> 31 { return none; }
+    let last = if word >> 31 != 0 { 63 } else { 31 };
+    let (r, s, n) = ((word >> 16) & 63, (word >> 10) & 63, (word >> 5) & 31);
+    match (word >> 29) & 3 {
+        2 => if s == last { (n, LSR, r) } else if s.wrapping_add(1) == r { (n, LSL, last - s) } else { none },
+        0 => if s == last { (n, ASR, r) } else { none },
+        _ => none,
+    }
+}
+
 /// `word`, a load or store at x9 as `memory` and `fp_memory` make it with no offset, at what `before` puts into x9 instead: another
-/// register, or one plus or minus a constant below 4096. It is 0 if `before` is something else, or it doesn't fit.
+/// register, one plus or minus a constant below 4096, or the sum of two, the second as it is or by the size. It is 0 if `before` is something else, or it doesn't fit.
 pub fn folded(before: u64, word: u64) -> u64 {
     if word & 0x3BBFFFE0 != 0x39000120 && word & 0x3BBFFFE0 != 0x39800120 { return 0; }
+    let simd = (word >> 26) & 1 != 0;
+    let size = if simd && word >> 30 == 0 { 4 } else { word >> 30 };
+    // add x9, n, m, lsl #by
+    if before & 0xFFE0001F == 0x8B000009 {
+        let (by, n) = ((before >> 10) & 63, (before >> 5) & 31);
+        if n == 31 || (by != 0 && by != size) { return 0; }
+        return (word & !(0x1u64 << 24) & !(31u64 << 5)) | (1 << 21) | (before & (31 << 16)) | (3 << 13) | (((by != 0) as u64) << 12) | (2 << 10) | (n << 5);
+    }
     let register = before & 0xFFE0FFFF == 0xAA0003E9;
     let minus = before & 0xFFC0001F == 0xD1000009;
     if !register && !minus && before & 0xFFC0001F != 0x91000009 { return 0; }
     let n = if register { (before >> 16) & 31 } else { (before >> 5) & 31 };
     if n == 31 { return 0; }
     let offset = if register { 0 } else { (before >> 10) & 0xFFF };
-    let simd = (word >> 26) & 1 != 0;
-    let size = if simd && word >> 30 == 0 { 4 } else { word >> 30 };
     let bare = (word & !(31u64 << 5)) | (n << 5);
     if !minus && offset & ((1u64 << (size as u32)) - 1) == 0 { return bare | ((offset >> (size as u32)) << 10); }
     if offset > if minus { 256 } else { 255 } { return 0; }

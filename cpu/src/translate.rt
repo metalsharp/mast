@@ -110,11 +110,18 @@ pub const SHADOW: u64 = 0x800;
 /// `host/dispatch.s`'s mast_direct. DIRECT_FRAME belongs to it.
 pub const DIRECT: u64 = 0x2C8;
 pub const DIRECT_FRAME: u64 = 0x2D0;
+/// The table of `jit` from the guest's addresses to code, for jumps and calls through a register or memory.
+pub const LOOKUP: u64 = 0x2E0;
+/// As a shift, how many places it has. An address is looked for from the place that `address ^ (address >> LOOKUP_BITS)` gives.
+pub const LOOKUP_BITS: u64 = 22;
 pub const SHADOW_BYTES: u64 = 0x800;
 
 pub const MOST_INSTRUCTIONS: u64 = 48;
 /// How many conditional jumps a block goes on after.
 const MOST_SIDES: u64 = 6;
+/// How many more turns of a loop are in the block with its first, if they fit. They share its look whether the thread is to stop,
+/// and mostly its checks of memory.
+const MOST_TURNS: u64 = 3;
 /// How many calls a block goes on after.
 const MOST_CALLS: u64 = 6;
 const MOST_STUBS: u64 = 160;
@@ -199,6 +206,25 @@ pub struct T {
     borrowed: bool,
     /// Whether the call that is next returns into this block, which goes on after it.
     returns: bool,
+    /// The copies and shifts that wait, by the register that is to have them, see `put_lazily`, and whether the instruction being
+    /// translated is one that lets them.
+    held: [u64; 32],
+    lazy: bool,
+    /// For `forgotten`: the state, the instruction after this one, how many the block may still have with this one, and how many of
+    /// them it has to have.
+    cpu: u64,
+    next: u64,
+    left: u64,
+    hold: u64,
+    /// The one instruction that made AT, if one did and the registers that it adds are as they were, or 0.
+    single: u64,
+    /// Whether the conditional jump that is next goes on in this block where it jumps, and leaves where it doesn't.
+    turned: bool,
+    /// Whether what is owed is for the way that jumps, see EARLY.
+    early: bool,
+    /// What the stubs owe, see `pay_there`: how, whether of a borrow, how wide, and which registers, and a constant.
+    owes: [u64; MOST_STUBS as usize],
+    values: [u64; MOST_STUBS as usize],
     /// Whether the host's arithmetic can be x86's, see `host::alternate`.
     pub alternate: bool,
     /// The upper halves of ymm registers that v16 to v23 have, those known to be 0, the last of the eight that was given
@@ -375,7 +401,7 @@ pub fn put_check(c: &mut Code, kind: u64) {
 impl T {
     pub fn new(at: u64, end: u64, exits: u64) -> T {
         T { c: Code { at: at, end: end }, first: at, exits: exits, sites: [0u64; 160], rips: [0u64; 160], kinds: [0u64; 160], stacks: [0u64; 160], lasts: [0u64; 160], stubs: 0, targets: [0u64; 12], target_count: 0, fail: false, ended: 0,
-            fixed: false, relocations: [0u64; 64], relocation_count: 0, mxcsr_plain: false, low: false, stack: float_stack::nothing(), wide: false, mmx: 0, flags_dead: false, fused: false, condition: 0, borrowed: false, returns: false, late: false, owed: 0, owed_a: 0, owed_b: 0, owed_value: 0, owed_wide: false,
+            fixed: false, relocations: [0u64; 64], relocation_count: 0, mxcsr_plain: false, low: false, stack: float_stack::nothing(), wide: false, mmx: 0, flags_dead: false, fused: false, condition: 0, borrowed: false, returns: false, held: [0u64; 32], lazy: false, cpu: 0, next: 0, left: 0, hold: 0, single: 0, turned: false, early: false, owes: [0u64; MOST_STUBS as usize], values: [0u64; MOST_STUBS as usize], late: false, owed: 0, owed_a: 0, owed_b: 0, owed_value: 0, owed_wide: false,
             read_from: [0u64; 21], read_to: [0u64; 21], write_from: [0u64; 21], write_to: [0u64; 21], lasts_of: [0u64; 21], at_place: NOWHERE, at_offset: 0, forked: false, steady: false,
             pairs: [0u64; 4], pair: 0, wants: [0u64; 160], backs: [0u64; 160], reached: [UNREACHED; 48], surveyed: 0, number: 0,
             alternate: crate::host::alternate() != 0, uppers: [wide::NONE; 8], cleared: 0, turn: 0, busy: 0 }
@@ -384,8 +410,116 @@ impl T {
     pub fn relocation_count(&self) -> u64 { self.relocation_count }
     pub fn relocation(&self, i: u64) -> u64 { self.relocations[i as usize] }
     pub fn put(&mut self, word: u64) {
+        if self.lazy { self.put_lazily(word); return; }
         self.c.put(word);
         self.note(word);
+    }
+
+    /// `put` in an instruction that only calculates with registers, see `calculates`. x86 writes over what it calculates with, so
+    /// programs copy it first, and shift it in an instruction of its own. Such copies and shifts wait in `held`: what uses one mostly
+    /// does it as well, in one instruction, and often nothing else ever wants it.
+    fn put_lazily(&mut self, word: u64) {
+        let reads = reads(word);
+        if reads == OTHER { self.release(); self.c.put(word); self.note(word); return; }
+        let mut word = word;
+        let wide = word >> 31 != 0;
+        // The first and the second of two may change places, so that what is shifted is the second.
+        let (n, m) = ((word >> 5) & 31, (word >> 16) & 31);
+        let class = (word >> 24) & 0x1F;
+        // Without a shift of its own; add takes no more than x86's own, as further ones take longer.
+        let plain = reads == 3 && (class == 0x0A || class == 0x0B) && (word >> 10) & 63 == 0 && (word >> 22) & 3 == LSL;
+        let turns = plain && (word >> 21) & 1 == 0 && (class == 0x0A || word & 0x40000000 == 0);
+        if turns && n != m && n < 31 && m < 31 && self.held[n as usize] != 0 && self.held[m as usize] == 0 && shifted(self.held[n as usize]).2 != 0 {
+            word = (word & !((31 << 5) | (31 << 16))) | (m << 5) | (n << 16);
+        }
+        if plain {
+            let m = (word >> 16) & 31;
+            let held = if m < 31 { self.held[m as usize] } else { 0 };
+            let (from, kind, by) = shifted(held);
+            if held != 0 && by != 0 && wide == (held >> 31 != 0) && m != (word >> 5) & 31 && (class == 0x0A || (kind == LSL && by <= 4)) {
+                word = (word & !(31 << 16)) | (from << 16) | (kind << 22) | (by << 10);
+            }
+        }
+        let mut field = 0u64;
+        while field < 4 {
+            let at = match field { 0 => 5, 1 => 16, 2 => 10, _ => 0 };
+            let r = (word >> at) & 31;
+            if reads & (1 << (field as u32)) != 0 && r != 31 && self.held[r as usize] != 0 {
+                let held = self.held[r as usize];
+                let (from, _, by) = shifted(held);
+                // A copy of 32 bits is as good as what it was made of only to an instruction of 32 bits.
+                if by == 0 && field != 3 && (held >> 31 != 0 || !wide) { word = (word & !(31 << at)) | (from << at); }
+                else { self.bring(r); }
+            }
+            field = field.wrapping_add(1);
+        }
+        let d = word & 31;
+        if d != 31 {
+            let mut r = 0u64;
+            while r < 28 {
+                let held = self.held[r as usize];
+                if held != 0 && r != d && shifted(held).0 == d {
+                    // What it is made of goes. It is wanted, unless what comes next writes over it.
+                    if self.forgotten(r) { self.held[r as usize] = 0; } else { self.bring(r); }
+                }
+                r = r.wrapping_add(1);
+            }
+            self.held[d as usize] = 0;
+            let from = shifted(word).0;
+            if from != d && place(d) < 16 && place(from) < 16 && d != 27 && from != 27 {
+                self.held[d as usize] = word;
+                self.note(word);
+                return;
+            }
+        }
+        self.c.put(word);
+        self.note(word);
+    }
+    /// The register `r` has what is held for it.
+    fn bring(&mut self, r: u64) {
+        self.c.put(self.held[r as usize]);
+        self.held[r as usize] = 0;
+    }
+    /// So have all, before anything that may leave the block, or fault, or that isn't known to `put_lazily`.
+    fn release(&mut self) {
+        let mut r = 0u64;
+        while r < 28 {
+            if self.held[r as usize] != 0 { self.bring(r); }
+            r = r.wrapping_add(1);
+        }
+    }
+    /// Whether the next instructions write over the register `h` of the guest before any reads it, and the block has all of them,
+    /// with nothing between that may leave it.
+    fn forgotten(&mut self, h: u64) -> bool {
+        let g = place(h);
+        let mut pc = self.next;
+        let mut n = 1u64;
+        while n <= 8 && n < self.left {
+            let insn = match decode_at(Cpu { at: self.cpu }, pc) { Ok(insn) => insn, Err(_) => return false };
+            if insn.op == ops::NOP && insn.opcode != 0xAE && insn.opcode != 0x90 { pc = insn.next; n = n.wrapping_add(1); continue; }
+            if !calculates(&insn) || insn.op == ops::IMUL { return false; }
+            let direct = insn.op != ops::LEA;
+            let (a, b) = (if direct { register_of(&insn, insn.a) } else { insn.reg }, if direct { register_of(&insn, insn.b) } else { 32 });
+            // These write their first operand without reading it.
+            let fresh = !direct || insn.op == ops::MOV || insn.op == ops::EXTEND;
+            let a = if insn.op == ops::EXTEND { insn.reg } else { a };
+            let b = if insn.op == ops::EXTEND { insn.rm } else { b };
+            if b == g || (!direct && (insn.base == g || insn.index == g)) || (a == g && !fresh) { return false; }
+            if a == g {
+                // One more, as the loop over the instructions takes this one off as well.
+                if n + 1 > self.hold { self.hold = n + 1; }
+                return true;
+            }
+            pc = insn.next;
+            n = n.wrapping_add(1);
+        }
+        false
+    }
+
+    /// Back to `mark`, where the instruction being translated began, and `stubs`.
+    fn back(&mut self, mark: u64, stubs: u64) {
+        self.c.at = mark;
+        self.stubs = stubs;
     }
 
     /// A load or store at AT, which nothing uses after it. If AT was only just made of a register, that has the address itself.
@@ -400,14 +534,18 @@ impl T {
                 return;
             }
         }
-        self.put(word);
+        // With a check between, AT stays for that, but what was added is still there. So the load doesn't wait for the sum.
+        let one = if self.single != 0 { folded(self.single, word) } else { 0 };
+        self.put(if one != 0 { one } else { word });
     }
 
     /// Nothing is known of what is at offsets from the register `h` any more.
     fn lost(&mut self, h: u64) {
         if h == AT { self.at_place = NOWHERE; }
         let g = place(h);
+        if h == AT { self.single = 0; }
         if g == NOWHERE { return; }
+        self.single = 0;
         self.read_to[g as usize] = 0;
         self.write_to[g as usize] = 0;
         self.lasts_of[g as usize] = 0;
@@ -439,11 +577,13 @@ impl T {
         let mut i = 0u64;
         while i < PLACES { self.read_to[i as usize] = 0; self.write_to[i as usize] = 0; self.lasts_of[i as usize] = 0; i = i.wrapping_add(1); }
         self.pairs = [0u64; 4];
+        self.single = 0;
         self.at_place = NOWHERE;
     }
     /// The register `d` is now `n` and `more`.
     fn moved(&mut self, d: u64, n: u64, more: u64) {
         let (to, from) = (place(d), place(n));
+        self.single = 0;
         if to == NOWHERE || from == NOWHERE { self.lost(d); return; }
         if to != from || more != 0 { self.parted(to); }
         let (to, from) = (to as usize, from as usize);
@@ -521,6 +661,7 @@ impl T {
         self.lasts[self.stubs as usize] = self.stack.last();
         self.wants[self.stubs as usize] = 0;
         self.backs[self.stubs as usize] = 0;
+        self.owes[self.stubs as usize] = 0;
         self.stubs = self.stubs.wrapping_add(1);
         // It doesn't come back here, but for a check's, which leaves all as it was: what is known stays.
         let forked = self.forked;
@@ -557,8 +698,13 @@ impl T {
     /// Goes on to `rip` from the guest's code at `from`.
     fn go(&mut self, from: u64, rip: u64) { self.leave(rip, if rip > from { EXIT_ONWARD } else { EXIT_BRANCH }); }
 
-    /// CF is right again if `alu` left it as arm64 has it for a branch that isn't in this block after all.
-    fn repay(&mut self) { if self.borrowed { self.put(CFINV); self.borrowed = false; } }
+    /// CF is right again if `alu` left it as arm64 has it for a branch that isn't in this block after all, and so are the flags that
+    /// a LATE or EARLY instruction left to that branch.
+    fn repay(&mut self) {
+        let borrowed = self.borrowed;
+        self.borrowed = false;
+        if self.owed != 0 { self.pay(borrowed); } else if borrowed { self.put(CFINV); }
+    }
 
     /// Notes for `pay` what makes the flags that a LATE instruction left to it.
     fn owe(&mut self, how: u64, wide: bool, a: u64, b: u64, value: u64) {
@@ -569,8 +715,8 @@ impl T {
         self.owed_b = b;
         self.owed_value = value;
     }
-    /// After a conditional jump, on the way that doesn't jump: the flags that a LATE instruction before it left out. NZCV is still
-    /// as it made it, with a borrow for CF if `borrowed`.
+    /// After a conditional jump, on the way that may see them: the flags that a LATE or EARLY instruction before it left out. NZCV
+    /// is still as it made it, with a borrow for CF if `borrowed`.
     fn pay(&mut self, borrowed: bool) {
         let how = self.owed;
         self.owed = 0;
@@ -582,6 +728,16 @@ impl T {
         self.put(add_sub(wide, true, false, T3, a, b, LSL, 0));
         self.put(logic(true, EOR, false, AF, a, b, LSL, 0));
         self.parity_and_adjust(T3);
+    }
+
+    /// The same in the stub that was put last, for the way that jumps.
+    fn pay_there(&mut self, borrowed: bool) {
+        let how = self.owed;
+        self.owed = 0;
+        if how == 0 || self.fail { return; }
+        let i = (self.stubs - 1) as usize;
+        self.owes[i] = how | ((borrowed as u64) << 2) | ((self.owed_wide as u64) << 3) | (self.owed_a << 8) | (self.owed_b << 16);
+        self.values[i] = self.owed_value;
     }
 
     /// Brings the state up to date with x87, whose registers the block is done with.
@@ -603,8 +759,19 @@ impl T {
             let again = i != 0 && !taken && self.rips[i as usize] == self.rips[j as usize] && self.kinds[i as usize] == self.kinds[j as usize]
                 && self.stacks[i as usize] == self.stacks[j as usize] && self.lasts[i as usize] == self.lasts[j as usize]
                 && self.wants[i as usize] == self.wants[j as usize] && self.backs[i as usize] == self.backs[j as usize];
-            if taken { self.c.put(self.c.here().wrapping_add(4).wrapping_sub(site)); }
+            let owes = self.owes[i as usize];
+            if taken && owes == 0 { self.c.put(self.c.here().wrapping_add(4).wrapping_sub(site)); }
             if !again { here = self.c.here(); }
+            if owes != 0 {
+                // Flags that this way may see. The jump always comes by here, which the word before the exit says.
+                self.owed = owes & 3;
+                self.owed_wide = owes & 8 != 0;
+                self.owed_a = (owes >> 8) & 0xFF;
+                self.owed_b = owes >> 16;
+                self.owed_value = self.values[i as usize];
+                self.pay(owes & 4 != 0);
+                self.c.put(STAYS);
+            }
             if site < self.c.end {
                 let word = unsafe { core::operations::load(site as usize as *const u32) } as u64;
                 // tbz reaches 32 KB.
@@ -621,7 +788,26 @@ impl T {
                 self.put(branch(at, to, true));
                 self.put(branch_zero(at + 4, self.backs[i as usize], T1, false));
             }
-            if !again {
+            if self.kinds[i as usize] == EXIT_INDIRECT {
+                // The first place of the table has another address. It goes on as if it had this one, with the code that looks
+                // further, unless the address is none that x86 jumps to.
+                let mut bad = 0u64;
+                if !self.low {
+                    self.put(asr_imm(true, T1, T3, 47));
+                    self.put(add_sub_imm(true, false, false, T1, T1, 1, false));
+                    self.put(lsr_imm(true, T1, T1, 1));
+                    bad = self.c.here();
+                    self.put(0);
+                }
+                let at = self.c.here();
+                self.put(adr(16, at, at + 8));
+                self.put(branch(at + 4, self.backs[i as usize], false));
+                self.put(branch(at + 8, self.exit(EXIT_INDIRECT), false));
+                if bad != 0 {
+                    patch(bad, branch_zero(bad, self.c.here(), T1, true));
+                    self.leave(self.rips[i as usize], EXIT_INTERPRET);
+                }
+            } else if !again {
                 let (packed, last) = (self.stacks[i as usize], self.lasts[i as usize]);
                 float_stack::flush(self, packed, last);
                 self.leave(self.rips[i as usize], self.kinds[i as usize]);
@@ -649,6 +835,8 @@ impl T {
     fn guest_constant(&mut self, d: u64, value: u64) {
         if !self.fixed || self.low || value < 0x10000 || value >= 0x800000000000 { self.constant(d, value); return; }
         if self.relocation_count >= 64 { self.fail = true; return; }
+        // The four words stay together, and where it says.
+        if self.lazy { self.release(); }
         self.relocations[self.relocation_count as usize] = self.c.here();
         self.relocation_count = self.relocation_count.wrapping_add(1);
         let mut part = 0u64;
@@ -695,7 +883,8 @@ impl T {
 
     /// The address of the operand in memory, in AT.
     pub fn address(&mut self, insn: &Insn, segment: bool) {
-        if insn.low { self.low_address(insn, segment, AT); return; }
+        if insn.low { self.single = 0; self.low_address(insn, segment, AT); return; }
+        let start = self.c.here();
         if insn.base == RIP_BASE {
             self.guest_constant(AT, insn.displacement);
         } else if insn.base != NO_REGISTER {
@@ -713,13 +902,16 @@ impl T {
             self.put(memory(3, LOAD, T1, STATE, insn.seg));
             self.put(add_sub(true, false, false, AT, AT, T1, LSL, 0));
         } else if insn.base != NO_REGISTER || insn.index != NO_REGISTER { self.at(insn.base, insn.index, insn.scale, offset(insn, insn.displacement)); }
+        self.single = if self.c.here() == start + 4 && self.c.at <= self.c.end { self.c.last() } else { 0 };
     }
 
     /// What `address` put in AT goes to `d`: straight there, if a single addition made it.
     fn settle_in(&mut self, wide: bool, d: u64) {
         let word = self.c.last();
         let adds = (word >> 29) & 1 == 0 && ((word >> 23) & 0x3F == 0x22 || (word >> 24) & 0x1F == 0x0B);
-        if self.c.here() <= self.c.end && (adds || (word >> 24) & 0x7F == 0x2A) && word >> 31 != 0 && word & 31 == AT {
+        // 32 bits of what was shifted to the right, or by 32 and more, aren't that of 32 bits.
+        let narrows = wide || (word >> 24) & 0x1F == 0x11 || ((word >> 22) & 3 == LSL && (word >> 15) & 1 == 0);
+        if self.c.here() <= self.c.end && narrows && (adds || (word >> 24) & 0x7F == 0x2A) && word >> 31 != 0 && word & 31 == AT {
             self.c.at = self.c.here().wrapping_sub(4);
             self.put((word & 0x7FFFFFE0) | ((wide as u64) << 31) | d);
             return;
@@ -752,14 +944,21 @@ impl T {
     }
 
     /// Looks through the block's instructions before any is translated.
-    fn survey(&mut self, cpu: Cpu, rip: u64, most: u64) {
+    fn survey(&mut self, cpu: Cpu, rip: u64, most: u64, start: u64) {
         let mut pc = rip;
+        let mut turns = 0u64;
         self.surveyed = 0;
         self.number = 0;
         while self.surveyed < most && self.surveyed < MOST_INSTRUCTIONS {
             let insn = match decode_at(cpu, pc) { Ok(insn) => insn, Err(_) => return };
             self.reached[self.surveyed as usize] = reach(&insn);
             self.surveyed = self.surveyed.wrapping_add(1);
+            if insn.op == ops::JCC && turns < MOST_TURNS && insn.wrap(insn.next.wrapping_add(insn.imm)) == start {
+                // A loop, whose next turn is in this block as well.
+                turns = turns.wrapping_add(1);
+                pc = start;
+                continue;
+            }
             if branches(insn.op) { return; }
             pc = insn.next;
         }
@@ -938,6 +1137,21 @@ impl T {
         self.slow_zero(T1, true, insn.at);
     }
 
+    /// The code for the guest's address in T3, in x16: what the first place of the table has for it, or else what looks further.
+    /// It is here and not in code that all share, so that the processor sees a jump of this place's own.
+    fn look_up(&mut self, rip: u64) {
+        self.put(logic(true, EOR, false, 16, T3, T3, LSR, LOOKUP_BITS));
+        self.put(extract(true, false, 16, 16, 0, LOOKUP_BITS));
+        self.put(memory(3, LOAD, 17, STATE, LOOKUP));
+        self.put(add_sub(true, false, false, 16, 17, 16, LSL, 4));
+        // Both words at once, as they are written.
+        self.put(load_pair(17, 16, 16, 0));
+        self.put(logic(true, EOR, false, 17, 17, T3, LSL, 0));
+        let i = self.stubs;
+        self.to_stub(branch_zero(0, 0, 17, true), rip, EXIT_INDIRECT);
+        if i < self.stubs { self.backs[i as usize] = self.c.here(); }
+    }
+
     /// PF and AF are those of a result in `r` and of operands whose exclusive or is in AF already.
     fn parity_and_adjust(&mut self, r: u64) {
         self.put(logic(true, EOR, false, AF, AF, r, LSL, 0));
@@ -1056,12 +1270,31 @@ fn sets_all_flags(insn: &Insn) -> bool {
     kind && !insn.lock && !in_memory(insn, insn.a) && !in_memory(insn, insn.b)
 }
 
+/// Whether an instruction only calculates with whole registers, by a template that doesn't look where it is: it can't fault, nor leave
+/// the block. If it sets flags, that holds where they are DEAD.
+fn calculates(insn: &Insn) -> bool {
+    if insn.low || insn.lock || insn.mmx || insn.vex != 0 || insn.size < 2 || shortened(insn) { return false; }
+    let registers = !in_memory(insn, insn.a) && !in_memory(insn, insn.b);
+    match insn.op {
+        ops::MOV => registers && register_of(insn, insn.a) < 16 && (insn.b == IMM || register_of(insn, insn.b) < 16),
+        ops::ALU => registers && insn.sub != 2 && insn.sub != 3 && insn.sub != 7,
+        ops::SHIFT => registers && (insn.sub < 2 || insn.sub == 4 || insn.sub == 5 || insn.sub == 7)
+            && (insn.b == ONE || insn.b == IMM) && (if insn.b == ONE { 1 } else { insn.imm }) & (if insn.size == 3 { 63 } else { 31 }) != 0,
+        ops::EXTEND => insn.direct && operands_fit(insn),
+        ops::IMUL => insn.direct,
+        ops::LEA => true,
+        _ => false,
+    }
+}
+
 /// What sees the flags that `insn` makes: nothing, or nothing but a conditional jump, or perhaps more.
 const DEAD: u64 = 1;
 const BRANCH_ONLY: u64 = 2;
 const SEEN: u64 = 0;
 /// Or cmp or test right before a conditional jump, and only the way that doesn't jump may see more: the flags are made there.
 const LATE: u64 = 3;
+/// The same where only the way that jumps may see more.
+const EARLY: u64 = 4;
 const OWED_COMPARE: u64 = 1;
 const OWED_TEST: u64 = 2;
 
@@ -1095,9 +1328,10 @@ fn flags_dead(cpu: Cpu, insn: &Insn, after: &mut Insn, condition: &mut u64) -> u
             if !silent || (!free && (next.sub & 14 == 2 || next.sub & 14 == 6)) { return SEEN; }
             *condition = next.sub;
             let target = next.wrap(next.next.wrapping_add(next.imm));
-            if !passes_flags(cpu, target, insn.at >> 12) { return SEEN; }
-            if passes_flags(cpu, next.next, insn.at >> 12) { return BRANCH_ONLY; }
-            return if n == 0 && insn.size >= 2 && ((insn.op == ops::ALU && insn.sub == 7) || insn.op == ops::TEST) { LATE } else { SEEN };
+            let (there, here) = (passes_flags(cpu, target, insn.at >> 12), passes_flags(cpu, next.next, insn.at >> 12));
+            if there && here { return BRANCH_ONLY; }
+            let compares = n == 0 && insn.size >= 2 && ((insn.op == ops::ALU && insn.sub == 7) || insn.op == ops::TEST);
+            return if !compares { SEEN } else if there { LATE } else if here { EARLY } else { SEEN };
         }
         if !leaves_flags(&next) { return SEEN; }
         if !flag_free(&next) { free = false; if !moves(&next) { silent = false; } }
@@ -2021,11 +2255,10 @@ fn alu(t: &mut T, insn: &Insn) -> bool {
     }
     if size < 2 && compare && t.fused && small_compare(t, insn, a) { return true; }
     let b = source(t, insn, insn.b, B);
-    if size >= 2 && !memory_a && a == b && (sub == 5 || sub == 6) {
-        // Nothing, which waits for no register.
+    if size >= 2 && !memory_a && a == b && (sub == 5 || sub == 6) && (t.flags_dead || t.fused) {
+        // Nothing, which waits for no register. With all flags it is the form that `proof` has.
         t.put(movz(true, false, a, 0, 0));
         if !t.flags_dead { t.put(logic(true, ANDS, false, ZR, ZR, ZR, LSL, 0)); }
-        if !t.flags_dead && !t.fused { t.parity_no_adjust(ZR); }
         return true;
     }
     if compare { t.owe(OWED_COMPARE, wide, a, b, 0); }
@@ -2623,26 +2856,27 @@ pub fn ending(t: &mut T, insn: &Insn) -> bool {
     match insn.op {
         ops::JCC => {
             // The way that jumps goes from a stub at the block's end, and the other goes on here, perhaps in this block.
+            // Or the other way round, if what the jump goes to is what goes on here.
             let borrowed = t.borrowed;
-            let direct = if borrowed { borrow_condition(insn.sub) } else { arm_condition(insn.sub) };
+            let (sub, to) = if t.turned { (insn.sub ^ 1, next) } else { (insn.sub, target) };
+            let direct = if borrowed { borrow_condition(sub) } else { arm_condition(sub) };
             t.borrowed = false;
-            if direct >= 16 { t.holds(insn.sub); }
-            t.to_stub(if direct < 16 { branch_if(0, 0, direct) } else { branch_zero(0, 0, T2, true) }, target, if target > insn.at { EXIT_TAKEN_ONWARD } else { EXIT_TAKEN });
-            t.pay(borrowed);
+            if direct >= 16 { t.holds(sub); }
+            t.to_stub(if direct < 16 { branch_if(0, 0, direct) } else { branch_zero(0, 0, T2, true) }, to, if to > insn.at { EXIT_TAKEN_ONWARD } else { EXIT_TAKEN });
+            if t.early != t.turned { t.pay_there(borrowed); } else { t.pay(borrowed); }
             true
         }
         ops::JMP => {
             if insn.a == IMM { t.go(insn.at, target); return true; }
             let r = indirect_target(t, insn);
-            t.canonical(r, insn);
-            t.put(mov(true, AT, r));
-            let at = t.c.here();
-            let to = t.exit(EXIT_INDIRECT);
-            t.put(branch(at, to, false));
+            t.put(mov(true, T3, r));
+            t.look_up(insn.at);
+            t.put(mov(true, AT, T3));
+            t.put(branch_register(16));
             true
         }
         ops::CALL => {
-            let r = if insn.a == IMM { 32 } else { let r = indirect_target(t, insn); t.canonical(r, insn); t.put(mov(true, T3, r)); T3 };
+            let r = if insn.a == IMM { 32 } else { let r = indirect_target(t, insn); t.put(mov(true, T3, r)); t.look_up(insn.at); T3 };
             t.put(add_sub_imm(!insn.low, true, false, AT, 27, bytes, false));
             t.at(4, NO_REGISTER, 0, BIAS - bytes);
             t.check(insn, size, WRITE);
@@ -2660,14 +2894,13 @@ pub fn ending(t: &mut T, insn: &Insn) -> bool {
             t.put(RETURN_KEPT);
             let at = t.c.here();
             patch(address, adr(A, address, at + 4));
+            if r != 32 { t.put(branch_link_register(16)); }
             if t.returns {
                 // What follows is in this block, see `jit::cut` for what happens if it changes meanwhile.
-                if r != 32 { t.put(branch(at, t.exit(EXIT_INDIRECT), true)); }
-                else { t.to_stub(branch(0, 0, true), target, if target > insn.at { EXIT_TAKEN_ONWARD } else { EXIT_TAKEN }); }
+                if r == 32 { t.to_stub(branch(0, 0, true), target, if target > insn.at { EXIT_TAKEN_ONWARD } else { EXIT_TAKEN }); }
                 return true;
             }
-            let to = t.exit(if r != 32 { EXIT_INDIRECT } else if target > insn.at { EXIT_CALL_ONWARD } else { EXIT_CALL });
-            t.put(branch(at, to, true));
+            if r == 32 { t.put(branch(at, t.exit(if target > insn.at { EXIT_CALL_ONWARD } else { EXIT_CALL }), true)); }
             patch(next_at, load_near(T4, next_at, at + 8));
             t.leave(next, if r == 32 { EXIT_RETURN } else { EXIT_ONWARD });
             if r == 32 {
@@ -2781,6 +3014,9 @@ pub fn branches(op: u64) -> bool {
 /// it, `jit::cut` knows a call by it.
 pub const RETURN_KEPT: u64 = 0xF9000000 | (((SHADOW + 8) >> 3) << 10) | (T1 << 5) | A;
 
+/// Before the exit of a conditional jump that has to come by its stub: nop. Else how far back the jump is.
+pub const STAYS: u64 = 0xD503201F;
+
 /// What a block at whose end is a return, and that leaves nowhere else, begins with: x17 instead of x16 is how `jit` knows it.
 /// A call of it needs no look whether the thread is to stop: it is back at once, and any loop with the call in it has another
 /// jump back or call, which looks.
@@ -2804,16 +3040,23 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
     // How many calls the block goes on after.
     let mut calls = 0u64;
     t.low = cpu.narrow();
+    t.cpu = cpu.at;
+    t.held = [0u64; 32];
+    t.lazy = false;
+    t.hold = 0;
     t.returns = false;
     t.knows_nothing();
-    t.survey(cpu, rip, most);
+    t.survey(cpu, rip, most, rip);
+    // If the block is a loop: how many more turns of it are in here, with how many instructions before this one, and where it ends.
+    let (mut turns, mut before, mut far) = (0u64, 0u64, 0u64);
     // A thread that is asked to stop leaves before the block.
     t.put(memory(3, LOAD, 16, STATE, SAFEPOINT));
     t.to_stub(branch_zero(0, 0, 16, true), rip, EXIT_SAFEPOINT);
     loop {
-        if !t.c.room(ROOM) || t.stubs + 20 > MOST_STUBS || t.c.here().wrapping_sub(start) > LONG { t.repay(); t.settle(); t.go(rip, pc); break; }
+        if t.hold == 0 && (!t.c.room(ROOM * 2) || t.stubs + 20 > MOST_STUBS || t.c.here().wrapping_sub(start) > LONG) { t.release(); t.repay(); t.settle(); t.go(rip, pc); break; }
         let insn = match if count != 0 && after.at == pc && after.op != ops::INVALID { Ok(after) } else { decode_at(cpu, pc) } { Ok(insn) => insn, Err(_) => {
             if count == 0 { t.c.at = start; t.stubs = 0; return 0; }
+            t.release();
             t.repay();
             t.settle();
             t.leave(pc, EXIT_INTERPRET);
@@ -2822,23 +3065,35 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
         t.number = count.wrapping_sub(base);
         t.forked = false;
         t.steady = false;
-        if insn.op == ops::JCC && count != 0 && count.wrapping_add(1) < most && sides < MOST_SIDES
-            && insn.wrap(insn.next.wrapping_add(insn.imm)) > insn.at && t.stubs + 40 < MOST_STUBS {
-            // Forward: what follows is as likely, and stays in this block.
+        if branches(insn.op) { t.release(); }
+        // One more turn, if as many instructions fit again.
+        let again = insn.op == ops::JCC && insn.wrap(insn.next.wrapping_add(insn.imm)) == rip && turns < MOST_TURNS
+            && count.wrapping_mul(2).wrapping_add(2).wrapping_sub(before) < most;
+        if insn.op == ops::JCC && count != 0 && count.wrapping_add(1) < most && (again || sides < MOST_SIDES) && t.stubs + 40 < MOST_STUBS {
+            // What follows stays in this block.
             t.settle();
             t.forked = false;
             let mark = t.c.here();
             let (stubs, borrowed) = (t.stubs, t.borrowed);
-            if ending(t, &insn) {
-                sides = sides.wrapping_add(1);
-                pc = insn.next;
+            t.turned = again;
+            let good = ending(t, &insn);
+            t.turned = false;
+            if good {
                 count = count.wrapping_add(1);
+                if again {
+                    turns = turns.wrapping_add(1);
+                    before = count;
+                    far = insn.next;
+                    pc = rip;
+                } else {
+                    sides = sides.wrapping_add(1);
+                    pc = insn.next;
+                }
                 base = count;
-                t.survey(cpu, pc, most.wrapping_sub(count));
+                t.survey(cpu, pc, most.wrapping_sub(count), if again { rip } else { 0xFFFFFFFFFFFFFFFF });
                 continue;
             }
-            t.c.at = mark;
-            t.stubs = stubs;
+            t.back(mark, stubs);
             t.borrowed = borrowed;
         }
         if insn.op == ops::CALL && count.wrapping_add(1) < most && calls < MOST_CALLS && t.stubs + 40 < MOST_STUBS {
@@ -2856,11 +3111,10 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
                 count = count.wrapping_add(1);
                 base = count;
                 t.knows_nothing();
-                t.survey(cpu, pc, most.wrapping_sub(count));
+                t.survey(cpu, pc, most.wrapping_sub(count), 0xFFFFFFFFFFFFFFFF);
                 continue;
             }
-            t.c.at = mark;
-            t.stubs = stubs;
+            t.back(mark, stubs);
         }
         if branches(insn.op) {
             t.settle();
@@ -2869,47 +3123,55 @@ pub fn block(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
             let (stubs, borrowed) = (t.stubs, t.borrowed);
             if ending(t, &insn) {
                 if insn.op == ops::JCC { t.go(insn.at, insn.next); }
-                if insn.op == ops::RET && sides == 0 && calls == 0 { returns_only(start); }
+                if insn.op == ops::RET && sides == 0 && calls == 0 && turns == 0 { returns_only(start); }
                 t.ended = insn.op; pc = insn.next; count = count.wrapping_add(1);
                 break;
             }
-            t.c.at = mark;
-            t.stubs = stubs;
+            t.back(mark, stubs);
             t.borrowed = borrowed;
             if count == 0 { t.c.at = start; t.stubs = 0; return 0; }
             t.repay();
             t.leave(pc, EXIT_INTERPRET);
             break;
         }
-        let mark = t.c.here();
         let stubs = t.stubs;
         let (plain, stack, borrowed) = (t.mxcsr_plain, t.stack, t.borrowed);
         let seen = flags_dead(cpu, &insn, &mut after, &mut t.condition);
         t.flags_dead = seen == DEAD;
-        t.fused = seen == BRANCH_ONLY || seen == LATE;
-        t.late = seen == LATE;
+        t.early = seen == EARLY;
+        t.late = seen == LATE || t.early;
+        t.fused = seen == BRANCH_ONLY || t.late;
+        t.lazy = calculates(&insn) && (t.flags_dead || flag_free(&insn));
+        if !t.lazy && insn.op != ops::NOP { t.release(); }
+        t.next = insn.next;
+        t.left = most.wrapping_sub(count);
+        let mark = t.c.here();
         t.at_place = NOWHERE;
         t.steady = insn.op == ops::MOV || insn.op == ops::ALU || insn.op == ops::UNARY || insn.op == ops::LEA || insn.op == ops::PUSH || insn.op == ops::POP
             || insn.op == ops::LEAVE;
-        if !instruction(t, &insn) {
-            t.c.at = mark;
-            t.stubs = stubs;
+        let good = instruction(t, &insn);
+        t.lazy = false;
+        if !good {
+            t.back(mark, stubs);
             t.mxcsr_plain = plain;
             t.stack = stack;
             t.borrowed = borrowed;
+            t.owed = 0;
             if count == 0 { t.c.at = start; t.stubs = 0; return 0; }
+            t.release();
             t.repay();
             t.settle();
             t.leave(pc, EXIT_INTERPRET);
             break;
         }
+        if t.hold != 0 { t.hold = t.hold.wrapping_sub(1); }
         pc = insn.next;
         count = count.wrapping_add(1);
-        if count >= most { t.repay(); t.settle(); t.go(rip, pc); break; }
+        if count >= most { t.release(); t.repay(); t.settle(); t.go(rip, pc); break; }
     }
     t.finish();
     if t.fail || !t.c.room(0) { t.c.at = start; return 0; }
-    pc
+    if far > pc { far } else { pc }
 }
 
 /// adc or sbb of a byte or two, `a` and `b`, with the result in T1. Sign-extended, their sum gives N, Z and V by

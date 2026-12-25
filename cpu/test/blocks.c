@@ -291,10 +291,14 @@ int main(void) {
             x86_forget(two, CODE, 0x1000);
             if (size != 0) loaded += load_all(two, (const uint64_t *)saved, CODE);
         }
+        uint64_t ended = STOP_ENOUGH;
         if (each) { if (x86_translated(two, 1) == 0) slow++; else fast++; }
+        // SHORT: the first block ends after so many instructions, wherever that is.
+        else if (getenv("SHORT")) ended = x86_translated(two, (uint64_t)(n % 13 + 1));
         uint64_t stop2;
         // The code cache is full now and then, and the runtime collects.
-        while ((stop2 = x86_run(two, 0)) == STOP_SAFEPOINT) { x86_collect(two); two[0x320 / 8] = 0; }
+        if (ended != 0 && ended != STOP_ENOUGH) stop2 = ended;
+        else while ((stop2 = x86_run(two, 0)) == STOP_SAFEPOINT) { x86_collect(two); two[0x320 / 8] = 0; }
         int bad = stop1 != stop2 || memcmp(after, (void *)(up + LOW), BYTES) != 0;
         if (stop1 == STOP_ACCESS) bad |= one[CPU_FAULT_AT / 8] != two[CPU_FAULT_AT / 8] || one[CPU_FAULT_KIND / 8] != two[CPU_FAULT_KIND / 8];
         // Translated 32-bit code uses the places of r8 to r15.
