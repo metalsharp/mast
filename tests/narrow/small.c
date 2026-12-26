@@ -150,5 +150,17 @@ void start(void) {
     LUID *ids = 0; ULONG k2 = 0; e = logons(&k2, &ids);
     TOKEN_STATISTICS st; DWORD un; GetTokenInformation(token, TokenStatistics, &st, sizeof st, &un);
     say("logon sessions: %lx %lu, the token's %d\n", e, k2, !memcmp(ids, &st.AuthenticationId, 8));
+
+    // GetDIBits needs the header's first six members alone: whatever is in the others means nothing. At the end of a page, as on a stack.
+    char *page = VirtualAlloc(0, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc(page, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+    HBITMAP bits1 = CreateBitmap(4, 4, 1, 1, 0);
+    for (int depth = 24; depth <= 32; depth += 8) {
+        BITMAPINFOHEADER *bi = (void *)(page + 0x1000 - sizeof *bi);
+        memset(bi, 0xAB, sizeof *bi);
+        bi->biSize = sizeof *bi; bi->biWidth = 4; bi->biHeight = 4; bi->biPlanes = 1; bi->biBitCount = depth; bi->biCompression = BI_RGB;
+        DWORD pixels[16];
+        say("rows %d\n", GetDIBits(dc, bits1, 0, 4, pixels, (BITMAPINFO *)bi, DIB_RGB_COLORS));
+    }
     ExitProcess(0);
 }

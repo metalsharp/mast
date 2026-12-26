@@ -78,7 +78,55 @@ static void looks(void) {
 }
 #endif
 
+#ifdef __i386__
+// What Delphi's programs do at `raise` without an exception: a handler unwinds the frames above it as if it took the exception, and then
+// passes it on after all. It writes into the frame that Windows put into the list for it that those above are gone: none is asked again.
+typedef struct Frame { struct Frame *next; void *handler; } Frame;
+static Frame *head(void) { Frame *f; __asm__ volatile("movl %%fs:0, %0" : "=r"(f)); return f; }
+static void set_head(Frame *f) { __asm__ volatile("movl %0, %%fs:0" :: "r"(f) : "memory"); }
+static void unwind(Frame *to, EXCEPTION_RECORD *r) {
+    void (NTAPI *f)(void *, void *, EXCEPTION_RECORD *, void *) = (void *)RtlUnwind;
+    __asm__ volatile("pushl $0\n pushl %1\n pushl $1f\n pushl %2\n call *%0\n1:" : "+a"(f), "+c"(r), "+d"(to) :: "ebx", "esi", "edi", "memory", "cc");
+}
+static int inner_unwound, passer_unwound, taken;
+static void *outside[5];
+static int __cdecl inner_handler(EXCEPTION_RECORD *r, Frame *f, CONTEXT *c, void *d) { (void)f; (void)c; (void)d; inner_unwound += (r->ExceptionFlags & 2) != 0; return 1; }
+static int __cdecl passing_handler(EXCEPTION_RECORD *r, Frame *f, CONTEXT *c, void *d) {
+    (void)c; (void)d;
+    if (r->ExceptionFlags & 2) { passer_unwound++; return 1; }
+    Frame *given = head();
+    unwind(f, r);
+    r->ExceptionFlags &= ~2u;
+    given->next = head()->next;
+    return 1;
+}
+static int __cdecl taking_handler(EXCEPTION_RECORD *r, Frame *f, CONTEXT *c, void *d) {
+    (void)c; (void)d;
+    if (r->ExceptionFlags & 2) return 1;
+    taken++;
+    unwind(f, r);
+    set_head(f->next);
+    __builtin_longjmp(outside, 1);
+}
+static __attribute__((noinline)) void passes(void) {
+    // The frames in the order that the list wants them, the outermost at the highest address.
+    volatile Frame frames[3];
+    Frame *f = (Frame *)frames;
+    f[2] = (Frame){ head(), taking_handler }; f[1] = (Frame){ &f[2], passing_handler }; f[0] = (Frame){ &f[1], inner_handler };
+    set_head(f);
+    RaiseException(0xE0001111, 0, 0, NULL);
+}
+#endif
+
 int main(void) {
+#ifdef __i386__
+    Frame *before = head();
+    if (!__builtin_setjmp(outside)) passes();
+    IS("the outer handler took it", taken == 1);
+    IS("the inner frame was unwound once", inner_unwound == 1);
+    IS("the frame that passed it on wasn't unwound", passer_unwound == 0);
+    IS("the list is as before", head() == before);
+#endif
     AddVectoredExceptionHandler(1, handler);
     IS("jumps on this thread", jumps((void *)20) == 77);
     for (int i = 0; i < 2; i++) {
