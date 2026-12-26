@@ -7,7 +7,10 @@ import Foundation
 public struct Toolkit: Sendable {
     /// The page has a list that needs an Apple account, which is free.
     public static let downloads = URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!
-    public static let firstVersion = 4
+    /// The first that the bridge takes. The main build needs one with code for Apple silicon, which Apple's have from 4.0 beta 4 on.
+    public static let firstVersion = 3
+    /// The same, to be read.
+    public static func first(for build: Build = .running) -> String { build == .arm64 ? "4.0 beta 4" : "3.0" }
 
     public enum State: Sendable, Equatable {
         case absent
@@ -36,8 +39,8 @@ public struct Toolkit: Sendable {
         let info = binary.deletingLastPathComponent().appending(path: "Resources/Info.plist")
         let list = (try? Data(contentsOf: info)).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
         let version = list?["CFBundleShortVersionString"] as? String ?? "?"
-        guard (Int(version.prefix { $0.isASCII && $0.isNumber }) ?? 0) >= firstVersion else { return .tooOld(version: version) }
-        return Build.all(in: binary).contains(build) ? .ready(version: version) : .noArm(version: version)
+        guard Build.all(in: binary).contains(build) else { return .noArm(version: version) }
+        return (Int(version.prefix { $0.isASCII && $0.isNumber }) ?? 0) >= firstVersion ? .ready(version: version) : .tooOld(version: version)
     }
 }
 

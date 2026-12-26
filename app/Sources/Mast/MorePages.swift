@@ -219,7 +219,7 @@ struct ToolkitPage: View {
                         SureButton(title: L("remove"), sure: L("toolkit.sure")) { model.remove(copy) }
                     }
                 }
-                Row(title: L("toolkit.another"), text: L("toolkit.versions.text")) { Button(L("toolkit.add")) { adds = true }.buttonStyle(SkeletonButton()).disabled(adds) }
+                Row(title: L("toolkit.another"), text: L("toolkit.versions.text", Toolkit.first())) { Button(L("toolkit.add")) { adds = true }.buttonStyle(SkeletonButton()).disabled(adds) }
                 if model.settings.engine != .d3dMetal {
                     Row(title: L("toolkit.use"), text: L("engine.d3dmetal")) {
                         Button(L("engines.use")) { model.settings.engine = .d3dMetal }.buttonStyle(SkeletonButton(kind: .main))

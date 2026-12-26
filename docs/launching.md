@@ -101,7 +101,7 @@ game starts, so a running Steam needs no new start. `last-game.conf` beside it s
 | --- | --- |
 | `Mullion` | Direct3D 9 to 12, the default |
 | `DXVK` | VKD3D / DXVK / D7VK: Direct3D 3 to 12, by Vulkan |
-| `D3DMetal` | Direct3D 11 and 12 of 64-bit games, with the person's own copy of Apple's Game Porting Toolkit 4 |
+| `D3DMetal` | Direct3D 11 and 12 of 64-bit games, with the person's own copy of Apple's Game Porting Toolkit 4, or 3 in the build for Rosetta 2 |
 
 Some games come with [a rule of Mast's](games.md#rules-for-single-games). What is in this file counts more, and `rules off` leaves the rule out.
 

@@ -206,7 +206,7 @@ Downloads folder. A disk image can also be dropped on the page.
   opens the image only after a click on Agree. From macOS 26 on it uses `diskutil`, before that `hdiutil`, and in both cases it reads
   first whether the image has a licence.
 - **Apple's framework stays as it is.** It is copied whole, its signature must be Apple's before and after, and it isn't signed again.
-- It takes version 4 or later with arm64 code, as `host/bridge.c` does.
+- It takes a version with code for the build's processor, from 3 on, as the bridge does. For arm64 that is 4.0 beta 4 and later.
 
 ## Memory and work
 

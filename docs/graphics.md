@@ -21,12 +21,13 @@
 | **MetalVulkan** | Vulkan | By itself |
 | **WineMetalGL** | OpenGL, for x86 and x64 games | By itself |
 | **MetalCL** | OpenCL | By itself |
-| **D3DMetal** | Direct3D 11 and 12, 64-bit games | Optional, with your own copy of Apple's Game Porting Toolkit 4 |
+| **D3DMetal** | Direct3D 11 and 12, 64-bit games | Optional, with your own copy of Apple's Game Porting Toolkit 4, or 3 in the version for Rosetta 2 |
 
 **VKD3D / DXVK / D7VK is one engine.** D7VK draws Direct3D 3 to 7, DXVK 8 to 11 and VKD3D-Proton 12, all on MetalVulkan. Its name in commands and files is `DXVK`.
 
 **Several versions of D3DMetal** can be kept, and the app's page **D3DMetal** says which one games use. Mast takes 4.0 beta 4 and later: Apple's
-earlier ones have no code for Apple silicon. The version for Rosetta 2 takes the same copy.
+earlier ones have no code for Apple silicon. The version for Rosetta 2 takes the same copy, and earlier ones from 3.0 on. With those a game may miss functions that
+Apple added in 4.
 
 **Mullion uses Metal 4 for Direct3D 12 from macOS 26 on**, and Metal 3 below it. `MULLION_D3D12_METAL4=0` chooses Metal 3 there too.
 

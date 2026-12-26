@@ -61,12 +61,17 @@ extension Stand {
         let stand = try Stand()
         #expect(Toolkit.state(in: stand.places.toolkit) == .absent)
         _ = try stand.framework(in: "new")
-        _ = try stand.framework(in: "old", version: "3.0")
+        _ = try stand.framework(in: "old", version: "2.1")
         _ = try stand.framework(in: "intel", arch: "x86_64")
+        _ = try stand.framework(in: "three", version: "3.0", arch: "x86_64")
         #expect(Toolkit.state(in: stand.root.appending(path: "new")) == .ready(version: "4.0b9"))
         #expect(Toolkit.state(in: stand.root.appending(path: "new/redist")) == .ready(version: "4.0b9"))
-        #expect(Toolkit.state(in: stand.root.appending(path: "old")) == .tooOld(version: "3.0"))
-        #expect(Toolkit.state(in: stand.root.appending(path: "intel")) == .noArm(version: "4.0b9"))
+        #expect(Toolkit.state(in: stand.root.appending(path: "old")) == .tooOld(version: "2.1"))
+        // Apple's before 4.0 beta 4 have code for Intel's processors only, which the build for Rosetta 2 takes.
+        for (name, version) in [("intel", "4.0b9"), ("three", "3.0")] {
+            #expect(Toolkit.state(in: stand.root.appending(path: name), for: .arm64) == .noArm(version: version))
+            #expect(Toolkit.state(in: stand.root.appending(path: name), for: .x86_64) == .ready(version: version))
+        }
     }
 
     @Test func keepsSeveralVersions() throws {
