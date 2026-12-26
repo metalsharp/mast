@@ -32,6 +32,9 @@ if [ $# = 0 ]; then
     # A search for one name.
     $c-w64-mingw32-gcc -O1 -Wall -static tests/processes/names.c -o "$out/names-$c.exe"
     (cd "$out" && "$mast" run "names-$c.exe") || failed=$((failed + 1))
+    # The processor's time that a process used, itself and another.
+    $c-w64-mingw32-gcc -O1 -Wall -static tests/processes/spent.c -o "$out/spent-$c.exe"
+    (cd "$out" && "$mast" run "spent-$c.exe") || failed=$((failed + 1))
     # Databases, of which there are none.
     $c-w64-mingw32-gcc -O1 -Wall -static tests/processes/odbc.c -o "$out/odbc-$c.exe" -lodbc32
     (cd "$out" && "$mast" run "odbc-$c.exe") || failed=$((failed + 1))

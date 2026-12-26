@@ -55,6 +55,7 @@ NtWaitForMultipleObjects    status(u32,ptr,u32,u32,ptr) implemented -
 NtDelayExecution            status(u32,ptr) implemented -
 NtYieldExecution            status() implemented -
 NtQueryPerformanceCounter   status(ptr,ptr) implemented -
+RtlQueryPerformanceCounter  bool(ptr) implemented -
 NtTerminateThread           status(handle,u32) implemented -
 NtTestAlert                 status() implemented -
 NtContinue                  status(ptr,u32) implemented -

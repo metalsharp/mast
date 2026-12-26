@@ -2372,8 +2372,9 @@ extern uint64_t mast_remote_show(uint64_t thread, uint64_t window, uint64_t numb
 extern void mast_remote_serve(const char *name);
 uint64_t mast_bridge(uint64_t t, uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     (void)c; (void)d; (void)e; (void)f;
-    // The records of bridges' own threads don't have it.
-    if (t && FIELD(t, CPU_NARROW)) bridge_narrow = 1;
+    // The records of bridges' own threads don't have it. The process says it, not what the thread runs now: a 64-bit program can have some
+    // 32-bit code, as AION 2's protection does.
+    if (t && FIELD(t, THREAD_PROCESS) && FIELD(FIELD(t, THREAD_PROCESS), PROCESS_NARROW)) bridge_narrow = 1;
     if (t && FIELD(t, THREAD_ARM)) bridge_arm = 1;
     switch (what) {
     case BRIDGE_HAS:

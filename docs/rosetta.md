@@ -4,7 +4,7 @@
 
 **A second Mast, for macOS 15 and later, that anyone can build without a certificate.** The main build is arm64, translates x86 itself
 and needs macOS 27. This one is an x86-64 process that Rosetta 2 runs, and the program's code runs in it as it is. Console programs, windows, sound, media, sockets, 32-bit programs, Direct3D 3 to 12, Vulkan, OpenGL and OpenCL pass Mast's
-tests in it. No game was tried yet.
+tests in it, and Steam signs in and shows its pages.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/rosetta-two-dark.svg">
@@ -103,7 +103,7 @@ they are. What is new is in `host/intel/`. Files that both share have a few part
 | | Main build | This one |
 | --- | --- | --- |
 | The program's code | Translated by Mast | Runs as it is, under Rosetta |
-| Into the runtime | From translated code | The stub jumps through a page behind `KUSER_SHARED_DATA` |
+| Into the runtime | From translated code | The stub jumps through a page behind `KUSER_SHARED_DATA`. ntdll's system calls have Windows' own bytes, whose `syscall` comes as a signal and takes about 12 µs |
 | The TEB, 64 bits | One load from the thread's records | gs, see below |
 | 32-bit code | Translated | Runs behind a descriptor for flat 32-bit code. fs has one for each thread's TEB, and a far call leads out |
 | Memory protection | The translator checks each access | The Mac's own pages, which have 4 KB here, and its signals |
@@ -184,6 +184,8 @@ Found by tests of its behaviour, `tests/intel/facts.c` among them:
   With a prefix that says nothing there, `F2` or `F3`, Rosetta reports the instruction instead: then Mast makes the jump, and a 64-bit program's
   32-bit code runs behind the descriptor that 32-bit programs have. It goes on at 0 behind the last byte below 4 GB, as on a processor.
 - **Real numbers raise no exceptions.** A program that unmasks division by zero gets no exception, from x87 or from SSE.
+- **Single steps and two exceptions are Rosetta's own.** A repeated string instruction is one step, `icebp` is an unknown instruction, and
+  a move of a control register that there isn't is a privileged one.
 - **The debug registers don't stop a program.** Rosetta ends the process at a breakpoint for data, so Mast sets none, and a debugger's or a protection's wait in vain.
 - **The time stamp counter runs at 1 GHz,** while the registry says 3.2 GHz, as games compare that with what they need.
 - **Data that isn't aligned** doesn't fault where x86 says that it must, as with `movaps`.

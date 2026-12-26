@@ -395,6 +395,11 @@ pub fn NtQueryVirtualMemory<S: Sys>(s: &S, handle: u64, at: u64, class: u64, to:
     let p = match door::process(s, handle) { Ok(p) => p, Err(e) => return Ok(e) };
     // MemoryRegionInformation, which QueryVirtualMemoryInformation gives too.
     if class & 0xFFFFFFFF == 3 { return region_information(s, p, at, to, size, got); }
+    // MemoryMappedFilenameInformation, a UNICODE_STRING and its text, which GetMappedFileName gives too. Partial: only of this process's images.
+    if class & 0xFFFFFFFF == 2 && p == 0 {
+        let Some(m) = module::containing(s, at) else { return Ok(INVALID_ADDRESS); };
+        return named(s, crate::k_volumes::device_path(s, module::full_path(m)), to, size, got);
+    }
     if class != 0 { return Ok(INVALID_INFO_CLASS); }
     if size < if s.small(to) { 28 } else { 48 } { return Ok(INFO_LENGTH_MISMATCH); }
     // A 32-bit program's memory ends where its addresses do.
@@ -755,6 +760,43 @@ pub fn misplaced<S: Sys>(s: &S, to: u64, size: u64, got: u64) -> Result<bool, Fa
     if got != 0 { s.span(got, 4, WRITE)?; }
     Ok(false)
 }
+/// ProcessCommandLineInformation, as psutil asks it: a UNICODE_STRING and its text. Another process's is read from its parameters.
+fn command_line<S: Sys>(s: &S, other: u64, to: u64, size: u64, got: u64) -> Answer {
+    let small = s.small(to);
+    let mut b = Buffer::new(s);
+    let (from, count) = if other == 0 {
+        let p = s.p(PARAMETERS);
+        (peek(p + 0x78), peek16(p + 0x70))
+    } else {
+        let u = crate::own::scratch(s, 24);
+        let (peb, _) = door::any_peb(s, other);
+        if peb == 0 || door::read(s, other, peb + 0x20, u, 8).1 != SUCCESS { return Ok(ACCESS_DENIED); }
+        if door::read(s, other, peek(u) + 0x70, u + 8, 16).1 != SUCCESS { return Ok(ACCESS_DENIED); }
+        (peek(u + 16), peek16(u + 8))
+    };
+    b.u32(count | ((count + 2) << 16));
+    if small { b.u32(to + 8); } else { b.u32(0); b.u64(to + 16); }
+    let text = crate::own::scratch(s, count + 2);
+    if other == 0 { copy(text, from, count); } else if count != 0 && door::read(s, other, from, text, count).1 != SUCCESS { return Ok(ACCESS_DENIED); }
+    b.bytes(text, count);
+    b.unit(0);
+    whole(s, &b, to, size, got)
+}
+/// ProcessImageFileName, the path as the kernel has it, with the device; and ProcessImageFileNameWin32, with the letter of the drive.
+fn image_name<S: Sys>(s: &S, handle: u64, device: bool, to: u64, size: u64, got: u64) -> Answer {
+    let Some(path) = crate::peers::image_of(s, handle) else { return Ok(ACCESS_DENIED); };
+    let path = if device { crate::k_volumes::device_path(s, path) } else { path };
+    named(s, path, to, size, got)
+}
+/// A UNICODE_STRING with its text behind it.
+fn named<S: Sys>(s: &S, path: Wide, to: u64, size: u64, got: u64) -> Answer {
+    let mut b = Buffer::new(s);
+    b.u32(2 * path.count | ((2 * path.count + 2) << 16));
+    if s.small(to) { b.u32(to + 8); } else { b.u32(0); b.u64(to + 16); }
+    b.wide(path);
+    b.unit(0);
+    whole(s, &b, to, size, got)
+}
 pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64, size: u64, got: u64) -> Answer {
     if misplaced(s, to, size, got)? { return Ok(DATATYPE_MISALIGNMENT); }
     let o = match object::get(s, handle, object::PROCESS_OBJECT) { Ok(o) => o, Err(e) => return Ok(e) };
@@ -763,8 +805,15 @@ pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64
     let word = |b: &mut Buffer<S>, v: u64| { if small { b.u32(v); } else { b.u64(v); } };
     crate::peers::refresh(s, o);
     if crate::child::other(o) {
-        // Of another process only what its object knows.
-        if class != 0 { return Ok(ACCESS_DENIED); }
+        // Of another process only what its object and its record know.
+        if class == 27 || class == 43 { return image_name(s, handle, class == 27, to, size, got); }
+        match class {
+            26 => { let (_, thin) = door::any_peb(s, o); word(&mut b, if crate::child::is_narrow(s, o) { thin } else { 0 }); return whole(s, &b, to, size, got); }
+            29 | 75 => { b.u32(0); return whole(s, &b, to, size, got); }
+            60 => return command_line(s, o, to, size, got),
+            0 => {}
+            _ => return Ok(ACCESS_DENIED),
+        }
         let (peb, peb32) = door::any_peb(s, o);
         for v in [peek(o + object::CODE), if small { peb32 } else { peb }, (1 << s.processors()) - 1, 8, peek(o + object::NUMBER), s.id() & !3].iter() { word(&mut b, *v); }
         return whole(s, &b, to, size, got);
@@ -788,15 +837,11 @@ pub fn NtQueryInformationProcess<S: Sys>(s: &S, handle: u64, class: u64, to: u64
         }
         // ProcessDebugFlags: whether children aren't debugged.
         31 => b.u32(if crate::debug::on(s) { 0 } else { 1 }),
-        27 | 43 => {
-            let path = module::full_path(module::nth(s, 0));
-            b.u32(2 * path.count | ((2 * path.count + 2) << 16));
-            if !small { b.u32(0); }
-            word(&mut b, to + if small { 8 } else { 16 });
-            b.wide(path);
-            b.unit(0);
-        }
+        27 | 43 => return image_name(s, handle, class == 27, to, size, got),
+        // ProcessBreakOnTermination: no; and ProcessSubsystemInformation: Win32.
+        29 | 75 => b.u32(0),
         36 => b.u32(crate::rtl::cookie(s)),
+        60 => return command_line(s, 0, to, size, got),
         // ProcessHandleTable: the value of each handle, for a sandbox that closes those it doesn't want. The first two are the
         // process and the thread themselves, which no program was given.
         58 => {
@@ -847,6 +892,7 @@ pub fn NtSetInformationThread<S: Sys>(s: &S, handle: u64, class: u64, _from: u64
 pub fn NtQuerySystemInformation<S: Sys>(s: &S, class: u64, to: u64, size: u64, got: u64) -> Answer {
     if misplaced(s, to, size, got)? { return Ok(DATATYPE_MISALIGNMENT); }
     if class == 76 { return crate::machine::information(s, to, size, got); }
+    if class == 5 { return crate::peers::system_processes(s, to, size, got); }
     let mut b = Buffer::new(s);
     let small = s.small(to);
     let word = |b: &mut Buffer<S>, v: u64| { if small { b.u32(v); } else { b.u64(v); } };
@@ -873,6 +919,8 @@ pub fn unix(time: u64) -> u64 { (time / 10000000).wrapping_sub(11644473600) }
 
 pub fn NtQuerySystemTime<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.now())?; Ok(SUCCESS) }
 pub fn NtQueryPerformanceCounter<S: Sys>(s: &S, to: u64, frequency: u64) -> Answer { s.w64(to, s.ticks())?; s.want64(frequency, 10000000)?; Ok(SUCCESS) }
+/// RtlQueryPerformanceCounter: what kernel32's QueryPerformanceCounter gives.
+pub fn RtlQueryPerformanceCounter<S: Sys>(s: &S, to: u64) -> Answer { s.w64(to, s.ticks())?; Ok(1) }
 
 /// NtOpenProcess: by its number. Partial: the handle can do everything, whatever was asked.
 pub fn NtOpenProcess<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, client: u64) -> Answer {

@@ -124,9 +124,9 @@ def sources(tree):
 def stub(f):
     number = f.service if f.service is not None else 0x80000000 | f.id
     if f.service is not None:
-        # mov r10, rcx; mov eax, N; call [7FFE1008h]; nop; jne +3; syscall; ret; int 2Eh; ret: the entry goes on at the `ret`. Programs
-        # read the number here, and look for the `syscall`.
-        return b'\x4c\x8b\xd1\xb8' + struct.pack('<I', number) + bytes.fromhex('ff14250810fe7f 90 7503 0f05 c3 cd2e c3')
+        # mov r10, rcx; mov eax, N; test byte ptr [7FFE0308h], 1; jne +3; syscall; ret; int 2Eh; ret: byte for byte as on Windows, since
+        # sandboxes and protections compare them, Chromium's first of all. The Mac has no service of such a number, and says so by SIGSYS.
+        return b'\x4c\x8b\xd1\xb8' + struct.pack('<I', number) + bytes.fromhex('f604250803fe7f01 7503 0f05 c3 cd2e c3')
     # mov r10, rcx; nop word ptr [rax + rax]; mov eax, N; lea r11, [the ret]; jmp [7FFE1000h]; syscall; ret
     return b'\x4c\x8b\xd1' + bytes.fromhex('660f1f440000') + b'\xb8' + struct.pack('<I', number) + bytes.fromhex('4c8d1d09000000 ff24250010fe7f 0f05 c3')
 

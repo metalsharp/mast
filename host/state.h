@@ -24,4 +24,6 @@
 #define THREAD_IN_GUEST 0x3E8
 #define THREAD_GATE 0x7B8
 
+// Not 0 in a 32-bit program's process.
+#define PROCESS_NARROW 0x4D8
 #define PROCESS_TRACE 0x110

@@ -76,6 +76,11 @@ __asm__(".text\n.globl crooked\ncrooked:\n pushq %rbx\n pushq %rsi\n movq %rsp, 
 // So with the argument `rosetta` no code does either, and each part ends with a fault.
 static int one_way;
 int main(int count, char **given) {
+    GUID hid = { 0 };
+    void (WINAPI *of_hid)(GUID *) = (void (WINAPI *)(GUID *))(void *)GetProcAddress(LoadLibraryA("hid.dll"), "HidD_GetHidGuid");
+    IS("hid.dll", of_hid != NULL);
+    if (of_hid) of_hid(&hid);
+    IS("its first answer", hid.Data1 == 0x4D1E55B2);
     one_way = count > 1 && !strcmp(given[1], "rosetta");
     int only = count > 2 ? atoi(given[2]) : -1;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -153,9 +158,29 @@ faulty:;
     void *six[6] = { GetCurrentProcess(), low, 0, &m, (void *)sizeof m, &got };
     LONG status = crooked(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryVirtualMemory"), six);
     IS("a call with a crooked stack", !status && got == sizeof m && m.BaseAddress == low);
+    // MemoryMappedFilenameInformation: the file of an image, as GetMappedFileName has it.
+    LONG (WINAPI *query)(HANDLE, void *, int, void *, SIZE_T, SIZE_T *) = (LONG (WINAPI *)(HANDLE, void *, int, void *, SIZE_T, SIZE_T *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryVirtualMemory");
+    struct { USHORT length, room; WCHAR *text; WCHAR rest[300]; } name = { 0 };
+    WCHAR same[300] = { 0 };
+    status = query(GetCurrentProcess(), GetModuleHandleA("kernel32.dll"), 2, &name, sizeof name, &got);
+    IS("the file of an image", !status && name.text == name.rest && name.length > 24 && !_wcsicmp(name.text + name.length / 2 - 13, L"\\kernel32.dll"));
+    DWORD (WINAPI *mapped)(HANDLE, void *, WCHAR *, DWORD) = (DWORD (WINAPI *)(HANDLE, void *, WCHAR *, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetMappedFileNameW");
+    IS("the same", mapped && mapped(GetCurrentProcess(), GetModuleHandleA("kernel32.dll"), same, 300) == name.length / 2u && !wcscmp(same, name.text));
+    IS("none", query(GetCurrentProcess(), low, 2, &name, sizeof name, &got) < 0);
+    BOOL (WINAPI *clock)(LARGE_INTEGER *) = (BOOL (WINAPI *)(LARGE_INTEGER *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlQueryPerformanceCounter");
+    LARGE_INTEGER before, during = { 0 }, after;
+    QueryPerformanceCounter(&before);
+    IS("ntdll's clock", clock && clock(&during));
+    QueryPerformanceCounter(&after);
+    IS("is the same one", before.QuadPart <= during.QuadPart && during.QuadPart <= after.QuadPart);
     char wide[8] = "abc"; WCHAR out[8] = { 0 };
     void *text[6] = { (void *)CP_ACP, 0, wide, (void *)(LONG_PTR)-1, out, (void *)8 };
     IS("another", crooked(MultiByteToWideChar, text) == 4 && out[2] == 'c');
+    // The process counts as a 64-bit one all the time, also for the libraries that Mast has as native code: AION 2 asks for its controllers
+    // after its protection was in 32-bit code.
+    memset(&hid, 0, sizeof hid);
+    if (of_hid) of_hid(&hid);
+    IS("its answer", hid.Data1 == 0x4D1E55B2 && hid.Data2 == 0xF16F);
     printf("compat: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

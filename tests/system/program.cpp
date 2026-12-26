@@ -1554,6 +1554,18 @@ static void small() {
             if (r) IS(*(DWORD *)(r + 2 * sizeof(void *) + 16), 0x0100007F);
             FROM("dnsapi.dll", void, DnsRecordListFree, (void *, int)) pDnsRecordListFree(r, 1);
         }
+        // The same with its answer in a structure, at once as no routine is given.
+        FROM("dnsapi.dll", LONG, DnsQueryEx, (void *, void *, void *)) {
+            struct { ULONG version; LPCWSTR name; WORD type; ULONG64 options; void *servers; ULONG adapter; void *routine, *own; } q = { 1, L"localhost", 1, 0, NULL, 0, NULL, NULL };
+            struct { ULONG version; LONG status; ULONG64 options; BYTE *records; void *reserved; } a = { 1, 77, 0, NULL, NULL };
+            IS(pDnsQueryEx(&q, &a, NULL), 0);
+            IS(a.status, 0);
+            CHECK(a.records && !_wcsicmp(((LPWSTR *)a.records)[1], L"localhost"));
+            if (a.records) IS(*(DWORD *)(a.records + 2 * sizeof(void *) + 16), 0x0100007F);
+            FROM("dnsapi.dll", void, DnsFree, (void *, int)) pDnsFree(a.records, 1);
+            a.version = 9;
+            CHECK(pDnsQueryEx(&q, &a, NULL) != 0);
+        }
         FROM("dnsapi.dll", BOOL, DnsNameCompare_W, (LPCWSTR, LPCWSTR)) { CHECK(pDnsNameCompare_W(L"Example.com.", L"example.COM")); CHECK(!pDnsNameCompare_W(L"a.com", L"b.com")); }
         FROM("dnsapi.dll", BOOL, DnsFlushResolverCache, (void)) CHECK(pDnsFlushResolverCache());
     } }

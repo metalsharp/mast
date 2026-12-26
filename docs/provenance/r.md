@@ -543,6 +543,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `RtlQueryElevationFlags` | ntdll.dll | implemented | `runtime/src/rtl.rt` | no page of its own | – | Waits | Waits |
 | `RtlQueryEnvironmentVariable` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `RtlQueryEnvironmentVariable_U` | ntdll.dll | implemented | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
+| `RtlQueryPerformanceCounter` | ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `RtlQueryWnfStateData` | ntdll.dll | stub | `runtime/src/nt_more.rt` | no page of its own | – | Waits | Waits |
 | `RtlRaiseException` | ntdll.dll, kernelbase.dll, kernel32.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlraiseexception) | 14 fields | Waits | Waits |
 | `RtlRaiseStatus` | ntdll.dll | implemented | `runtime/src/rtl.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlraisestatus) | – | Waits | Waits |

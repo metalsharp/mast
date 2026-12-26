@@ -207,6 +207,7 @@ const E_OWNER: u64 = 16;
 const E_PARENT: u64 = 24;
 const E_THREADS: u64 = 32;
 const E_BASE: u64 = 40;
+/// Of a module; of a process when it started.
 const E_SIZE: u64 = 48;
 /// A kept Wide: the program's path, or the module's.
 const E_PATH: u64 = 56;
@@ -283,7 +284,7 @@ pub fn CreateToolhelp32Snapshot<S: Sys>(s: &S, flags: u64, process: u64) -> Answ
                     let path = Wide { at: r + R_PATH, count: peek(r + R_PATH_COUNT) };
                     let number = peek(r + R_NUMBER);
                     let threads = if o == 0 { s.p(THREAD_COUNT) } else { 1 };
-                    if flags & 2 != 0 { add(list, n, KIND_PROCESS, number, 0, peek(r + R_PARENT), threads, 0, 0, path); n += 1; }
+                    if flags & 2 != 0 { add(list, n, KIND_PROCESS, number, 0, peek(r + R_PARENT), threads, 0, peek(r + R_BORN), path); n += 1; }
                     if flags & 4 != 0 && o != 0 {
                         // One that doesn't answer has its first thread, whose number follows from its own.
                         let (at, count) = crate::door::threads(s, o).unwrap_or((0, 1));
@@ -434,6 +435,93 @@ fn hex_of(at: u64, digits: u64) -> u64 {
     while k < digits { let c = peek8(at + k); v = (v << 4) | if c >= 97 { c - 87 } else { c - 48 }; k += 1; }
     v
 }
+/// When the process of an object started, or 0 if nothing tells.
+pub fn born(o: u64) -> u64 { let r = peek(o + PEER_RECORD); if r != 0 { peek(r + R_BORN) } else { 0 } }
+
+/// NtQuerySystemInformation's SystemProcessInformation: the processes of the session one behind the other, each a
+/// SYSTEM_PROCESS_INFORMATION of 256 bytes, 184 of 32 bits', its threads as SYSTEM_THREAD_INFORMATION of 80 or 64, and its name. The times of
+/// a process are where Chromium's process_metrics_win.cc has them. Partial: the threads have no times.
+pub fn system_processes<S: Sys>(s: &S, to: u64, size: u64, got: u64) -> Answer {
+    let small = s.small(to);
+    let (head, each, w) = if small { (184u64, 64u64, 4u64) } else { (256, 80, 8) };
+    let h = CreateToolhelp32Snapshot(s, 6, 0)?;
+    let snapshot = match object::get(s, h, SNAPSHOT) { Ok(o) => o, Err(e) => return Ok(e) };
+    let (list, n) = (peek(snapshot + S_ENTRIES), peek(snapshot + S_COUNT));
+    // At most as much as this: two bytes for each unit of a path, and all rounded.
+    let mut room = 0u64;
+    for i in 0..n { let e = list + ENTRY_SIZE * i; room += if peek(e + E_KIND) == KIND_PROCESS { head + 2 * peek(e + E_PATH_COUNT) + 16 } else { each }; }
+    let all = keep(room + 8);
+    crate::own::fill(all, 0, room + 8);
+    let word = |at: u64, v: u64| { if small { poke32(at, v); } else { poke(at, v); } };
+    let u = scratch(s, 176);
+    let me = s.id() & !3;
+    let (mut at, mut last) = (0u64, 0u64);
+    for i in 0..n {
+        let e = list + ENTRY_SIZE * i;
+        if peek(e + E_KIND) != KIND_PROCESS { continue; }
+        let (p, number) = (all + at, peek(e + E_NUMBER));
+        if at != 0 { poke32(all + last, at - last); }
+        last = at;
+        poke(p + 32, peek(e + E_SIZE));
+        let known = if number == me { s.usage(u) } else { number > 4 && s.usage_of(number >> 12, u) };
+        if known {
+            // Of 125 / 3 ns, in units of 100 ns.
+            poke(p + 40, peek(u + 16) * 5 / 12);
+            poke(p + 48, peek(u + 24) * 5 / 12);
+            let (resident, footprint) = (peek(u + 64), peek(u + 72));
+            let peak = most(peek(u + 160), resident);
+            let sizes = if small { 88u64 } else { 112 };
+            word(p + sizes, most(footprint, resident));
+            word(p + sizes + w, most(footprint, resident));
+            word(p + sizes + 3 * w, peak);
+            word(p + sizes + 4 * w, resident);
+            word(p + sizes + 9 * w, footprint);
+            word(p + sizes + 10 * w, footprint);
+            word(p + sizes + 11 * w, footprint);
+        }
+        let rest = 56 + 2 * w;
+        poke32(p + rest, if number == 0 { 0 } else { 8 });
+        word(p + rest + w, number);
+        word(p + rest + 2 * w, peek(e + E_PARENT));
+        if number == me { poke32(p + rest + 3 * w, crate::k_power::handle_count(s)); }
+        poke32(p + rest + 3 * w + 4, if number > 4 { 1 } else { 0 });
+        let mut threads = 0u64;
+        for k in 0..n {
+            let t = list + ENTRY_SIZE * k;
+            if peek(t + E_KIND) != KIND_THREAD || peek(t + E_OWNER) != number { continue; }
+            let q = p + head + each * threads;
+            word(q + 24 + 2 * w, number);
+            word(q + 24 + 3 * w, peek(t + E_NUMBER));
+            poke32(q + 24 + 4 * w, 8);
+            poke32(q + 28 + 4 * w, 8);
+            // It waits, for whatever a program lets it: StateWait 5, UserRequest 6.
+            poke32(q + 36 + 4 * w, 5);
+            poke32(q + 40 + 4 * w, 6);
+            threads += 1;
+        }
+        poke32(p + 4, threads);
+        let path = Wide { at: peek(e + E_PATH), count: peek(e + E_PATH_COUNT) };
+        let name = path.from(path.after_last(92));
+        let mut length = head + each * threads;
+        // The one that idles has no name.
+        if number != 0 && name.count != 0 {
+            crate::own::copy(p + length, name.at, 2 * name.count);
+            poke16(p + 56, 2 * name.count);
+            poke16(p + 58, 2 * name.count + 2);
+            word(p + 56 + w, to + at + length);
+            length += 2 * name.count + 2;
+        }
+        at += (length + 7) & !7;
+    }
+    object::close(s, h);
+    let r = if size & 0xFFFFFFFF < at { 0xC0000004 } else { 0 };
+    let given = if r == 0 { s.give(to, all, at) } else { Ok(()) };
+    give_back(all);
+    given?;
+    s.want32(got, at)?;
+    Ok(r)
+}
+
 pub fn snapshot_closed<S: Sys>(_s: &S, o: u64) {
     let list = peek(o + S_ENTRIES);
     let mut i = 0u64;

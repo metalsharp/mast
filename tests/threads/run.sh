@@ -67,6 +67,11 @@ for compiler in x86_64 i686; do
   echo "heap, $compiler"
   (cd "$out" && "$mast" run "heap-$compiler.exe" 20000 times) || failed=$((failed + 1))
   (cd "$out" && MAST_INTERPRET=1 "$mast" run "heap-$compiler.exe" 500) || failed=$((failed + 1))
+  $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/traps.c -o "$out/traps-$compiler.exe"
+  "$mast" run "$out/traps-$compiler.exe" $way || failed=$((failed + 1))
+  $compiler-w64-mingw32-gcc -O1 -Wall -shared -static -DDLL tests/threads/moved.c -o "$out/moved-$compiler.dll"
+  $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/moved.c -o "$out/moved-$compiler.exe"
+  (cd "$out" && "$mast" run "moved-$compiler.exe" "moved-$compiler.dll") || failed=$((failed + 1))
   $compiler-w64-mingw32-gcc -O2 -Wall -static tests/threads/idle.c -o "$out/idle-$compiler.exe" -lws2_32
   echo "idle, $compiler"
   (cd "$out" && "$mast" run "idle-$compiler.exe") || failed=$((failed + 1))

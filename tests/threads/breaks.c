@@ -302,6 +302,13 @@ int main(void) {
         __cpuid(0x15, a, b, cc, d);
         CHECK(a && (double)cc * b / a / 1e6 > mhz * 0.98 && (double)cc * b / a / 1e6 < mhz * 1.02);
     }
+    // Above the highest one of an Intel processor there is what the highest basic one has. SDM 2, CPUID.
+    __cpuid(0, a, b, cc, d);
+    if (b == 0x756E6547) {
+        unsigned high[4], beyond[] = { a + 1, 0x40000000, 0x80001000 };
+        __cpuid_count(a, 0, high[0], high[1], high[2], high[3]);
+        for (int i = 0; i < 3; i++) { __cpuid_count(beyond[i], 0, a, b, cc, d); CHECK(a == high[0] && b == high[1] && cc == high[2] && d == high[3]); }
+    }
     printf("done, %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

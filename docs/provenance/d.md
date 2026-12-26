@@ -341,6 +341,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DMOGetName` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmoreg/nf-dmoreg-dmogetname) | – | Waits | Waits |
 | `DMORegister` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmoreg/nf-dmoreg-dmoregister) | – | Waits | Waits |
 | `DMOUnregister` | msdmo.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dmoreg/nf-dmoreg-dmounregister) | – | Waits | Waits |
+| `DnsCancelQuery` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnscancelquery) | – | Waits | Waits |
 | `DnsFlushResolverCache` | dnsapi.dll | implemented | `runtime/src/images.rt` | no page of its own | – | Waits | Waits |
 | `DnsFree` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsfree) | – | Waits | Waits |
 | `DnsHostnameToComputerNameA` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-dnshostnametocomputernamea) | – | Waits | Waits |
@@ -350,6 +351,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DnsQuery_A` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_a) | – | Waits | Waits |
 | `DnsQuery_UTF8` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_utf8) | – | Waits | Waits |
 | `DnsQuery_W` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsquery_w) | – | Waits | Waits |
+| `DnsQueryEx` | dnsapi.dll | partial | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsqueryex) | – | Waits | Waits |
 | `DnsRecordListFree` | dnsapi.dll | implemented | `runtime/src/images.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsrecordlistfree) | – | Waits | Waits |
 | `DocumentPropertiesA` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesa) | – | Waits | Waits |
 | `DocumentPropertiesW` | winspool.drv | implemented | `runtime/src/printing.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winspool/nf-winspool-documentpropertiesw) | – | Waits | Waits |
