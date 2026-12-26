@@ -36,6 +36,19 @@ import Testing
         #expect(raw["language"] == nil)
     }
 
+    @Test func oneAddedGameThatCannotBeReadDoesNotCostTheOthers() throws {
+        let stand = try Stand(), file = PreferencesFile(stand.places.settings)
+        try stand.file("Support/App/settings.json", #"""
+            {"own": [{"id": "own-1", "name": "One", "folder": "/g/One", "number": "", "program": "one.exe"},
+                     {"id": "own-2", "name": "Two", "folder": "/g/Two", "number": "7", "store": "a new one"},
+                     {"id": "own-3"}, 4]}
+            """#)
+        let s = file.load()
+        #expect(s.own == [OwnGame(id: "own-1", name: "One", folder: "/g/One", program: "one.exe"), OwnGame(id: "own-2", name: "Two", folder: "/g/Two", number: "7")])
+        try file.save(s)
+        #expect(file.load().own == s.own)
+    }
+
     @Test func rayTracingIsOnUnlessItWasTurnedOffSinceThatIsTheDefault() throws {
         let stand = try Stand(), file = PreferencesFile(stand.places.settings)
         // Saved when off was the default: nobody may have chosen it.
