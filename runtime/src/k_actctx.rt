@@ -271,15 +271,21 @@ fn held_by_threads<S: Sys>(s: &S, o: u64) -> bool {
 pub fn ZombifyActCtx<S: Sys>(s: &S, h: u64) -> Answer { match context_of(s, h) { Ok(_) => Ok(1), Err(e) => refuse(s, e) } }
 /// GetCurrentActCtx: null for the process's own context, as for a thread that activated none.
 pub fn GetCurrentActCtx<S: Sys>(s: &S, to: u64) -> Answer {
-    let e = s.t(CONTEXT_STACK);
-    let o = if e == 0 { 0 } else { peek(e + S_CONTEXT) };
     s.span(to, 8, WRITE)?;
-    // The same handle once more, or another if that one is gone.
-    let first = if o == 0 { 0 } else { peek(o + C_HANDLE) };
-    let there = match context_of(s, first) { Ok(x) => o != 0 && x == o, Err(_) => false };
-    let h = if o == 0 { 0 } else if there { AddRefActCtx(s, first)?; first } else { match nt::open_handle(s, o) { Ok(h) => { poke(o + C_HANDLE, h); h } Err(e) => return refuse(s, e) } };
+    let h = match current(s, true)? { Ok(h) => h, Err(e) => return refuse(s, e) };
     s.w64(to, h)?;
     Ok(1)
+}
+/// The handle of the thread's context, once more referenced if that is asked for, or 0 for the process's own.
+fn current<S: Sys>(s: &S, more: bool) -> Result<Result<u64, u64>, Fault> {
+    let e = s.t(CONTEXT_STACK);
+    let o = if e == 0 { 0 } else { peek(e + S_CONTEXT) };
+    if o == 0 { return Ok(Ok(0)); }
+    // The same handle once more, or another if that one is gone.
+    let first = peek(o + C_HANDLE);
+    let there = match context_of(s, first) { Ok(x) => x == o, Err(_) => false };
+    if there { if more { AddRefActCtx(s, first)?; } return Ok(Ok(first)); }
+    match nt::open_handle(s, o) { Ok(h) => { poke(o + C_HANDLE, h); Ok(Ok(h)) } Err(e) => Ok(Err(e)) }
 }
 /// ActivateActCtx: the thread's context until the cookie is given back. A null handle is the process's own.
 pub fn ActivateActCtx<S: Sys>(s: &S, h: u64, cookie: u64) -> Answer {
@@ -358,7 +364,7 @@ pub fn FindActCtxSectionGuid<S: Sys>(s: &S, _flags: u64, _extension: u64, _secti
 
 /// QueryActCtxW: ActivationContextBasicInformation 1, ActivationContextDetailedInformation 2,
 /// AssemblyDetailedInformationInActivationContext 3 and RunlevelInformationInActivationContext 5.
-/// Partial: the files of an assembly, 4, and the versions of Windows a manifest names, 6, aren't told; both fail
+/// Partial: a module's own manifest gives it no context of its own; the files of an assembly, 4, and the versions of Windows a manifest names, 6, aren't told; both fail
 /// with ERROR_INVALID_PARAMETER.
 pub fn QueryActCtxW<S: Sys>(s: &S, flags: u64, h: u64, instance: u64, class: u64, to: u64, room: u64, got: u64) -> Answer {
     let o = if flags & 4 != 0 { active(s) } else if flags & 0x18 != 0 { own_context(s) } else if h == 0 { own_context(s) } else { match context_of(s, h) { Ok(o) => o, Err(e) => return refuse(s, e) } };
@@ -369,7 +375,13 @@ pub fn QueryActCtxW<S: Sys>(s: &S, flags: u64, h: u64, instance: u64, class: u64
     // Where in the answer each text's address goes, and the texts, which follow the record.
     let (mut first, mut second) = ((0u64, Wide { at: 0, count: 0 }), (0u64, Wide { at: 0, count: 0 }));
     match class {
-        1 => { b.u64(if flags & 0x80000000 != 0 || h == 0 { h } else { AddRefActCtx(s, h)?; h }); b.u32(0); b.u32(0); }
+        1 => {
+            // With flag 4 the thread's; of a module, by its handle 8 or an address in it 16, the process's own, which is null: `h` is no
+            // context then, and what is told is activated.
+            let more = flags & 0x80000000 == 0;
+            let h = if flags & 4 != 0 { match current(s, more)? { Ok(h) => h, Err(e) => return refuse(s, e) } } else if flags & 0x18 != 0 || h == 0 { 0 } else { if more { AddRefActCtx(s, h)?; } h };
+            b.u64(h); b.u32(0); b.u32(0);
+        }
         2 => {
             b.u32(0);
             b.u32(1);

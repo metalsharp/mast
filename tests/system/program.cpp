@@ -122,6 +122,17 @@ static void contexts() {
     BYTE b[4096];
     SIZE_T n = 0;
     CHECK(QueryActCtxW(0, h, NULL, ActivationContextDetailedInformation, b, sizeof b, &n));
+    // The thread's own, and a module's by an address in it, which is what MFC activates before it shows a window.
+    struct { HANDLE context; DWORD flags; } basic = { INVALID_HANDLE_VALUE, 1 };
+    static int inside;
+    CHECK(QueryActCtxW(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX | QUERY_ACTCTX_FLAG_NO_ADDREF, NULL, NULL, ActivationContextBasicInformation, &basic, sizeof basic, &n) && basic.context == h && n == sizeof basic);
+    for (int by_address = 0; by_address < 2; by_address++) {
+        ULONG_PTR second = 0;
+        basic.context = INVALID_HANDLE_VALUE;
+        CHECK(QueryActCtxW((by_address ? QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS : QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE) | QUERY_ACTCTX_FLAG_NO_ADDREF,
+            by_address ? (HANDLE)&inside : (HANDLE)GetModuleHandleW(NULL), NULL, ActivationContextBasicInformation, &basic, sizeof basic, NULL));
+        CHECK(ActivateActCtx(basic.context, &second) && DeactivateActCtx(0, second));
+    }
     CHECK(DeactivateActCtx(0, cookie));
     CHECK(GetCurrentActCtx(&now));
     CHECK(now == NULL);

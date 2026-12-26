@@ -576,6 +576,25 @@ static void objects(void) {
     SAY("left %d", (int)ole->lpVtbl->Release(ole));
 }
 
+// The formatting rectangle by how much its sides move and by coordinates, and in a window that gets smaller.
+static void rectangles(void) {
+    HWND h = CreateWindowExW(0, L"RichEdit20W", L"", WS_POPUP | ES_MULTILINE, 0, 0, 300, 200, NULL, NULL, instance, NULL);
+    RECT r, c, moved = { 5, 6, -7, -8 }, inside = { 10, 10, 290, 190 };
+    SendMessageW(h, EM_SETRECT, 0, (LPARAM)&inside);
+    SendMessageW(h, EM_GETRECT, 0, (LPARAM)&r);
+    SAY("rectangle %d %d %d %d", (int)r.left, (int)r.top, (int)r.right, (int)r.bottom);
+    SendMessageW(h, EM_SETRECT, 1, (LPARAM)&moved);
+    SendMessageW(h, EM_GETRECT, 0, (LPARAM)&r);
+    SAY("moved %d %d %d %d", (int)r.left, (int)r.top, (int)r.right, (int)r.bottom);
+    // As NVIDIA's installer does it: coordinates, and 1.
+    SendMessageW(h, EM_SETRECT, 1, (LPARAM)&inside);
+    SetWindowPos(h, NULL, 0, 0, 250, 150, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SendMessageW(h, EM_GETRECT, 0, (LPARAM)&r);
+    GetClientRect(h, &c);
+    SAY("smaller %d %d %d %d", (int)r.left, (int)r.top, (int)(c.right - r.right), (int)(c.bottom - r.bottom));
+    DestroyWindow(h);
+}
+
 void __attribute__((force_align_arg_pointer)) start(void) {
     out = GetStdHandle(STD_OUTPUT_HANDLE);
     instance = GetModuleHandleW(NULL);
@@ -594,5 +613,6 @@ void __attribute__((force_align_arg_pointer)) start(void) {
     views();
     clipboard();
     objects();
+    rectangles();
     ExitProcess(0);
 }

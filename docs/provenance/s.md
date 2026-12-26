@@ -884,6 +884,63 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `spin_once` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `sprintf` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_io.rt` | no page of its own | – | Waits | Waits |
 | `sprintf_s` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt_io.rt` | no page of its own | – | Waits | Waits |
+| `SQLAllocConnect` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlallocconnect-function) | – | Waits | Waits |
+| `SQLAllocEnv` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlallocenv-function) | – | Waits | Waits |
+| `SQLAllocHandle` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlallochandle-function) | – | Waits | Waits |
+| `SQLAllocStmt` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlallocstmt-function) | – | Waits | Waits |
+| `SQLBindCol` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlbindcol-function) | – | Waits | Waits |
+| `SQLBindParameter` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlbindparameter-function) | – | Waits | Waits |
+| `SQLBrowseConnect` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlbrowseconnect-function) | – | Waits | Waits |
+| `SQLBrowseConnectW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlbrowseconnect-function) | – | Waits | Waits |
+| `SQLCancel` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlcancel-function) | – | Waits | Waits |
+| `SQLCloseCursor` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlclosecursor-function) | – | Waits | Waits |
+| `SQLColAttribute` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlcolattribute-function) | – | Waits | Waits |
+| `SQLColAttributeW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlcolattribute-function) | – | Waits | Waits |
+| `SQLColumns` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlcolumns-function) | – | Waits | Waits |
+| `SQLColumnsW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlcolumns-function) | – | Waits | Waits |
+| `SQLConnect` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlconnect-function) | – | Waits | Waits |
+| `SQLConnectW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlconnect-function) | – | Waits | Waits |
+| `SQLDataSources` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldatasources-function) | – | Waits | Waits |
+| `SQLDataSourcesW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldatasources-function) | – | Waits | Waits |
+| `SQLDescribeCol` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldescribecol-function) | – | Waits | Waits |
+| `SQLDescribeColW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldescribecol-function) | – | Waits | Waits |
+| `SQLDisconnect` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldisconnect-function) | – | Waits | Waits |
+| `SQLDriverConnect` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldriverconnect-function) | – | Waits | Waits |
+| `SQLDriverConnectW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldriverconnect-function) | – | Waits | Waits |
+| `SQLDrivers` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldrivers-function) | – | Waits | Waits |
+| `SQLDriversW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqldrivers-function) | – | Waits | Waits |
+| `SQLEndTran` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlendtran-function) | – | Waits | Waits |
+| `SQLError` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlerror-function) | – | Waits | Waits |
+| `SQLErrorW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlerror-function) | – | Waits | Waits |
+| `SQLExecDirect` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlexecdirect-function) | – | Waits | Waits |
+| `SQLExecDirectW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlexecdirect-function) | – | Waits | Waits |
+| `SQLExecute` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlexecute-function) | – | Waits | Waits |
+| `SQLFetch` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlfetch-function) | – | Waits | Waits |
+| `SQLFetchScroll` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlfetchscroll-function) | – | Waits | Waits |
+| `SQLFreeConnect` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlfreeconnect-function) | – | Waits | Waits |
+| `SQLFreeEnv` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlfreeenv-function) | – | Waits | Waits |
+| `SQLFreeHandle` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlfreehandle-function) | – | Waits | Waits |
+| `SQLFreeStmt` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlfreestmt-function) | – | Waits | Waits |
+| `SQLGetData` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetdata-function) | – | Waits | Waits |
+| `SQLGetDiagRec` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetdiagrec-function) | – | Waits | Waits |
+| `SQLGetDiagRecW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetdiagrec-function) | – | Waits | Waits |
+| `SQLGetEnvAttr` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetenvattr-function) | – | Waits | Waits |
+| `SQLGetInfo` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetinfo-function) | – | Waits | Waits |
+| `SQLGetInfoW` | odbc32.dll | implemented | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetinfo-function) | – | Waits | Waits |
+| `SQLGetStmtAttr` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetstmtattr-function) | – | Waits | Waits |
+| `SQLGetStmtAttrW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlgetstmtattr-function) | – | Waits | Waits |
+| `SQLMoreResults` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlmoreresults-function) | – | Waits | Waits |
+| `SQLNumResultCols` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlnumresultcols-function) | – | Waits | Waits |
+| `SQLPrepare` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlprepare-function) | – | Waits | Waits |
+| `SQLPrepareW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlprepare-function) | – | Waits | Waits |
+| `SQLRowCount` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlrowcount-function) | – | Waits | Waits |
+| `SQLSetConnectAttr` | odbc32.dll | partial | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlsetconnectattr-function) | – | Waits | Waits |
+| `SQLSetConnectAttrW` | odbc32.dll | partial | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlsetconnectattr-function) | – | Waits | Waits |
+| `SQLSetEnvAttr` | odbc32.dll | partial | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlsetenvattr-function) | – | Waits | Waits |
+| `SQLSetStmtAttr` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlsetstmtattr-function) | – | Waits | Waits |
+| `SQLSetStmtAttrW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlsetstmtattr-function) | – | Waits | Waits |
+| `SQLTables` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqltables-function) | – | Waits | Waits |
+| `SQLTablesW` | odbc32.dll | stub | `runtime/src/odbc.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqltables-function) | – | Waits | Waits |
 | `sqrt` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sqrt-sqrtf-sqrtl) | 4 fields | Waits | Waits |
 | `sqrtf` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | the Mac's C library | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sqrt-sqrtf-sqrtl) | 1 fields | Waits | Waits |
 | `srand` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/srand) | – | Waits | Waits |

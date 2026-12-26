@@ -12,6 +12,7 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <winternl.h>
+#include <shellapi.h>
 
 static HANDLE start(const wchar_t *rest, DWORD flags, STARTUPINFOW *si, BOOL inherit, void *env, const wchar_t *folder, PROCESS_INFORMATION *pi);
 
@@ -482,6 +483,48 @@ static int popened(const char *command, char *to, int room) {
     return _pclose(f);
 }
 
+// ShellExecuteEx by a name without a folder: the exit code, or FALSE with the error.
+static BOOL by_name(const char *name, const char *parameters, ULONG mask, DWORD *code) {
+    SHELLEXECUTEINFOA e = { sizeof e, SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | mask };
+    e.lpFile = name;
+    e.lpParameters = parameters;
+    e.nShow = SW_HIDE;
+    if (!ShellExecuteExA(&e) || !e.hProcess) { *code = GetLastError(); return FALSE; }
+    WaitForSingleObject(e.hProcess, 60000);
+    GetExitCodeProcess(e.hProcess, code);
+    CloseHandle(e.hProcess);
+    return TRUE;
+}
+// The current folder, System32, PATH and the registry's App Paths; .exe is added.
+static void shell_names(void) {
+    DWORD code = 0;
+    char me[MAX_PATH], old[4096], path[4096 + 40];
+    CHECK(by_name("cmd", "/c exit 5", 0, &code) && code == 5);
+    CHECK(by_name("CMD.EXE", "/c exit 6", 0, &code) && code == 6);
+    CHECK(!by_name("mast-no-such-program", "", 0, &code) && code == ERROR_FILE_NOT_FOUND);
+    CHECK(!by_name("%ComSpec%", "/c exit 7", 0, &code) && code == ERROR_FILE_NOT_FOUND);
+    CHECK(by_name("%ComSpec%", "/c exit 7", 0x200, &code) && code == 7);
+    CHECK(GetModuleFileNameA(NULL, me, MAX_PATH) < MAX_PATH);
+    CreateDirectoryA("C:\\named", NULL);
+    CHECK(CopyFileA(me, "C:\\named\\mast-named.exe", FALSE));
+    CHECK(!by_name("mast-named", "child exit 8", 0, &code));
+    CHECK(GetEnvironmentVariableA("PATH", old, sizeof old) < sizeof old);
+    snprintf(path, sizeof path, "%s;C:\\named", old);
+    SetEnvironmentVariableA("PATH", path);
+    CHECK(by_name("mast-named", "child exit 8", 0, &code) && code == 8);
+    SetEnvironmentVariableA("PATH", old);
+    HKEY k;
+    const char *key = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\mast-other.exe", *value = "\"C:\\named\\mast-named.exe\"";
+    CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    RegSetValueExA(k, NULL, 0, REG_SZ, (const BYTE *)value, (DWORD)strlen(value) + 1);
+    RegCloseKey(k);
+    CHECK(by_name("mast-other", "child exit 9", 0, &code) && code == 9);
+    CHECK(by_name("mast-other.exe", "child exit 10", 0, &code) && code == 10);
+    RegDeleteKeyA(HKEY_CURRENT_USER, key);
+    CHECK(!by_name("mast-other", "", 0, &code) && code == ERROR_FILE_NOT_FOUND);
+    DeleteFileA("C:\\named\\mast-named.exe");
+    RemoveDirectoryA("C:\\named");
+}
 static void shell(void) {
     char me[MAX_PATH], line[600], got[512];
     GetModuleFileNameA(NULL, me, sizeof me);
@@ -988,7 +1031,7 @@ static struct { const char *name; void (*run)(void); } checks[] = {
     { "exit_codes", exit_codes }, { "pipes", pipes }, { "environments", environments }, { "folders", folders },
     { "arguments", arguments }, { "inherited", inherited }, { "handle_lists", handle_lists },
     { "termination", termination }, { "suspended", suspended }, { "temporary", temporary }, { "missing", missing }, { "many", many },
-    { "crt_spawn", crt_spawn }, { "shell", shell },
+    { "crt_spawn", crt_spawn }, { "shell", shell }, { "shell_names", shell_names },
     { "named_pipes", named_pipes }, { "pipe_overlapped", pipe_overlapped }, { "call_pipe", call_pipe }, { "sections", sections }, { "shared_objects", shared_objects }, { "peers", peers }, { "file_ex", file_ex }, { "writes", writes }, { "registry_news", registry_news },
 };
 

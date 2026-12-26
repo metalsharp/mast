@@ -1,0 +1,244 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! odbc32.dll, the Driver Manager of ODBC, without a driver: what it answers on a Windows that has none.
+//!
+//! Environments and connections are made and freed, and a connection finds no data source: IM002. So there is never a
+//! statement, and the functions of statements answer SQL_INVALID_HANDLE. Setup programs with a helper for databases import
+//! this DLL also if their package has no database.
+
+use crate::effects::*;
+use crate::own::{Wide, ascii};
+use crate::shellapi::{guest_alloc, guest_free};
+use crate::state::*;
+use crate::text;
+
+// SQLRETURN, a short.
+const SUCCESS: u64 = 0;
+const WITH_INFO: u64 = 1;
+const NO_DATA: u64 = 100;
+const ERROR: u64 = 0xFFFF;
+const INVALID_HANDLE: u64 = 0xFFFE;
+
+const ENV: u64 = 1;
+const DBC: u64 = 2;
+
+/// What a handle leads to: a mark with its kind, the environment of a connection, the version that was asked for, how many
+/// connections an environment has, its other attributes, and the last error.
+const H_MARK: u64 = 0;
+const H_ENV: u64 = 8;
+const H_VERSION: u64 = 16;
+const H_COUNT: u64 = 20;
+const H_POOLING: u64 = 24;
+const H_MATCH: u64 = 28;
+const H_ERROR: u64 = 32;
+const HANDLE: u64 = 40;
+const MARK: u64 = 0x4F444200;
+
+// The errors by their numbers here: the SQLSTATE and the text.
+const E_NO_SOURCE: u64 = 1;
+const E_SEQUENCE: u64 = 2;
+const E_NULL: u64 = 3;
+const E_ATTRIBUTE: u64 = 4;
+const E_VALUE: u64 = 5;
+const E_NOT_OPEN: u64 = 6;
+const E_COMPLETION: u64 = 7;
+const E_DIRECTION: u64 = 8;
+const E_OPTIONAL: u64 = 9;
+const E_LENGTH: u64 = 10;
+fn said(e: u64) -> (&'static [u8], &'static [u8]) {
+    match e {
+        E_NO_SOURCE => (b"IM002", b"[Mast][ODBC Driver Manager] Data source name not found and no default driver specified"),
+        E_SEQUENCE => (b"HY010", b"[Mast][ODBC Driver Manager] Function sequence error"),
+        E_NULL => (b"HY009", b"[Mast][ODBC Driver Manager] Invalid use of null pointer"),
+        E_ATTRIBUTE => (b"HY092", b"[Mast][ODBC Driver Manager] Invalid attribute/option identifier"),
+        E_VALUE => (b"HY024", b"[Mast][ODBC Driver Manager] Invalid attribute value"),
+        E_NOT_OPEN => (b"08003", b"[Mast][ODBC Driver Manager] Connection not open"),
+        E_COMPLETION => (b"HY110", b"[Mast][ODBC Driver Manager] Invalid driver completion"),
+        E_DIRECTION => (b"HY103", b"[Mast][ODBC Driver Manager] Invalid retrieval code"),
+        E_OPTIONAL => (b"HYC00", b"[Mast][ODBC Driver Manager] Optional feature not implemented"),
+        _ => (b"HY090", b"[Mast][ODBC Driver Manager] Invalid string or buffer length"),
+    }
+}
+
+/// Whether a handle is of this kind, and then it has no error any more.
+fn is<S: Sys>(s: &S, h: u64, kind: u64) -> Result<bool, Fault> {
+    if h < 0x10000 || s.r32(h + H_MARK)? != MARK + kind { return Ok(false); }
+    s.w32(h + H_ERROR, 0)?;
+    Ok(true)
+}
+fn failed<S: Sys>(s: &S, h: u64, e: u64) -> Answer {
+    s.w32(h + H_ERROR, e)?;
+    Ok(ERROR)
+}
+fn make<S: Sys>(s: &S, kind: u64, env: u64) -> Result<u64, Fault> {
+    let h = guest_alloc(s, HANDLE);
+    if h != 0 {
+        s.w32(h + H_MARK, MARK + kind)?;
+        s.w64(h + H_ENV, env)?;
+    }
+    Ok(h)
+}
+
+pub fn SQLAllocHandle<S: Sys>(s: &S, kind: u64, input: u64, to: u64) -> Answer {
+    match kind & 0xFFFF {
+        ENV => {
+            if to == 0 { return Ok(ERROR); }
+            let h = make(s, ENV, 0)?;
+            s.w64(to, h)?;
+            Ok(if h == 0 { ERROR } else { SUCCESS })
+        }
+        DBC => {
+            if !is(s, input, ENV)? { return Ok(INVALID_HANDLE); }
+            if to == 0 { return failed(s, input, E_NULL); }
+            s.w64(to, 0)?;
+            if s.r32(input + H_VERSION)? == 0 { return failed(s, input, E_SEQUENCE); }
+            let h = make(s, DBC, input)?;
+            if h == 0 { return Ok(ERROR); }
+            s.w32(input + H_COUNT, s.r32(input + H_COUNT)? + 1)?;
+            s.w64(to, h)?;
+            Ok(SUCCESS)
+        }
+        3 | 4 => {
+            if !is(s, input, DBC)? { return Ok(INVALID_HANDLE); }
+            if to == 0 { return failed(s, input, E_NULL); }
+            s.w64(to, 0)?;
+            failed(s, input, E_NOT_OPEN)
+        }
+        _ => Ok(INVALID_HANDLE),
+    }
+}
+/// ODBC 2's, which says the version by its name.
+pub fn SQLAllocEnv<S: Sys>(s: &S, to: u64) -> Answer {
+    let r = SQLAllocHandle(s, ENV, 0, to)?;
+    if r == SUCCESS { s.w32(s.r64(to)? + H_VERSION, 2)?; }
+    Ok(r)
+}
+pub fn SQLAllocConnect<S: Sys>(s: &S, env: u64, to: u64) -> Answer { SQLAllocHandle(s, DBC, env, to) }
+pub fn SQLAllocStmt<S: Sys>(s: &S, dbc: u64, to: u64) -> Answer { SQLAllocHandle(s, 3, dbc, to) }
+
+pub fn SQLFreeHandle<S: Sys>(s: &S, kind: u64, h: u64) -> Answer {
+    let kind = kind & 0xFFFF;
+    if (kind != ENV && kind != DBC) || !is(s, h, kind)? { return Ok(INVALID_HANDLE); }
+    if kind == ENV {
+        if s.r32(h + H_COUNT)? != 0 { return failed(s, h, E_SEQUENCE); }
+    } else {
+        let env = s.r64(h + H_ENV)?;
+        s.w32(env + H_COUNT, s.r32(env + H_COUNT)? - 1)?;
+    }
+    s.w32(h + H_MARK, 0)?;
+    guest_free(s, h);
+    Ok(SUCCESS)
+}
+pub fn SQLFreeEnv<S: Sys>(s: &S, env: u64) -> Answer { SQLFreeHandle(s, ENV, env) }
+pub fn SQLFreeConnect<S: Sys>(s: &S, dbc: u64) -> Answer { SQLFreeHandle(s, DBC, dbc) }
+
+/// Partial: SQL_ATTR_CONNECTION_POOLING for the whole process, without an environment, is taken and not kept.
+pub fn SQLSetEnvAttr<S: Sys>(s: &S, env: u64, which: u64, value: u64, _size: u64) -> Answer {
+    let (which, value) = (which & 0xFFFFFFFF, value & 0xFFFFFFFF);
+    if env == 0 && which == 201 { return Ok(if value <= 3 { SUCCESS } else { ERROR }); }
+    if !is(s, env, ENV)? { return Ok(INVALID_HANDLE); }
+    if which != 200 && s.r32(env + H_COUNT)? != 0 { return failed(s, env, E_SEQUENCE); }
+    let (at, good) = match which {
+        200 => (H_VERSION, value == 2 || value == 3 || value == 380),
+        201 => (H_POOLING, value <= 3),
+        202 => (H_MATCH, value <= 1),
+        10001 => return if value == 1 { Ok(SUCCESS) } else { failed(s, env, E_OPTIONAL) },
+        _ => return failed(s, env, E_ATTRIBUTE),
+    };
+    if !good { return failed(s, env, E_VALUE); }
+    s.w32(env + at, value)?;
+    Ok(SUCCESS)
+}
+pub fn SQLGetEnvAttr<S: Sys>(s: &S, env: u64, which: u64, to: u64, _room: u64, size: u64) -> Answer {
+    if !is(s, env, ENV)? { return Ok(INVALID_HANDLE); }
+    let value = match which & 0xFFFFFFFF {
+        200 => s.r32(env + H_VERSION)?,
+        201 => s.r32(env + H_POOLING)?,
+        202 => s.r32(env + H_MATCH)?,
+        10001 => 1,
+        _ => return failed(s, env, E_ATTRIBUTE),
+    };
+    if to != 0 { s.w32(to, value)?; }
+    if size != 0 { s.w32(size, 4)?; }
+    Ok(SUCCESS)
+}
+
+// Connections: there is nothing to connect to.
+
+fn connect<S: Sys>(s: &S, dbc: u64) -> Answer { if is(s, dbc, DBC)? { failed(s, dbc, E_NO_SOURCE) } else { Ok(INVALID_HANDLE) } }
+/// What needs a connection that is open.
+fn closed<S: Sys>(s: &S, dbc: u64) -> Answer { if is(s, dbc, DBC)? { failed(s, dbc, E_NOT_OPEN) } else { Ok(INVALID_HANDLE) } }
+pub fn SQLConnect<S: Sys>(s: &S, dbc: u64, _server: u64, _n: u64, _user: u64, _un: u64, _word: u64, _wn: u64) -> Answer { connect(s, dbc) }
+pub fn SQLConnectW<S: Sys>(s: &S, dbc: u64, _server: u64, _n: u64, _user: u64, _un: u64, _word: u64, _wn: u64) -> Answer { connect(s, dbc) }
+pub fn SQLDriverConnect<S: Sys>(s: &S, dbc: u64, _window: u64, _text: u64, _n: u64, _to: u64, _room: u64, _size: u64, completion: u64) -> Answer {
+    if !is(s, dbc, DBC)? { return Ok(INVALID_HANDLE); }
+    failed(s, dbc, if completion & 0xFFFF > 3 { E_COMPLETION } else { E_NO_SOURCE })
+}
+pub fn SQLDriverConnectW<S: Sys>(s: &S, dbc: u64, window: u64, text: u64, n: u64, to: u64, room: u64, size: u64, completion: u64) -> Answer {
+    SQLDriverConnect(s, dbc, window, text, n, to, room, size, completion)
+}
+pub fn SQLBrowseConnect<S: Sys>(s: &S, dbc: u64, _text: u64, _n: u64, _to: u64, _room: u64, _size: u64) -> Answer { connect(s, dbc) }
+pub fn SQLBrowseConnectW<S: Sys>(s: &S, dbc: u64, _text: u64, _n: u64, _to: u64, _room: u64, _size: u64) -> Answer { connect(s, dbc) }
+pub fn SQLDisconnect<S: Sys>(s: &S, dbc: u64) -> Answer { closed(s, dbc) }
+pub fn SQLGetInfo<S: Sys>(s: &S, dbc: u64, _which: u64, _to: u64, _room: u64, _size: u64) -> Answer { closed(s, dbc) }
+pub fn SQLGetInfoW<S: Sys>(s: &S, dbc: u64, _which: u64, _to: u64, _room: u64, _size: u64) -> Answer { closed(s, dbc) }
+/// Partial: what a program sets before it connects is taken and not kept, as nothing ever connects.
+pub fn SQLSetConnectAttr<S: Sys>(s: &S, dbc: u64, _which: u64, _value: u64, _size: u64) -> Answer { Ok(if is(s, dbc, DBC)? { SUCCESS } else { INVALID_HANDLE }) }
+/// Partial: as SQLSetConnectAttr.
+pub fn SQLSetConnectAttrW<S: Sys>(s: &S, dbc: u64, which: u64, value: u64, size: u64) -> Answer { SQLSetConnectAttr(s, dbc, which, value, size) }
+
+// The drivers and data sources there are: none.
+
+fn none<S: Sys>(s: &S, env: u64, direction: u64, most: u64) -> Answer {
+    if !is(s, env, ENV)? { return Ok(INVALID_HANDLE); }
+    if s.r32(env + H_VERSION)? == 0 { return failed(s, env, E_SEQUENCE); }
+    // SQL_FETCH_NEXT 1 and _FIRST 2, and of data sources _FIRST_USER 31 and _FIRST_SYSTEM 32.
+    let d = direction & 0xFFFF;
+    if d == 1 || d == 2 || (most == 32 && (d == 31 || d == 32)) { Ok(NO_DATA) } else { failed(s, env, E_DIRECTION) }
+}
+pub fn SQLDrivers<S: Sys>(s: &S, env: u64, direction: u64, _to: u64, _room: u64, _size: u64, _more: u64, _more_room: u64, _more_size: u64) -> Answer { none(s, env, direction, 2) }
+pub fn SQLDriversW<S: Sys>(s: &S, env: u64, direction: u64, _to: u64, _room: u64, _size: u64, _more: u64, _more_room: u64, _more_size: u64) -> Answer { none(s, env, direction, 2) }
+pub fn SQLDataSources<S: Sys>(s: &S, env: u64, direction: u64, _to: u64, _room: u64, _size: u64, _more: u64, _more_room: u64, _more_size: u64) -> Answer { none(s, env, direction, 32) }
+pub fn SQLDataSourcesW<S: Sys>(s: &S, env: u64, direction: u64, _to: u64, _room: u64, _size: u64, _more: u64, _more_room: u64, _more_size: u64) -> Answer { none(s, env, direction, 32) }
+
+// The last error.
+
+/// Gives an error's state, number and text; the lengths are in characters, without the zero.
+fn tell<S: Sys>(s: &S, e: u64, state: u64, native: u64, to: u64, room: u64, size: u64, narrow: bool) -> Answer {
+    let (code, words) = said(e);
+    let (code, words) = (ascii(s, code), ascii(s, words));
+    if state != 0 { put(s, state, 6, code, narrow)?; }
+    if native != 0 { s.w32(native, 0)?; }
+    if size != 0 { s.w16(size, words.count)?; }
+    if to != 0 && room != 0 { put(s, to, room, words, narrow)?; }
+    Ok(if to != 0 && room <= words.count { WITH_INFO } else { SUCCESS })
+}
+/// As much of a text as there is room for, and a zero. These are all ASCII.
+fn put<S: Sys>(s: &S, to: u64, room: u64, w: Wide, narrow: bool) -> Result<(), Fault> {
+    let w = if w.count >= room { w.first(room - 1) } else { w };
+    if narrow {
+        let (at, n, _) = text::narrow(s, text::ANSI, w, 63);
+        s.give(to, at, n + 1)
+    } else { s.give_wide(to, w) }
+}
+fn record<S: Sys>(s: &S, kind: u64, h: u64, number: u64, state: u64, native: u64, to: u64, room: u64, size: u64, narrow: bool) -> Answer {
+    let (kind, number, room) = (kind & 0xFFFF, number & 0xFFFF, room & 0xFFFF);
+    if h < 0x10000 || (kind != ENV && kind != DBC) || s.r32(h + H_MARK)? != MARK + kind { return Ok(INVALID_HANDLE); }
+    if number == 0 || number > 0x7FFF || room > 0x7FFF { return Ok(ERROR); }
+    let e = s.r32(h + H_ERROR)?;
+    if e == 0 || number > 1 { return Ok(NO_DATA); }
+    tell(s, e, state, native, to, room, size, narrow)
+}
+pub fn SQLGetDiagRec<S: Sys>(s: &S, kind: u64, h: u64, number: u64, state: u64, native: u64, to: u64, room: u64, size: u64) -> Answer { record(s, kind, h, number, state, native, to, room, size, true) }
+pub fn SQLGetDiagRecW<S: Sys>(s: &S, kind: u64, h: u64, number: u64, state: u64, native: u64, to: u64, room: u64, size: u64) -> Answer { record(s, kind, h, number, state, native, to, room, size, false) }
+/// ODBC 2's: the error of the last handle that is given, which is told once.
+fn error<S: Sys>(s: &S, env: u64, dbc: u64, stmt: u64, state: u64, native: u64, to: u64, room: u64, size: u64, narrow: bool) -> Answer {
+    if stmt != 0 { return Ok(INVALID_HANDLE); }
+    let (kind, h) = if dbc != 0 { (DBC, dbc) } else { (ENV, env) };
+    let r = record(s, kind, h, 1, state, native, to, room, size, narrow)?;
+    if r == SUCCESS || r == WITH_INFO { s.w32(h + H_ERROR, 0)?; }
+    Ok(r)
+}
+pub fn SQLError<S: Sys>(s: &S, env: u64, dbc: u64, stmt: u64, state: u64, native: u64, to: u64, room: u64, size: u64) -> Answer { error(s, env, dbc, stmt, state, native, to, room, size, true) }
+pub fn SQLErrorW<S: Sys>(s: &S, env: u64, dbc: u64, stmt: u64, state: u64, native: u64, to: u64, room: u64, size: u64) -> Answer { error(s, env, dbc, stmt, state, native, to, room, size, false) }
