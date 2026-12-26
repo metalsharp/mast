@@ -59,6 +59,7 @@ done
 for c in x86_64 i686; do
   $c-w64-mingw32-gcc -O2 -Wall "$here/shared.c" -o "$out/program/shared-$c.exe" -lgdi32
   MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/shared-$c.exe" || code=$((code + 1))
+  MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/shared-$c.exe" own || code=$((code + 1))
 done
 # The taskbar's button, on the Dock, whose log says what it would show; the display's ramp; the power; streams on files.
 for c in x86_64 i686; do
