@@ -28,20 +28,22 @@ void mast_from_face(uint64_t slot, uint64_t *registers);
 
 static uint8_t page(uint32_t at) { return bridge_pages[0] ? bridge_pages[0][at >> 12] : 0; }
 
-// Memory of the program's that stays: `code` for what it runs and vtables, and else what it can write.
-static void *stays(size_t size, int code) {
+// Memory of the program's that stays: `kind` is CODE for what it runs, TABLE for vtables, and WRITTEN for what else it can write.
+// A program that hooks a method makes the page with its vtable writable, and what ran there wouldn't any more.
+enum { WRITTEN, CODE, TABLE };
+static void *stays(size_t size, int kind) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static uint64_t next[2], end[2];
+    static uint64_t next[3], end[3];
     size = (size + 15) & ~(size_t)15;
     void *at = NULL;
     pthread_mutex_lock(&lock);
     if (size > 0x8000) at = (void *)mast_bridge_asks(ASK_ALLOCATE, size, 0, 0, 0);
     else {
-        if (next[code] + size > end[code]) {
-            next[code] = mast_bridge_asks(code ? ASK_STUBS : ASK_ALLOCATE, 0x10000, 0, 0, 0);
-            end[code] = next[code] ? next[code] + 0x10000 : 0;
+        if (next[kind] + size > end[kind]) {
+            next[kind] = mast_bridge_asks(kind == CODE ? ASK_STUBS : ASK_ALLOCATE, 0x10000, 0, 0, 0);
+            end[kind] = next[kind] ? next[kind] + 0x10000 : 0;
         }
-        if (next[code]) { at = (void *)next[code]; next[code] += size; }
+        if (next[kind]) { at = (void *)next[kind]; next[kind] += size; }
     }
     pthread_mutex_unlock(&lock);
     if (!at) bridge_say("there is no room below 4 GB for what a bridge gives the program");
@@ -118,6 +120,25 @@ static uint8_t proxy_chunks[65536];         // whether 64 KB of the program's me
 #define VTABLE_HEAD 16
 static Methods *methods_at(uint32_t vtable) { return *(Methods **)((uint64_t)vtable - VTABLE_HEAD); }
 
+// On Windows an object is the same one by each interface that begins alike, and programs call methods of a longer one than they asked
+// for: dgVoodoo asks for an ID3D12CommandList and draws with it. So a vtable goes on after its interface's methods, with stubs that
+// `beyond` answers.
+#define VTABLE_SLOTS 160
+static const char past[] = "a vtable's end";
+static uint32_t beyond_stub(uint32_t slot) {    // with the lock held
+    static uint32_t first;
+    if (!first) {
+        uint8_t *at = stays(16 * VTABLE_SLOTS, CODE);
+        const Types *types = bridge_types("v", NULL, NULL);
+        for (uint32_t i = 0; at && types && i < VTABLE_SLOTS; i++) {
+            uint32_t number = bridge_native(NULL, types, past, past, i);
+            narrow_stub(at + 16 * i, number ? number - 1 : 0x3FFFFFFF, NULL);
+        }
+        first = (uint32_t)(uint64_t)at;
+    }
+    return first ? first + 16 * slot : 0;
+}
+
 // The program's vtable of an interface.
 static uint32_t vtable_of(const mbi_interface *of, Scope *scope) {
     bridge_lock();
@@ -125,18 +146,18 @@ static uint32_t vtable_of(const mbi_interface *of, Scope *scope) {
     bridge_unlock();
     uint32_t ready = __atomic_load_n(&m->vtable, __ATOMIC_ACQUIRE);
     if (ready) return ready;
-    size_t head = (VTABLE_HEAD + 4 * (size_t)of->method_count + 15) & ~(size_t)15;
-    uint8_t *block = stays(head + 16 * (size_t)of->method_count, 1);
-    if (!block) return 0;
+    uint8_t *block = stays(VTABLE_HEAD + 4 * (size_t)(of->method_count > VTABLE_SLOTS ? of->method_count : VTABLE_SLOTS), TABLE), *stubs = stays(16 * (size_t)of->method_count, CODE);
+    if (!block || !stubs) return 0;
     bridge_lock();
     if (!m->vtable) {
         *(Methods **)block = m;
         for (uint32_t i = 0; i < of->method_count; i++) {
-            uint8_t *stub = block + head + 16 * i;
+            uint8_t *stub = stubs + 16 * i;
             uint32_t number = m->types[i] ? bridge_native(NULL, m->types[i], of->name, of->methods[i].name, i) : 0;
             narrow_stub(stub, number ? number - 1 : 0x3FFFFFFF, m->types[i]);
             ((uint32_t *)(block + VTABLE_HEAD))[i] = (uint32_t)(uint64_t)stub;
         }
+        for (uint32_t i = of->method_count; i < VTABLE_SLOTS; i++) ((uint32_t *)(block + VTABLE_HEAD))[i] = beyond_stub(i);
         __atomic_store_n(&m->vtable, (uint32_t)(uint64_t)block + VTABLE_HEAD, __ATOMIC_RELEASE);
     }
     bridge_unlock();
@@ -252,7 +273,7 @@ uint32_t narrow_text_out(uint64_t at, int unit) {
         bridge_unlock();
         if (found) { if (!memcmp((void *)found, (void *)at, size)) return (uint32_t)found; continue; }
         if (copy) return (uint32_t)(uint64_t)copy;
-        copy = stays(size, 0);
+        copy = stays(size, WRITTEN);
         if (!copy) return 0;
         memcpy(copy, (void *)at, size);
         hash -= 2;
@@ -267,7 +288,7 @@ uint32_t narrow_function_out(uint64_t function, const char *text, const void *co
     const Types *types = stub ? NULL : bridge_types(text, refs, scope);
     bridge_unlock();
     if (stub || !types) return (uint32_t)stub;
-    uint8_t *at = stays(16, 1);
+    uint8_t *at = stays(16, CODE);
     if (!at) return 0;
     bridge_lock();
     there = table_find(&functions, function);
@@ -398,7 +419,7 @@ static void *that_stays(Maker *m, uint64_t key, size_t size) {
     uint32_t *at = there ? (uint32_t *)*there : NULL;
     bridge_unlock();
     if (at && *at >= size) return at + 4;
-    at = stays(size + 16, 0);
+    at = stays(size + 16, WRITTEN);
     if (!at) return NULL;
     *at = (uint32_t)size;
     bridge_lock();
@@ -490,10 +511,34 @@ static uint64_t extended(char kind, uint64_t v) {
     return (uint32_t)v;
 }
 
+// The program called the method `slot`, which the interface that it knows its object by hasn't. If the object has one as itself that
+// has it, the vtable is that one's from now on, and the stub returns into the method instead of to the caller. Else into nothing, as
+// it can't be known what the call left on the stack.
+static uint64_t beyond(uint64_t t, uint32_t slot) {
+    uint32_t top = (uint32_t)FIELD(t, RSP), given = top + 4, last = top - 4;
+    if ((page(given + 3) & (PAGE_READ | PAGE_GUARD)) != PAGE_READ || (page(given) & (PAGE_READ | PAGE_GUARD)) != PAGE_READ) return given;
+    if ((page(last) & (PAGE_WRITE | PAGE_GUARD)) != PAGE_WRITE) return last;
+    mast_runtime_unlock();
+    uint32_t to = 0;
+    Proxy *p = (Proxy *)(uint64_t)*(uint32_t *)(uint64_t)given;
+    uint64_t object = proxied(*(uint32_t *)(uint64_t)given);
+    if (object) {
+        const mbi_interface *was = methods_at(p->vtable)->of, *of = bridge_longer(object, was, slot);
+        uint32_t vtable = of ? vtable_of(of, scope_home(of, NULL)) : 0;
+        if (vtable) { __atomic_store_n(&p->vtable, vtable, __ATOMIC_RELEASE); to = ((uint32_t *)(uint64_t)vtable)[slot]; }
+        else bridge_say("method %u of an object was called, which was given as %s", slot, was->name);
+    }
+    mast_runtime_lock();
+    *(uint32_t *)(uint64_t)last = to;
+    FIELD(t, RSP) = last;
+    return 0;
+}
+
 // The program called this native function. The runtime's lock is held as this begins and as it ends. It gives 0, or the
 // address of an argument on the program's stack that isn't there.
 uint64_t mast_native_narrow(uint64_t t, const Native *n) {
     const Types *types = n->types;
+    if (__builtin_expect(n->module == past, 0)) return beyond(t, n->slot);
     uint32_t at = (uint32_t)FIELD(t, RSP) + 4, last = at + 4 * types->slots - 1;
     if (types->slots) {
         if ((page(at) & (PAGE_READ | PAGE_GUARD)) != PAGE_READ) return at;

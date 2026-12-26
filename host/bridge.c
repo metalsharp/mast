@@ -1252,6 +1252,21 @@ static int see_newer(uint64_t t, uint64_t at) {
     return seen;
 }
 
+// Whether a native object has an interface, and as itself.
+static int is_itself(uint64_t object, const mbi_interface *of) {
+    void *it = NULL, **vtable = *(void ***)object;
+#if defined(__x86_64__)
+    if (of->methods[0].types[0] == '%') {
+        if (((int32_t (__attribute__((ms_abi)) *)(uint64_t, const uint8_t *, void **))vtable[0])(object, of->iid, &it) < 0 || !it) return 0;
+        ((uint32_t (__attribute__((ms_abi)) *)(void *))(*(void ***)it)[2])(it);
+        return (uint64_t)it == object;
+    }
+#endif
+    if (((int32_t (*)(uint64_t, const uint8_t *, void **))vtable[0])(object, of->iid, &it) < 0 || !it) return 0;
+    ((uint32_t (*)(void *))(*(void ***)it)[2])(it);
+    return (uint64_t)it == object;
+}
+
 // The same for an ARM64 program, as soon as an object is known: all newer interfaces that it has as itself.
 static void see_newer_ones(uint64_t object, uint64_t vtable, uint32_t count) {
     enum { MOST = 32 };
@@ -1264,19 +1279,22 @@ static void see_newer_ones(uint64_t object, uint64_t vtable, uint32_t count) {
         if (interfaces[k] && extends(interfaces[k], of) && !table_find(&by_vtable, pair(vtable, (uint64_t)interfaces[k]))) newer[found++] = interfaces[k];
     os_unfair_lock_unlock(&tables);
     for (int i = 0; i < found; i++) {
-        void *it = NULL;
-#if defined(__x86_64__)
-        if (newer[i]->methods[0].types[0] == '%') {
-            if (((int32_t (__attribute__((ms_abi)) *)(uint64_t, const uint8_t *, void **))((void **)vtable)[0])(object, newer[i]->iid, &it) < 0 || !it) continue;
-            if ((uint64_t)it == object) see_object(object, newer[i], NULL);
-            ((uint32_t (__attribute__((ms_abi)) *)(void *))(*(void ***)it)[2])(it);
-            continue;
-        }
-#endif
-        if (((int32_t (*)(uint64_t, const uint8_t *, void **))((void **)vtable)[0])(object, newer[i]->iid, &it) < 0 || !it) continue;
-        if ((uint64_t)it == object) see_object(object, newer[i], NULL);
-        ((uint32_t (*)(void *))(*(void ***)it)[2])(it);
+        if (is_itself(object, newer[i])) see_object(object, newer[i], NULL);
     }
+}
+
+// For a 32-bit program, whose vtables are Mast's: the interface with the most methods that begins as `of`, has the method `slot`, and
+// that the object has as itself.
+const mbi_interface *bridge_longer(uint64_t object, const mbi_interface *of, uint32_t slot) {
+    os_unfair_lock_lock(&tables);
+    const mbi_interface **longer = malloc((interface_count + 1) * sizeof *longer), *found = NULL;
+    size_t count = 0;
+    for (size_t k = 0; longer && k < interface_room; k++) if (interfaces[k] && interfaces[k]->method_count > slot && extends(interfaces[k], of)) longer[count++] = interfaces[k];
+    os_unfair_lock_unlock(&tables);
+    for (size_t i = 0; i < count; i++)
+        if ((!found || longer[i]->method_count > found->method_count) && is_itself(object, longer[i])) found = longer[i];
+    free(longer);
+    return found;
 }
 
 static uint64_t fetch(uint64_t t, uint64_t at) {

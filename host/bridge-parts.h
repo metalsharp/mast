@@ -91,6 +91,7 @@ void bridge_unlock(void);
 const Types *bridge_types(const char *text, const void *const *refs, Scope *scope);     // with that lock held, as the next
 uint32_t bridge_native(void *function, const Types *types, const char *module, const char *name, uint32_t slot);
 const mbi_interface *bridge_interface(const uint8_t *iid);
+const mbi_interface *bridge_longer(uint64_t object, const mbi_interface *of, uint32_t slot);     // without the lock of `tables`
 void bridge_see_function(uint64_t function, const char *text, const void *const *refs, Scope *scope);
 // The arguments of a call of the Mac's convention, whose registers are as mast_from_native has them, as narrow_call takes
 // them. Structures that go by their address are in `wholes`.

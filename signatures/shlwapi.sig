@@ -188,14 +188,14 @@ StrChrNW ptr(ptr,u16,u32) implemented
 StrChrNIW ptr(ptr,u16,u32) implemented
 StrStrNW ptr(ptr,ptr,u32) implemented
 StrStrNIW ptr(ptr,ptr,u32) implemented
-StrCmpCW i32(ptr,ptr) implemented
-StrCmpCA i32(ptr,ptr) implemented
-StrCmpICW i32(ptr,ptr) implemented
-StrCmpICA i32(ptr,ptr) implemented
-StrCmpNCW i32(ptr,ptr,i32) implemented
-StrCmpNCA i32(ptr,ptr,i32) implemented
-StrCmpNICW i32(ptr,ptr,i32) implemented
-StrCmpNICA i32(ptr,ptr,i32) implemented
+StrCmpCW i32(ptr,ptr) @156 implemented
+StrCmpCA i32(ptr,ptr) @155 implemented
+StrCmpICW i32(ptr,ptr) @158 implemented
+StrCmpICA i32(ptr,ptr) @157 implemented
+StrCmpNCW i32(ptr,ptr,i32) @152 implemented
+StrCmpNCA i32(ptr,ptr,i32) @151 implemented
+StrCmpNICW i32(ptr,ptr,i32) @154 implemented
+StrCmpNICA i32(ptr,ptr,i32) @153 implemented
 StrIsIntlEqualW bool(bool,ptr,ptr,i32) implemented
 StrIsIntlEqualA bool(bool,ptr,ptr,i32) implemented
 IntlStrEqWorkerW = shlwapi.StrIsIntlEqualW

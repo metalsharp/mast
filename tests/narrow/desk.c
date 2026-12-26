@@ -122,5 +122,12 @@ void start(void) {
     CalculatePopupWindowPosition(&p, &s, TPM_VERTICAL, &no, &out);
     say(" %d,%d", (int)out.left, (int)out.top);
     say(" %d\n", TileWindows(parent, MDITILE_HORIZONTAL, NULL, 0, NULL));
+    // Without the structure's size, which Windows doesn't look at, and one of shlwapi's functions that programs import by number.
+    WNDCLASSEXA all;
+    for (int i = 0; i < (int)sizeof all; i++) ((volatile char *)&all)[i] = 0x55;
+    ATOM found = GetClassInfoExA(NULL, "BUTTON", &all);
+    int (WINAPI *compare)(LPCWSTR, LPCWSTR) = (void *)GetProcAddress(LoadLibraryA("shlwapi.dll"), (LPCSTR)158);
+    say("class: %d %d", found != 0, all.lpfnWndProc != NULL && (ULONG_PTR)all.lpfnWndProc != (ULONG_PTR)0x5555555555555555ull);
+    say(" %d %d\n", compare != NULL, compare && compare(L"Mast", L"mAST") == 0 && compare(L"a", L"b") < 0);
     ExitProcess(0);
 }

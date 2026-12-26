@@ -27,6 +27,7 @@ typedef struct Maker Maker;
 typedef struct { UNKNOWN(Thing); int32_t (API *Set)(Thing *, int32_t, float); int32_t (API *Get)(Thing *); int32_t (API *Clone)(Thing *, Thing **);
     void (API *Describe)(Thing *, uint64_t *); int32_t (API *Use)(Thing *, Guest *); } ThingMethods;
 struct Thing { const ThingMethods *v; };
+typedef struct { ThingMethods first; int32_t (API *Newer)(Thing *, int32_t); } NewerMethods;
 struct Other { const struct { UNKNOWN(Other); double (API *Twice)(Other *, double); } *v; };
 typedef struct { UNKNOWN(Guest); int32_t (API *Sum)(Guest *, int32_t, double); } GuestMethods;
 struct Guest { const GuestMethods *v; int count; };
@@ -60,7 +61,7 @@ typedef double (API *Typed)(int32_t, double, float, const int32_t *, int32_t, fl
     X(uint64_t, Many, (int8_t, uint8_t, int16_t, uint16_t, int32_t, uint32_t, int64_t, uint64_t, int8_t, uint8_t, int16_t, uint16_t, int32_t, int64_t, uint8_t)) \
     X(double, Mixed, (int32_t, double, float, int64_t, float, double, int32_t, double, float, double, double, double, float)) \
     X(float, Half, (float)) X(int64_t, Structures, (Two, Three, Twelve, Sixteen, Large, Two, Sixteen)) X(float, Reals, (Vector, Pair, float, Vector)) \
-    X(int8_t, Small, (int32_t)) X(void, Nothing, (void)) X(int32_t, MakeThing, (int32_t, const GUID *, void **)) X(Thing *, GiveThing, (int32_t)) \
+    X(int8_t, Small, (int32_t)) X(void, Nothing, (void)) X(int32_t, MakeThing, (int32_t, const GUID *, void **)) X(Thing *, GiveThing, (int32_t)) X(int32_t, MakeNewer, (int32_t, Thing **)) \
     X(double, CallTyped, (Typed, int32_t)) X(void *, GetFunction, (const char *)) X(int32_t, Facts, (char *, uint32_t)) \
     X(int32_t, SumThings, (uint32_t, Thing *const *)) X(int32_t, MakeThings, (uint32_t *, Thing **)) X(Thing *, AsBase, (Thing *)) \
     X(void, KeepGuest, (Guest *)) X(Guest *, KeptGuest, (void)) X(int32_t, FailWith, (Thing **, Item *, int)) X(uint64_t, ReadItem, (const Item *)) \
@@ -114,6 +115,7 @@ static int64_t API every(int8_t a, uint16_t d, int64_t f, float g, double h, SIZ
     s[2] = 33;
     return fine ? 12345678901 : 0;
 }
+static int32_t API hooked(Thing *t) { (void)t; return 4711; }
 static jmp_buf away;
 static uint32_t API leaves(void *at) { if (at) longjmp(away, 1); return 5; }
 static uint32_t API enters(void *at) {
@@ -193,6 +195,19 @@ int main(void) {
     CHECK(t->v->Release(t) == 2 && o->v->Release(o) == 1);
     CHECK(t->v->Clone(t, &clone) == 0 && clone != t && clone->v->Get(clone) == 26 && clone->v->Release(clone) == 0);
     CHECK(t->v->QueryInterface(t, &IID_Unknown, &unknown) == t->v->QueryInterface(t, &IID_Unknown, &again) && unknown == again);
+    // A method of a longer interface that the object has as itself, though it was given by the shorter one, twice: the second time
+    // the vtable is the longer one's. Then a hook, for which a program makes the vtable's page writable and nothing more.
+    Thing *newer = 0;
+    DWORD was;
+    CHECK(MakeNewer(6, &newer) == 0 && newer);
+    CHECK(((const NewerMethods *)newer->v)->Newer(newer, 7) == 42 && ((const NewerMethods *)newer->v)->Newer(newer, 8) == 48);
+    CHECK(newer->v->Get(newer) == 6);
+    void **place = (void **)&newer->v->Get, *real = *place;
+    CHECK(VirtualProtect(place, sizeof *place, PAGE_READWRITE, &was), "%lu", GetLastError());
+    *place = (void *)hooked;
+    CHECK(newer->v->Get(newer) == 4711 && t->v->Set(t, 25, 1) == 0 && t->v->Get(t) == 25);
+    *place = real;
+    CHECK(VirtualProtect(place, sizeof *place, was, &was) && newer->v->Get(newer) == 6 && newer->v->Release(newer) == 0);
     base = AsBase(t);
     CHECK(base == t && t->v->Get(t) == 25);
     uint64_t d[3] = { 0 };

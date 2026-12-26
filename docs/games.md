@@ -67,7 +67,8 @@ Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that ki
 | Node.js, LuaJIT, PyPy | ● | Eight threads and more under stress, for three rounds |
 | Clang, zstd | ● | The same results as the Mac's own |
 | Setups of Visual C++ 2008 to 2022, DirectX, XNA and PhysX | ● | Run through, silently: [Installers](installers.md#what-games-bring-along) |
-| dgVoodoo 2.87.6 | ◐ | Its control panel works. No game has been tried with its DLLs |
+| dgVoodoo 2.87.6 | ◐ | Its control panel works. A 32-bit Direct3D 9 game ran with its DLL through Direct3D 12 on Mullion, at 60 frames a second |
+| ReShade 6.9.1 | ◐ | Loads in the same game, 32 bits with Direct3D 12, and follows its frames |
 
 ## Rules for single games
 
