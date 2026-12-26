@@ -217,6 +217,14 @@ static uint32_t meaning(uint64_t t, ucontext_t *u, int number) {
     return number == SIGSEGV || number == SIGBUS ? STOP_PROTECTION : STOP_ILLEGAL;
 }
 
+// Whether SIGEMT found the thread right behind a SYSCALL that didn't run. Rosetta brings a thread that it is to interrupt in the middle of
+// an instruction to the end of that one, and does nothing for this one. One that ran leaves in RCX where it goes on, see `meaning`.
+static int skipped(uint64_t t) {
+    uint64_t pc = F(t, CPU_RIP);
+    if (F(t, CPU_NARROW) || F(t, RCX) == pc || (pc & 0xFFF) < 2) return 0;
+    return ((const uint8_t *)pc)[-2] == 0x0F && ((const uint8_t *)pc)[-1] == 0x05;
+}
+
 // Native code used memory that isn't there, or ran into something else that it shouldn't: the process ends as it would without
 // a handler, once this has said where.
 static void of_native_code(int number, ucontext_t *u) {
@@ -249,6 +257,13 @@ int mast_intel_signal(int number, siginfo_t *info, void *context, uint64_t had) 
         if (number != SIGEMT) of_native_code(number, u);
         return had != 0;
     }
+    // What the program did in the moment that SIGEMT came waited until that one had sent the thread out, which hasn't done anything yet. A
+    // fault's instruction hasn't run: it runs again and has the same fault. SYSCALL and INT3 have, and are what the thread stops for.
+    if (pc == (uint64_t)mast_intel_left && s->__rax == STOP_SAFEPOINT && number != SIGEMT) {
+        if (number == SIGSYS) { if (F(t, I_AGAIN)) F(t, CPU_RIP) += 2; F(t, I_AGAIN) = 0; s->__rax = meaning(t, u, number); }
+        else if (number == SIGTRAP && !(F(t, CPU_FLAGS) & FLAG_STEP)) { F(t, CPU_FAULT_AT) = F(t, CPU_FAULT_KIND) = 0; s->__rax = STOP_BREAKPOINT; }
+        if (number != SIGTRAP || s->__rax == STOP_BREAKPOINT) return had != 0;
+    }
     uint32_t stop;
     if (pc >= (uint64_t)mast_intel_enters && pc < (uint64_t)mast_intel_entered) {
         // A step of the program's begins with the instruction behind IRETQ. What IRETQ itself refuses is an address that is none.
@@ -264,6 +279,8 @@ int mast_intel_signal(int number, siginfo_t *info, void *context, uint64_t had) 
     } else {
         take(t, u);
         stop = number == SIGEMT ? STOP_SAFEPOINT : meaning(t, u, number);
+        if (number == SIGEMT) F(t, I_AGAIN) = skipped(t);
+        if (number == SIGEMT && F(t, I_AGAIN)) F(t, CPU_RIP) -= 2;
     }
     s->__rax = stop;
     s->__rbx = t;

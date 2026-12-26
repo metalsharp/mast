@@ -5,6 +5,9 @@ module nt ntifs
 NtClose                     status(handle) implemented
 NtCreateFile                status(ptr,u32,ptr,ptr,ptr,u32,u32,u32,u32,ptr,u32) implemented
 NtOpenFile                  status(ptr,u32,ptr,ptr,u32,u32) implemented
+module named_pipe ntifs
+NtCreateNamedPipeFile       status(ptr,u32,ptr,ptr,u32,u32,u32,u32,u32,u32,u32,u32,u32,ptr) implemented https://learn.microsoft.com/en-us/windows/win32/devnotes/nt-create-named-pipe-file
+module nt ntifs
 NtReadFile                  status(handle,handle,ptr,ptr,ptr,ptr,u32,ptr,ptr) implemented
 NtWriteFile                 status(handle,handle,ptr,ptr,ptr,ptr,u32,ptr,ptr) implemented
 NtQueryInformationFile      status(handle,ptr,ptr,u32,u32) partial

@@ -283,6 +283,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `NtCreateKey` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatekey) | – | Waits | Waits |
 | `NtCreateKeyedEvent` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateMutant` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
+| `NtCreateNamedPipeFile` | ntdll.dll, ntdll.dll | implemented | `runtime/src/named_pipe.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/devnotes/nt-create-named-pipe-file) | – | Waits | Waits |
 | `NtCreateSection` | ntdll.dll, ntdll.dll | partial | `runtime/src/nt_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatesection) | – | Waits | Waits |
 | `NtCreateSemaphore` | ntdll.dll, ntdll.dll | implemented | `runtime/src/nt.rt` | no page of its own | – | Waits | Waits |
 | `NtCreateThreadEx` | ntdll.dll, ntdll.dll | partial | `runtime/src/thread_api.rt` | no page of its own | – | Waits | Waits |

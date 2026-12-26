@@ -93,7 +93,7 @@ void mast_end_thread(void) { mast_runtime_unlock(); pthread_exit(NULL); }
 // The places that programs have, see PLACES in runtime/src/vm.rt: those below 8 GB are the segment __GUEST of mast-host's, which
 // nothing else can have got. The others are free nearly always. One time in a hundred the Mac put something of its own there before
 // the first line of this ran: then the process begins again, and gets other places. Nothing else may have them until the runtime does.
-static const uint64_t places[][2] = { { 0x10000000000, 0x20000000000 }, { 0x7FF600000000, 0x7FF700000000 } };
+static const uint64_t places[][2] = { { 0x7000000000, 0x20000000000 }, { 0x7FF600000000, 0x7FF700000000 } };
 static void hold_places(char **arguments) {
     static const char name[] = "MAST_STARTED_AGAIN";
     int held = 0;

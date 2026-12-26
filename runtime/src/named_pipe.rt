@@ -47,6 +47,8 @@ const ENDED: u64 = 128;
 pub const MAILSLOT: u64 = 256;
 /// Among what another process gets to know, not in P_STATE: an instance that still listens, with the pipe's socket.
 const LISTENS: u64 = 512;
+/// No pipe, but where they are: what `\\??\\pipe\\` opens. Names start from it.
+const ALL_PIPES: u64 = 1024;
 
 // A served pipe's record, which its instances in this process share.
 const R_NAME: u64 = 0; // a kept C string
@@ -223,6 +225,10 @@ fn name_it<S: Sys>(s: &S, o: u64, rest: Wide) {
 
 pub fn create<S: Sys>(s: &S, name: Wide, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64) -> Result<u64, u64> {
     let Some(rest) = pipe_name(name) else { return Err(ERROR_INVALID_NAME); };
+    create_as(s, rest, open_mode, pipe_mode, most, out_size, in_size)
+}
+/// The same with the name after `\\.\pipe\`.
+fn create_as<S: Sys>(s: &S, rest: Wide, open_mode: u64, pipe_mode: u64, most: u64, out_size: u64, in_size: u64) -> Result<u64, u64> {
     if rest.count == 0 || rest.count > 256 { return Err(ERROR_INVALID_NAME); }
     let message = pipe_mode & 4 != 0;
     if (pipe_mode & 2 != 0 && !message) || most == 0 || most > 255 || open_mode & 3 == 0 { return Err(87); }
@@ -297,6 +303,58 @@ pub fn open<S: Sys>(s: &S, rest: Wide, access: u64, flags: u64) -> Result<u64, u
     let o = new_pipe(fd, state, readable, writable);
     name_it(s, o, rest);
     object::open(s, o).map_err(|_| 8)
+}
+
+// What NtCreateFile and NtCreateNamedPipeFile name.
+
+/// The name of a pipe that an OBJECT_ATTRIBUTES says: by itself, from the handle of all pipes, or, without a name, the pipe that the handle
+/// is an end of. None if it isn't about pipes. An empty name is that of all pipes.
+pub fn spoken<S: Sys>(s: &S, name: Wide, root: u64) -> Option<Wide> {
+    if root == 0 { return if name.starts(b"\\??\\") || name.starts(b"\\Device\\") { pipe_name(name) } else { None }; }
+    let Ok(o) = object::get(s, root, FILE) else { return None; };
+    if !is_pipe(o) { return None; }
+    if peek(o + P_STATE) & ALL_PIPES != 0 || name.count != 0 { return Some(name); }
+    // The name has the two units of a drive before it, see `name_it`.
+    Some(Wide { at: peek(o + crate::file::FULL), count: peek(o + crate::file::FULL + 8) }.from(3))
+}
+fn as_status(e: u64) -> u64 {
+    match e { 2 => OBJECT_NAME_NOT_FOUND, 5 => ACCESS_DENIED, 8 => NO_MEMORY, 123 => OBJECT_NAME_INVALID, 231 => INSTANCE_NOT_AVAILABLE, _ => INVALID_PARAMETER }
+}
+/// A client's end, or the handle of all pipes. FILE_SYNCHRONOUS_IO_ALERT and _NONALERT are 0x30.
+pub fn open_spoken<S: Sys>(s: &S, rest: Wide, access: u64, how: u64, options: u64) -> Result<u64, u64> {
+    if how != crate::file::OPEN && how != crate::file::OPEN_IF { return Err(INVALID_PARAMETER); }
+    if rest.count == 0 { return object::open(s, new_pipe(NONE_FD, ALL_PIPES, false, false)).map_err(|_| NO_MEMORY); }
+    open(s, rest, access, if options & 0x30 == 0 { 0x40000000 } else { 0 }).map_err(as_status)
+}
+/// NtCreateNamedPipeFile. Without a name it gets one that no other has, and a client opens it by the handle.
+pub fn NtCreateNamedPipeFile<S: Sys>(s: &S, out: u64, _access: u64, attributes: u64, io: u64, share: u64, how: u64, options: u64, kind: u64, read_mode: u64, completion: u64, most: u64, in_size: u64, out_size: u64, _timeout: u64) -> Answer {
+    s.span(out, 8, WRITE)?;
+    let (name, root) = crate::nt::object_name(s, attributes)?;
+    let Some(rest) = spoken(s, name, root) else { return Ok(OBJECT_NAME_INVALID); };
+    // FILE_OPEN is another instance, FILE_CREATE the first one, FILE_OPEN_IF either.
+    if how == 0 || how > 3 || share & 3 == 0 || share > 3 { return Ok(INVALID_PARAMETER); }
+    let rest = if rest.count != 0 { rest } else {
+        if root == 0 || how == 1 { return Ok(OBJECT_NAME_INVALID); }
+        let mut b = crate::own::Buffer::new(s);
+        b.ascii(b"Mast.Unnamed.");
+        b.hex(s.id(), 8, true);
+        b.ascii(b".");
+        s.set_p(PIPES_MADE, s.p(PIPES_MADE) + 1);
+        b.hex(s.p(PIPES_MADE), 8, true);
+        b.done()
+    };
+    // What its clients may do says which way it goes: those that write make it one that comes in.
+    let mut mode = share >> 1 & 1 | (share & 1) << 1;
+    if how == 2 { mode |= 0x80000; }
+    if options & 0x30 == 0 { mode |= 0x40000000; }
+    let pipe_mode = (kind & 1) << 2 | (read_mode & 1) << 1 | completion & 1;
+    let most = if most & 0xFFFFFFFF == 0xFFFFFFFF { 255 } else { most };
+    let h = match create_as(s, rest, mode, pipe_mode, most, out_size, in_size) { Ok(h) => h, Err(e) => return Ok(as_status(e)) };
+    let first = match object::get(s, h, FILE) { Ok(o) => peek(peek(o + P_SERVER) + R_INSTANCES) == 1, Err(e) => return Ok(e) };
+    if first && how == 1 { object::close(s, h); return Ok(OBJECT_NAME_NOT_FOUND); }
+    s.w64(out, crate::nt::passed_on(s, attributes, h)?)?;
+    crate::layout::set_result(s, io, SUCCESS, if first { 2 } else { 1 })?;
+    Ok(SUCCESS)
 }
 
 // Reading and writing.

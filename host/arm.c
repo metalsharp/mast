@@ -197,6 +197,8 @@ int mast_arm_signal(int number, siginfo_t *info, void *context) {
         else return 0;
         return 1;
     }
+    // A fault of the program's that came together with SIGEMT, which sent the thread out first: the instruction runs again.
+    if (pc == (uint64_t)mast_arm_left) return 1;
     // In arm.s, on the way out: it stops anyhow.
     if (pc >= (uint64_t)mast_arm_again && pc < (uint64_t)mast_arm_end) return number == SIGEMT;
     take(t, u);

@@ -24,6 +24,8 @@
 #define THREAD_TEB 0x308
 // The selector of fs, in a 32-bit program.
 #define I_FS 0x970
+// Whether SIGEMT found it behind a system call that did not run, so that it runs again, see signals.c.
+#define I_AGAIN 0x978
 
 // The registers past those of host/state.h.
 #define RBX 0x18

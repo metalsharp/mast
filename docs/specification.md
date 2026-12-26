@@ -1251,7 +1251,7 @@ implement it. A bridge that can't start is passed over, and the next one with th
 | VKD3D / DXVK / D7VK | d3d8, d3d9, d3d10, d3d10_1, d3d10core, d3d11, d3d12, dxgi, and Direct3D 3 to 7, on MetalVulkan | `src/metalvulkan` |
 | WineMetalGL | opengl32, glu32 | `src/winemetalgl` |
 | MetalCL | OpenCL | `src/metalcl` |
-| D3DMetal | d3d11, d3d12, dxgi, with a person's own copy of Apple's Game Porting Toolkit 4 | `src/d3dmetal-native` |
+| D3DMetal | d3d11, d3d12, dxgi, with a person's own copy of Apple's Game Porting Toolkit 4, or 3 in the build for Rosetta 2 | `src/d3dmetal-native` |
 | audio | mmdevapi, xaudio2_0 and 2_2 to 2_9, xapofx, x3daudio, dsound, winmm | `bridges/audio` |
 | input | xinput, dinput, dinput8, hid, setupapi, cfgmgr32 | `bridges/input` |
 | net | wininet, winhttp | `bridges/net` |

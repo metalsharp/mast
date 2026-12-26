@@ -128,11 +128,11 @@ _mast_first_door:
     .set number, number + 1
 .endr
 Ldoor:
-    // The program has what is below 0x110000000, from 0x140000000 to 0x160000000, and from 0x10000000000 on, see guests() in
+    // The program has what is below 0x110000000, from 0x140000000 to 0x160000000, and from 0x8000000000 on, see guests() in
     // bridge.c. Libraries of the Mac's are between those.
     lsr x16, x30, #28
     sub x16, x16, #0x11
-    cmp x16, #(0x1000 - 0x11)
+    cmp x16, #(0x800 - 0x11)
     b.hs 1f
     sub x16, x16, #3
     cmp x16, #2

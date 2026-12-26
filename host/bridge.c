@@ -618,9 +618,9 @@ static void add_interface(const mbi_interface *of) {
 static int guests(uint64_t at) {
     return (at >= 0x10000 && at < 0x110000000) || (at >= 0x140000000 && at < 0x160000000) || (at >= 0x10000000000 && at < 0x20000000000)
 #if defined(__x86_64__)
-        || (at >= 0x7FF600000000 && at < 0x7FF700000000);    // tools/intel.py
+        || (at >= 0x7000000000 && at < 0x10000000000) || (at >= 0x7FF600000000 && at < 0x7FF700000000);    // tools/intel.py
 #else
-        || (at >= 0x7FF000000000 && at < 0x7FF7FE000000);
+        || (at >= 0x8000000000 && at < 0x10000000000) || (at >= 0x7FF000000000 && at < 0x7FF7FE000000);
 #endif
 }
 static uint8_t page_of(uint64_t at) {

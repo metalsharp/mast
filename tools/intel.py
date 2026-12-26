@@ -38,6 +38,12 @@ CHANGES = [
     # The stubs find the thread's records in its TEB.
     ('runtime/src/process.rt', '    poke(t + TEB, teb);\n', '    poke(t + TEB, teb);\n    poke(teb + 0x18F8, t);\n'),
     ('runtime/src/threads.rt', 'if s.arm() && peek(t + IN_GUEST) == 1 { s.stop_now(t); }', 'if peek(t + IN_GUEST) == 1 { s.stop_now(t); }'),
+    # All of a stack is there from the start, as with a program whose header asks for that. Rosetta makes one step of a function's first
+    # pushes, and ends the process if a guard page stops it in the middle: "unexpectedly need to EmulateForward".
+    ('runtime/src/process.rt', 'let first = least(round_up(most(commit, 0x4000), 4096) + 2 * 4096, size - 0x3000);', 'let _ = commit;\n    let first = size - 0x3000;'),
+    ('runtime/src/fiber.rt', '    let first = round_up(if wanted < 0x4000 { 0x4000 } else { wanted }, 4096) + 2 * 4096;\n    let first = if first > size - 0x3000 { size - 0x3000 } else { first };\n', '    let _ = wanted;\n    let first = size - 0x3000;\n'),
+    # Below 1 TB, where the Mac has nothing of its own under Rosetta.
+    ('runtime/src/vm.rt', '(0x8000000000, 0x10000000000)', '(0x7000000000, 0x10000000000)'),
     # A call that is made again: at the stub's own instruction, or at one like it, see mast_arm_start in host/intel/signals.c.
     ('runtime/src/dispatch.rt', 'else { s.set_t(RIP, s.t(RIP) - 2); }', 'else { s.set_t(RIP, if peek16(s.t(RIP) - 2) == 0x050F { s.t(RIP) - 2 } else { 0x7FFE2000 }); }'),
     # What a CONTEXT gives is all of the registers.

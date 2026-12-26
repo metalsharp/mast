@@ -1069,12 +1069,13 @@ HRESULT Register() { return S_OK; }
 
 template <int V> static const mbi_export exports_old[] = { MBI_EXPORT(DllCanUnloadNow, CanUnload), MBI_EXPORT(DllGetClassObject, GetClassOld<V>),
     MBI_EXPORT(DllRegisterServer, Register), MBI_EXPORT(DllUnregisterServer, Register) };
+static mbi_export at(uint32_t ordinal, mbi_export e) { e.ordinal = ordinal; return e; }
 static const mbi_export exports8[] = { MBI_EXPORT(XAudio2Create, XAudio2Create<8>), MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<8>), MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter), MBI_EXPORT_C(CreateFX, CreateFX),
     x3daudio_initialize(true), x3daudio_calculate(), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
-static const mbi_export exports9[] = { MBI_EXPORT(XAudio2Create, XAudio2Create<9>), MBI_EXPORT(XAudio2CreateWithVersionInfo, XAudio2CreateWithVersionInfo), MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<9>),
+// Games import the first by its number.
+static const mbi_export exports9[] = { at(1, MBI_EXPORT(XAudio2Create, XAudio2Create<9>)), MBI_EXPORT(XAudio2CreateWithVersionInfo, XAudio2CreateWithVersionInfo), MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<9>),
     MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter), MBI_EXPORT_C(CreateFX, CreateFX), x3daudio_initialize(true), x3daudio_calculate(), MBI_EXPORT(DllCanUnloadNow, CanUnload) };
 // The one that programs bring along has these six, and is linked by their numbers alone.
-static mbi_export at(uint32_t ordinal, mbi_export e) { e.ordinal = ordinal; return e; }
 static const mbi_export exports_own[] = { at(1, MBI_EXPORT(XAudio2Create, XAudio2Create<9>)), at(2, MBI_EXPORT(CreateAudioReverb, CreateAudioReverb<9>)), at(3, MBI_EXPORT(CreateAudioVolumeMeter, CreateAudioVolumeMeter)),
     at(4, MBI_EXPORT_C(CreateFX, CreateFX)), at(5, x3daudio_calculate()), at(6, x3daudio_initialize(true)), at(7, MBI_EXPORT(XAudio2CreateWithVersionInfo, XAudio2CreateWithVersionInfo)) };
 static const mbi_export exports_fx[] = { MBI_EXPORT_C(CreateFX, CreateFX15) };
