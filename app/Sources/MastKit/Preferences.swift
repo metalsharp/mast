@@ -115,6 +115,23 @@ public struct OwnGame: Sendable, Equatable, Codable, Identifiable {
     public init(id: String = "own-\(UUID().uuidString.lowercased())", name: String, folder: String, program: String? = nil, store: Launcher? = nil, number: String = "") {
         self.id = id; self.name = name; self.folder = folder; self.program = program; self.store = store; self.number = number
     }
+
+    /// It is no game only without its id, name or folder. A store that this version doesn't know is none.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        folder = try c.decode(String.self, forKey: .folder)
+        program = try? c.decodeIfPresent(String.self, forKey: .program)
+        store = try? c.decodeIfPresent(Launcher.self, forKey: .store)
+        number = (try? c.decodeIfPresent(String.self, forKey: .number)) ?? ""
+    }
+}
+
+/// One of a list, or nil if it can't be read.
+private struct Readable<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: any Decoder) throws { value = try? T(from: decoder) }
 }
 
 public struct Preferences: Sendable, Equatable, Codable {
@@ -177,7 +194,8 @@ public struct Preferences: Sendable, Equatable, Codable {
         get(.more, &more)
         next = try? c.decodeIfPresent(NextGame.self, forKey: .next)
         get(.games, &games)
-        get(.own, &own)
+        // Each by itself, so that one that can't be read doesn't cost the others.
+        own = ((try? c.decodeIfPresent([Readable<OwnGame>].self, forKey: .own)) ?? []).compactMap(\.value)
         get(.favourites, &favourites)
         get(.hidden, &hidden)
         get(.showHidden, &showHidden)
