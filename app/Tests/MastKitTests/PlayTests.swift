@@ -131,6 +131,12 @@ struct Hive {
         #expect(Start(Game(own), choice: choice, launchers: launchers) == nil)
     }
 
+    @Test func takesArgumentsApartAsWindowsDoes() {
+        #expect(Start.words(#"-mod "D:\Mods\\" -dev"#) == ["-mod", #"D:\Mods\"#, "-dev"])
+        #expect(Start.words(#"-say "a \"b\" c" -x"#) == ["-say", #"a "b" c"#, "-x"])
+        #expect(Start.words(#"a\\\"b \\server\share\ c"#) == [#"a\"b"#, #"\\server\share\"#, "c"])
+    }
+
     @Test func knowsWhenSteamIsSignedIn() {
         let path = Hive.user + "\\Software\\Valve\\Steam\\ActiveProcess", start = Date(timeIntervalSince1970: 1_800_000_000)
         var hive = Hive()
