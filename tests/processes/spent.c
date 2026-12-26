@@ -39,7 +39,7 @@ static void names(HANDLE p, DWORD id, const char *path) {
     }
     IS("no room", list(5, NULL, 0, &got) == (LONG)0xC0000004 && got > sizeof(SYSTEM_PROCESS_INFORMATION));
     IS("the list", !list(5, room, sizeof room, &got) && got < sizeof room);
-    int me = 0, it = 0, idle = 0, threads = 0, all = 0;
+    int me = 0, it = 0, idle = 0, threads = 0, all = 0, same = 0;
     const WCHAR *file = wcsrchr(want, '\\') + 1;
     for (SYSTEM_PROCESS_INFORMATION *i = (void *)room;; i = (void *)((char *)i + i->NextEntryOffset)) {
         DWORD number = (DWORD)(ULONG_PTR)i->UniqueProcessId;
@@ -47,7 +47,7 @@ static void names(HANDLE p, DWORD id, const char *path) {
         LONGLONG made; memcpy(&made, (char *)i + 32, 8);
         FILETIME now, a, b, k, us; GetSystemTimeAsFileTime(&now);
         LONGLONG old = ((LONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime) - made;
-        all++;
+        all++; same += named;
         if (number == GetCurrentProcessId() || number == id) {
             IS("the time it started", old > 0 && old < 600000000);
             GetProcessTimes(number == id ? p : GetCurrentProcess(), &a, &b, &k, &us);
@@ -65,6 +65,8 @@ static void names(HANDLE p, DWORD id, const char *path) {
         if (!i->NextEntryOffset) break;
     }
     printf("%d processes in the list\n", all);
+    // AION 2 allows a few of itself and takes any more as other clients: what Mast runs for itself isn't there.
+    IS("this program is there twice, and no more", same == 2);
     IS("this process in it", me);
     IS("this thread in it", threads);
     IS("the other", it);
