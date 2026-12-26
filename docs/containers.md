@@ -44,6 +44,9 @@ Your other files aren't visible to it.
 ## Good to know
 
 - **A launcher and its games share one container.** What Steam installs is in Steam's.
+- **A mod manager or mod launcher goes into its game's container.** Its installer looks for the game there. In the app, open the game's page: **Install into this game's
+  container** is below **For mods and problems**. The page **Storage** has **Install into it** beside every container. In Terminal:
+  `mast run --container ID Setup.exe`, with the ID that `mast containers` shows.
 - **Updating Mast changes nothing in it.** Programs, logins and saved games stay.
 - **Deleting a container deletes all that is in it**, games and saves too. The program then starts afresh.
 - **Many containers are normal.** Each installer or program that you open by itself gets one, so ten make ten. The app's page **Storage** lists them

@@ -338,16 +338,18 @@ final class Model {
 
     // Programs.
 
-    /// `folder` is where the panel begins.
-    func runProgram(in folder: URL? = nil) {
+    /// `folder` is where the panel begins. In a `container` the program finds what is installed there, as a mod's installer has to. `name`
+    /// says which one in the panel.
+    func runProgram(in folder: URL? = nil, container: String? = nil, name: String? = nil) {
         guard framework != nil else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = ["exe", "msi"].compactMap { UTType(filenameExtension: $0) }
         panel.prompt = L("run.open")
         if let folder { panel.directoryURL = folder }
+        if let name { panel.message = L("inside.panel", name) }
         guard panel.runModal() == .OK, let framework, let program = panel.url else { return }
         begins(program.lastPathComponent, phase: .window)
-        run(framework.process(for: program, settings: settings, places: places), name: program.lastPathComponent)
+        run(framework.process(for: program, settings: settings, places: places, container: container), name: program.lastPathComponent)
     }
 
     /// `ended` hears of the end. A launcher's exit code says nothing to a person, but for those of a program that wasn't started.

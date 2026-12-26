@@ -123,7 +123,12 @@ extension Model {
         fetched.insert(launcher)
         NSWorkspace.shared.open(launcher.installer)
     }
-    func openInstaller() { runProgram(in: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) }
+    private var downloads: URL { FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0] }
+    func openInstaller() { runProgram(in: downloads) }
+    /// An installer that has to find what is in a container already.
+    func install(into container: String, name: String) { runProgram(in: downloads, container: container, name: name) }
+    /// The container of a game that a launcher in Mast has.
+    func container(of game: Game) -> String? { (game.isSteams ? .steam : game.store).flatMap(launcher)?.container }
 
     func steamHas(_ library: String) -> Bool { known.contains(library) }
     /// The game's library, if Mast's Steam is there and doesn't know it yet.

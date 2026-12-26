@@ -40,7 +40,16 @@ struct GamePage: View {
             Honest()
             Part(title: L("graphics.engine"), text: L("graphics.this.text")) { engines(choice) }
             VStack(spacing: 10) { ForEach(Group.allCases.filter { !Group.experts.contains($0) }, id: \.self) { box($0, choice) } }
-            Part(title: L("group.experts")) { VStack(spacing: 10) { ForEach(Group.experts, id: \.self) { box($0, choice) } } }
+            Part(title: L("group.experts")) {
+                if let container = model.container(of: game) {
+                    Table {
+                        Row(title: L("inside.title"), text: L("inside.text")) {
+                            Button(L("choose")) { model.install(into: container, name: game.name) }.buttonStyle(SkeletonButton()).disabled(model.framework == nil)
+                        }
+                    }
+                }
+                VStack(spacing: 10) { ForEach(Group.experts, id: \.self) { box($0, choice) } }
+            }
         }
         .task { await model.countCaches(of: game) }
         .task {
@@ -244,6 +253,10 @@ struct ContainerTable: View {
                     ForEach(all) { one in
                         Row(title: one.isShared ? L("containers.shared") : one.name, text: one.isEmpty ? L("containers.empty") : one.isShared ? L("containers.sharing") : nil, mark: one.isEmpty ? .empty : .full) {
                             Text(verbatim: one.size.asSize).font(Face.mono).foregroundStyle(paint.soft).fixedSize()
+                            if !one.isShared {
+                                Button(L("containers.run")) { model.install(into: one.id, name: one.name) }.buttonStyle(SkeletonButton()).disabled(model.framework == nil)
+                                    .accessibilityLabel(Text(verbatim: L("containers.run") + ", " + one.name))
+                            }
                             Button(L("folder.open")) { model.show(one.folder) }.buttonStyle(SkeletonButton())
                             SureButton(title: L("containers.remove"), sure: L("containers.sure")) { model.remove([one]) }
                                 .accessibilityLabel(Text(verbatim: L("containers.remove") + ", " + (one.isShared ? L("containers.shared") : one.name))).disabled(model.clearing)

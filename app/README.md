@@ -83,6 +83,7 @@ another engine, the missing launcher, or a library to add.
 | Rules for single games, from the framework | ● Shown on the game's page, and can be switched off for one or for all |
 | A Mac app for a game, on its page, and a switch against automatic ones | ● Works with the core's own list |
 | Containers, with sizes, and into the Trash | ● Works. One in which something runs stays |
+| An installer into a container that is there, from the game's page or Storage | ● Works |
 | MetalVR: its install, its server, SteamVR's set-up, and this app as the headset's home | ◐ [Tried with MetalVR's made-up headset](../docs/vr.md), not with a real one |
 | Several versions of D3DMetal | ● One is in use, the others stay beside it |
 | Pictures of games | ● From Steam's cache on the Mac, else from its public server by the game's number, or the person's own |
