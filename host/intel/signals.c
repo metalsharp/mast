@@ -145,7 +145,8 @@ static void take(uint64_t t, ucontext_t *u) {
                                    s->__r12, s->__r13, s->__r14, s->__r15 };
     if (!F(t, CPU_NARROW)) memcpy((void *)t, general, sizeof general);
     else for (int i = 0; i < 8; i++) F(t, 8 * i) = (uint32_t)general[i];
-    F(t, CPU_RIP) = s->__rip;
+    // 32-bit code goes on at 0 behind its last byte, where Rosetta counts on.
+    F(t, CPU_RIP) = F(t, CPU_NARROW) ? (uint32_t)s->__rip : s->__rip;
     F(t, CPU_FLAGS) = (s->__rflags & 0x244DD5) | 0x202;
     const char *f = floats(u);
     mast_intel_x87(t, f);
@@ -206,6 +207,7 @@ static uint32_t meaning(uint64_t t, ucontext_t *u, int number) {
         return privileged((const uint8_t *)F(t, CPU_RIP)) ? STOP_PRIVILEGED : STOP_PROTECTION;
     case 14:
         if ((uint64_t)((int64_t)(at << 16) >> 16) != at) return STOP_PROTECTION;
+        if (F(t, CPU_NARROW)) F(t, CPU_FAULT_AT) = at = (uint32_t)at;
         // Where there is no memory at all, only the address says that it was to run.
         F(t, CPU_FAULT_KIND) = error & 16 || at == F(t, CPU_RIP) ? 8 : error >> 1 & 1;
         return STOP_ACCESS;
@@ -277,9 +279,16 @@ int mast_intel_signal(int number, siginfo_t *info, void *context, uint64_t had) 
     return 0;
 }
 
+// The descriptor of 32-bit code: from the beginning for a 32-bit program, and for a 64-bit one when it first goes there.
+void mast_intel_flat(void) {
+    static int there;
+    if (__atomic_load_n(&there, __ATOMIC_ACQUIRE)) return;
+    describe(LDT_CODE, 0x00CFFB000000FFFF);
+    __atomic_store_n(&there, 1, __ATOMIC_RELEASE);
+}
 // The process is a 32-bit program's.
 uint64_t x86_mode(uint64_t narrow) {
-    if (narrow) describe(LDT_CODE, 0x00CFFB000000FFFF);
+    if (narrow) mast_intel_flat();
     return narrow;
 }
 

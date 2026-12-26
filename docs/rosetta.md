@@ -179,8 +179,10 @@ x86-64, and has the suites' own programs for the Mac compiled for that.
 
 Found by tests of its behaviour, `tests/intel/facts.c` among them:
 
-- **32-bit code can't switch to 64-bit code by itself.** A far jump, call or return to selector 33h ends the process, as does loading
+- **Code can't change between 32 and 64 bits by itself.** A plain far jump, call or return to selector 23h or 33h ends the process, as does loading
   a segment register with Windows' usual numbers, such as 2Bh or 53h. Some protections and tools do that. Mast can't catch it.
+  With a prefix that says nothing there, `F2` or `F3`, Rosetta reports the instruction instead: then Mast makes the jump, and a 64-bit program's
+  32-bit code runs behind the descriptor that 32-bit programs have. It goes on at 0 behind the last byte below 4 GB, as on a processor.
 - **Real numbers raise no exceptions.** A program that unmasks division by zero gets no exception, from x87 or from SSE.
 - **The debug registers don't stop a program.** Rosetta ends the process at a breakpoint for data, so Mast sets none, and a debugger's or a protection's wait in vain.
 - **The time stamp counter runs at 1 GHz,** while the registry says 3.2 GHz, as games compare that with what they need.

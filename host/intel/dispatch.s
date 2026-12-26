@@ -51,7 +51,11 @@ Lrun:
     jne 1f
     mov rdi, rbx
     call _mast_intel_ready
-1:  cmp qword ptr [rbx + THREAD_HOW], HOW_WHOLE
+1:  cmp qword ptr [rbx + CPU_NARROW], 0
+    je 4f
+    // A 64-bit program that goes to 32-bit code has no descriptor for it yet.
+    call _mast_intel_flat
+4:  cmp qword ptr [rbx + THREAD_HOW], HOW_WHOLE
     je 3f
     // A 32-bit function gives real numbers in st(0): its calls keep x87's registers too, if there is something in one, and what the
     // program did wrong until now.

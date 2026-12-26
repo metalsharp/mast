@@ -19,6 +19,11 @@ done
 echo "interpreted:"
 (cd "$out" && MAST_INTERPRET=1 "$mast" run stress.exe) || failed=$((failed + 1))
 
+# A 64-bit program that changes to 32-bit code and back. Rosetta leaves only some of it, see docs/rosetta.md.
+x86_64-w64-mingw32-gcc -O1 -Wall -static tests/threads/compat.c -o "$out/compat.exe"
+case "${TARGET:-}" in x86_64*) way=rosetta ;; *) way= ;; esac
+"$mast" run "$out/compat.exe" $way || failed=$((failed + 1))
+
 # Threads that ended give their memory back, which a 32-bit program would run out of first.
 for compiler in x86_64 i686; do
   $compiler-w64-mingw32-gcc -O1 -Wall -static tests/threads/many.c -o "$out/many-$compiler.exe"
