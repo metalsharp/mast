@@ -296,11 +296,31 @@ def version_resource(library):
     return lambda rva: tree + struct.pack('<IIII', rva + 88, len(info), 0, 0) + info
 
 
-def image(library, code, place=None, tables32=None, arm=False):
+def rooted(library, libraries, seen):
+    """The library with a stub of its own in the place of each forwarder. Windows has these functions in ntdll.dll and msvcrt.dll
+    themselves, and some programs read the table of exports on their own and call what stands there. `seen` gives a library as
+    the programs that this is for see it."""
+    to = copy.copy(library)
+    to.exports = dict(library.exports)
+    for name, row in library.exports.items():
+        while isinstance(row, str):
+            where, other = row.rsplit('.', 1)
+            row = seen(libraries[where + '.dll']).exports.get(other)
+        if row is None:
+            del to.exports[name]    # x86 has no such function
+        else:
+            to.exports[name] = row
+    to.ordinals = {n: o for n, o in library.ordinals.items() if n in to.exports}
+    return to
+
+
+def image(library, code, place=None, tables32=None, arm=False, libraries=None):
     """The stub image: a PE32+ DLL with the exports, and nothing that runs when it is loaded, or a program. With `place`
     it is the one of 32-bit programs, PE32, whose number that is, and with `arm` the one of ARM64 programs."""
     if place is not None:
         library = narrowed(library, code)
+    if library.name in ('ntdll.dll', 'msvcrt.dll'):
+        library = rooted(library, libraries, (lambda other: other) if place is None else (lambda other: narrowed(other, code)))
     text, data, places = bytearray(), bytearray(), {}
     rows = list(library.exports.values())
     if library.name == 'ntdll.dll':
@@ -661,16 +681,16 @@ def build(clang):
     code32 = guest_code(clang, 'guest32', 'i686')
     code32.update(thin.code)
     for place, library in enumerate(libraries.values()):
-        write(os.path.join(BUILD, 'resources/system/Windows/SysWOW64', library.name), image(library, code32, place, thin))
+        write(os.path.join(BUILD, 'resources/system/Windows/SysWOW64', library.name), image(library, code32, place, thin, libraries=libraries))
     # An ARM64 program's System32 has these in the place of the others, see runtime/src/path.rt.
     code_arm = guest_code(clang, 'guest-arm', 'aarch64')
     for library in libraries.values():
         if not library.name.endswith('.exe'):
-            write(os.path.join(BUILD, 'resources/system/Windows/SysArm64', library.name), image(library, code_arm, arm=True))
+            write(os.path.join(BUILD, 'resources/system/Windows/SysArm64', library.name), image(library, code_arm, arm=True, libraries=libraries))
     # Its files are the Mac's fonts, see runtime/src/file.rt.
     os.makedirs(os.path.join(BUILD, 'resources/system/Windows/Fonts'), exist_ok=True)
     for library in libraries.values():
-        write(os.path.join(BUILD, 'resources/system/Windows/System32', library.name), image(library, code))
+        write(os.path.join(BUILD, 'resources/system/Windows/System32', library.name), image(library, code, libraries=libraries))
         names = ''.join('%s%s\n' % (n, ' DATA' if n in library.data else '') for n in list(library.exports) + list(library.data))
         write(os.path.join(BUILD, 'imports', library.name.rsplit('.', 1)[0] + '.def'), 'LIBRARY "%s"\nEXPORTS\n%s' % (library.name, names))
     write(os.path.join(BUILD, 'thunks.s'), assembly(functions) + thin.assembly(functions, owned))

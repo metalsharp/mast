@@ -551,5 +551,42 @@ RtlNormalizeProcessParams ptr(ptr) implemented -
 RtlDeNormalizeProcessParams ptr(ptr) implemented -
 RtlDestroyProcessParameters status(ptr) implemented -
 RtlCreateUserProcess status(ptr,u32,ptr,ptr,ptr,handle,u32,handle,handle,ptr) partial -
+# The thread pools. Windows' kernel32.dll forwards its own names to these, so the arguments are the same.
+TpReleasePool = kernelbase.CloseThreadpool
+TpSetPoolMaxThreads = kernelbase.SetThreadpoolThreadMaximum
+TpReleaseCleanupGroup = kernelbase.CloseThreadpoolCleanupGroup
+TpReleaseCleanupGroupMembers = kernelbase.CloseThreadpoolCleanupGroupMembers
+TpPostWork = kernelbase.SubmitThreadpoolWork
+TpWaitForWork = kernelbase.WaitForThreadpoolWorkCallbacks
+TpReleaseWork = kernelbase.CloseThreadpoolWork
+TpSetTimer = kernelbase.SetThreadpoolTimer
+TpSetTimerEx = kernelbase.SetThreadpoolTimerEx
+TpIsTimerSet = kernelbase.IsThreadpoolTimerSet
+TpWaitForTimer = kernelbase.WaitForThreadpoolTimerCallbacks
+TpReleaseTimer = kernelbase.CloseThreadpoolTimer
+TpSetWait = kernelbase.SetThreadpoolWait
+TpSetWaitEx = kernelbase.SetThreadpoolWaitEx
+TpWaitForWait = kernelbase.WaitForThreadpoolWaitCallbacks
+TpReleaseWait = kernelbase.CloseThreadpoolWait
+TpStartAsyncIoOperation = kernelbase.StartThreadpoolIo
+TpCancelAsyncIoOperation = kernelbase.CancelThreadpoolIo
+TpWaitForIoCompletion = kernelbase.WaitForThreadpoolIoCallbacks
+TpReleaseIoCompletion = kernelbase.CloseThreadpoolIo
+TpCallbackSetEventOnCompletion = kernelbase.SetEventWhenCallbackReturns
+TpCallbackReleaseSemaphoreOnCompletion = kernelbase.ReleaseSemaphoreWhenCallbackReturns
+TpCallbackReleaseMutexOnCompletion = kernelbase.ReleaseMutexWhenCallbackReturns
+TpCallbackLeaveCriticalSectionOnCompletion = kernelbase.LeaveCriticalSectionWhenCallbackReturns
+TpCallbackUnloadDllOnCompletion = kernelbase.FreeLibraryWhenCallbackReturns
+TpDisassociateCallback = kernelbase.DisassociateCurrentThreadFromCallback
+# And those that make something: it goes to the first argument, and the result is a status.
+module pool
+TpAllocPool status(ptr,ptr) implemented -
+TpAllocCleanupGroup status(ptr) implemented -
+TpAllocWork status(ptr,ptr,ptr,ptr) implemented -
+TpAllocTimer status(ptr,ptr,ptr,ptr) implemented -
+TpAllocWait status(ptr,ptr,ptr,ptr) implemented -
+TpAllocIoCompletion status(ptr,handle,ptr,ptr,ptr) implemented -
+TpSimpleTryPost status(ptr,ptr,ptr) implemented -
+TpSetPoolMinThreads status(ptr,u32) implemented -
 # At the end, as it takes the rows above it.
 alias Zw Nt

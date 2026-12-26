@@ -19,7 +19,7 @@ parts=("$@")
 [ $# != 0 ] || parts=(power atoms contexts resources volumes memory process texts paths pool crypto trustees services credentials registry images shell network windows drawing glyphs old_metafiles dde barriers shown small)
 failed=0
 for name in "${parts[@]}"; do
-  [ "$name" != sdl ] && [ "$name" != zones ] && [ "$name" != remap ] || continue
+  [ "$name" != sdl ] && [ "$name" != zones ] && [ "$name" != remap ] && [ "$name" != exports ] || continue
   echo "$name"
   if timeout 60 "$mast" run "$out/program.exe" "$name" . | tee "$out/$name.txt" && grep -q "^$name: done, 0 failed" "$out/$name.txt"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
 done
@@ -37,5 +37,10 @@ if [ $# = 0 ] || [[ " $* " = *" remap "* ]]; then
   ${KIND:-x86_64}-w64-mingw32-gcc -s -O1 -Wall -shared -static -DREMAP_DLL "$here/remap.c" -o "$out/remap.dll"
   ${KIND:-x86_64}-w64-mingw32-gcc -s -O1 -Wall -static "$here/remap.c" -o "$out/remap.exe"
   if timeout 60 "$mast" run "$out/remap.exe" | tee "$out/remap.txt" && grep -q "by a section: ok" "$out/remap.txt"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
+fi
+if [ $# = 0 ] || [[ " $* " = *" exports "* ]]; then
+  echo exports
+  ${KIND:-x86_64}-w64-mingw32-gcc -s -O1 -Wall -static "$here/exports.c" -o "$out/exports.exe"
+  if timeout 60 "$mast" run "$out/exports.exe"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
 fi
 [ "$failed" = 0 ] && echo "system: passed" || { echo "system: $failed failed"; exit 1; }

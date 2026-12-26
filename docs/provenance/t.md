@@ -72,6 +72,14 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `towctrans` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_more.rt` | no page of its own | – | Waits | Waits |
 | `towlower` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/tolower-tolower-towlower-tolower-l-towlower-l) | – | Waits | Waits |
 | `towupper` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/toupper-toupper-towupper-toupper-l-towupper-l) | 1 fields | Waits | Waits |
+| `TpAllocCleanupGroup` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
+| `TpAllocIoCompletion` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
+| `TpAllocPool` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
+| `TpAllocTimer` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
+| `TpAllocWait` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
+| `TpAllocWork` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
+| `TpSetPoolMinThreads` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
+| `TpSimpleTryPost` | ntdll.dll | implemented | `runtime/src/pool.rt` | no page of its own | – | Waits | Waits |
 | `trace_agents` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/cxxrt.rt` | no page of its own | – | Waits | Waits |
 | `TraceEvent` | advapi32.dll | implemented | `runtime/src/advapi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-traceevent) | 1 fields | Waits | Waits |
 | `TraceEventInstance` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-traceeventinstance) | – | Waits | Waits |
