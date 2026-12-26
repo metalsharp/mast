@@ -33,12 +33,20 @@ public struct Start: Sendable, Equatable {
     }
     private init(program: URL, container: String?, arguments: [String]) { self.program = program; self.container = container; self.arguments = arguments }
 
-    /// A line of arguments as Windows programs take it apart: at spaces, but not between quotes. `\"` is a quote itself.
+    /// A line of arguments as Windows programs take it apart: at spaces, but not between quotes. Backslashes count only before a quote:
+    /// two are one, and one that is left over makes the quote a letter. So `"D:\Mods\\" -x` is two words.
     public static func words(_ line: String) -> [String] {
         var words: [String] = [], word = "", open = false, any = false
         var rest = line[...]
         while let c = rest.popFirst() {
-            if c == "\\", rest.first == "\"" { word.append(rest.removeFirst()); any = true } else if c == "\"" { open.toggle(); any = true } else if !open, c == " " || c == "\t" {
+            if c == "\\" {
+                var count = 1
+                while rest.first == "\\" { rest.removeFirst(); count += 1 }
+                let quote = rest.first == "\""
+                word += String(repeating: "\\", count: quote ? count / 2 : count)
+                if quote, count % 2 == 1 { word.append(rest.removeFirst()) }
+                any = true
+            } else if c == "\"" { open.toggle(); any = true } else if !open, c == " " || c == "\t" {
                 if any { words.append(word); (word, any) = ("", false) }
             } else { word.append(c); any = true }
         }
