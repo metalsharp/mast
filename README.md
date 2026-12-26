@@ -103,6 +103,17 @@ ___
 
 ___
 
+## Contributors
+
+| | What they brought |
+| --- | --- |
+| [camhoc](https://github.com/camhoc) | Tracked down why games failed, and fixed it: threads that a program starts in another one still suspended ([#5](https://github.com/metalsharp/mast/pull/5)), whole addresses in crash reports ([#6](https://github.com/metalsharp/mast/pull/6)), and the cache size that Unreal Engine 4 asks the processor for ([#8](https://github.com/metalsharp/mast/pull/8)) |
+| [dttdrv](https://github.com/dttdrv) | Error modes of each thread ([#1](https://github.com/metalsharp/mast/pull/1)), one counter for both precise clocks ([#3](https://github.com/metalsharp/mast/pull/3)), and builds that stop when signing fails ([#4](https://github.com/metalsharp/mast/pull/4)) |
+
+And everyone who tests Mast and tells what broke. [Contributing](CONTRIBUTING.md) says how a change gets in.
+
+___
+
 ## License
 
 Mast is free software under the [GNU Affero General Public License, version 3 only](LICENSE). Whoever gives Mast or a changed Mast to
