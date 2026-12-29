@@ -27,14 +27,15 @@ while i < number:
     if name.endswith(b'@quick'): at[name[:-6].decode()] = section, value
     i += 1 + entry[17]
 # Each up to its first `ret`, whose place it knows from how the function begins.
-sizes = {'RtlAcquireSRWLockExclusive': 21, 'RtlReleaseSRWLockExclusive': 15, 'GetCurrentThreadId': 9, 'GetLastError': 9, 'SetLastError': 9, 'QueryPerformanceCounter': 42}
+sizes = {'RtlAcquireSRWLockExclusive': 21, 'RtlReleaseSRWLockExclusive': 15, 'GetCurrentThreadId': 9, 'GetLastError': 9, 'SetLastError': 9, 'QueryPerformanceCounter': 42,
+    'memcpy': 66, 'memmove': 66, 'RtlMoveMemory': 66, 'RtlCopyMemory': 66, 'memset': 62, 'memcmp': 147}
 bodies = b''
 for name, size in sizes.items():
     section, value = at[name]
     start = sections[section - 1][3] + value
     body = data[start:start + size]
     if body[-1] != 0xC3: sys.exit(f'{name} has another length: change host/ec.s and this')
-    bodies += body.ljust(64, b'\xCC')
+    bodies += body.ljust(160, b'\xCC')
 open(out + '/functions', 'wb').write(bytes(sizes.values()) + bodies)
 import re
 open(out + '/ec.S', 'w').write(re.sub(r'\bx18\b', 'x28', open('host/ec.s').read()))

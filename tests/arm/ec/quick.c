@@ -20,12 +20,65 @@ static DWORD WINAPI adds(void *own) {
 }
 static volatile LONG inside;
 static DWORD WINAPI waits(void *u) { (void)u; AcquireSRWLockExclusive(&lock); InterlockedIncrement(&inside); ReleaseSRWLockExclusive(&lock); return 0; }
-static volatile LONG stop;
-static DWORD WINAPI reads(void *u) { (void)u; LARGE_INTEGER q; while (!stop) QueryPerformanceCounter(&q); return 0; }
+static volatile LONG stop, runs;
+static DWORD WINAPI reads(void *u) { (void)u; LARGE_INTEGER q; while (!stop) { QueryPerformanceCounter(&q); runs = 1; } return 0; }
+
+// The functions for memory by their addresses, as a compiler has some of its own.
+static void *(*volatile copy)(void *, const void *, size_t), *(*volatile move)(void *, const void *, size_t), *(*volatile fill)(void *, int, size_t);
+static int (*volatile compare)(const void *, const void *, size_t);
+static unsigned char from[70000], to[70000];
+static DWORD WINAPI copies(void *u) {
+    (void)u;
+    // Each round has another value everywhere, so what a stop breaks shows.
+    for (int i = 0; !stop; i++) {
+        runs = 1;
+        size_t n = i % 3 ? 65536 : (size_t)(i % 600);
+        fill(from, i, n); copy(to + 7, from, n);
+        CHECK("a copy in a thread that is stopped", !compare(to + 7, from, n) && (!n || (to[7] == (unsigned char)i && to[6 + n] == (unsigned char)i)));
+    }
+    return 0;
+}
+static volatile LONG refusals;
+static LONG CALLBACK opens(EXCEPTION_POINTERS *e) {
+    DWORD was;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&refusals);
+    return VirtualProtect((void *)e->ExceptionRecord->ExceptionInformation[1], 1, PAGE_READWRITE, &was) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+static void memory(void) {
+    HMODULE library = LoadLibraryA("msvcrt.dll");
+    copy = (void *)GetProcAddress(library, "memcpy"); move = (void *)GetProcAddress(library, "memmove");
+    fill = (void *)GetProcAddress(library, "memset"); compare = (void *)GetProcAddress(library, "memcmp");
+    for (int i = 0; i < 1000; i++) from[i] = (unsigned char)(i * 7 + i / 256);
+    for (size_t n = 0; n < 300; n++) {
+        fill(to, 0xA5, 1000); CHECK("memcpy's result", copy(to + 3, from + 5, n) == to + 3);
+        int good = to[2] == 0xA5 && to[3 + n] == 0xA5;
+        for (size_t i = 0; i < n; i++) good &= to[3 + i] == from[5 + i];
+        CHECK("memcpy", good && !compare(to + 3, from + 5, n));
+        if (n) { to[2 + n] ^= 1; CHECK("memcmp", (compare(to + 3, from + 5, n) < 0) == (to[2 + n] < from[4 + n]) && compare(to + 3, from + 5, n) == -compare(from + 5, to + 3, n)); }
+        // Places that overlap, both ways.
+        for (int by = -20; by <= 20; by += 5) {
+            copy(to, from, 1000); move(to + 400 + by, to + 400, n);
+            good = 1;
+            for (int i = 0; i < 1000; i++) good &= to[i] == (i >= 400 + by && i < 400 + by + (int)n ? from[i - by] : from[i]);
+            CHECK("memmove", good);
+        }
+    }
+    // The program sees where memory refused, lets it have it, and the copy is whole.
+    unsigned char *pages = VirtualAlloc(NULL, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); DWORD was;
+    PVOID handler = AddVectoredExceptionHandler(1, opens);
+    VirtualProtect(pages + 0x1000, 0x1000, PAGE_READONLY, &was);
+    copy(pages + 0xF00, from, 900); CHECK("a copy into memory that is only for reading", refusals == 1 && !compare(pages + 0xF00, from, 900));
+    VirtualProtect(pages + 0x1000, 0x1000, PAGE_NOACCESS, &was);
+    CHECK("comparing with memory that isn't for reading", !compare(pages + 0xF00, from, 900) && refusals == 2);
+    VirtualProtect(pages + 0x1000, 0x1000, PAGE_READONLY, &was);
+    fill(pages + 0xFF8, 9, 16); CHECK("filling such", refusals == 3 && pages[0x1007] == 9 && pages[0xFF8] == 9);
+    RemoveVectoredExceptionHandler(handler); VirtualFree(pages, 0, MEM_RELEASE);
+}
 
 // The best of five rounds, in nanoseconds, so that what else the Mac does counts little.
 static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / (double)f.QuadPart; }
-#define TIME(what) ({ double best = 1e9; for (int round = 0; round < 5; round++) { double from = now(); for (int i = 0; i < 100000; i++) { what; } double each = (now() - from) / 100000; if (each < best) best = each; } best; })
+#define TIME(what) ({ double best = 1e9; for (int round = 0; round < 5; round++) { double began = now(); for (int i = 0; i < 100000; i++) { what; } double each = (now() - began) / 100000; if (each < best) best = each; } best; })
 static volatile DWORD sink;
 
 // Those that don't leave have to be much faster than one that does, or mast_ec_call doesn't know them any more.
@@ -37,6 +90,10 @@ static void quick(int show) {
         { "GetLastError", TIME(sink += GetLastError()), 1 },
         { "SetLastError", TIME(SetLastError(i)), 1 },
         { "QueryPerformanceCounter", TIME(QueryPerformanceCounter(&q)), 1 },
+        { "memcpy, 16 bytes", TIME(copy(to, from, 16)), 1 },
+        { "memcpy, 256 bytes", TIME(copy(to, from, 256)), 1 },
+        { "memset, 64 bytes", TIME(fill(to, 0, 64)), 1 },
+        { "memcmp, 16 bytes", TIME(sink += compare(to, to + 16, 16)), 1 },
         { "an SRW lock, taken and given back", TIME(AcquireSRWLockExclusive(&own); ReleaseSRWLockExclusive(&own)), 2 },
     };
     if (show) printf("GetCurrentProcessId, which leaves: %.1f ns\n", leaves);
@@ -84,9 +141,23 @@ int main(int count, char **arguments) {
 
     // A thread that does nothing but call one of them can be stopped, seen, and go on.
     thread = CreateThread(NULL, 0, reads, NULL, 0, NULL);
+    while (!runs) Sleep(1);
     for (int i = 0; i < 200; i++) {
         CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
-        CHECK("a thread that reads the counter is stopped", SuspendThread(thread) != (DWORD)-1 && GetThreadContext(thread, &c) && c.Rip);
+        DWORD before = SuspendThread(thread); BOOL seen = GetThreadContext(thread, &c);
+        CHECK("a thread that reads the counter is stopped", before == 0 && seen && c.Rip);
+        if (before || !seen || !c.Rip) printf("  %d: before %lx, seen %d, error %lu, rip %llx\n", i, before, seen, GetLastError(), c.Rip);
+        CHECK("and goes on", ResumeThread(thread) == 1);
+    }
+    stop = 1;
+    CHECK("and ends", WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    memory();
+    stop = runs = 0;
+    thread = CreateThread(NULL, 0, copies, NULL, 0, NULL);
+    while (!runs) Sleep(1);
+    for (int i = 0; i < 300; i++) {
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT;
+        CHECK("a thread that copies is stopped", SuspendThread(thread) != (DWORD)-1 && GetThreadContext(thread, &c) && c.Rip);
         CHECK("and goes on", ResumeThread(thread) == 1);
     }
     stop = 1;

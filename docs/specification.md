@@ -649,9 +649,10 @@ arm64 build, together with x86-64 ones in the same process. To the program it is
   in any other. A program without ARM64EC code of its own can't ask for such memory. `RtlIsEcCode` tells the two apart.
 - **Cost**, on an M6: a call of a function of Windows takes 35 ns instead of 20, one from ARM64EC code to an x86-64 DLL about 45,
   and one that goes to the Mac's side, such as Direct3D's, about 70 instead of 25.
-- **What ARM64EC code doesn't leave for**: `GetCurrentThreadId`, `GetLastError`, `SetLastError`, `QueryPerformanceCounter`, and an SRW lock that
-  is free or that nobody waits for. `mast_ec_call` does what the function in `signatures/guest.s` does if its bytes are still those, and
-  goes there else. `tests/arm/quick.sh` compares the two.
+- **What ARM64EC code doesn't leave for**: `GetCurrentThreadId`, `GetLastError`, `SetLastError`, `QueryPerformanceCounter`, an SRW lock that
+  is free or that nobody waits for, and `memcpy`, `memmove`, `memset` and `memcmp` where the places don't overlap. `mast_ec_call` does what
+  the function in `signatures/guest.s` does if its bytes up to the first `ret` are still those, and goes there else. `tests/arm/quick.sh`
+  compares the two.
 
 **What isn't there**
 

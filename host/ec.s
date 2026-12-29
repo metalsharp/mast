@@ -225,6 +225,15 @@ _mast_ec_quick:
     movk w17, #0xD63F, lsl #16
     cmp w10, w17
     b.ne Lslow
+    ldr x15, Lcopies
+    cmp x11, x15
+    b.eq Lcopy
+    ldr x15, Lfills
+    cmp x11, x15
+    b.eq Lfill
+    ldr x15, Lcompares
+    cmp x11, x15
+    b.eq Lcompare
     and w17, w12, #0xFF
     // mov eax, gs:[48h]; ret
     ldr x15, =0x0000004825048B65
@@ -316,9 +325,206 @@ _mast_ec_quick:
     str x12, [x0]
     mov w8, #1
     ret
+
+    // The three for memory. They change x0 to x3 no more than the others do, so that the function can begin again: what they have
+    // written by then it writes once more. With places that overlap that would not do, and those are the function's from the start.
+    // x8 is all that they give.
+.macro same table, size
+    adr x17, \table
+    .set at, 0
+    .rept (\size - 1) / 16
+    ldp x10, x11, [x9, #at]
+    ldp x12, x15, [x17, #at]
+    cmp x10, x12
+    ccmp x11, x15, #0, eq
+    b.ne Lslow
+    .set at, at + 16
+    .endr
+    ldur x10, [x9, #(\size - 16)]
+    ldur x11, [x9, #(\size - 8)]
+    ldur x12, [x17, #(\size - 16)]
+    ldur x15, [x17, #(\size - 8)]
+    cmp x10, x12
+    ccmp x11, x15, #0, eq
+    b.ne Lslow
+.endm
+    // memcpy, memmove, RtlMoveMemory and RtlCopyMemory: x2 bytes from x1 to x0.
+Lcopy:
+    same Lcopies, 66
+    sub x10, x0, x1
+    cmp x10, x2
+    b.lo Lslow
+    neg x10, x10
+    cmp x10, x2
+    b.lo Lslow
+    add x10, x1, x2
+    add x11, x0, x2
+    cmp x2, #32
+    b.hi 3f
+    cmp x2, #16
+    b.lo 1f
+    ldr q0, [x1]
+    ldur q1, [x10, #-16]
+    str q0, [x0]
+    stur q1, [x11, #-16]
+    mov x8, x0
+    ret
+1:  tbz x2, #3, 1f
+    ldr x12, [x1]
+    ldur x15, [x10, #-8]
+    str x12, [x0]
+    stur x15, [x11, #-8]
+    mov x8, x0
+    ret
+1:  tbz x2, #2, 1f
+    ldr w12, [x1]
+    ldur w15, [x10, #-4]
+    str w12, [x0]
+    stur w15, [x11, #-4]
+    mov x8, x0
+    ret
+1:  cbz x2, 2f
+    lsr x17, x2, #1
+    ldrb w12, [x1]
+    ldrb w15, [x1, x17]
+    ldurb w10, [x10, #-1]
+    strb w12, [x0]
+    strb w15, [x0, x17]
+    sturb w10, [x11, #-1]
+2:  mov x8, x0
+    ret
+    // The last 32 are for the end, and what is before them goes 64 and then 32 at a time, which may be some of them too.
+3:  ldp q4, q5, [x10, #-32]
+    mov x10, x1
+    mov x12, x0
+    sub x17, x2, #32
+    cmp x17, #64
+    b.lo 5f
+4:  ldp q0, q1, [x10]
+    ldp q2, q3, [x10, #32]
+    add x10, x10, #64
+    stp q0, q1, [x12]
+    stp q2, q3, [x12, #32]
+    add x12, x12, #64
+    sub x17, x17, #64
+    cmp x17, #64
+    b.hs 4b
+    cbz x17, 6f
+5:  ldp q0, q1, [x10], #32
+    stp q0, q1, [x12], #32
+    subs x17, x17, #32
+    b.hi 5b
+6:  stp q4, q5, [x11, #-32]
+    mov x8, x0
+    ret
+
+    // memset: x2 bytes of w1's value from x0 on.
+Lfill:
+    same Lfills, 62
+    dup v0.16b, w1
+    add x11, x0, x2
+    cmp x2, #16
+    b.lo 1f
+    mov x12, x0
+    sub x17, x2, #16
+    cmp x17, #64
+    b.lo 3f
+2:  stp q0, q0, [x12]
+    stp q0, q0, [x12, #32]
+    add x12, x12, #64
+    sub x17, x17, #64
+    cmp x17, #64
+    b.hs 2b
+3:  cbz x17, 5f
+4:  str q0, [x12], #16
+    subs x17, x17, #16
+    b.hi 4b
+5:  stur q0, [x11, #-16]
+    mov x8, x0
+    ret
+1:  tbz x2, #3, 1f
+    str d0, [x0]
+    stur d0, [x11, #-8]
+    mov x8, x0
+    ret
+1:  tbz x2, #2, 1f
+    str s0, [x0]
+    stur s0, [x11, #-4]
+    mov x8, x0
+    ret
+1:  cbz x2, 2f
+    lsr x17, x2, #1
+    strb w1, [x0]
+    strb w1, [x0, x17]
+    sturb w1, [x11, #-1]
+2:  mov x8, x0
+    ret
+
+    // memcmp: x2 bytes at x0 and x1. eax is 0, or 1 or -1 by the first that differ.
+Lcompare:
+    same Lcompares, 147
+    mov x12, #0
+    mov x17, x2
+    cmp x17, #32
+    b.lo 2f
+1:  add x10, x0, x12
+    add x11, x1, x12
+    ldp q0, q1, [x10]
+    ldp q2, q3, [x11]
+    cmeq v0.16b, v0.16b, v2.16b
+    cmeq v1.16b, v1.16b, v3.16b
+    and v0.16b, v0.16b, v1.16b
+    uminv b0, v0.16b
+    fmov w10, s0
+    cbz w10, 2f
+    add x12, x12, #32
+    sub x17, x17, #32
+    cmp x17, #32
+    b.hs 1b
+2:  cmp x17, #8
+    b.lo 3f
+    ldr x10, [x0, x12]
+    ldr x11, [x1, x12]
+    cmp x10, x11
+    b.ne 5f
+    add x12, x12, #8
+    sub x17, x17, #8
+    b 2b
+3:  cbz x17, 4f
+    ldrb w10, [x0, x12]
+    ldrb w11, [x1, x12]
+    subs w10, w10, w11
+    b.ne 6f
+    add x12, x12, #1
+    sub x17, x17, #1
+    b 3b
+4:  mov x8, #0
+    ret
+5:  rev x10, x10
+    rev x11, x11
+    cmp x10, x11
+6:  mov w8, #1
+    cneg w8, w8, lo
+    ret
 .globl _mast_ec_quicked
 _mast_ec_quicked:
 .ltorg
+// What those three are up to their first `ret`: 66, 62 and 147 bytes.
+.p2align 3
+Lcopies:
+    .quad 0x7720F88349C88948, 0x49557310F8834972, 0xF883493E7308F883, 0x2174C0854D277304
+    .quad 0x0F44EBD149C3894D, 0xFF0254B60F460AB6, 0x0988441A14B60F42, 0x0154884619148842
+    .quad 0x000000000000C3FF
+Lfills:
+    .quad 0x010101B949C2B60F, 0xAF0F4C0101010101, 0x10F88349C88948C8, 0x277308F883493673
+    .quad 0x854D187304F88349, 0xD149C3894D1274C0, 0x190C8846098844EB, 0x0000C3FF014C8846
+Lcompares:
+    .quad 0x0FF35F7240F88349, 0xF310496F0FF3016F, 0x105A6F0FF3126F0F, 0xCB740F66C2740F66
+    .quad 0x496F0FF3C1DB0F66, 0x0FF330516F0FF320, 0x30626F0FF3205A6F, 0xD4740F66CB740F66
+    .quad 0xC2DB0F66C1DB0F66, 0x00FFFF3DC0D70F66, 0x4840C18348127500, 0x4940E8834940C283
+    .quad 0xF88349A17340F883, 0x8B4C018B48287208, 0x83480E75C8394C0A, 0x834908C2834808C1
+    .quad 0x49C80F48E1EB08E8, 0x83C019C8394CC90F, 0x0000000000C301C8
+.p2align 2
 
 // From here on the thread is on its way out, which a signal doesn't keep it from.
 .globl _mast_ec_again
