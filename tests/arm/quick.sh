@@ -43,3 +43,5 @@ PYTHON
 clang -I . -c "$out/ec.S" -o "$out/ec.o"
 clang -O1 -Wall -Werror -I . tests/arm/quick.c "$out/ec.o" -o "$out/quick"
 "$out/quick" "$out/functions"
+clang -O1 -Wall -Werror -I . tests/arm/stops.c "$out/ec.o" -o "$out/stops"
+"$out/stops" "$out/functions"

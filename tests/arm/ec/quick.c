@@ -76,6 +76,62 @@ static void memory(void) {
     RemoveVectoredExceptionHandler(handler); VirtualFree(pages, 0, MEM_RELEASE);
 }
 
+// Each of the four beside its own x86-64 code: a copy of that behind a `nop` is no function that mast_ec_call knows, so it runs translated.
+// Any lengths, places and bytes, also where they overlap, and all of the memory around has to be the same.
+static unsigned next(void) { static unsigned long long x = 88172645463325252ull; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return (unsigned)(x >> 16); }
+static void originals(void) {
+    unsigned char *code = VirtualAlloc(NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    void *all[4] = { (void *)copy, (void *)move, (void *)fill, (void *)compare };
+    for (int i = 0; i < 4; i++) { code[i * 0x1000] = 0x90; memcpy(code + i * 0x1000 + 1, all[i], 512); }
+    FlushInstructionCache(GetCurrentProcess(), code, 0x4000);
+    void *(*volatile copy1)(void *, const void *, size_t) = (void *)code, *(*volatile move1)(void *, const void *, size_t) = (void *)(code + 0x1000), *(*volatile fill1)(void *, int, size_t) = (void *)(code + 0x2000);
+    int (*volatile compare1)(const void *, const void *, size_t) = (void *)(code + 0x3000);
+    static unsigned char one[3000], two[3000];
+    for (int round = 0; round < 200000; round++) {
+        size_t n = next() % (round % 8 ? 80 : 1100), a = 8 + next() % 1000, b = 8 + next() % 1000; int value = (int)next(), kind = next() % 4;
+        if (!(round & 63)) for (int i = 0; i < 3000; i++) one[i] = two[i] = (unsigned char)(next() % 3);
+        if (kind == 3) {
+            if (round & 4) { move1(one + a, one + b, n); if (n) one[a + next() % n] ^= 1; move1(two, one, 3000); }
+            CHECK("memcmp beside its x86-64 code", compare(one + a, one + b, n) == compare1(one + a, one + b, n));
+            continue;
+        }
+        void *is = kind == 0 ? copy(one + a, one + b, n) : kind == 1 ? move(one + a, one + b, n) : fill(one + a, value, n), *was = kind == 0 ? copy1(two + a, two + b, n) : kind == 1 ? move1(two + a, two + b, n) : fill1(two + a, value, n);
+        CHECK("a function for memory beside its x86-64 code", is == one + a && was == two + a && !compare1(one, two, 3000));
+    }
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+
+// A program that writes x86-64 code and doesn't say so, as x86-64 needs no more than that.
+static void written_code(void) {
+    static const unsigned char first[6] = { 0xB8, 1, 0, 0, 0, 0xC3 }, second[6] = { 0xB8, 2, 0, 0, 0, 0xC3 };
+    unsigned char *code = VirtualAlloc(NULL, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); int (*volatile run)(void) = (void *)(code + 0x1800);
+    copy(code + 0x1800, first, 6); CHECK("code that a program wrote", run() == 1);
+    copy(code + 0x1800, second, 6); CHECK("other code in its place", run() == 2);
+    // In the middle of many bytes.
+    for (int i = 0; i < 0x3000; i += 6) copy(from + i, first, 6);
+    copy(code, from, 0x3000); CHECK("a copy over code", run() == 1);
+    fill(code + 0x1801, 0, 4); CHECK("filling over code", run() == 0);
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+// What a thread has a breakpoint of its debug registers on stops it.
+static volatile LONG broke;
+static LONG CALLBACK breaks(EXCEPTION_POINTERS *e) {
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&broke); e->ContextRecord->Dr7 = 0; e->ContextRecord->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static volatile LONG go;
+static DWORD WINAPI breaker(void *u) { (void)u; while (!go) Sleep(1); copy(to, from, 16); return 0; }
+static void breakpoints(void) {
+    PVOID handler = AddVectoredExceptionHandler(1, breaks);
+    HANDLE thread = CreateThread(NULL, 0, breaker, NULL, 0, NULL); Sleep(20); SuspendThread(thread);
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS; GetThreadContext(thread, &c);
+    c.Dr0 = (DWORD64)(void *)copy; c.Dr7 = 1; c.ContextFlags = CONTEXT_DEBUG_REGISTERS; CHECK("debug registers", SetThreadContext(thread, &c));
+    ResumeThread(thread); go = 1; CHECK("a thread with a breakpoint ends", WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    CHECK("a breakpoint of the debug registers", broke == 1);
+    CloseHandle(thread); RemoveVectoredExceptionHandler(handler);
+}
+
 // The best of five rounds, in nanoseconds, so that what else the Mac does counts little.
 static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / (double)f.QuadPart; }
 #define TIME(what) ({ double best = 1e9; for (int round = 0; round < 5; round++) { double began = now(); for (int i = 0; i < 100000; i++) { what; } double each = (now() - began) / 100000; if (each < best) best = each; } best; })
@@ -152,14 +208,21 @@ int main(int count, char **arguments) {
     stop = 1;
     CHECK("and ends", WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
     memory();
+    originals();
+    written_code();
+    breakpoints();
+    int nowhere = 0;
     stop = runs = 0;
     thread = CreateThread(NULL, 0, copies, NULL, 0, NULL);
     while (!runs) Sleep(1);
     for (int i = 0; i < 300; i++) {
         CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT;
         CHECK("a thread that copies is stopped", SuspendThread(thread) != (DWORD)-1 && GetThreadContext(thread, &c) && c.Rip);
+        // Whoever looks at it finds it in one of the program's DLLs or in the program, from where its callers can be found.
+        HMODULE where; if (!GetModuleHandleExA(6, (const char *)c.Rip, &where)) nowhere++;
         CHECK("and goes on", ResumeThread(thread) == 1);
     }
+    if (nowhere > 30) { printf("wrong: a stopped copy is nowhere, %d of 300 times\n", nowhere); failed++; }
     stop = 1;
     CHECK("and ends", WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
 

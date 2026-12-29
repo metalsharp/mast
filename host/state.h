@@ -23,6 +23,8 @@
 #define THREAD_SCRATCH 0x350
 #define THREAD_IN_GUEST 0x3E8
 #define THREAD_GATE 0x7B8
+// Dr7 among the thread's debug registers, see `take_debug` in runtime/src/exception.rt.
+#define THREAD_DR7 0x1F28
 
 // Not 0 in a 32-bit program's process.
 #define PROCESS_NARROW 0x4D8

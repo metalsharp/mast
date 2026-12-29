@@ -651,8 +651,9 @@ arm64 build, together with x86-64 ones in the same process. To the program it is
   and one that goes to the Mac's side, such as Direct3D's, about 70 instead of 25.
 - **What ARM64EC code doesn't leave for**: `GetCurrentThreadId`, `GetLastError`, `SetLastError`, `QueryPerformanceCounter`, an SRW lock that
   is free or that nobody waits for, and `memcpy`, `memmove`, `memset` and `memcmp` where the places don't overlap. `mast_ec_call` does what
-  the function in `signatures/guest.s` does if its bytes up to the first `ret` are still those, and goes there else. `tests/arm/quick.sh`
-  compares the two.
+  the function in `signatures/guest.s` does if its bytes up to the first `ret` are still those, and goes there else.
+  It also goes there while the thread has breakpoints in its debug registers, and to write to a page with x86-64 code that was translated.
+  `tests/arm/quick.sh` compares the two.
 
 **What isn't there**
 

@@ -51,10 +51,14 @@ __asm__(".text\n.p2align 2\n_thunk:\n"
     "adrp x16, _mast_ec_call@PAGE\nadd x16, x16, _mast_ec_call@PAGEOFF\nblr x16\nmov x0, x8\n"
     "ldp x27, x28, [sp, #64]\nldp x25, x26, [sp, #48]\nldp x21, x22, [sp, #32]\nldp x19, x20, [sp, #16]\nldp x29, x30, [sp], #112\nret\n");
 
+// All pages are plain memory, but for those that a test says have translated code.
+static uint64_t pages[1 << 15];
+static uint8_t plain[1 << 20], coded[1 << 20];
 static __thread uint64_t own, teb;
 static void new_thread(void) {
     own = (uint64_t)calloc(1, 0x4000); teb = (uint64_t)calloc(1, 0x4000);
     F(teb, EC_TEB_THREAD) = own;
+    F(own, CPU_PAGES) = (uint64_t)pages;
 }
 static __attribute__((noinline)) uint64_t call3(uint64_t function, uint64_t a, uint64_t b, uint64_t c) {
     slow = 0;
@@ -149,6 +153,7 @@ int main(int argc, char **argv) {
     uint8_t sizes[FUNCTIONS];
     if (code == MAP_FAILED || !file || fread(sizes, 1, FUNCTIONS, file) != FUNCTIONS || fread(code, 1, FUNCTIONS * ROOM, file) != FUNCTIONS * ROOM) return 2;
     fclose(file);
+    for (int i = 0; i < 1 << 15; i++) pages[i] = (uint64_t)plain;
     new_thread();
     uint64_t peb = (uint64_t)calloc(1, 0x4000), lock = 0, q = 7, rate;
     F(teb, 0x60) = peb; F(teb, 0x48) = 4711; F(teb, 0x68) = 5;
@@ -191,6 +196,27 @@ int main(int argc, char **argv) {
         code[k * ROOM + i] ^= 1 << bit;
     }
     memory();
+    {
+        // Pages with translated code, at the beginning, in the middle and at the end, and sizes that no memory has.
+        static uint8_t source[0x8000], target[0x8000]; uint64_t page = ((uint64_t)target + 0x3FFF) & ~0x3FFFull, high = page >> 32;
+        memcpy(coded, plain, sizeof coded); coded[(page >> 12) + 1 & 0xFFFFF] = 0x87;
+        pages[high] = (uint64_t)coded;
+        static const struct { int from, n, leaves; } spans[] = { { 0, 0x1000, 0 }, { 0, 0x1001, 1 }, { 0xFFF, 1, 0 }, { 0x1000, 1, 1 }, { 0x1FFF, 1, 1 }, { 0x2000, 16, 0 }, { 0x1FF8, 16, 1 }, { 0, 0x3000, 1 }, { 0x1800, 0, 0 } };
+        for (unsigned i = 0; i < sizeof spans / sizeof *spans; i++) for (int k = COPY; k <= FILL; k += FILL - COPY) {
+            uint64_t at_ = page + (uint64_t)spans[i].from; memset(target, 0xA5, sizeof target);
+            call3(at(k), at_, k == FILL ? 0 : (uint64_t)source, (uint64_t)spans[i].n);
+            int touched = 0; for (unsigned j = 0; j < sizeof target; j++) touched |= target[j] != 0xA5;
+            CHECK("pages with translated code", slow == spans[i].leaves && touched == (!slow && spans[i].n));
+        }
+        pages[high] = (uint64_t)plain;
+        static const uint64_t sizes_[] = { (uint64_t)-1, (uint64_t)-8, (uint64_t)-4096, 1ull << 63, 1ull << 47, (1ull << 47) - 8 };
+        for (unsigned i = 0; i < 6; i++) {
+            memset(target, 0xA5, sizeof target); call3(at(FILL), page, 0, sizes_[i]);
+            int touched = 0; for (unsigned j = 0; j < sizeof target; j++) touched |= target[j] != 0xA5;
+            CHECK("a size that no memory has", three_stay((void *)page, 0, sizes_[i]) && !touched);
+        }
+        F(own, THREAD_DR7) = 1; call(at(THREAD), 1); CHECK("a thread with breakpoints", arguments_stay(1)); F(own, THREAD_DR7) = 0x400; call(at(THREAD), 1); CHECK("and without", !slow); F(own, THREAD_DR7) = 0;
+    }
     pthread_t threads[8];
     for (int i = 0; i < 8; i++) pthread_create(&threads[i], NULL, locks, NULL);
     for (int i = 0; i < 8; i++) pthread_join(threads[i], NULL);

@@ -215,8 +215,12 @@ _mast_ec_call:
     // itself where the usual case isn't what there is, or when memory can't be read or written: until it is done, each changes nothing that
     // counts, and only x10 to x12, x15 and x17, which no x86-64 function gets or keeps. tests/arm/quick.sh compares the two.
     // Each function begins at 32 bytes, and x30 has to be behind a thunk's `blr x16`.
-    tst x9, #31
-    b.ne Lslow
+    // A thread with breakpoints in its debug registers may have one there, which only translated code stops at.
+    ldrh w10, [x16, #THREAD_DR7]
+    and w11, w9, #31
+    and w10, w10, #0xFF
+    orr w10, w10, w11
+    cbnz w10, Lslow
 .globl _mast_ec_quick
 _mast_ec_quick:
     ldr w10, [x30, #-4]
@@ -259,6 +263,9 @@ _mast_ec_quick:
     b.ne Lslow
     str w0, [x18, #0x68]
     ret
+    // A lock may be taken or given back already when the thread is stopped, so these two alone can't begin again.
+.globl _mast_ec_locks
+_mast_ec_locks:
     // RtlAcquireSRWLockExclusive: mov r9d, 200; xor eax, eax; mov edx, 1; lock cmpxchg [rcx], rdx; jne +1; ret
 1:  ldr x15, =0xC031000000C8B941
     cmp x11, x15
@@ -289,6 +296,8 @@ _mast_ec_quick:
     b.ne Lslow
     mov w8, #1
     ret
+.globl _mast_ec_locked
+_mast_ec_locked:
     // QueryPerformanceCounter: mov r8, gs:[60h]; mov r8, [r8+F00h]; test r8, r8; je; rdtsc; shl rdx, 32; or rax, rdx; mul r8;
     // mov [rcx], rdx; mov eax, 1; ret. What rdtsc is here: `integer::stamp`, each more than the thread's last.
 1:  ldr x15, =0x00006025048B4C65
@@ -348,6 +357,27 @@ _mast_ec_quick:
     ccmp x11, x15, #0, eq
     b.ne Lslow
 .endm
+    // Where the x2 bytes from x0 on, which aren't none, go beyond the addresses that programs have, or where one of their pages has x86-64
+    // code that was translated, the function writes them: its stores are what drops that code.
+.macro no_code
+    sub x12, x2, #1
+    adds x12, x0, x12
+    b.cs Lslow
+    lsr x10, x12, #47
+    cbnz x10, Lslow
+    lsr x12, x12, #12
+    lsr x10, x0, #12
+    ldr x17, [x16, #CPU_PAGES]
+9:  lsr x11, x10, #20
+    ldr x11, [x17, x11, lsl #3]
+    cbz x11, Lslow
+    and x15, x10, #0xFFFFF
+    ldrb w15, [x11, x15]
+    tbnz w15, #7, Lslow
+    add x10, x10, #1
+    cmp x10, x12
+    b.ls 9b
+.endm
     // memcpy, memmove, RtlMoveMemory and RtlCopyMemory: x2 bytes from x1 to x0.
 Lcopy:
     same Lcopies, 66
@@ -357,6 +387,8 @@ Lcopy:
     neg x10, x10
     cmp x10, x2
     b.lo Lslow
+    cbz x2, 2f
+    no_code
     add x10, x1, x2
     add x11, x0, x2
     cmp x2, #32
@@ -383,8 +415,7 @@ Lcopy:
     stur w15, [x11, #-4]
     mov x8, x0
     ret
-1:  cbz x2, 2f
-    lsr x17, x2, #1
+1:  lsr x17, x2, #1
     ldrb w12, [x1]
     ldrb w15, [x1, x17]
     ldurb w10, [x10, #-1]
@@ -421,6 +452,8 @@ Lcopy:
     // memset: x2 bytes of w1's value from x0 on.
 Lfill:
     same Lfills, 62
+    cbz x2, 7f
+    no_code
     dup v0.16b, w1
     add x11, x0, x2
     cmp x2, #16
@@ -452,12 +485,11 @@ Lfill:
     stur s0, [x11, #-4]
     mov x8, x0
     ret
-1:  cbz x2, 2f
-    lsr x17, x2, #1
+1:  lsr x17, x2, #1
     strb w1, [x0]
     strb w1, [x0, x17]
     sturb w1, [x11, #-1]
-2:  mov x8, x0
+7:  mov x8, x0
     ret
 
     // memcmp: x2 bytes at x0 and x1. eax is 0, or 1 or -1 by the first that differ.
