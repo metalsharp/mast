@@ -77,6 +77,9 @@ if wanted ec; then
     "$tools/arm64ec-w64-mingw32-clang" -O1 -Wall tests/arm/ec/hello.c -o "$out/ec/hello.exe" && try "ARM64EC hello" "$out/ec/hello.exe" || failed=$((failed + 1))
     "$tools/arm64ec-w64-mingw32-clang++" -O1 -static tests/arm/gcc.cpp -o "$out/ec/gcc.exe" && try "ARM64EC gcc" "$out/ec/gcc.exe" || failed=$((failed + 1))
     "$tools/arm64ec-w64-mingw32-clang" -O1 -Wall tests/arm/ec/code.c -o "$out/ec/code.exe" && try "ARM64EC: code that is made and changed" "$out/ec/code.exe" || failed=$((failed + 1))
+    OUT="$out/quick" bash tests/arm/quick.sh || { echo "FAILED: the functions that ARM64EC code doesn't leave for"; failed=$((failed + 1)); }
+    "$tools/arm64ec-w64-mingw32-clang" -O1 -Wall tests/arm/ec/quick.c -o "$out/ec/quick.exe" && try "ARM64EC: functions without x86-64 code" "$out/ec/quick.exe" || failed=$((failed + 1))
+    "$mast" run "$out/ec/quick.exe" speed
     flags=(-O1 -Wall -fms-extensions)
     for kind in arm64ec x86_64; do
         mkdir -p "$out/ec/$kind"

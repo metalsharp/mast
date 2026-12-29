@@ -31,7 +31,7 @@ extern uint64_t mast_span_quick(uint64_t thread, uint64_t at, uint64_t size, uin
 extern int mast_arm_replace(uint64_t at, uint64_t size);
 extern uint32_t *mast_arm_unfit(uint32_t *w, uint32_t *p, uint32_t *end, uint32_t *instead);
 extern char mast_ec_enters[], mast_ec_filled[], mast_ec_entered[], mast_ec_helpers[], mast_ec_looks[], mast_ec_looked[], mast_ec_plain[],
-    mast_ec_again[], mast_ec_left[], mast_ec_end[];
+    mast_ec_again[], mast_ec_left[], mast_ec_end[], mast_ec_quick[], mast_ec_quicked[], mast_ec_slow[];
 extern char mast_ec_thunk_begins[], mast_ec_thunk_returns[], mast_ec_thunk_ends[];
 extern char mast_ec_check[], mast_ec_return[], mast_ec_information[];
 
@@ -40,6 +40,8 @@ uint8_t *mast_ec_map;
 // Where the program's memory has the thunk for functions that have none.
 uint64_t mast_ec_thunk;
 static pthread_key_t key;
+// By how many bits `rdtsc` is ahead of the Mac's counter, see `integer::stamp_shift` in cpu/src.
+uint64_t mast_ec_ahead;
 
 static int is_ec(uint64_t at) { return at >> 47 == 0 && mast_ec_map[at >> 15] >> (at >> 12 & 7) & 1; }
 
@@ -310,6 +312,8 @@ int mast_ec_signal(int number, siginfo_t *info, void *context) {
     if (pc >= (uint64_t)mast_ec_again && pc < (uint64_t)mast_ec_end) return number == SIGEMT;
     // No memory where a function was to be: that is for whoever calls it.
     if (number != SIGEMT && pc >= (uint64_t)mast_ec_looks && pc < (uint64_t)mast_ec_looked) { u->uc_mcontext->__ss.__pc = (uint64_t)mast_ec_plain; return 1; }
+    // Nor what one of Windows' smallest functions needs, or its code: the function itself finds that out, and the program is told of that.
+    if (number != SIGEMT && pc >= (uint64_t)mast_ec_quick && pc < (uint64_t)mast_ec_quicked) { u->uc_mcontext->__ss.__pc = (uint64_t)mast_ec_slow; return 1; }
     take(t, u);
     int over = back_from_apart(t);
     u->uc_mcontext->__ss.__x[0] = number == SIGEMT ? STOP_SAFEPOINT : over ? 0 : meaning(t, u, number);
@@ -333,6 +337,9 @@ uint64_t mast_ec_start(uint64_t maps) {
     void *map = mmap(NULL, maps << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (map == MAP_FAILED) return 0;
     mast_ec_map = map;
+    uint64_t rate;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(rate));
+    while (mast_ec_ahead < 8 && rate << mast_ec_ahead <= 2000000000) mast_ec_ahead++;
     pthread_key_create(&key, done_with);
     struct sigaction act = { .sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART };
     sigfillset(&act.sa_mask);

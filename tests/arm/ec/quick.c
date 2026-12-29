@@ -1,0 +1,111 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// The functions that ARM64EC code calls without leaving for x86-64 code, see mast_ec_call in host/ec.s: what they do, that a function
+// which somebody changed runs as it is now, and that they are faster than those that leave. With the argument `speed` it says how long each
+// takes, and some that do leave.
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static int failed;
+#define CHECK(what, ok) do { if (!(ok)) { printf("wrong: %s\n", what); failed++; } } while (0)
+static SRWLOCK lock = SRWLOCK_INIT;
+static long long shared;
+static DWORD WINAPI adds(void *own) {
+    *(DWORD *)own = GetCurrentThreadId();
+    SetLastError(*(DWORD *)own);
+    for (int i = 0; i < 200000; i++) { AcquireSRWLockExclusive(&lock); shared++; ReleaseSRWLockExclusive(&lock); }
+    return GetLastError();
+}
+static volatile LONG inside;
+static DWORD WINAPI waits(void *u) { (void)u; AcquireSRWLockExclusive(&lock); InterlockedIncrement(&inside); ReleaseSRWLockExclusive(&lock); return 0; }
+static volatile LONG stop;
+static DWORD WINAPI reads(void *u) { (void)u; LARGE_INTEGER q; while (!stop) QueryPerformanceCounter(&q); return 0; }
+
+// The best of five rounds, in nanoseconds, so that what else the Mac does counts little.
+static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / (double)f.QuadPart; }
+#define TIME(what) ({ double best = 1e9; for (int round = 0; round < 5; round++) { double from = now(); for (int i = 0; i < 100000; i++) { what; } double each = (now() - from) / 100000; if (each < best) best = each; } best; })
+static volatile DWORD sink;
+
+// Those that don't leave have to be much faster than one that does, or mast_ec_call doesn't know them any more.
+static void quick(int show) {
+    LARGE_INTEGER q; SRWLOCK own = SRWLOCK_INIT;
+    double leaves = TIME(sink += GetCurrentProcessId());
+    struct { const char *name; double took; int calls; } all[] = {
+        { "GetCurrentThreadId", TIME(sink += GetCurrentThreadId()), 1 },
+        { "GetLastError", TIME(sink += GetLastError()), 1 },
+        { "SetLastError", TIME(SetLastError(i)), 1 },
+        { "QueryPerformanceCounter", TIME(QueryPerformanceCounter(&q)), 1 },
+        { "an SRW lock, taken and given back", TIME(AcquireSRWLockExclusive(&own); ReleaseSRWLockExclusive(&own)), 2 },
+    };
+    if (show) printf("GetCurrentProcessId, which leaves: %.1f ns\n", leaves);
+    for (unsigned i = 0; i < sizeof all / sizeof *all; i++) {
+        if (show) printf("%s: %.1f ns\n", all[i].name, all[i].took);
+        if (all[i].took > leaves * all[i].calls / 2) { printf("wrong: %s takes %.1f ns, and a call that leaves %.1f\n", all[i].name, all[i].took, leaves); failed++; }
+    }
+}
+// Others that programs call all the time, which do leave.
+static void others(void) {
+    HANDLE heap = GetProcessHeap(), event = CreateEventW(NULL, FALSE, FALSE, NULL); DWORD slot = TlsAlloc(); CRITICAL_SECTION section; MEMORY_BASIC_INFORMATION about; SRWLOCK own = SRWLOCK_INIT;
+    InitializeCriticalSection(&section); TlsSetValue(slot, &slot);
+    printf("HeapAlloc and HeapFree, 256 bytes: %.1f ns\n", TIME(HeapFree(heap, 0, HeapAlloc(heap, 0, 256))));
+    printf("TlsGetValue: %.1f ns\n", TIME(sink += TlsGetValue(slot) != NULL));
+    printf("a critical section, entered and left: %.1f ns\n", TIME(EnterCriticalSection(&section); LeaveCriticalSection(&section)));
+    printf("an SRW lock, shared: %.1f ns\n", TIME(AcquireSRWLockShared(&own); ReleaseSRWLockShared(&own)));
+    printf("SetEvent and WaitForSingleObject: %.1f ns\n", TIME(SetEvent(event); WaitForSingleObject(event, 0)));
+    printf("GetTickCount64: %.1f ns\n", TIME(sink += (DWORD)GetTickCount64()));
+    printf("VirtualQuery: %.1f ns\n", TIME(VirtualQuery(&own, &about, sizeof about)));
+    DeleteCriticalSection(&section); TlsFree(slot); CloseHandle(event);
+}
+
+int main(int count, char **arguments) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HANDLE threads[8]; DWORD own[8], ids[8], codes[8];
+    for (int i = 0; i < 8; i++) threads[i] = CreateThread(NULL, 0, adds, &own[i], 0, &ids[i]);
+    WaitForMultipleObjects(8, threads, TRUE, INFINITE);
+    for (int i = 0; i < 8; i++) { GetExitCodeThread(threads[i], &codes[i]); CHECK("a thread's number and its last error", own[i] == ids[i] && codes[i] == ids[i]); CloseHandle(threads[i]); }
+    CHECK("eight threads and a lock", shared == 8 * 200000);
+
+    // A thread that sleeps for the lock is woken by who gives it back.
+    AcquireSRWLockExclusive(&lock);
+    HANDLE thread = CreateThread(NULL, 0, waits, NULL, 0, NULL);
+    Sleep(100);
+    CHECK("a lock that is taken", !inside && !TryAcquireSRWLockExclusive(&lock));
+    ReleaseSRWLockExclusive(&lock);
+    CHECK("a thread that waited", WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && inside == 1);
+
+    LARGE_INTEGER a, b, f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    ULONGLONG ticks = GetTickCount64(); int back = 0;
+    for (b = a; GetTickCount64() - ticks < 200;) { LARGE_INTEGER c; CHECK("the counter's result", QueryPerformanceCounter(&c)); back += c.QuadPart < b.QuadPart; b = c; }
+    double seconds = (double)(b.QuadPart - a.QuadPart) / (double)f.QuadPart;
+    CHECK("the counter goes on", !back);
+    CHECK("as fast as the other clock", seconds > 0.15 && seconds < 0.3);
+
+    // A thread that does nothing but call one of them can be stopped, seen, and go on.
+    thread = CreateThread(NULL, 0, reads, NULL, 0, NULL);
+    for (int i = 0; i < 200; i++) {
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+        CHECK("a thread that reads the counter is stopped", SuspendThread(thread) != (DWORD)-1 && GetThreadContext(thread, &c) && c.Rip);
+        CHECK("and goes on", ResumeThread(thread) == 1);
+    }
+    stop = 1;
+    CHECK("and ends", WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+
+    // Somebody puts `mov eax, 4711; ret` in place of a function, as overlays do with a jump.
+    typedef DWORD (WINAPI *Id)(void);
+    unsigned char *code = (unsigned char *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetCurrentThreadId"), before[6];
+    static const unsigned char instead[6] = { 0xB8, 0x67, 0x12, 0, 0, 0xC3 };
+    DWORD was, now = GetCurrentThreadId();
+    CHECK("its memory", VirtualProtect(code, 6, PAGE_EXECUTE_READWRITE, &was));
+    memcpy(before, code, 6); memcpy(code, instead, 6); FlushInstructionCache(GetCurrentProcess(), code, 6);
+    CHECK("a function that somebody changed", ((Id)(void *)code)() == 4711);
+    memcpy(code, before, 6); FlushInstructionCache(GetCurrentProcess(), code, 6); VirtualProtect(code, 6, was, &was);
+    CHECK("and as it was", ((Id)(void *)code)() == now);
+
+    int show = count > 1 && !strcmp(arguments[1], "speed");
+    quick(show);
+    if (show) others();
+    printf("%d wrong\n", failed);
+    return failed;
+}

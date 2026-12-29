@@ -203,6 +203,123 @@ _mast_ec_information:
     movk w0, #0xC000, lsl #16
     ret
 
+// __os_arm64x_dispatch_call_no_redirect: a thunk calls the x86-64 function at x9, with its arguments in place. The function returns
+// behind the thunk's `blr x16`. __os_arm64x_x64_jump goes to a function at x9 of either kind, whose arguments are
+// where x86-64 has them, and which returns to where x30 says. Both are one: who is called finds the return address on the stack.
+.globl _mast_ec_call
+_mast_ec_call:
+    ldr x16, [x18, #EC_TEB_THREAD]
+    // The smallest functions of Windows' are a few instructions in signatures/guest.s, and going there and back takes much longer than
+    // they do. So those that programs call all the time are here once more, for ARM64EC code. What is at x9 has to be what is there, up to
+    // its first `ret`: a program or an overlay may have put something else in its place, and then that runs. So does the function
+    // itself where the usual case isn't what there is, or when memory can't be read or written: until it is done, each changes nothing that
+    // counts, and only x10 to x12, x15 and x17, which no x86-64 function gets or keeps. tests/arm/quick.sh compares the two.
+    // Each function begins at 32 bytes, and x30 has to be behind a thunk's `blr x16`.
+    tst x9, #31
+    b.ne Lslow
+.globl _mast_ec_quick
+_mast_ec_quick:
+    ldr w10, [x30, #-4]
+    ldp x11, x12, [x9]
+    movz w17, #0x0200
+    movk w17, #0xD63F, lsl #16
+    cmp w10, w17
+    b.ne Lslow
+    and w17, w12, #0xFF
+    // mov eax, gs:[48h]; ret
+    ldr x15, =0x0000004825048B65
+    cmp x11, x15
+    b.ne 1f
+    cmp w17, #0xC3
+    b.ne Lslow
+    ldr w8, [x18, #0x48]
+    ret
+    // mov eax, gs:[68h]; ret
+1:  ldr x15, =0x0000006825048B65
+    cmp x11, x15
+    b.ne 1f
+    cmp w17, #0xC3
+    b.ne Lslow
+    ldr w8, [x18, #0x68]
+    ret
+    // mov gs:[68h], ecx; ret
+1:  ldr x15, =0x00000068250C8965
+    cmp x11, x15
+    b.ne 1f
+    cmp w17, #0xC3
+    b.ne Lslow
+    str w0, [x18, #0x68]
+    ret
+    // RtlAcquireSRWLockExclusive: mov r9d, 200; xor eax, eax; mov edx, 1; lock cmpxchg [rcx], rdx; jne +1; ret
+1:  ldr x15, =0xC031000000C8B941
+    cmp x11, x15
+    b.ne 1f
+    ldr x15, =0x0F48F000000001BA
+    ldur x11, [x9, #13]
+    ldr x17, =0xC3017511B10F48F0
+    cmp x12, x15
+    ccmp x11, x17, #0, eq
+    b.ne Lslow
+    mov x10, #0
+    mov w11, #1
+    casal x10, x11, [x0]
+    cbnz x10, Lslow
+    mov x8, #0
+    ret
+    // RtlReleaseSRWLockExclusive: mov eax, 1; xor edx, edx; lock cmpxchg [rcx], rdx; jne +1; ret
+1:  ldr x15, =0xF0D23100000001B8
+    cmp x11, x15
+    b.ne 1f
+    ldr x15, =0xC3017511B10F48
+    ubfx x12, x12, #0, #56
+    cmp x12, x15
+    b.ne Lslow
+    mov w10, #1
+    casal x10, xzr, [x0]
+    cmp x10, #1
+    b.ne Lslow
+    mov w8, #1
+    ret
+    // QueryPerformanceCounter: mov r8, gs:[60h]; mov r8, [r8+F00h]; test r8, r8; je; rdtsc; shl rdx, 32; or rax, rdx; mul r8;
+    // mov [rcx], rdx; mov eax, 1; ret. What rdtsc is here: `integer::stamp`, each more than the thread's last.
+1:  ldr x15, =0x00006025048B4C65
+    ldr x17, =0x00000F00808B4D00
+    cmp x11, x15
+    ccmp x12, x17, #0, eq
+    b.ne Lslow
+    ldp x10, x11, [x9, #16]
+    ldr x12, [x9, #34]
+    ldr x15, =0x48310F1574C0854D
+    ldr x17, =0xF749D0094820E2C1
+    cmp x10, x15
+    ldr x15, =0xC300000001B81189
+    ccmp x11, x17, #0, eq
+    ldrh w10, [x9, #32]
+    movz w17, #0x48E0
+    ccmp x12, x15, #0, eq
+    ccmp w10, w17, #0, eq
+    b.ne Lslow
+    ldr x10, [x18, #0x60]
+    ldr x10, [x10, #0xF00]
+    cbz x10, Lslow
+    adrp x11, _mast_ec_ahead@PAGE
+    ldr x11, [x11, _mast_ec_ahead@PAGEOFF]
+    isb
+    mrs x12, cntvct_el0
+    lsl x12, x12, x11
+    ldr x11, [x16, #CPU_STAMP]
+    add x11, x11, #STAMP_STEP
+    subs x15, x12, x11
+    csel x12, x11, x12, mi
+    str x12, [x16, #CPU_STAMP]
+    umulh x12, x12, x10
+    str x12, [x0]
+    mov w8, #1
+    ret
+.globl _mast_ec_quicked
+_mast_ec_quicked:
+.ltorg
+
 // From here on the thread is on its way out, which a signal doesn't keep it from.
 .globl _mast_ec_again
 _mast_ec_again:
@@ -236,11 +353,10 @@ _mast_ec_again:
     str x17, [x16, #E_FPSR]
 .endm
 
-// __os_arm64x_dispatch_call_no_redirect: a thunk calls the x86-64 function at x9, with its arguments in place. The function returns
-// behind the thunk's `blr x16`. __os_arm64x_x64_jump goes to a function at x9 of either kind, whose arguments are
-// where x86-64 has them, and which returns to where x30 says. Both are one: who is called finds the return address on the stack.
-.globl _mast_ec_call
-_mast_ec_call:
+// mast_ec_call for all other functions.
+.globl _mast_ec_slow
+_mast_ec_slow:
+Lslow:
     ldr x16, [x18, #EC_TEB_THREAD]
     spill
     str x30, [x16, #E_RETURN]

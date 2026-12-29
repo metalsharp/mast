@@ -38,6 +38,10 @@
 #define E_ONE 0x11D8
 #define E_BACK 0x11E0
 
+// What the thread's `rdtsc` gave last, and by how much the next is more at least, see `integer::stamp` in cpu/src.
+#define CPU_STAMP 0x218
+#define STAMP_STEP 16
+
 // The x87 registers, which carry the registers that x86-64 hasn't got.
 #define X87_AT(n) (0x220 + 16 * (n))
 
