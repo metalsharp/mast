@@ -8,12 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "graphics.h"
 #include "../../cpu/state.h"
 
 const struct linux_calls *linux_calls;
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI };
-enum { DYNAMIC = 8192, FIRST_DYNAMIC = 0x4D080000, LIBRARIES = 2, SOME = 4096 };
+enum { DYNAMIC = 8192, FIRST_DYNAMIC = 0x4D080000, LIBRARIES = 3, SOME = 4096 };
 
 void say(const char *format, ...) {
     va_list list;
@@ -42,14 +43,15 @@ static bool kind_of(const char **types, uint8_t *kind) {
     case 'H': *kind = 2; return true;
     case 'i': *kind = 0x84; return true;
     case 'I': *kind = 4; return true;
+    case 's': { char *end; if (strtol(*types, &end, 10) > 8 || *end != ';') return false; *types = end + 1; *kind = 8; return true; }     // in a register, as a number
     case '{': { const char *end = strchr(*types, '}'); if (!end) return false; *types = end + 1; *kind = 8; return true; }
     case 'l': case 'L': case 'p': case 'z': case 'Z': case 'k': case 'S': case 'W': case 'c': case 'o': case 'O': case 'q': case 'Q': *kind = 8; return true;
     }
-    return false;       // structures by value, which no function here has
+    return false;       // larger structures by value, which no function here has
 }
 bool entry_set(struct entry *e, void *function, const char *types) {
     while (*types == '_' || *types == '%') types++;
-    struct entry made = {.name = e->name};
+    struct entry made = {.name = e->name, .shape = e->shape};
     if (!kind_of(&types, &made.gives)) return false;
     made.simple = made.gives == 'v' || made.gives == 8 || made.gives == 4 || made.gives == 0x84;
     while (*types) {
@@ -133,7 +135,28 @@ static uint64_t widened(uint64_t v, uint8_t kind) {
     return v;
 }
 
+// Where argument `i` of a call is.
+static uint64_t *place_of(uint64_t *r, const struct entry *e, int i) {
+    static const uint8_t place[6] = {RDI, RSI, RDX, 10, 8, 9};
+    int ints = 0, floats = 0;
+    uint64_t *stack = (uint64_t *)r[RSP] + 1;
+    for (int k = 0;; k++) {
+        bool real = e->takes[k] == 'f' || e->takes[k] == 'd';
+        uint64_t *at = real ? floats < 8 ? (uint64_t *)((char *)r + CPU_VECTORS + 16 * floats++) : stack++ : ints < 6 ? &r[place[ints++]] : stack++;
+        if (k == i) return at;
+    }
+}
+static void call_plain(uint64_t *r, const struct entry *e);
 static void call(uint64_t *r, const struct entry *e) {
+    if (!e->shape) { call_plain(r, e); return; }
+    uint64_t v[sizeof e->takes], before[sizeof e->takes], kept[2];
+    for (int i = 0; i < e->count; i++) v[i] = before[i] = *place_of(r, e, i);
+    if (!d3d_before(e->shape, v, kept)) { r[RAX] = d3d_missing(""); return; }
+    for (int i = 0; i < e->count; i++) if (v[i] != before[i]) *place_of(r, e, i) = v[i];
+    call_plain(r, e);
+    r[RAX] = d3d_after(e->shape, v, kept, r[RAX]);
+}
+static void call_plain(uint64_t *r, const struct entry *e) {
     typedef uint64_t (*Simple)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     const uint64_t *stack = (const uint64_t *)r[RSP] + 1;
     if (e->simple) {
@@ -233,7 +256,7 @@ static void begin(uint64_t *r) {
     const uint32_t *d = (const uint32_t *)r[RDI];
     const char *base = (const char *)d;
     if (d[0] != 0x3154534D || d[1] >= LIBRARIES || d[2] > SOME) { say("a library that isn't of this Mast"); return; }
-    struct library l = {.first = d[1] ? 0x4D020000 : 0x4D010000, .count = d[2], .stubs = (uint64_t)base + (uint64_t)(int64_t)(int32_t)d[3],
+    struct library l = {.first = 0x4D010000 + 0x10000 * d[1], .count = d[2], .stubs = (uint64_t)base + (uint64_t)(int64_t)(int32_t)d[3],
                         .names = (const uint32_t *)(base + (int32_t)d[4]), .imports = (const uint64_t *)(base + (int32_t)d[5])};
     pthread_mutex_lock(&lock);
     for (uint32_t i = 0; i < l.count; i++) own[d[1]][i].name = (const char *)l.names + l.names[i];
@@ -243,7 +266,8 @@ static void begin(uint64_t *r) {
     pthread_mutex_unlock(&lock);
 }
 
-static struct { const char *folder, *library; const mbi_bridge *bridge; bool tried; } bridges[] = {{"WineMetalGL", "libwinemetalgl.dylib"}, {"MetalVulkan", "libmetalvulkan.dylib"}};
+static struct { const char *folder, *library; const mbi_bridge *bridge; bool tried; } bridges[BRIDGES] = {{"WineMetalGL", "libwinemetalgl.dylib"}, {"MetalVulkan", "libmetalvulkan.dylib"},
+    {"Mullion", "libmullion.dylib"}, {"D3DMetal", "libd3dmetal-bridge.dylib"}};
 static void load(int i) {
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&one);
@@ -263,15 +287,29 @@ static void load(int i) {
         const mbi_bridge *b = entry ? entry() : NULL;
         if (!image) say("no %s: %s", bridges[i].folder, dlerror());
         else if (!b || b->abi_version != MBI_ABI_VERSION || b->process_attach(&bridge_host) != MBI_OK) say("%s can't be used", bridges[i].folder);
-        else bridges[i].bridge = b;
+        else {
+            if (i >= MULLION) d3d_bridge(i, b);
+            bridges[i].bridge = b;
+        }
         bridges[i].tried = true;
     }
     pthread_mutex_unlock(&one);
 }
-const mbi_module *module_of(const char *name) {
-    int i = !strcmp(name, "opengl32.dll") ? 0 : !strcmp(name, "vulkan-1.dll") ? 1 : -1;
-    if (i < 0) return NULL;
+static const mbi_bridge *loaded(int i) {
     if (!__atomic_load_n(&bridges[i].tried, __ATOMIC_ACQUIRE)) load(i);
+    return bridges[i].bridge;
+}
+int bridge_of(const char *name) {
+    if (!strcmp(name, "opengl32.dll")) return OPENGL;
+    if (!strcmp(name, "vulkan-1.dll")) return VULKAN;
+    // As for Windows programs, whose Direct3D 9 and 10 Apple's has not. Without the person's own copy of it Mullion has all.
+    const char *chosen = getenv("MAST_BRIDGES");
+    bool apples = chosen && !strncasecmp(chosen, "D3DMetal", 8) && (!strncmp(name, "d3d11", 5) || !strncmp(name, "d3d12", 5) || !strcmp(name, "dxgi.dll"));
+    return apples && loaded(D3DMETAL) ? D3DMETAL : MULLION;
+}
+const mbi_module *module_of(const char *name) {
+    int i = bridge_of(name);
+    loaded(i);
     const mbi_bridge *b = bridges[i].bridge;
     for (size_t k = 0; b && k < b->module_count; k++) if (!strcmp(b->modules[k].name, name)) return &b->modules[k];
     return NULL;
@@ -288,8 +326,8 @@ static bool resolve(struct entry *e, int library) {
     pthread_mutex_lock(&one);
     if (!e->function) {
         const char *types = NULL;
-        void *f = library ? vulkan_find(e->name, &types) : gl_find(e->name, &types);
-        if (f) entry_set(e, f, types); else if (!library) gl_resolve(e);
+        void *f = library == 2 ? NULL : library ? vulkan_find(e->name, &types) : gl_find(e->name, &types);
+        if (f) entry_set(e, f, types); else if (!library) gl_resolve(e); else if (library == 2) d3d_resolve(e);
     }
     pthread_mutex_unlock(&one);
     return e->function != NULL;
@@ -303,19 +341,29 @@ static void graphics_call(uint64_t *r, uint32_t number) {
     else if ((library = (int)((number >> 16) - 0x4D01)) >= 0 && library < LIBRARIES && (number & 0xFFFF) < SOME) e = &own[library][number & 0xFFFF];
     if (!e || (!__atomic_load_n(&e->function, __ATOMIC_ACQUIRE) && (library < 0 || !resolve(e, library)))) {
         // As a command of OpenGL's without a context: nothing happens.
-        r[RAX] = 0;
+        r[RAX] = library == 2 && e && e->name ? d3d_missing(e->name) : 0;
         return;
     }
     call(r, e);
 }
+static int method(uint64_t *r, uint64_t at) {
+    const struct entry *e = method_at(at);
+    if (!e) return 0;
+    r[10] = r[RCX];         // as the libraries' stubs do before they ask
+    call(r, e);
+    r[CPU_RIP / 8] = *(const uint64_t *)r[RSP];
+    r[RSP] += 8;
+    return 1;
+}
 static void end(void) {
-    for (int i = 0; i < 2; i++) if (bridges[i].bridge && bridges[i].bridge->process_detach) bridges[i].bridge->process_detach();
+    for (int i = 0; i < BRIDGES; i++) if (bridges[i].bridge && bridges[i].bridge->process_detach) bridges[i].bridge->process_detach();
 }
 
 __attribute__((visibility("default"))) const struct linux_graphics *linux_graphics(const struct linux_calls *calls) {
-    static const struct linux_graphics mine = {graphics_call, enter_guest, end};
+    static const struct linux_graphics mine = {graphics_call, method, enter_guest, end};
     linux_calls = calls;
     host_begin();
+    d3d_begin(&bridge_host);
     bridge_host.function_for_program = function_for_program;
     bridge_host.export_for_program = export_for_program;
     bridge_host.describe_program_function = describe_program_function;

@@ -17,10 +17,18 @@ struct linux_calls {
     int (*allow)(uint64_t at, int write);
     // The path of the program, as it sees it.
     const char *(*program)(void);
+    // The program's eventfd with this number, or NULL. All but `event_make` and a wait may be called on any thread.
+    void *(*event_of)(int file);
+    int (*event_make)(uint32_t count, int semaphore, void **event);     // its number, or -1
+    int (*event_add)(void *event, uint32_t count);
+    int (*event_wait)(void *event, uint32_t milliseconds);              // 0, 1 when the time is over, or -1
+    void (*event_drop)(void *event);
 };
 // What the library has.
 struct linux_graphics {
     void (*call)(uint64_t *registers, uint32_t number);
+    // The program called this address of the Mac's: whether it is a function that it may call, which is done then.
+    int (*method)(uint64_t *registers, uint64_t at);
     void (*enter)(void);                // where a thread goes that called an address of the program's, with that in x16
     void (*end)(void);
 };

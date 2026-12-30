@@ -2,8 +2,8 @@
 
 # Linux programs
 
-**Mast can run 64-bit Linux programs, without a virtual machine: in Terminal, and with windows, sound, OpenGL and Vulkan.** This is early: no native
-Linux game was tried yet. It is off unless you ask for it.
+**Mast can run 64-bit Linux programs, without a virtual machine: in Terminal, and with windows, sound, controllers, Direct3D, OpenGL and
+Vulkan.** This is early: no native Linux game was tried yet. It is off unless you ask for it.
 
 ## With the command
 
@@ -29,7 +29,17 @@ mast run -linux --root ~/debian bash
 | `--trace` | Writes each system call |
 
 A program's windows, sound and graphics need no option. What it needs for them is in the Linux system: `libX11` for windows, `libpulse` for sound, and the
-Vulkan loader, `libvulkan1`. OpenGL and the GPU's driver come from Mast.
+Vulkan loader, `libvulkan1`. OpenGL, Direct3D and the GPU's driver come from Mast.
+
+Some Linux games draw with Direct3D and bring DXVK or VKD3D-Proton for it. In Mast these calls go to Mullion instead, or to D3DMetal if you have
+[added it](graphics.md) and choose it, and the game's own copies aren't used:
+
+```sh
+MAST_BRIDGES=D3DMetal mast run -linux --root ~/debian ./game      # Direct3D 11 and 12 by D3DMetal, 9 by Mullion
+MAST_BRIDGES=DXVK mast run -linux --root ~/debian ./game          # the game's own copies, over Vulkan
+```
+
+Controllers that work with Windows programs work here too, up to four. A program sees each as an Xbox 360 controller.
 
 Mast brings no Linux system. A folder with one comes from a distribution's own archive, or out of a container image.
 
@@ -49,7 +59,9 @@ and the program's page has the switch **Run as a Linux process**. Play opens it 
 | Windows, mouse and keyboard, by X11 | ● Tried with X11's own programs and SDL 3 |
 | Sound, by PulseAudio | ● Playing. Microphones ○ |
 | OpenGL 4.6 and OpenGL ES 3.2, by GLX and EGL; Vulkan | ● Tried with `glxgears`, `vkcube` and SDL 3 |
-| Controllers, Wayland, ALSA without PulseAudio, the clipboard for pictures | ○ |
+| Direct3D 9, 11 and 12, as programs use it that were built for DXVK or VKD3D-Proton on Linux | ● Tried with Mast's own test programs. Direct3D 10 is there but wasn't tried. Ray tracing pipelines and work graphs ○ |
+| Controllers and rumble, by `/dev/input`, udev and the older `js` devices | ● Tried with made-up controllers, libudev and SDL 3, not with a real one |
+| Wayland, ALSA without PulseAudio, the clipboard for pictures | ○ |
 | Linux Steam and its games | ○ Later |
 | `--sandbox`, `--no-network`, `--container` | ○ They are refused with `-linux`: **a Linux program has your rights in the folders it sees, and the network** |
 | The build for Rosetta 2, and Mast on iPhone and iPad | ○ |
@@ -69,8 +81,8 @@ Known differences from Linux:
 
 Two parts work together. Mast's [translator](translator.md) turns the program's x86-64 code into arm64, as it does for Windows programs. When the program
 asks Linux for something, such as to open a file, LKD answers on top of macOS. It is a project of its own that acts as a Linux kernel and isn't
-one. A small X server and a small sound server, both Mast's own, show the program's windows as the Mac's and play its sound. OpenGL and Vulkan go to the
-same bridges as in Windows programs, WineMetalGL and MetalVulkan. More is in [linux/README.md](../linux/README.md).
+one. A small X server and a small sound server, both Mast's own, show the program's windows as the Mac's and play its sound. Graphics go to the
+same bridges as in Windows programs: WineMetalGL, MetalVulkan, Mullion and D3DMetal. Controllers come from the same code too. More is in [linux/README.md](../linux/README.md).
 
 ---
 

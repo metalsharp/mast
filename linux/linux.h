@@ -38,6 +38,7 @@ struct thread {
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI };
 
 struct thread *linux_self(void);
+struct lkd_fdobj *threads_file(int file);      // of the program's, for any thread of the process. The caller puts it back
 _Noreturn void linux_end(int status, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 // pages.c: the translator's table of the program's pages, which LKD keeps right.
@@ -54,6 +55,16 @@ uint64_t *pages_state(void);
 int pages_native(uint64_t at, int write);
 void pages_native_begin(void);
 void pages_cpuid(uint32_t leaf, uint32_t part, uint32_t out[4]);
+
+// events.c: eventfds, see calls.h.
+void *event_of(int file);
+int event_make(uint32_t count, int semaphore, void **event);
+int event_add(void *event, uint32_t count);
+int event_wait(void *event, uint32_t milliseconds);
+void event_drop(void *event);
+
+// pads.c: controllers, as devices of the kernel's.
+void pads_begin(void);
 
 // registers.c: a thread's registers as the kernel shows them, and the frames of signals.
 int registers_get(lkd_task *task, lkd_regs *out);

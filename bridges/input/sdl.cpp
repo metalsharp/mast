@@ -62,9 +62,12 @@ dispatch_semaphore_t ready, over;
 bool load() {
     Dl_info me;
     if (!dladdr(reinterpret_cast<void *>(&load), &me)) return false;
-    // Bridges/input/libmast-input.dylib is beside Libraries/Bundled.
+    // In the framework's Libraries/Bundled: this is in Bridges/input/libmast-input.dylib, or in mast-desktop, see linux/desktop/pads.cpp.
     std::string at = me.dli_fname;
-    for (int i = 0; i < 3; i++) at.resize(std::min(at.size(), at.rfind('/')));
+    for (int i = 0; i < 6; i++) {
+        at.resize(std::min(at.size(), at.rfind('/')));
+        if (!access((at + "/Libraries/Bundled/libSDL3.0.dylib").c_str(), R_OK)) break;
+    }
     at += "/Libraries/Bundled/libSDL3.0.dylib";
     void *library = dlopen(at.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!library) { say(MBI_LOG_WARNING, "SDL can't be opened: %s", dlerror()); return false; }
@@ -75,6 +78,7 @@ bool load() {
 }
 // Whether the program is Steam's own client, which works with a Steam Controller itself, by HID.
 bool is_steam() {
+    if (!host->program_export) return false;        // a Linux program
     char16_t path[1024] = {};
     mbi_addr f = program_function("kernel32.dll", "GetModuleFileNameW");
     uint64_t a[] = { 0, reinterpret_cast<uint64_t>(path), 1024 };

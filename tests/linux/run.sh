@@ -4,7 +4,7 @@
 #
 # tests/linux/run.sh: `mast run -linux`, see docs/linux.md. The programs are made here with zig (brew install zig): those of this folder,
 # and LKD's own cases from src/lkd/tests. MAST_LINUX_SYSTEM names a folder with the files of a Linux system; with it programs of that system run
-# too. LONG=1 gives LKD's two longest cases more time.
+# too. MAST_LINUX_SDL names SDL 3's library for Linux, where that system has none. LONG=1 gives LKD's two longest cases more time.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 here=tests/linux out=$PWD/build/tests/linux mast=${MAST:-build/mast.framework/Helpers/mast}
@@ -25,7 +25,7 @@ make $musl -static -fno-PIE -no-pie -Wl,--image-base=0x400000 "$here/fixed.c" -o
 make $musl -static-pie -fPIE "$here/rdpid.c" -o "$out/rdpid" &
 make $musl -static-pie -fPIE "$here/work.c" -o "$out/work" &
 make $musl -static-pie -fPIE "$here/screen.c" -o "$out/screen" &
-for name in gpu tone; do make zig cc -target x86_64-linux-gnu.2.36 -O1 -g0 -w "$here/$name.c" -o "$out/$name" -ldl -lpthread -lm & done
+for name in gpu tone d3d pad; do make zig cc -target x86_64-linux-gnu.2.36 -O1 -g0 -w "$here/$name.c" -o "$out/$name" -ldl -lpthread -lm & done
 wait
 export musl
 compile() { # LKD's: NAME, without a C library or with glibc
@@ -38,6 +38,7 @@ compile() { # LKD's: NAME, without a C library or with glibc
 }
 export -f compile
 cp "$here/shell.sh" "$here/desktop.sh" "$out/"
+[ -z "${MAST_LINUX_SDL:-}" ] || cp "$MAST_LINUX_SDL" "$out/libSDL3.so.0"
 # w39 goes to 32-bit code, which Mast has only in Windows programs. w25 are about LKD's own runner.
 all=$(ls "$cases"/elf-x86_64/src/w*.c | grep -v w39_)
 [ -z "${MAST_LINUX_SYSTEM:-}" ] || all="$all
@@ -47,6 +48,7 @@ echo "$all" | xargs -P 4 -I{} bash -c 'compile "$1"' - {}
 # NAME SECONDS WANTED ARGUMENTS...: it ends with 0, or says the text that is wanted.
 one() {
   local name=$1 seconds=$2 wanted=$3 said=$out/said/$1; shift 3
+  case $name in pads | udev | sdl) export MAST_PADS=$out/$name.txt; echo "0 0 0 0 0 0 0 0" > "$MAST_PADS" ;; esac      # controllers that are only this file
   (cd "$out" && "$limit" "$seconds" "$mast" run -linux ${MAST_LINUX_SYSTEM:+--root "$MAST_LINUX_SYSTEM"} "$@") > "$said" 2>&1
   local code=$?
   if [ -n "$wanted" ] && grep -qF -- "$wanted" "$said"; then echo "passed: $name"
@@ -70,9 +72,11 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
     esac
   done <<< "$all"
   if [ -n "${MAST_LINUX_SYSTEM:-}" ]; then
+    echo "pads|40||./pad pads.txt"
+    echo "udev|40||./pad udev.txt udev"
     echo "uname|20|x86_64 GNU/Linux|uname -a"
     echo "shell|40|100000 100000|sh ./shell.sh"
-    for name in click gl vulkan cube gears sound; do echo "$name|40||sh ./desktop.sh $name"; done
+    for name in click gl vulkan cube gears sound d3d9 d3d11 d3d12 sdl; do echo "$name|40||sh ./desktop.sh $name"; done
   fi
 } | xargs -P 4 -I{} bash -c 'IFS="|" read -r name seconds wanted line <<< "$1"; read -r -a words <<< "$line"; one "$name" "$seconds" "$wanted" "${words[@]}"' - {} | tee "$out/result"
 

@@ -27,4 +27,19 @@ gears)
   glxgears > /dev/null &
   ./screen wait 1 colors 50 ;;
 sound) ./tone simple && ./tone ;;
+d3d*)
+  ./d3d ${1#d3d} & p=$!
+  ./screen wait 1 sleep 100 || exit 1
+  at=$(./screen list); x=${at%%,*}; y=${at#*,}; y=${y%% *}
+  # The first picture comes when the engine has begun.
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    color=$(./screen color $((x + 160)) $((y + 120)))
+    [ "$color" = 3366cc ] && break
+    ./screen sleep 200
+  done
+  wait $p || { echo "FAIL: Direct3D"; exit 1; }
+  [ "$color" = 3366cc ] || { echo "FAIL: the window shows $color"; exit 1; } ;;
+sdl)
+  export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$PWD      # run.sh puts MAST_LINUX_SDL there
+  ./pad sdl.txt sdl ;;
 esac

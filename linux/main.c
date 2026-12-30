@@ -23,6 +23,7 @@
 #include "mm.h"
 #include "lkd_mm_watch.h"
 #include "vfs.h"
+#include "fd.h"
 #include "../src/lkd/lkd/src/fs/lkd_fs.h"
 #include "../src/lkd/lkd/src/procfs/lkd_procfs.h"
 
@@ -82,6 +83,14 @@ static void thread_remove(struct thread *t) {
     t->next = spare;
     spare = t;
     pthread_mutex_unlock(&lock);
+}
+
+struct lkd_fdobj *threads_file(int file) {
+    // Any thread's task will do, as they share the files.
+    pthread_mutex_lock(&lock);
+    struct lkd_fdobj *o = threads ? lkd_fd_get(threads->task, file, NULL) : NULL;
+    pthread_mutex_unlock(&lock);
+    return o;
 }
 
 static uint64_t run(struct thread *t) {
@@ -148,7 +157,8 @@ static void fault(struct thread *t, int signal, int code, uint64_t at, uint64_t 
 
 static void access_fault(struct thread *t) {
     uint64_t at = WORD(t, CPU_FAULT_AT), kind = WORD(t, CPU_FAULT_KIND);
-    if (graphics && pages_native(at, kind == 1)) return;
+    if (graphics && kind == 8 && at == WORD(t, CPU_RIP) && graphics->method(t->cpu, at)) return;
+    if (graphics && kind != 8 && pages_native(at, kind == 1)) return;
     // An address that no table can have is no page's.
     if ((uint64_t)((int64_t)(at << 16) >> 16) != at) { fault(t, LX_SIGSEGV, LX_SI_KERNEL, 0, 13, 0); return; }
     struct lkd_vma_info page;
@@ -231,7 +241,7 @@ static char program[4096];
 static const char *own_program(void) { return program; }
 static void graphics_load(void) {
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
-    static const struct linux_calls calls = {go, own_registers, pages_native, own_program};
+    static const struct linux_calls calls = {go, own_registers, pages_native, own_program, event_of, event_make, event_add, event_wait, event_drop};
     pthread_mutex_lock(&one);
     if (!graphics) {
         // Its frameworks take a while, which no program pays that doesn't draw.
@@ -460,6 +470,7 @@ static void share_all(void) {
         if (r < 0) linux_end(126, "%s can't be shared (%d)", one, r);
     }
     free(all);
+    pads_begin();
 }
 
 static int share(const char *place, const char *folder) {
@@ -513,7 +524,9 @@ int main(int argc, char **argv) {
                 int k = 0;
                 while (k < count && strncmp(given[k], "LD_LIBRARY_PATH=", 16)) k++;
                 char *all;
-                if (asprintf(&all, "LD_LIBRARY_PATH=/run/mast/lib%s%s", k < count ? ":" : "", k < count ? given[k] + 16 : "") < 0) linux_end(126, "no memory");
+                // Direct3D comes from the engines of Mast's, unless the program shall have its own DXVK, which draws by Vulkan.
+                const char *chosen = getenv("MAST_BRIDGES"), *d3d = chosen && !strncasecmp(chosen, "DXVK", 4) ? "" : ":/run/mast/lib/d3d";
+                if (asprintf(&all, "LD_LIBRARY_PATH=/run/mast/lib%s%s%s", d3d, k < count ? ":" : "", k < count ? given[k] + 16 : "") < 0) linux_end(126, "no memory");
                 given[k] = all;
                 if (k == count) count++;
             }

@@ -64,3 +64,6 @@ void sound_main(int socket);                // likewise
 void ui_main(const char *service) __attribute__((noreturn));
 void keyboard_syms(uint32_t syms[256][4]);  // of the Mac's layout, for the keycodes of X11: plain, with Shift, with Option and with both
 extern bool desktop_hidden;                 // for tests: nothing is on the Mac's screens and nothing is heard
+
+// pads.cpp: controllers, which the listening socket's clients open, see ../pads.h. `folder` is the session's.
+void pads_main(int listener, const char *folder);

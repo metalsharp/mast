@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
-"""library.py FOLDER: writes the two x86-64 libraries that Linux programs load for OpenGL and Vulkan.
+"""library.py FOLDER: writes the x86-64 libraries that Linux programs load for OpenGL, Vulkan and Direct3D.
 
 Each function in them asks the kernel for a call that Linux doesn't have, whose number says which function it is, and mast-linux has
 libmast-graphics.dylib answer it. There is nothing else in them, so no compiler for Linux is needed: this writes the ELF files itself, by the
@@ -29,8 +29,18 @@ VULKAN = ["vk_icdGetInstanceProcAddr", "vk_icdGetPhysicalDeviceProcAddr", "vk_ic
 VULKAN_ONLY_ASKED = """vkCreateInstance vkCreateXcbSurfaceKHR vkCreateXlibSurfaceKHR vkEnumerateDeviceExtensionProperties
 vkEnumerateInstanceExtensionProperties vkGetDeviceProcAddr vkGetInstanceProcAddr vkGetPhysicalDeviceXcbPresentationSupportKHR
 vkGetPhysicalDeviceXlibPresentationSupportKHR""".split()
-IMPORTS = ["malloc", "free", "XSync", "XGetVisualInfo"]     # the order that graphics.h has
-DYNAMIC, FIRST_DYNAMIC, FIRST = 8192, 0x4D080000, (0x4D010000, 0x4D020000)
+IMPORTS = ["malloc", "free", "XSync", "XGetVisualInfo", "dlopen", "dlsym"]     # the order that graphics.h has
+DYNAMIC, FIRST_DYNAMIC, FIRST = 8192, 0x4D080000, (0x4D010000, 0x4D020000, 0x4D030000)
+# What DXVK's and VKD3D-Proton's libraries for Linux export, by the names of Windows' own.
+D3D = """CreateDXGIFactory CreateDXGIFactory1 CreateDXGIFactory2 DXGIDeclareAdapterRemovalSupport DXGIGetDebugInterface1
+D3D10CoreCreateDevice D3D10CreateBlob D3D10CreateDevice D3D10CreateDevice1 D3D10CreateDeviceAndSwapChain D3D10CreateDeviceAndSwapChain1
+D3D11CoreCreateDevice D3D11CreateDevice D3D11CreateDeviceAndSwapChain D3D11On12CreateDevice
+D3D12CreateDevice D3D12CreateRootSignatureDeserializer D3D12CreateVersionedRootSignatureDeserializer D3D12EnableExperimentalFeatures
+D3D12GetDebugInterface D3D12GetInterface D3D12SerializeRootSignature D3D12SerializeVersionedRootSignature
+D3DPERF_BeginEvent D3DPERF_EndEvent D3DPERF_GetStatus D3DPERF_QueryRepeatFrame D3DPERF_SetMarker D3DPERF_SetOptions D3DPERF_SetRegion
+Direct3DCreate9 Direct3DCreate9Ex""".split()
+D3D_NAMES = [f"libdxvk_{n}.so{v}" for n in ("d3d9", "d3d10core", "d3d11", "dxgi") for v in ("", ".0")]
+D3D_NAMES += [f"libvkd3d-proton-{n}.so{v}" for n in ("d3d12", "d3d12core") for v in ("", ".0")]
 
 
 def align(n, to):
@@ -123,7 +133,16 @@ def main():
         f.write(library(0, None, ["libX11.so.6", "libc.so.6"], gl + GLX + EGL))
     with open(os.path.join(folder, "libmast-vulkan.so"), "wb") as f:
         f.write(library(1, None, [], VULKAN, VULKAN_ONLY_ASKED))
+    # Direct3D is in a folder of its own, since a program may be told to keep the libraries that it brings.
+    os.makedirs(os.path.join(folder, "d3d"), exist_ok=True)
+    with open(os.path.join(folder, "d3d", "libmast-d3d.so"), "wb") as f:
+        f.write(library(2, None, ["libc.so.6"], D3D))
     # By these names programs ask for them.
+    for name in D3D_NAMES:
+        path = os.path.join(folder, "d3d", name)
+        if os.path.lexists(path):
+            os.remove(path)
+        os.symlink("libmast-d3d.so", path)
     for name in ("libGL.so.1", "libGL.so", "libGLX.so.0", "libOpenGL.so.0", "libEGL.so.1", "libGLESv2.so.2", "libGLESv1_CM.so.1"):
         path = os.path.join(folder, name)
         if os.path.lexists(path):

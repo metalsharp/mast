@@ -23,22 +23,11 @@ static mbi_status allocate(size_t size, void **out) {
 }
 static void release(void *at) { free(at); }
 
-static mbi_status add_interfaces(const mbi_interface *of, size_t count) { return MBI_FAILED; }     // Linux has no COM
-static mbi_status expose_object(void *object, const mbi_interface *of) { return MBI_FAILED; }
 static mbi_status thread_attach(void) { return linux_calls->registers() ? MBI_OK : MBI_FAILED; }
 static void thread_detach(void) {}
 static _Thread_local uint32_t error;
 static uint32_t get_last_error(void) { return error; }
 static void set_last_error(uint32_t to) { error = to; }
-
-static mbi_status no_object(mbi_handle handle, mbi_object **out) { return MBI_FAILED; }
-static mbi_status no_event(int manual, int set, mbi_handle *handle, mbi_object **out) { return MBI_FAILED; }
-static mbi_status no_semaphore(uint32_t count, uint32_t most, mbi_handle *handle, mbi_object **out) { return MBI_FAILED; }
-static void nothing(mbi_object *object) {}
-static mbi_status no_release(mbi_object *object, uint32_t count) { return MBI_FAILED; }
-static mbi_status no_wait(mbi_object *object, uint32_t milliseconds) { return MBI_FAILED; }
-static mbi_status no_close(mbi_handle handle) { return MBI_FAILED; }
-static mbi_status no_handle(mbi_object *object, mbi_handle *out) { return MBI_FAILED; }
 
 static size_t text(const char *from, char *to, size_t room) {
     size_t size = strlen(from) + 1;
@@ -100,11 +89,9 @@ static mbi_status structures_to_program(const char *name, const void *from, mbi_
 void host_begin(void) {
     bridge_host = (mbi_host){
         .abi_version = MBI_ABI_VERSION, .size = sizeof bridge_host, .read = read_program, .write = write_program, .map = map, .expose = expose, .conceal = conceal,
-        .allocate = allocate, .release = release, .add_interfaces = add_interfaces, .expose_object = expose_object, .thread_attach = thread_attach,
-        .thread_detach = thread_detach, .get_last_error = get_last_error, .set_last_error = set_last_error, .object_open = no_object, .event_create = no_event,
-        .semaphore_create = no_semaphore, .event_set = nothing, .event_reset = nothing, .semaphore_release = no_release, .object_wait = no_wait, .object_close = nothing,
-        .handle_close = no_close, .cache_folder = cache_folder, .program_path = program_path, .program_name = program_name, .setting = setting, .mac_path = mac_path,
-        .program_export = program_export, .log = write_log, .log_wanted = log_wanted, .object_handle = no_handle, .input_events = input_events,
+        .allocate = allocate, .release = release, .thread_attach = thread_attach,
+        .thread_detach = thread_detach, .get_last_error = get_last_error, .set_last_error = set_last_error, .cache_folder = cache_folder, .program_path = program_path, .program_name = program_name, .setting = setting, .mac_path = mac_path,
+        .program_export = program_export, .log = write_log, .log_wanted = log_wanted, .input_events = input_events,
         .input_events_end = input_events_end, .input_device = input_device, .input_device_gone = input_device_gone, .input_report = input_report,
         .input_exclusive = input_exclusive, .low = low, .add_structures = add_structures, .object_for_program = object_for_program,
         .object_from_program = object_from_program, .handle_for_program = same_handle, .handle_from_program = same_handle,

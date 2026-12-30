@@ -19,7 +19,14 @@ clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror -
   -framework CoreVideo -framework Foundation -framework IOSurface -framework Metal -framework QuartzCore -framework CoreGraphics -install_name @rpath/libmast-graphics.dylib \
   -o "$out/libmast-graphics.dylib"
 python3 linux/graphics/library.py "$out/lib"
-clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror linux/desktop/*.c linux/desktop/ui.m -framework AppKit -framework AudioToolbox -framework Carbon \
+# Controllers come from the same code as for Windows programs. SDL's headers are third_party's, see third_party/build.sh.
+third=${MAST_THIRD_PARTY:-build/third_party}
+for part in linux/desktop/pads.cpp bridges/input/sdl.cpp bridges/input/turn.cpp bridges/input/pads.mm; do
+  name=${part##*/}
+  clang++ -target arm64-apple-macos27.0 -std=c++20 -fobjc-arc -O2 -g -Wall -Werror -Wno-unused-parameter -fvisibility=hidden -isystem "$third/native/include" -c "$part" -o "$out/desktop-$name.o"
+done
+clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror linux/desktop/*.c linux/desktop/ui.m "$out"/desktop-*.o -lc++ -framework CoreHaptics \
+  -framework GameController -framework IOKit -framework Metal -framework AppKit -framework AudioToolbox -framework Carbon \
   -framework CoreText -framework IOSurface -framework QuartzCore -o "$out/mast-desktop"
 [ -n "${MAST_IDENTITY:-}" ] || { echo "$out/mast-linux"; exit 0; }
 
@@ -36,6 +43,8 @@ security cms -D -i "${MAST_PROFILE:?the provisioning profile}" -o "$work/profile
 plutil -extract Entitlements xml1 -o "$work/entitlements.plist" "$work/profile.plist"
 plutil -remove keychain-access-groups "$work/entitlements.plist"
 plutil -insert 'com\.apple\.security\.cs\.allow-jit' -bool true "$work/entitlements.plist"
+# The person's own copy of Apple's D3DMetal is signed by Apple.
+plutil -insert 'com\.apple\.security\.cs\.disable-library-validation' -bool true "$work/entitlements.plist"
 identifier=$(plutil -extract 'com\.apple\.application-identifier' raw -o - "$work/entitlements.plist")
 cp linux/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "${identifier#*.}" "$app/Contents/Info.plist"

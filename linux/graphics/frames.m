@@ -157,7 +157,7 @@ static uint32_t surface_format(MTLPixelFormat format, size_t *bytes) {
 
 // == Windows, as mast-desktop tells of them ==
 
-typedef struct Listener { mbi_window_callback callback; void *context; struct Listener *next; } Listener;
+typedef struct Listener { mbi_hwnd given; mbi_window_callback callback; void *context; struct Listener *next; } Listener;
 @interface Window : NSObject {
 @public
     uint32_t id;
@@ -200,7 +200,7 @@ static void tell(Window *w, mbi_window_event event) {
         Listener some[32];
         for (Listener *l = w->listeners; l && n < 32; l = l->next) some[n++] = *l;
         pthread_mutex_unlock(&lock);
-        for (int i = 0; i < n; i++) some[i].callback(some[i].context, w->id, event);
+        for (int i = 0; i < n; i++) some[i].callback(some[i].context, some[i].given, event);
     });
 }
 static void *hear(void *of) {
@@ -296,6 +296,7 @@ bool frames_known(uint32_t id) {
 }
 
 static mbi_status window_info(mbi_hwnd id, mbi_window *out) {
+    if (id) id = window_of(id);
     mbi_window info = {.size = out->size, .width = 1, .height = 1, .backing_scale = 1, .top_level = 1, .outer_width = 1, .outer_height = 1};
     // One that OpenGL's part made up, for a context that has no window.
     if (!(id >> 32)) {
@@ -309,6 +310,7 @@ static mbi_status window_info(mbi_hwnd id, mbi_window *out) {
     return MBI_OK;
 }
 static void *window_layer(mbi_hwnd id) {
+    id = window_of(id);
     pthread_mutex_lock(&lock);
     Window *w = known(id);
     if (w && !w->layer) {
@@ -347,23 +349,26 @@ static mbi_status layer_configure(mbi_hwnd id, const mbi_layer_config *config) {
     return MBI_OK;
 }
 static mbi_status window_events(mbi_hwnd id, mbi_window_callback callback, void *context) {
+    mbi_hwnd given = id;
+    id = window_of(id);
     if (id >> 32) return MBI_OK;
     pthread_mutex_lock(&lock);
     Window *w = known(id);
     if (w) {
         Listener *l = malloc(sizeof *l);
-        *l = (Listener){callback, context, w->listeners};
+        *l = (Listener){given, callback, context, w->listeners};
         w->listeners = l;
     }
     pthread_mutex_unlock(&lock);
     return w ? MBI_OK : MBI_NOT_FOUND;
 }
 static void window_events_end(mbi_hwnd id, mbi_window_callback callback, void *context) {
-    if (id >> 32) return;
+    if (id >> 32 == 1 || id >> 32 == 2) return;
+    // By what it was given: the window may be gone, and nobody knows it by that any more.
     pthread_mutex_lock(&lock);
-    Window *w = windows[@(id)];
-    for (Listener **at = w ? &w->listeners : NULL; at && *at; at = &(*at)->next)
-        if ((*at)->callback == callback && (*at)->context == context) { Listener *l = *at; *at = l->next; free(l); break; }
+    for (NSNumber *key in windows)
+        for (Listener **at = &windows[key]->listeners; *at; at = &(*at)->next)
+            if ((*at)->given == id && (*at)->callback == callback && (*at)->context == context) { Listener *l = *at; *at = l->next; free(l); break; }
     pthread_mutex_unlock(&lock);
     if (!dispatch_get_specific(&on_events)) dispatch_sync(events, ^{});
 }
