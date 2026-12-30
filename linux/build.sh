@@ -11,13 +11,22 @@ cd "$(dirname "$0")/.."
 cpu=${CPU:-build} out=build/linux
 RT=${RUNTIME_OBJ:-build/runtime.o}; TH=${THUNKS_OBJ:-build/host/thunks.o}
 [ -f "$RT" ] && [ -f "$TH" ] || { RT=; TH=; }
-[ -d src/lkd ] || { echo "src/lkd isn't there: tools/engines.sh fetch lkd" >&2; exit 1; }
+# The runtime's mprotect and mincore are the process's, which is LKD's; LKD's own code calls the Mac's mprotect.
 mkdir -p "$out"
+if [ -n "$RT" ]; then
+  objcopy=$(command -v llvm-objcopy || xcrun -f llvm-objcopy 2>/dev/null || true)
+  if [ -z "$objcopy" ]; then for c in /opt/homebrew/opt/llvm*/bin/llvm-objcopy; do [ -x "$c" ] && objcopy=$c && break; done; fi
+  [ -n "$objcopy" ] || { echo "llvm-objcopy is needed to link the runtime into mast-linux" >&2; exit 1; }
+  cp "$RT" "$out/runtime-win.o"
+  "$objcopy" --redefine-sym _mprotect=_mast_win_mprotect --redefine-sym _mincore=_mast_win_mincore "$out/runtime-win.o"
+  RT=$out/runtime-win.o
+fi
+[ -d src/lkd ] || { echo "src/lkd isn't there: tools/engines.sh fetch lkd" >&2; exit 1; }
 cmake -S src/lkd/lkd -B "$out/lkd" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 > "$out/lkd.log"
 cmake --build "$out/lkd" --target lkd -- -j "${JOBS:-4}" >> "$out/lkd.log" || { tail -20 "$out/lkd.log" >&2; exit 1; }
 clang -target arm64-apple-macos27.0 -I. -x assembler-with-cpp -c linux/windows/invoke.s -o "$out/win-invoke.o"
 clang -target arm64-apple-macos27.0 -std=gnu17 -O2 -g -Wall -Werror -Wno-unused-parameter -Isrc/lkd/lkd/include -Isrc/lkd/lkd/src/include -Isrc/lkd/lkd/src/mm \
-  linux/*.c linux/windows/win.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" "$out/win-invoke.o" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 \
+  linux/*.c linux/windows/win.c linux/windows/host.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" "$out/win-invoke.o" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 \
   ${RT:+$RT $TH -Wl,-undefined,dynamic_lookup} -o "$out/mast-linux"
 clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror -Wno-unused-parameter -fvisibility=hidden -dynamiclib linux/graphics/*.c linux/graphics/frames.m \
   -framework CoreVideo -framework Foundation -framework IOSurface -framework Metal -framework QuartzCore -framework CoreGraphics -install_name @rpath/libmast-graphics.dylib \

@@ -7,20 +7,45 @@ ends by Linux's own exit system call, which LKD answers."""
 import struct
 import sys
 
-CODE = bytes([
-    0xB8, 0x01, 0x00, 0x30, 0x4D, 0x0F, 0x05,      # mov eax, 0x4D300001; syscall (the milestone's test number)
-    0xB8, 0x02, 0x00, 0x30, 0x4D, 0x0F, 0x05,      # mov eax, 0x4D300002; syscall
-    # MulDiv(7, 9, 2) through Mast's own runtime API wrapper, number 0x80000000 | 985. As Mast's stubs do, the first
-    # argument is in R10: the syscall instruction overwrites RCX.
-    0x49, 0xC7, 0xC2, 0x07, 0x00, 0x00, 0x00,      # mov r10, 7
-    0x48, 0xC7, 0xC2, 0x09, 0x00, 0x00, 0x00,      # mov rdx, 9
-    0x49, 0xC7, 0xC0, 0x02, 0x00, 0x00, 0x00,      # mov r8, 2
-    0xB8, 0xD9, 0x03, 0x00, 0x80, 0x0F, 0x05,      # mov eax, 0x800003D9; syscall
-    0x83, 0xE8, 0x20,                              # sub eax, 32 (32 is MulDiv's answer)
-    0x89, 0xC7,                                    # mov edi, eax
-    0xB8, 0x3C, 0x00, 0x00, 0x00,                  # mov eax, 60 (Linux's exit)
-    0x0F, 0x05,                                    # syscall
-])
+def code():
+    b = bytearray()
+    leas = []                                       # where a lea r10, [rip + text] is, for the text after the code
+    # The milestone's own numbers: print a line, then the task's Linux maps.
+    b += b"\xB8" + struct.pack("<I", 0x4D300001) + b"\x0F\x05"
+    b += b"\xB8" + struct.pack("<I", 0x4D300002) + b"\x0F\x05"
+    # MulDiv(7, 9, 2), API number 0x80000000 | 985. As Mast's stubs do, the first argument is in R10 (syscall overwrites RCX).
+    b += b"\x49\xC7\xC2" + struct.pack("<I", 7)      # mov r10, 7
+    b += b"\x48\xC7\xC2" + struct.pack("<I", 9)      # mov rdx, 9
+    b += b"\x49\xC7\xC0" + struct.pack("<I", 2)      # mov r8, 2
+    b += b"\xB8" + struct.pack("<I", 0x80000000 | 985) + b"\x0F\x05"
+    b += b"\x83\xE8\x20"                             # sub eax, 32
+    b += b"\x89\xC7"                                 # mov edi, eax  (exit code's start)
+    # lstrlenW(text), API number 0x80000000 | 667: reads the guest's memory through the runtime's span and page table.
+    leas.append(len(b))
+    b += b"\x4C\x8D\x15\x00\x00\x00\x00"             # lea r10, [rip + text]
+    b += b"\xB8" + struct.pack("<I", 0x80000000 | 667) + b"\x0F\x05"
+    b += b"\x83\xE8\x05"                             # sub eax, 5
+    b += b"\x01\xC7"                                 # add edi, eax
+    # GetCurrentProcessId(), API number 0x80000000 | 373: asks the host (tape_getpid), which answers with the Linux task's number.
+    b += b"\xB8" + struct.pack("<I", 0x80000000 | 373) + b"\x0F\x05"
+    b += b"\x48\x85\xC0"                             # test rax, rax
+    b += b"\x0F\x94\xC0"                             # sete al
+    b += b"\x0F\xB6\xC0"                             # movzx eax, al
+    b += b"\x01\xC7"                                 # add edi, eax
+    # GetTickCount64(), API number 0x80000000 | 692: asks the host (tape_clock), which answers with the Mac's clock.
+    b += b"\xB8" + struct.pack("<I", 0x80000000 | 692) + b"\x0F\x05"
+    b += b"\x48\x85\xC0"                             # test rax, rax
+    b += b"\x0F\x94\xC0"                             # sete al
+    b += b"\x0F\xB6\xC0"                             # movzx eax, al
+    b += b"\x01\xC7"                                 # add edi, eax
+    b += b"\xB8" + struct.pack("<I", 60) + b"\x0F\x05"   # Linux's exit(edi)
+    text = "Hello".encode("utf-16-le") + b"\0\0"
+    for at in leas:
+        struct.pack_into("<i", b, at + 3, len(b) - (at + 7))
+    return bytes(b) + text
+
+
+CODE = code()
 BASE = 0x300000000000
 HEADERS = 0x400
 RAW = 0x200

@@ -92,13 +92,24 @@ One `mast-linux` process holds both halves in the same LKD task and the same add
   the guest stack; the Linux page table is already the format `readable` checks) and store the answer in RAX. The test
   PE calls `MulDiv` by its number (`0x80000000 | 985`) and the Rattle-built runtime answers 32. The milestone's own
   numbers moved to `0x4D300001` (print a line) and `0x4D300002` (print the maps), out of the Windows table's way.
+- The host the runtime asks the system through has begun: `linux/windows/host.c`. Its memory calls go to LKD —
+  `tape_mmap`, `tape_munmap`, `mprotect`, `mincore` and `tape_msync` (Mac flags and protection numbers translated to
+  Linux's), so the runtime's pages are LKD's and `/proc/self/maps` knows them. `mast_span_quick` reads LKD's page
+  table, so `GuestMem::span` works on pages that LKD mapped. `tape_getpid` returns the Linux task's pid, `tape_clock`
+  the Mac's clock, and file calls (`tape_open`, `tape_read`, …) forward to the Mac's library for now, until the
+  runtime's files go through LKD's VFS too. `linux/build.sh` renames `mprotect` and `mincore` in its copy of
+  `runtime.o` (with `llvm-objcopy`): LKD's own code calls the Mac's `mprotect` for its host pages, so the runtime's
+  calls take `mast_win_mprotect` and `mast_win_mincore` instead.
+- The test PE also calls `lstrlenW` (reads the guest's memory through the runtime's span and `mast_span_quick`),
+  `GetCurrentProcessId` (the host's `tape_getpid`) and `GetTickCount64` (the host's `tape_clock`); exit code 0 means
+  all answers are right.
 - `tests/linux/win.py` writes the test PE; `tests/linux/run.sh` runs it (`win hello`, `win maps`, `win runtime`).
 
-Still placeholder: the two milestone numbers are answered by a few lines in `linux/windows/win.c`, and the runtime's
-other host functions are unresolved until the host below exists (linking now uses `-undefined dynamic_lookup`, so a
-call into one that isn't there crashes). Next: the host the runtime asks the system through — memory, threads, files and
-clocks over LKD (in place of `host/tape.c`'s Mac implementations) — and then `start.rt`/`pe.rt`/`image.rt` load the PE
-and Mast's stub DLLs and `WriteFile`/`ExitProcess` are Mast's own.
+Still placeholder: the two milestone numbers are answered by a few lines in `linux/windows/win.c`, and many of the
+runtime's host functions aren't written yet (linking still uses `-undefined dynamic_lookup`, so a call into one that
+isn't there crashes). Next: the rest of the host — `mast_own_places` carving the Windows places inside LKD's window,
+threads (`mast_start_thread` → LKD tasks), the runtime lock — and then `start.rt`/`pe.rt`/`image.rt` load the PE and
+Mast's stub DLLs so `WriteFile`/`ExitProcess` are Mast's own.
 Then: a window and Direct3D through Mast's bridges, then a game's launcher, then EAC's Linux module.
 
 ## Open questions to test first
