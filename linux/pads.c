@@ -286,7 +286,7 @@ static void news(int s, uint32_t groups) {
 void pads_begin(void) {
     const char *x11 = getenv("MAST_LINUX_DESKTOP"), *end = x11 ? strstr(x11, "/x11/X0") : NULL;
     if (!end || (size_t)snprintf(folder, sizeof folder, "%.*s/pads", (int)(end - x11), x11) >= sizeof folder) return;
-    static const struct lkd_bind_hooks devices = {"devtmpfs", used, is_device, pad_open}, files = {"sysfs", used}, run = {"tmpfs", used};
+    static const struct lkd_bind_hooks devices = {"devtmpfs", 0, used, is_device, pad_open}, files = {"sysfs", 0, used}, run = {"tmpfs", 0, used};
     lkd_vfs_bind_hooks("/dev/input", &devices);
     lkd_vfs_bind_hooks("/sys/class/input", &files);
     lkd_vfs_bind_hooks("/sys/devices/virtual/input", &files);

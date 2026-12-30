@@ -468,6 +468,9 @@ static void share_all(void) {
         if (folder) *folder++ = 0;
         int r = lkd_vfs_mount_bind(one, folder ? folder : one, 0);
         if (r < 0) linux_end(126, "%s can't be shared (%d)", one, r);
+        // The Mac's folders: a game that Windows' Steam wrote has nothing that says its programs can be run.
+        static const struct lkd_bind_hooks macs = {.all_exec = 1};
+        if (!folder) lkd_vfs_bind_hooks(one, &macs);
     }
     free(all);
     pads_begin();

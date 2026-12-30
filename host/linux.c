@@ -73,6 +73,9 @@ int64_t mast_linux_run(const char *framework, const char *const *arguments, cons
         if (linux_root) {
             snprintf(name, sizeof name, "%s", real);
             *strrchr(name, '/') = 0;
+            // All of a game of Steam's, as its program may be some folders down in it.
+            char *steam = strstr(name, "/steamapps/common/"), *end = steam ? strchr(steam + 18, '/') : NULL;
+            if (end) *end = 0;
             if (!*name) return refused(program, "a program at the top of the disk has no folder to share", 126);
             share = name;
         }
