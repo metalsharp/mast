@@ -19,6 +19,7 @@ clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror -
   -framework CoreVideo -framework Foundation -framework IOSurface -framework Metal -framework QuartzCore -framework CoreGraphics -install_name @rpath/libmast-graphics.dylib \
   -o "$out/libmast-graphics.dylib"
 python3 linux/graphics/library.py "$out/lib"
+python3 linux/wine/library.py "$out/lib"
 # Controllers come from the same code as for Windows programs. SDL's headers are third_party's, see third_party/build.sh.
 third=${MAST_THIRD_PARTY:-build/third_party}
 for part in linux/desktop/pads.cpp bridges/input/sdl.cpp bridges/input/turn.cpp bridges/input/pads.mm; do

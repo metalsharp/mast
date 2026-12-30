@@ -25,7 +25,7 @@ make $musl -static -fno-PIE -no-pie -Wl,--image-base=0x400000 "$here/fixed.c" -o
 make $musl -static-pie -fPIE "$here/rdpid.c" -o "$out/rdpid" &
 make $musl -static-pie -fPIE "$here/work.c" -o "$out/work" &
 make $musl -static-pie -fPIE "$here/screen.c" -o "$out/screen" &
-for name in gpu tone d3d pad; do make zig cc -target x86_64-linux-gnu.2.36 -O1 -g0 -w "$here/$name.c" -o "$out/$name" -ldl -lpthread -lm & done
+for name in gpu tone d3d pad wine; do make zig cc -target x86_64-linux-gnu.2.36 -O1 -g0 -w "$here/$name.c" -o "$out/$name" -ldl -lpthread -lm & done
 wait
 export musl
 compile() { # LKD's: NAME, without a C library or with glibc
@@ -75,6 +75,7 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
     echo "pads|40||./pad pads.txt"
     echo "udev|40||./pad udev.txt udev"
     echo "uname|20|x86_64 GNU/Linux|uname -a"
+    echo "wine|40||./wine"
     echo "shell|40|100000 100000|sh ./shell.sh"
     for name in click gl vulkan cube gears sound d3d9 d3d11 d3d12 sdl; do echo "$name|40||sh ./desktop.sh $name"; done
   fi

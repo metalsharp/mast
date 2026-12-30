@@ -64,12 +64,18 @@ There is nothing to set up. If `~/Library/Application Support/Mast/Linux` has th
 | OpenGL 4.6 and OpenGL ES 3.2, by GLX and EGL; Vulkan | ● Tried with `glxgears`, `vkcube` and SDL 3 |
 | Direct3D 9, 11 and 12, as programs use it that were built for DXVK or VKD3D-Proton on Linux | ● Tried with Mast's own test programs. Direct3D 10 is there but wasn't tried. Ray tracing pipelines and work graphs ○ |
 | Controllers and rumble, by `/dev/input`, udev and the older `js` devices | ● Tried with made-up controllers, libudev and SDL 3, not with a real one |
+| Programs that ask whether they are on Wine | ● They are told yes, as Wine 12.0. **The engine is not Wine** |
 | Wayland, ALSA without PulseAudio, the clipboard for pictures | ○ |
 | Linux Steam and its games | ○ Later |
 | `--sandbox`, `--no-network`, `--container` | ○ They are refused with `-linux`: **a Linux program has your rights in the folders it sees, and the network** |
 | The build for Rosetta 2, and Mast on iPhone and iPad | ○ |
 
-**Games with anti-cheat software aren't what this is for.** None was tried, and Mast doesn't hide what it is from them: `uname` says `lkd`.
+**This is not Wine.** No part of Wine runs here and none of its code is in Mast. But programs ask whether they are on Wine before
+they choose how to work: Easy Anti-Cheat, for one, asks before it downloads the Linux version of its module, and without a yes it
+does not. So the Linux engine answers yes: a program gets Wine's variables (`WINEPREFIX`, `WINELOADER`, `WINESERVER`, `WINEARCH`),
+Wine's version functions (`wine_get_version`, `wine_get_build_id`, `wine_get_host_version`), and a library named `libwine.so.1` in
+`/proc/self/maps`. That answer is all Mast gives; every call the program then makes is answered by Mast's own code. `uname` still
+says `lkd`. Windows programs run by Mast's Windows runtime are not told any of this.
 
 Known differences from Linux:
 

@@ -518,21 +518,32 @@ int main(int argc, char **argv) {
         snprintf(first, sizeof first, "%d", getpid());
         setenv("MAST_LINUX_FIRST", first, 1);
         unsetenv("MAST_LINUX_DESKTOP");
+        int libraries = session_libraries(share);
         if (!getenv("MAST_LINUX_NO_DESKTOP") && session_begin(share)) {
             count = also_given(given, count, "DISPLAY=:0");
             count = also_given(given, count, "PULSE_SERVER=unix:/run/mast/sound/native");
-            if (session_libraries(share)) {
-                // Before the system's own, which know no GPU here. A program that was given a folder has that one too.
-                count = also_given(given, count, "VK_DRIVER_FILES=/run/mast/lib/mast_icd.x86_64.json");
-                int k = 0;
-                while (k < count && strncmp(given[k], "LD_LIBRARY_PATH=", 16)) k++;
-                char *all;
-                // Direct3D comes from the engines of Mast's, unless the program shall have its own DXVK, which draws by Vulkan.
-                const char *chosen = getenv("MAST_BRIDGES"), *d3d = chosen && !strncasecmp(chosen, "DXVK", 4) ? "" : ":/run/mast/lib/d3d";
-                if (asprintf(&all, "LD_LIBRARY_PATH=/run/mast/lib%s%s%s", d3d, k < count ? ":" : "", k < count ? given[k] + 16 : "") < 0) linux_end(126, "no memory");
-                given[k] = all;
-                if (k == count) count++;
-            }
+            // Before the system's own, which know no GPU here. A program that was given a folder has that one too.
+            if (libraries) count = also_given(given, count, "VK_DRIVER_FILES=/run/mast/lib/mast_icd.x86_64.json");
+        }
+        if (libraries) {
+            // The Linux engine tells programs it is Wine: its variables, its library in the maps, and its functions by name.
+            count = also_given(given, count, "WINEPREFIX=/run/mast/lib/wine/prefix");
+            count = also_given(given, count, "WINELOADER=/run/mast/lib/wine/bin/wine");
+            count = also_given(given, count, "WINESERVER=/run/mast/lib/wine/bin/wineserver");
+            count = also_given(given, count, "WINEARCH=win64");
+            int k = 0;
+            while (k < count && strncmp(given[k], "LD_LIBRARY_PATH=", 16)) k++;
+            char *all;
+            // Direct3D comes from the engines of Mast's, unless the program shall have its own DXVK, which draws by Vulkan.
+            const char *chosen = getenv("MAST_BRIDGES"), *d3d = chosen && !strncasecmp(chosen, "DXVK", 4) ? "" : ":/run/mast/lib/d3d";
+            if (asprintf(&all, "LD_LIBRARY_PATH=/run/mast/lib%s%s%s", d3d, k < count ? ":" : "", k < count ? given[k] + 16 : "") < 0) linux_end(126, "no memory");
+            given[k] = all;
+            if (k == count) count++;
+            k = 0;
+            while (k < count && strncmp(given[k], "LD_PRELOAD=", 11)) k++;
+            if (asprintf(&all, "LD_PRELOAD=/run/mast/lib/libwine.so.1%s%s", k < count ? ":" : "", k < count ? given[k] + 11 : "") < 0) linux_end(126, "no memory");
+            given[k] = all;
+            if (k == count) count++;
         }
     }
     need_order();

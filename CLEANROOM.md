@@ -59,6 +59,10 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
 - The identifiers of the interfaces for spatial sound (`ISpatialAudioClient` and those that it leads to, in `bridges/audio/wasapi.hpp`) and
   the type library's of UI Automation: numbers that programs ask for, which Microsoft's pages don't print. The language model that wrote them
   knew them before. The interfaces' methods are from Microsoft's pages.
+- The names Wine's Linux-side libraries export and the variables Wine sets for programs, as facts of what a program asks: `wine_get_version`,
+  `wine_get_build_id` and `wine_get_host_version`, and `WINEPREFIX`, `WINELOADER`, `WINESERVER` and `WINEARCH`. The owner asked on
+  30 December 2026 that Mast's Linux engine answer as Wine, since programs such as Easy Anti-Cheat ask before they take their Linux path.
+  Mast is not Wine, no Wine code is used, and what follows these names is Mast's own.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

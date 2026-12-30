@@ -15,6 +15,7 @@
 | `pads.c`, `desktop/pads.cpp` | Controllers: the devices in `/dev/input`, and the side that has the Mac's | Mast, from the kernel's documentation of its input devices |
 | `events.c` | Direct3D's events, which are eventfds on Linux | Mast |
 | `desktop/` | `mast-desktop`: an X server whose windows are the Mac's, and a server for PulseAudio's protocol | Mast, from X.Org's protocol descriptions and what is known of PulseAudio's |
+| `wine/` | What tells a Linux program the engine is Wine: `library.py` writes `libwine.so.1` and the folder its variables name | Mast |
 | `graphics/` | OpenGL, Vulkan and Direct3D by Mast's bridges | Mast, from Khronos' specifications and Microsoft's documentation |
 | `registers.c` | A thread's registers as Linux writes them, for signals and debuggers | Mast |
 | `../host/linux.c` | Turns `mast run -linux` into `mast-linux`'s arguments | Mast |
@@ -53,6 +54,16 @@ MetalVulkan, Mullion and D3DMetal the functions that `mast-host` gives them othe
 kernel and udev would show, in `/dev/input`, `/sys/class/input`, `/sys/devices/virtual/input` and `/run/udev`, and tells udev's listeners when one comes or
 goes. An opened device is a socket to it. Each pad says that it is an Xbox 360 controller, with its own name, as for Windows programs. LKD has small places for this: a
 shared folder's files can stand for devices, and netlink's messages about devices can come from outside.
+
+## Wine's name
+
+**This is not Wine.** Nothing of Wine runs on the Linux engine and no Wine code is in Mast. But programs ask whether they are on Wine before
+they choose how to work: Easy Anti-Cheat, for one, asks before it downloads the Linux version of its module, and without a yes it does not.
+So Mast answers yes, and only answers: a program gets the variables Wine sets (`WINEPREFIX`, `WINELOADER`, `WINESERVER`, `WINEARCH`, each
+to something in `/run/mast/lib/wine`), a small Wine-shaped folder with a prefix, and `libwine.so.1` preloaded. That library exports
+`wine_get_version` (12.0), `wine_get_build_id` and `wine_get_host_version` (the host from `uname`), and is also there as `ntdll.so`, Wine's
+own name for it. Every call the program makes after that answer is served by Mast's own code. `linux/wine/library.py` writes all of it, as
+`linux/graphics/library.py` writes the graphics libraries. Programs of Mast's Windows runtime are not told any of this.
 
 ## For tests
 
