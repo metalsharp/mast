@@ -3,7 +3,7 @@
 
 import Foundation
 
-/// Programs for Linux, which `mast run -linux` starts, see docs/linux.md. They are for the command line, so they start in Terminal.
+/// Programs for Linux, which `mast run -linux` starts, see docs/linux.md. Many are for the command line, so they start in Terminal.
 public enum LinuxPrograms {
     /// Whether a file is one: ELF, 64 bits, for x86-64, and a program rather than a part of one.
     public static func isOne(_ program: URL) -> Bool {

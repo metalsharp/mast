@@ -3,6 +3,10 @@
 
 // The translator looks at each address in a table with a byte for each 4 KB, so a program's pages have the rights that
 // it gave them, whatever size the Mac's pages have. LKD says here what changes.
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -83,6 +87,37 @@ void pages_changed(uint64_t from, uint64_t size, uint32_t rights) {
     }
     pthread_mutex_unlock(&shared);
 }
+
+// What malloc and Metal gave, threads' stacks, and what images hold but for this one.
+int pages_native(uint64_t at, int write) {
+    if (at < 1ull << 32 || at >> 47 || (at >= WINDOW_LOW && at < WINDOW_LOW + WINDOW_SIZE)) return 0;
+    mach_vm_address_t start = at;
+    mach_vm_size_t size = 0;
+    vm_region_extended_info_data_t what;
+    vm_region_basic_info_data_64_t basic;
+    mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+    mach_port_t object;
+    if (mach_vm_region(mach_task_self(), &start, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&what, &count, &object) || start > at) return 0;
+    count = VM_REGION_BASIC_INFO_COUNT_64;
+    if (mach_vm_region(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&basic, &count, &object) || start > at) return 0;
+    if (!(basic.protection & VM_PROT_READ) || (write && !(basic.protection & VM_PROT_WRITE))) return 0;
+    int fine = (what.user_tag >= VM_MEMORY_MALLOC && what.user_tag <= VM_MEMORY_MALLOC_MEDIUM) || what.user_tag == VM_MEMORY_STACK
+        || what.user_tag == VM_MEMORY_IOACCELERATOR || what.user_tag == VM_MEMORY_IOSURFACE || what.user_tag == VM_MEMORY_IOKIT;
+    if (!fine) {
+        Dl_info info;
+        if (!dladdr((void *)at, &info) || !info.dli_fbase || info.dli_fbase == (void *)_dyld_get_image_header(0)) return 0;
+        // An image's region may run on into another's: only the page itself is known.
+        start = at & ~0xFFFull, size = 0x1000;
+    }
+    pages_changed(start, size, LX_PROT_READ | (basic.protection & VM_PROT_WRITE ? LX_PROT_WRITE : 0));
+    return 1;
+}
+// A program may read a file into a buffer of the GPU's, say.
+static int native_range(uint64_t at, size_t size, int write) {
+    for (uint64_t page = at; page < at + size; page = (page & ~0x3FFFull) + 0x4000) if (!pages_native(page, write)) return 0;
+    return size > 0;
+}
+void pages_native_begin(void) { lkd_mm_set_foreign(native_range); }
 
 static uint8_t *page_byte(uint64_t at) {
     uint8_t *part = at >> 47 ? NULL : (uint8_t *)parts[at >> PART_SHIFT];

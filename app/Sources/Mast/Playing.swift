@@ -59,7 +59,7 @@ extension Model {
         startInSteam(game)
     }
 
-    /// A Linux program, which has no windows yet: Terminal shows what it says.
+    /// A Linux program: Terminal shows what it says, and windows it opens itself.
     private func playInTerminal(_ game: Game, _ choice: GameChoice) {
         guard let framework else { return }
         guard settings.linux, framework.runsLinux else { return explain(game, L("linux.off")) }

@@ -76,7 +76,7 @@ ___
 - **[Windows and the desktop](docs/windows.md)**: how a Windows program becomes a Mac app
 - **[Installers and launchers](docs/installers.md)**: setups, Steam and the others
 - **[Kinds of programs](docs/programs.md)**: 64-bit, 32-bit, ARM and .NET
-- **[Linux programs](docs/linux.md)**: early, for the command line, and only with `-linux`
+- **[Linux programs](docs/linux.md)**: early, in Terminal and with windows, sound, OpenGL and Vulkan, and only with `-linux`
 - **[The translator](docs/translator.md)**: from x86 code to arm64
 - **[Speed](docs/speed.md)** and **[Performance](docs/performance.md)**: beside native code, and beside Wine with FEX
 - **[Full Mast Specification](docs/specification.md)**: all of it in detail, section by section

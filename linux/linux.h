@@ -50,6 +50,9 @@ int pages_arm(uint64_t at);
 void pages_forked(void);
 // A state for calls of the translator that are about pages and not about a thread.
 uint64_t *pages_state(void);
+// Whether the program may use this memory of the Mac's own, which the graphics' libraries gave it. `pages_native_begin`: LKD asks too.
+int pages_native(uint64_t at, int write);
+void pages_native_begin(void);
 void pages_cpuid(uint32_t leaf, uint32_t part, uint32_t out[4]);
 
 // registers.c: a thread's registers as the kernel shows them, and the frames of signals.
@@ -63,3 +66,7 @@ int frame_restore(lkd_task *task, uint64_t *mask, struct lx_stack_t *stack);
 
 // load.c: puts a program into memory as Linux does, and the thread at its start. 0, or -errno.
 int load_program(struct thread *t, const char *path, const char *as, char **arguments, char **environment);
+
+// session.c: the program's windows and sound.
+int session_begin(int (*share)(const char *place, const char *folder));
+int session_libraries(int (*share)(const char *place, const char *folder));    // OpenGL's and Vulkan's, see graphics/library.py

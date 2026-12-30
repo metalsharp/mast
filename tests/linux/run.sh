@@ -16,12 +16,16 @@ rm -rf "$out" && mkdir -p "$out/said"
 apart=$(mktemp -d /private/tmp/mast-linux.XXXXXX)
 trap 'rm -rf "$apart"' EXIT
 export mast out limit here cases
+# Windows, sound and graphics work as ever, but nobody sees or hears them.
+export MAST_LINUX_HIDDEN=1
 
 musl="zig cc -target x86_64-linux-musl -O1 -g0"
 make() { "$@" 2> "$out/make.$$.$RANDOM" || { echo "linux: can't make: $*"; exit 1; }; }
 make $musl -static -fno-PIE -no-pie -Wl,--image-base=0x400000 "$here/fixed.c" -o "$out/fixed" &
 make $musl -static-pie -fPIE "$here/rdpid.c" -o "$out/rdpid" &
 make $musl -static-pie -fPIE "$here/work.c" -o "$out/work" &
+make $musl -static-pie -fPIE "$here/screen.c" -o "$out/screen" &
+for name in gpu tone; do make zig cc -target x86_64-linux-gnu.2.36 -O1 -g0 -w "$here/$name.c" -o "$out/$name" -ldl -lpthread -lm & done
 wait
 export musl
 compile() { # LKD's: NAME, without a C library or with glibc
@@ -33,7 +37,7 @@ compile() { # LKD's: NAME, without a C library or with glibc
   esac || echo "FAILED to make $name"
 }
 export -f compile
-cp "$here/shell.sh" "$out/"
+cp "$here/shell.sh" "$here/desktop.sh" "$out/"
 # w39 goes to 32-bit code, which Mast has only in Windows programs. w25 are about LKD's own runner.
 all=$(ls "$cases"/elf-x86_64/src/w*.c | grep -v w39_)
 [ -z "${MAST_LINUX_SYSTEM:-}" ] || all="$all
@@ -68,6 +72,7 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
   if [ -n "${MAST_LINUX_SYSTEM:-}" ]; then
     echo "uname|20|x86_64 GNU/Linux|uname -a"
     echo "shell|40|100000 100000|sh ./shell.sh"
+    for name in click gl vulkan cube gears sound; do echo "$name|40||sh ./desktop.sh $name"; done
   fi
 } | xargs -P 4 -I{} bash -c 'IFS="|" read -r name seconds wanted line <<< "$1"; read -r -a words <<< "$line"; one "$name" "$seconds" "$wanted" "${words[@]}"' - {} | tee "$out/result"
 

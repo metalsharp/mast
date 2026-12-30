@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "linux.h"
+#include "calls.h"
 #include "task.h"
 #include "mm.h"
 #include "lkd_mm_watch.h"
@@ -119,11 +120,13 @@ static void collect(struct thread *t) {
     pthread_mutex_unlock(&lock);
 }
 
+static const struct linux_graphics *graphics;
 static _Noreturn void thread_end(struct thread *t) {
     int status = 0;
     lkd_task *task = t->task;
     thread_remove(t);
     if (lkd_task_release(task, &status)) {
+        if (graphics) graphics->end();
         fflush(NULL);
         _exit(status);
     }
@@ -145,6 +148,7 @@ static void fault(struct thread *t, int signal, int code, uint64_t at, uint64_t 
 
 static void access_fault(struct thread *t) {
     uint64_t at = WORD(t, CPU_FAULT_AT), kind = WORD(t, CPU_FAULT_KIND);
+    if (graphics && pages_native(at, kind == 1)) return;
     // An address that no table can have is no page's.
     if ((uint64_t)((int64_t)(at << 16) >> 16) != at) { fault(t, LX_SIGSEGV, LX_SI_KERNEL, 0, 13, 0); return; }
     struct lkd_vma_info page;
@@ -209,8 +213,45 @@ static void stopped(struct thread *t, uint64_t stop) {
     }
 }
 
+// OpenGL and Vulkan, whose functions have numbers that Linux has no system calls for, see graphics/.
+static void turn(struct thread *t, uint64_t stop);
+static void go(void) {
+    struct thread *t = self;
+    uint64_t call = t->call;
+    for (;;) {
+        signals(t);
+        uint64_t stop = run(t);
+        if (stop == STOP_SYSCALL && t->cpu[RAX] == CALL_RETURN) break;
+        turn(t, stop);
+    }
+    t->call = call;
+}
+static uint64_t *own_registers(void) { return self ? self->cpu : NULL; }
+static char program[4096];
+static const char *own_program(void) { return program; }
+static void graphics_load(void) {
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    static const struct linux_calls calls = {go, own_registers, pages_native, own_program};
+    pthread_mutex_lock(&one);
+    if (!graphics) {
+        // Its frameworks take a while, which no program pays that doesn't draw.
+        void *image = dlopen("@executable_path/../Frameworks/libmast-graphics.dylib", RTLD_NOW);
+        if (!image) image = dlopen("@executable_path/libmast-graphics.dylib", RTLD_NOW);
+        linux_graphics_begin begin = image ? (linux_graphics_begin)dlsym(image, "linux_graphics") : NULL;
+        if (!begin) linux_end(126, "OpenGL and Vulkan can't be loaded: %s", dlerror());
+        graphics = begin(&calls);
+        pages_native_begin();
+    }
+    pthread_mutex_unlock(&one);
+}
+
 static void system_call(struct thread *t) {
     uint64_t *r = t->cpu;
+    if (r[RAX] >= FIRST_CALL && r[RAX] < FIRST_CALL + 0x100000) {
+        if (!graphics) graphics_load();
+        graphics->call(r, (uint32_t)r[RAX]);
+        return;
+    }
     lkd_sysreq request = {r[RAX], {r[RDI], r[RSI], r[RDX], r[10], r[8], r[9]}};
     t->call = request.nr;
     int64_t result = 0;
@@ -226,12 +267,14 @@ static void system_call(struct thread *t) {
     }
 }
 
+static void turn(struct thread *t, uint64_t stop) {
+    if (stop == STOP_SYSCALL) system_call(t); else stopped(t, stop);
+    if (x86_wants_collect()) collect(t);
+}
 static _Noreturn void loop(struct thread *t) {
     for (;;) {
         signals(t);
-        uint64_t stop = run(t);
-        if (stop == STOP_SYSCALL) system_call(t); else stopped(t, stop);
-        if (x86_wants_collect()) collect(t);
+        turn(t, run(t));
     }
 }
 
@@ -268,7 +311,8 @@ static int spawn(lkd_task *child, const lkd_regs *start) {
     t->call = ~0ull;
     pthread_attr_t how;
     pthread_attr_init(&how);
-    pthread_attr_setstacksize(&how, 0x100000);
+    // As much as the bridges count on, see mbi.h. What isn't used costs nothing.
+    pthread_attr_setstacksize(&how, 0x2000000);
     pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
     thread_add(t);
     int e = pthread_create(&t->host, &how, thread_main, t);
@@ -286,8 +330,14 @@ static void kicked(int number) {}
 static struct sigaction before_segv, before_bus;
 static void host_fault(int number, siginfo_t *info, void *context) {
     struct thread *t = self;
-    const ucontext_t *u = context;
-    uint64_t syndrome = u->uc_mcontext->__es.__esr;
+    ucontext_t *u = context;
+    uint64_t syndrome = u->uc_mcontext->__es.__esr, pc = u->uc_mcontext->__ss.__pc;
+    // Native code called a function of the program's.
+    if (graphics && syndrome >> 26 == 0x20 && ((pc >= WINDOW_LOW && pc < WINDOW_LOW + WINDOW_SIZE) || pc < 1ull << 32)) {
+        u->uc_mcontext->__ss.__x[16] = pc;
+        u->uc_mcontext->__ss.__pc = (uint64_t)graphics->enter;
+        return;
+    }
     if (t && atomic_load(&t->running) && syndrome >> 26 == 0x24 && syndrome & 1 << 6 && lkd_mm_code_write_fault(u->uc_mcontext->__es.__far)) return;
     const struct sigaction *before = number == SIGBUS ? &before_bus : &before_segv;
     if (before->sa_flags & SA_SIGINFO) before->sa_sigaction(number, info, context);
@@ -412,13 +462,27 @@ static void share_all(void) {
     free(all);
 }
 
+static int share(const char *place, const char *folder) {
+    char one[2048];
+    snprintf(one, sizeof one, "%s=%s", place, folder);
+    add("MAST_LINUX_SHARED", one);
+    return 0;
+}
+// What the program is told of where its windows and sound go, unless it was told something else.
+static int also_given(char **given, int count, const char *one) {
+    size_t name = strcspn(one, "=") + 1;
+    for (int i = 0; i < count; i++) if (!strncmp(given[i], one, name)) return count;
+    given[count] = strdup(one);
+    return count + 1;
+}
+
 int main(int argc, char **argv) {
     // Once: where the Mac gives no such pages, LKD does with larger ones.
     if (getpagesize() != 4096 && !getenv("MAST_LINUX_UNORDERED") && !getenv("MAST_LINUX_PAGES")) {
         setenv("MAST_LINUX_PAGES", "1", 1);
         start_again(argv);
     }
-    static char *given[1024];
+    static char *given[1040];
     int count = 0, i = 1, again = argc > 1 && !strcmp(argv[1], "--again");
     const char *folder = NULL;
     if (!again) {
@@ -439,6 +503,21 @@ int main(int argc, char **argv) {
         char first[16];
         snprintf(first, sizeof first, "%d", getpid());
         setenv("MAST_LINUX_FIRST", first, 1);
+        unsetenv("MAST_LINUX_DESKTOP");
+        if (!getenv("MAST_LINUX_NO_DESKTOP") && session_begin(share)) {
+            count = also_given(given, count, "DISPLAY=:0");
+            count = also_given(given, count, "PULSE_SERVER=unix:/run/mast/sound/native");
+            if (session_libraries(share)) {
+                // Before the system's own, which know no GPU here. A program that was given a folder has that one too.
+                count = also_given(given, count, "VK_DRIVER_FILES=/run/mast/lib/mast_icd.x86_64.json");
+                int k = 0;
+                while (k < count && strncmp(given[k], "LD_LIBRARY_PATH=", 16)) k++;
+                char *all;
+                if (asprintf(&all, "LD_LIBRARY_PATH=/run/mast/lib%s%s", k < count ? ":" : "", k < count ? given[k] + 16 : "") < 0) linux_end(126, "no memory");
+                given[k] = all;
+                if (k == count) count++;
+            }
+        }
     }
     need_order();
     signal(SIGPIPE, SIG_IGN);
@@ -471,6 +550,7 @@ int main(int argc, char **argv) {
         lkd_reexec_info info;
         if (!lkd_reexec_pending() || !(t->task = lkd_reexec_import(&info))) linux_end(126, "the next program's process has nothing to run");
         lkd_task_set_engine_data(t->task, t);
+        strlcpy(program, info.guest_path, sizeof program);
         r = load_program(t, info.guest_path, info.original_path ? info.original_path : info.guest_path, info.argv, info.envp);
         if (r) linux_end(126, "%s can't be loaded (%d)", info.guest_path, r);
         int32_t before = info.old_tid;
@@ -488,6 +568,7 @@ int main(int argc, char **argv) {
     lkd_exec_image image;
     r = lkd_exec_prepare(t->task, argv[i], &argv[i], given, &image);
     if (r) linux_end(r == -LX_ENOENT ? 127 : 126, "%s: %s", argv[i], r == -LX_ENOENT ? "there is no such program" : r == -LX_ENOEXEC ? "that is no program for x86-64 Linux" : "it can't be started");
+    strlcpy(program, image.guest_path, sizeof program);
     r = load_program(t, image.guest_path, image.original_path ? image.original_path : image.guest_path, image.argv, image.envp);
     if (r) linux_end(126, "%s can't be loaded (%d)", image.guest_path, r);
     lkd_exec_image_free(&image);

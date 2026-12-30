@@ -14,14 +14,22 @@ mkdir -p "$out"
 cmake -S src/lkd/lkd -B "$out/lkd" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 > "$out/lkd.log"
 cmake --build "$out/lkd" --target lkd -- -j "${JOBS:-4}" >> "$out/lkd.log" || { tail -20 "$out/lkd.log" >&2; exit 1; }
 clang -target arm64-apple-macos27.0 -std=gnu17 -O2 -g -Wall -Werror -Wno-unused-parameter -Isrc/lkd/lkd/include -Isrc/lkd/lkd/src/include -Isrc/lkd/lkd/src/mm \
-  linux/*.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -o "$out/mast-linux"
+  linux/*.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 -o "$out/mast-linux"
+clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror -Wno-unused-parameter -fvisibility=hidden -dynamiclib linux/graphics/*.c linux/graphics/frames.m \
+  -framework CoreVideo -framework Foundation -framework IOSurface -framework Metal -framework QuartzCore -framework CoreGraphics -install_name @rpath/libmast-graphics.dylib \
+  -o "$out/libmast-graphics.dylib"
+python3 linux/graphics/library.py "$out/lib"
+clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror linux/desktop/*.c linux/desktop/ui.m -framework AppKit -framework AudioToolbox -framework Carbon \
+  -framework CoreText -framework IOSurface -framework QuartzCore -o "$out/mast-desktop"
 [ -n "${MAST_IDENTITY:-}" ] || { echo "$out/mast-linux"; exit 0; }
 
 # As host/build.sh signs mast-host: x86's order of memory accesses, pages of 4 KB and the lowest 4 GB come with the profile, whose
 # identifier the app has to have.
 app=${1:-$out}/mast-linux.app
-rm -rf "$app" && mkdir -p "$app/Contents/MacOS"
+rm -rf "$app" && mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp "$out/mast-linux" "$app/Contents/MacOS/mast-linux"
+cp "$out/libmast-graphics.dylib" "$app/Contents/Frameworks/libmast-graphics.dylib"
+cp -R "$out/lib" "$app/Contents/Resources/lib"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 security cms -D -i "${MAST_PROFILE:?the provisioning profile}" -o "$work/profile.plist" 2>/dev/null
@@ -33,5 +41,14 @@ cp linux/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "${identifier#*.}" "$app/Contents/Info.plist"
 cp "$MAST_PROFILE" "$app/Contents/embedded.provisionprofile"
 xattr -cr "$app"
+codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$app/Contents/Frameworks/libmast-graphics.dylib"
 codesign --force --options runtime --timestamp=none --entitlements "$work/entitlements.plist" --sign "$MAST_IDENTITY" "$app"
+# The program's windows and sound are another app's, which needs none of these rights.
+desktop=${1:-$out}/mast-desktop.app
+rm -rf "$desktop" && mkdir -p "$desktop/Contents/MacOS" "$desktop/Contents/Resources"
+cp "$out/mast-desktop" "$desktop/Contents/MacOS/mast-desktop"
+cp linux/desktop/Info.plist "$desktop/Contents/Info.plist"
+[ ! -f "${1:-}/../Resources/Mast.icns" ] || cp "$1/../Resources/Mast.icns" "$desktop/Contents/Resources/Mast.icns"
+xattr -cr "$desktop"
+codesign --force --options runtime --timestamp=none --sign "$MAST_IDENTITY" "$desktop"
 echo "$app"
