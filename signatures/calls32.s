@@ -38,11 +38,15 @@
 \name:
     cmp dword ptr ds:[RECORD + 4 * (AWAKE + \kind)], 0
     je 9f
+.endm
+// At the end, as in calls.s.
+.macro ITS_OWN
     mov eax, [esp + 4]
     cmp ds:[RECORD + 4 * CONTEXT], eax
     jne 9f
 .endm
 .macro END kind, bytes
+    ITS_OWN
     add dword ptr ds:[RECORD + 4 * (HITS + \kind)], 1
     ret \bytes
 9:
@@ -86,6 +90,7 @@ BEGIN \name, \kind
     BOUNDS \most
     LIST 4, \first
     pop esi
+    ITS_OWN
     add dword ptr ds:[RECORD + 4 * (HITS + \kind)], 1
     ret 16
 8:  pop esi
@@ -199,6 +204,7 @@ BEGIN IASetVertexBuffers, 32
     LIST 5, STRIDES
     LIST 6, OFFSETS
     pop esi
+    ITS_OWN
     add dword ptr ds:[RECORD + 4 * (HITS + 32)], 1
     ret 24
 8:  pop esi

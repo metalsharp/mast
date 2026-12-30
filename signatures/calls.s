@@ -45,11 +45,16 @@
     movabs r10, 0x5AA55AA55AA55AA5
     cmp dword ptr [r10 + 8 * (AWAKE + \kind)], 0
     je 9f
+.endm
+// Whether the record is of this context, once all else was compared: another thread may give it to a context of its own at any time, and
+// writes there only when it is no longer this one's. Only the thread that has a context gives the record to it.
+.macro ITS_OWN
     cmp [r10 + 8 * CONTEXT], rcx
     jne 9f
 .endm
 // `kind` is the method's among the counts.
 .macro END kind
+    ITS_OWN
     add dword ptr [r10 + 8 * (HITS + \kind)], 1
     ret
 9:
@@ -237,6 +242,7 @@ BEGIN IASetVertexBuffers, 32
 .endr
     movq r9, xmm4
     movabs r10, 0x5AA55AA55AA55AA5
+    ITS_OWN
     add dword ptr [r10 + 8 * (HITS + 32)], 1
     ret
 8:  movq r9, xmm4

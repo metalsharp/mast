@@ -3,24 +3,27 @@
 
 // A bridge with something that looks like a Direct3D 11 context to Mast and counts the calls that arrive: for host/calls.c. It draws nothing.
 #include <string.h>
+#include <unistd.h>
 
 #include "../../include/mbi.h"
 
 typedef struct Thing { const void *const *v; int count; } Thing;
-typedef struct Context { const void *const *v; uint32_t type; } Context;
+struct Now;
+typedef struct Context { const void *const *v; uint32_t type; struct Now *now; int count; } Context;
 #include "context.h"
 
 static int arrived;
 static Thing *refused;              // no context takes this one
 static void (*between)(void);       // the program's, called in the middle of the next call that sets something
 static Thing things[8];
-static struct {
+static struct Now {
     Thing *buffers[6][14], *samplers[6][16], *views[6][128], *shaders[6], *layout, *raster, *depth, *index, *blend, *vertex[32];
     uint32_t topology, ref, format, offset, mask, ports, rects, strides[32], offsets[32];
     float factor[4], port[96];
     int32_t rect[64];
+    int dispatched;
 } now[2];
-#define NOW now[c->type]
+#define NOW (*c->now)
 
 static void meanwhile(void) { void (*f)(void) = between; between = 0; if (f) f(); }
 static void put(Thing **to, Thing *a) { arrived++; *to = a == refused ? 0 : a; }
@@ -29,15 +32,17 @@ static void gives(Thing *const *from, uint32_t start, uint32_t count, Thing **li
 static void give(Thing *a, Thing **to) { gives(&a, 0, 1, to); }
 
 static Context *one(Context *c);
+// A context that comes and goes takes a while for some of its answers, as engines do, so that other threads come in between.
+static void slowly(Context *c) { static int calls; if (c->count && __atomic_fetch_add(&calls, 1, __ATOMIC_RELAXED) % 4 == 0) usleep(20); }
 static int32_t QueryInterface(Context *c, const void *iid, void **out) { (void)iid; *out = one(c); return 0; }
-static uint32_t AddRef(Context *c) { (void)c; return 2; }
-static uint32_t Release(Context *c) { (void)c; return 1; }
+static uint32_t AddRef(Context *c) { return c->count ? __atomic_add_fetch(&c->count, 1, __ATOMIC_SEQ_CST) : 2; }
+static uint32_t Release(Context *c);
 #define STAGE(S, i) \
     static void S##SetConstantBuffers(Context *c, uint32_t start, uint32_t count, Thing *const *list) { puts_all(NOW.buffers[i], start, count, list); } \
     static void S##SetSamplers(Context *c, uint32_t start, uint32_t count, Thing *const *list) { puts_all(NOW.samplers[i], start, count, list); } \
     static void S##SetShaderResources(Context *c, uint32_t start, uint32_t count, Thing *const *list) { puts_all(NOW.views[i], start, count, list); } \
     static void S##SetShader(Context *c, Thing *a, void *instances, uint32_t count) { (void)instances, (void)count; put(&NOW.shaders[i], a); } \
-    static void S##GetConstantBuffers(Context *c, uint32_t start, uint32_t count, Thing **list) { gives(NOW.buffers[i], start, count, list); } \
+    static void S##GetConstantBuffers(Context *c, uint32_t start, uint32_t count, Thing **list) { slowly(c); gives(NOW.buffers[i], start, count, list); } \
     static void S##GetSamplers(Context *c, uint32_t start, uint32_t count, Thing **list) { gives(NOW.samplers[i], start, count, list); } \
     static void S##GetShaderResources(Context *c, uint32_t start, uint32_t count, Thing **list) { gives(NOW.views[i], start, count, list); } \
     static void S##GetShader(Context *c, Thing **a, void *instances, uint32_t *count) { (void)instances, (void)count; give(NOW.shaders[i], a); }
@@ -73,7 +78,7 @@ static void IAGetVertexBuffers(Context *c, uint32_t start, uint32_t count, Thing
     memcpy(strides, NOW.strides + start, 4 * count);
     memcpy(offsets, NOW.offsets + start, 4 * count);
 }
-static uint32_t GetType(Context *c) { return c->type; }
+static uint32_t GetType(Context *c) { slowly(c); return c->type; }
 // The draws, with what they were given and the topology that was set, in one number that their order changes too.
 static uint32_t drawn;
 static void drew(Context *c, uint32_t kind, uint32_t a, uint32_t b, uint32_t d, uint32_t e, uint32_t f) {
@@ -85,7 +90,7 @@ static void Draw(Context *c, uint32_t count, uint32_t start) { drew(c, 0, count,
 static void DrawIndexed(Context *c, uint32_t count, uint32_t start, int32_t base) { drew(c, 1, count, start, base, 0, 0); }
 static void DrawInstanced(Context *c, uint32_t count, uint32_t instances, uint32_t start, uint32_t first) { drew(c, 2, count, instances, start, first, 0); }
 static void DrawIndexedInstanced(Context *c, uint32_t count, uint32_t instances, uint32_t start, int32_t base, uint32_t first) { drew(c, 3, count, instances, start, base, first); }
-static void Dispatch(Context *c, uint32_t x, uint32_t y, uint32_t z) { drew(c, 4, x, y, z, 0, 0); }
+static void Dispatch(Context *c, uint32_t x, uint32_t y, uint32_t z) { drew(c, 4, x, y, z, 0, 0); NOW.dispatched++; }
 static void GetDevice(Context *c, Thing **device);
 static uint32_t Drawn(void) { uint32_t n = drawn; drawn = 0; return n; }
 static const int *Counter(void) { return &arrived; }
@@ -152,12 +157,35 @@ static Thing *TheQueue(void) { return &queue_object; }
 static uint32_t GetCreationFlags(void *self) { (void)self; return 0; }
 static const void *const device_table[] = { thing_query, thing_more, thing_less, GetCreationFlags };
 static Thing device_object = { device_table, 1 };
-static void GetDevice(Context *c, Thing **device) { (void)c; device_object.count++; *device = &device_object; }
+static void GetDevice(Context *c, Thing **device) { slowly(c); device_object.count++; *device = &device_object; }
 static const mbi_function device_methods[] = { { "QueryInterface", "ipqQ", 0 }, { "AddRef", "Ip", 0 }, { "Release", "Ip", 0 }, { "GetCreationFlags", "Ip", 0 } };
 
 // The third is the first by another address, as engines have it that make an object for each interface.
-static Context contexts[3] = { { table, 0 }, { table, 1 }, { table, 0 } };
-static Context *one(Context *c) { return &contexts[c->type]; }
+static Context contexts[3] = { { table, 0, &now[0], 0 }, { table, 1, &now[1], 0 }, { table, 0, &now[0], 0 } };
+// Contexts that come and go, and the places are used again. Each call of one that is gone counts, as with an engine it would be of memory
+// that isn't there any more.
+static Context passing[8];
+static struct Now passing_now[8];
+static int taken[8], late;
+static uint32_t too_late(Context *c) { (void)c; __atomic_add_fetch(&late, 1, __ATOMIC_SEQ_CST); return 0; }
+static const void *gone[sizeof table / sizeof *table];
+static Context *one(Context *c) { if (!c->count) return &contexts[c->type]; __atomic_add_fetch(&c->count, 1, __ATOMIC_SEQ_CST); return c; }
+static uint32_t Release(Context *c) {
+    if (!c->count) return 1;
+    int left = __atomic_sub_fetch(&c->count, 1, __ATOMIC_SEQ_CST);
+    if (!left) { __atomic_store_n(&c->v, gone, __ATOMIC_SEQ_CST); __atomic_store_n(&taken[c - passing], 0, __ATOMIC_SEQ_CST); }
+    return left;
+}
+static Context *Passing(void) {
+    for (int i = 0;; i = (i + 1) % 8) if (!__atomic_exchange_n(&taken[i], 1, __ATOMIC_SEQ_CST)) {
+        memset(&passing_now[i], 0, sizeof *passing_now);
+        passing[i].type = 0, passing[i].now = &passing_now[i], passing[i].count = 1;
+        __atomic_store_n(&passing[i].v, table, __ATOMIC_SEQ_CST);
+        return &passing[i];
+    }
+}
+static int32_t Dispatched(Context *c) { return NOW.dispatched; }
+static int32_t Late(void) { return __atomic_load_n(&late, __ATOMIC_SEQ_CST); }
 static Context *TheContext(uint32_t type) { return &contexts[type]; }
 static Thing *TheThing(uint32_t i) { things[i].v = thing_table; things[i].count++; return &things[i]; }
 static Thing *TheLock(void) { return &lock_object; }
@@ -177,6 +205,7 @@ static const mbi_export exports[] = {
     { "Refuse", (void *)Refuse, "vO", to_thing, 0 }, { "Between", (void *)Between, "vc", callback, 0 }, { "Nothing", (void *)Nothing, "i", 0, 0 }, { "Arrived", (void *)Arrived, "i", 0, 0 },
     { "Drawn", (void *)Drawn, "I", 0, 0 }, { "Counter", (void *)Counter, "L", 0, 0 }, { "TheSound", (void *)TheSound, "O", to_sound, 0 },
     { "TheList", (void *)TheList, "O", to_list, 0 }, { "TheQueue", (void *)TheQueue, "O", to_queue, 0 },
+    { "Passing", (void *)Passing, "O", to_context, 0 }, { "Dispatched", (void *)Dispatched, "iO", to_context, 0 }, { "Late", (void *)Late, "i", 0, 0 },
 };
 static const mbi_module modules[] = { { "mbicontext.dll", exports, sizeof exports / sizeof *exports, 0 } };
 static const mbi_interface interfaces[7] = {
@@ -188,6 +217,6 @@ static const mbi_interface interfaces[7] = {
     { { 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x72 }, "ID3D12GraphicsCommandList", list_methods, 7 },
     { { 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x72 }, "ID3D12InfoQueue1", queue_methods, 4 },
 };
-static mbi_status attach(const mbi_host *host) { (void)host; return MBI_OK; }
+static mbi_status attach(const mbi_host *host) { (void)host; for (size_t i = 0; i < sizeof gone / sizeof *gone; i++) gone[i] = (const void *)too_late; return MBI_OK; }
 static const mbi_bridge bridge = { MBI_ABI_VERSION, sizeof(mbi_bridge), "context", "1", "AGPL-3.0-only", modules, 1, interfaces, 7, attach, 0 };
 __attribute__((visibility("default"))) const mbi_bridge *mbi_bridge_entry(void) { return &bridge; }

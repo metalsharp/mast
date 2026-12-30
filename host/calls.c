@@ -76,7 +76,8 @@ static int owner_windows;           // its methods have Windows' convention, see
 static uint64_t guard;              // who has SetMultithreadProtected(TRUE)
 static uint32_t turn;               // goes on with each call that may change something
 static int stale;                   // the record has to be emptied before it counts again
-static int pending;                 // a call that changes something began and hasn't ended
+static uint32_t pending;            // the turn of a call that changes something, which began and hasn't ended
+static int held;                    // a thread writes into the record, or gives it to another context
 static uint32_t generation = 1;     // goes on when a context may be a new one at an old address
 static uint32_t owners = 1;         // goes on when the record gets another context: who isn't the one may be the other by a second address
 static uint16_t most[18];           // how many places of each array were ever in use
@@ -94,6 +95,12 @@ static void counts(uint64_t context) {
 }
 // All that isn't known has a value that no argument has.
 #define UNKNOWN 1
+// Only one thread at a time has the record and what says whose it is: a program may have a device for each of its threads. None waits for it,
+// it does without the record then.
+static int hold(void) { return !__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE); }
+static void let(void) { __atomic_store_n(&held, 0, __ATOMIC_RELEASE); }
+// A call that is over, and only this one: another thread may have begun one since.
+static void over(uint32_t its) { __atomic_compare_exchange_n(&pending, &its, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED); }
 static void drop(void) {
     __atomic_add_fetch(&turn, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&stale, 1, __ATOMIC_SEQ_CST);
@@ -379,18 +386,20 @@ static int mine(uint64_t context, const Native *n, int sets) {
     if (last.context != context || last.owners != whose || last.generation != __atomic_load_n(&generation, __ATOMIC_ACQUIRE)) {
         uint64_t object = native_of(context);
         if (!object || !find_getters()) return 0;
-        // The same context by another address would change what the record says unseen.
-        if (owner && identity(object, windows) == owner_identity) { __atomic_store_n(&off, 1, __ATOMIC_RELEASE); drop(); return 0; }
+        // The same context by another address would change what the record says unseen. While the record goes to another context, the identity
+        // may still be of one that is gone, and this one be where that was.
+        if (!hold()) { drop(); return 0; }
+        int same = __atomic_load_n(&owner, __ATOMIC_ACQUIRE) && identity(object, windows) == owner_identity;
+        let();
+        if (same) { __atomic_store_n(&off, 1, __ATOMIC_SEQ_CST); drop(); return 0; }
         last.context = context;
         last.generation = generation;
         last.owners = whose;
         last.immediate = ASKS(windows, uint32_t, (uint64_t), bridge_method(object, type_slot), object) == 0;
     }
     if (!sets || !last.immediate || (owner && ++streak < 16)) return 0;
-    // Not while another thread writes into the record: it looks for the owner once it has said so.
-    uint64_t none = 0;
-    __atomic_store_n(&owner, 0, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&pending, __ATOMIC_SEQ_CST) || !__atomic_compare_exchange_n(&owner, &none, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 0;
+    if (!hold()) return 0;
+    __atomic_store_n(&owner, 1, __ATOMIC_SEQ_CST);
     drop();
     owner_native = native_of(context);
     owner_identity = identity(owner_native, windows);
@@ -399,6 +408,7 @@ static int mine(uint64_t context, const Native *n, int sets) {
     __atomic_store_n(&calls_on, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&owners, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&owner, context, __ATOMIC_SEQ_CST);
+    let();
     return 1;
 }
 
@@ -502,7 +512,7 @@ static void tire(int set) {
 }
 
 void calls_begin(Crossing *c, const Native *n, const uint64_t *arguments) {
-    c->what = 0;
+    c->what = c->turn = 0;
     // The lists of draws are there even if the record is given up.
     if (n->call == CALL_GUARDS && (uint32_t)arguments[1] && record) leave_rings();
     if (__atomic_load_n(&off, __ATOMIC_ACQUIRE)) return;
@@ -510,7 +520,7 @@ void calls_begin(Crossing *c, const Native *n, const uint64_t *arguments) {
     case CALL_FORGETS: if (calls_on) forget(); c->what = CALL_FORGETS + 1; return;
     case CALL_GUARDS:
         // With two that say so it stays as it is for good.
-        if ((uint32_t)arguments[1]) { if (guard && guard != arguments[0]) off = 1; guard = arguments[0]; }
+        if ((uint32_t)arguments[1]) { if (guard && guard != arguments[0]) __atomic_store_n(&off, 1, __ATOMIC_SEQ_CST); guard = arguments[0]; }
         else if (guard == arguments[0]) guard = 0;
         if (calls_on) forget();
         return;
@@ -519,24 +529,28 @@ void calls_begin(Crossing *c, const Native *n, const uint64_t *arguments) {
     if (__atomic_load_n(&guard, __ATOMIC_ACQUIRE) || !mine(arguments[0], n, n->call >= CALL_SETS)) return;
     c->what = n->call;
     // What an earlier call did that never came back, because the program went on elsewhere, isn't known. Or this is one in another.
-    if (pending) stale = 1;
-    __atomic_store_n(&pending, 1, __ATOMIC_RELEASE);
-    if (n->call >= CALL_SETS && !take(c, n->call - CALL_SETS, arguments)) c->what = CALL_DROPS;
     c->turn = __atomic_add_fetch(&turn, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&owner, __ATOMIC_SEQ_CST) != arguments[0]) { c->what = 0; pending = 0; return; }
+    if (__atomic_exchange_n(&pending, c->turn, __ATOMIC_SEQ_CST)) stale = 1;
+    if (n->call >= CALL_SETS && !take(c, n->call - CALL_SETS, arguments)) c->what = CALL_DROPS;
+    if (__atomic_load_n(&owner, __ATOMIC_SEQ_CST) != arguments[0]) { c->what = 0; over(c->turn); return; }
     if (bridge_narrow) *(uint32_t *)record = 0; else *(uint64_t *)record = 0;
 }
 void calls_end(Crossing *c, const uint64_t *arguments) {
     if (!c->what) return;
     if (c->what == CALL_FORGETS + 1) { if (calls_on) forget(); return; }
-    if (c->what == CALL_DROPS || __atomic_load_n(&turn, __ATOMIC_SEQ_CST) != c->turn) { if (calls_on) drop(); __atomic_store_n(&pending, 0, __ATOMIC_RELEASE); return; }
+    // The record is still this context's if nothing came in between, and nobody gives it to another while it is held.
+    // Once all calls go to the engine nobody keeps the record any more, so a call that began before must not make it count.
+    int has = c->what != CALL_DROPS && !__atomic_load_n(&off, __ATOMIC_SEQ_CST) && hold();
+    if (!has || __atomic_load_n(&turn, __ATOMIC_SEQ_CST) != c->turn) { if (calls_on) drop(); if (has) let(); over(c->turn); return; }
     if (__atomic_load_n(&stale, __ATOMIC_RELAXED)) { stale = 0; empty(); }
-    if (c->what >= CALL_SETS) { write_down(c, c->what - CALL_SETS); tire(c->what - CALL_SETS); }
+    // Another thread's call may have sent this kind to sleep since this one began: then the next ones aren't seen, and the record has none.
+    if (c->what >= CALL_SETS) { if (!__atomic_load_n(&calls_sleep[c->what - CALL_SETS], __ATOMIC_RELAXED)) { write_down(c, c->what - CALL_SETS); tire(c->what - CALL_SETS); } }
     else if (c->what == CALL_CUTS) empty_inputs();
     else empty_places(SET_BUFFERS + c->what - CALL_BUFFERS);
     counts(arguments[0]);
     // Another thread's call that may change something came in between.
     if (__atomic_load_n(&turn, __ATOMIC_SEQ_CST) != c->turn) drop();
-    __atomic_store_n(&pending, 0, __ATOMIC_RELEASE);
+    let();
+    over(c->turn);
 }
 #endif

@@ -23,6 +23,8 @@ __declspec(dllimport) Thing *WINAPI TheThing(uint32_t i), *WINAPI TheLock(void),
 __declspec(dllimport) int32_t WINAPI Arrived(void), WINAPI Nothing(void);
 __declspec(dllimport) uint32_t WINAPI Drawn(void);
 __declspec(dllimport) uint64_t WINAPI Counter(void);
+__declspec(dllimport) Context *WINAPI Passing(void);
+__declspec(dllimport) int32_t WINAPI Dispatched(Context *c), WINAPI Late(void);
 __declspec(dllimport) void WINAPI Refuse(Thing *a), WINAPI Between(void (WINAPI *f)(void));
 
 typedef struct List List;
@@ -219,6 +221,35 @@ static void lists(void) {
     q->v->RegisterMessageCallback(q, NULL);
 }
 
+// Threads that each make a context of their own, use it and let it go, as programs with several devices do. What the others do meanwhile
+// changes nothing of it: each setting is what was set last, each dispatch arrives there, and none is asked for anything once it is gone.
+static LONG lost, other_setting;
+static DWORD WINAPI passes(void *of) {
+    static const int which[] = { 0, 5, 17, 23, 26 };
+    for (int i = 0; i < 1500; i++) {
+        Context *mine = Passing();
+        int made = 0;
+        for (int k = 0; k < 24; k++) {
+            int at = which[k % 5], value = (k / 5 + (int)(intptr_t)of) & 1;
+            for (int again = 0; again < 6; again++) set(mine, at, value);
+            if (!is(mine, at, value)) InterlockedIncrement(&other_setting);
+            if (k % 3 == 0) { mine->v->Dispatch(mine, 1, 1, 1); made++; }
+        }
+        if (Dispatched(mine) != made) InterlockedIncrement(&lost);
+        mine->v->Release(mine);
+    }
+    return 0;
+}
+static void several(void) {
+    HANDLE threads[4];
+    for (int i = 0; i < 4; i++) threads[i] = CreateThread(NULL, 0, passes, (void *)(intptr_t)i, 0, NULL);
+    WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+    for (int i = 0; i < 4; i++) CloseHandle(threads[i]);
+    every(Late(), 0, "calls of a context that is gone");
+    every(lost, 0, "contexts of several threads that miss a dispatch");
+    every(other_setting, 0, "settings of several threads' contexts that are not what was set");
+}
+
 int main(int count, char **given) {
     all = count > 1 && !strcmp(given[1], "all");
     each = count > 1;
@@ -332,6 +363,7 @@ int main(int count, char **given) {
     for (int i = 0; i < 100; i++) set(c, 0, 0);
     few(Arrived(), "calls when that is over");
     draws();
+    several();
     // The same context by another address, which this thread saw while no context had the record, and another thread went on with the first:
     // what is set there counts too.
     Nothing();

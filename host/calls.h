@@ -41,9 +41,9 @@ static inline int calls_matter(uint8_t call) {
     if (call == CALL_KEEPS || call >= CALL_DRAWS) return 0;
     if (call < CALL_SETS) return 1;
     int left = __atomic_load_n(&calls_sleep[call - CALL_SETS], __ATOMIC_RELAXED);
-    if (!left) return 1;
-    __atomic_store_n(&calls_sleep[call - CALL_SETS], left - 1, __ATOMIC_RELAXED);
-    return 0;
+    // Down to 0 and never up again from here, whatever other threads do: a kind that sleeps while the record has it would change unseen.
+    while (left) if (__atomic_compare_exchange_n(&calls_sleep[call - CALL_SETS], &left, left - 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
+    return 1;
 }
 uint8_t calls_kind(const char *module, const char *name);
 // Before every call of a native function, without the runtime's lock: the draws that wait go first if it could tell. `first` is the program's
