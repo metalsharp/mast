@@ -85,11 +85,16 @@ One `mast-linux` process holds both halves in the same LKD task and the same add
   the PE executable region beside the starter, `libc.so.6`, `ld-linux` and `libwine.so.1`.
 - System calls are split by number: `0x4D2...` the starter's call, `0x8000...` Mast's API, `0x4D0...` graphics
   libraries, everything else LKD. The test program ends with Linux's own `exit` (60), which LKD answers.
-- `tests/linux/win.py` writes the test PE; `tests/linux/run.sh` runs it (`win hello`, `win maps`).
+- Mast's runtime is linked in (`build/runtime.o`, when present) and its own exported API wrappers run in the process:
+  the test PE calls `MulDiv` by its number (`0x80000000 | 985`, as `build/thunks.s` gives it, first argument in R10 as
+  Mast's stubs put it since the `syscall` instruction overwrites RCX) and the Rattle-built runtime answers 32. The
+  thread's first `0x2000` bytes are its runtime thread record, as on `mast-host`.
+- `tests/linux/win.py` writes the test PE; `tests/linux/run.sh` runs it (`win hello`, `win maps`, `win runtime`).
 
-Still placeholder: the API numbers the test PE calls are answered by a few lines in `linux/windows/win.c` (1 prints a
-line, 2 prints the maps). The next step is to link Mast's runtime and `host/dispatch.s` in place of them, so
-`WriteFile` and `ExitProcess` are Mast's own, with the PE loaded by `pe.rt`/`image.rt` and Mast's stub DLLs mapped too.
+Still placeholder: the two other API numbers the test PE calls are answered by a few lines in `linux/windows/win.c`
+(1 prints a line, 2 prints the maps). Next: the host the runtime asks the system through — memory, threads, files and
+clocks over LKD (in place of `host/tape.c`'s Mac implementations) plus `host/dispatch.s` for the API table, so the PE
+is loaded by `pe.rt`/`image.rt` with Mast's stub DLLs and `WriteFile`/`ExitProcess` are Mast's own.
 Then: a window and Direct3D through Mast's bridges, then a game's launcher, then EAC's Linux module.
 
 ## Open questions to test first

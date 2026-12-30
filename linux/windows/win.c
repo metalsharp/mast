@@ -17,6 +17,14 @@
 
 int64_t lkd_dispatch(lkd_task *task, const lkd_sysreq *request);
 
+// Mast's runtime, built by tools/quick.py or Rattle. In this first step only its own API wrappers are called, and only one
+// that needs nothing of the Mac; the rest of its functions come with the host below, see docs/windows-on-linux.md.
+extern uint64_t mast_k_base_MulDiv(uint64_t t, uint64_t a, uint64_t b, uint64_t c) __attribute__((weak_import));
+
+// Where the runtime's records of the process and its scratch space are, in the thread record at runtime/src/state.rt's offsets.
+static uint8_t process_space[0x4000] __attribute__((aligned(16)));
+static uint8_t scratch_space[0x40000] __attribute__((aligned(16)));
+
 #define PAGE 0x1000ull
 #define DOWN(x) ((x) & ~(PAGE - 1))
 #define UP(x) DOWN((x) + PAGE - 1)
@@ -119,6 +127,9 @@ int win_load(struct thread *t, uint64_t path_at) {
     if (file >= 0) call(t, LKD_NR_close, (uint64_t)file, 0, 0, 0, 0, 0);
     if (r) return r;
     registers_reset(t);
+    // The runtime's fields of the thread record: the thread's own 0x2000 bytes are its record, as on mast-host.
+    WORD(t, 0x300) = (uint64_t)(uintptr_t)process_space;                          // THREAD_PROCESS
+    WORD(t, 0x350) = (uint64_t)(uintptr_t)(scratch_space + sizeof scratch_space);  // THREAD_SCRATCH
     uint64_t top = (uint64_t)stack + 0x100000 - 0x100;
     t->cpu[RSP] = top & ~0xFull;
     WORD(t, CPU_RIP) = h.base + h.entry;
@@ -155,9 +166,16 @@ static int map_dump(struct thread *t) {
     return 0;
 }
 
-// Answers one call of the prototype API from the task's registers. 1 if it was one, 0 if not.
+// Answers one call of Mast's API from the task's registers. 1 if it was one, 0 if not.
 int win_call(struct thread *t) {
     uint64_t *r = t->cpu;
+    // The runtime's own API wrapper, by the number that build/thunks.s gives MulDiv: 0x80000000 | 985. As Mast's stubs
+    // do, the program puts the first argument in R10 (the syscall instruction itself overwrites RCX), then RDX and R8, and
+    // the thread record is the thread's own first 0x2000 bytes.
+    if (r[RAX] == 0x800003D9u && mast_k_base_MulDiv) {
+        r[RAX] = mast_k_base_MulDiv((uint64_t)(uintptr_t)t, r[10], r[RDX], r[8]);
+        return 1;
+    }
     switch (r[RAX] & 0x7FFFFFFF) {
     case 1: {
         static const char line[] = "hello from a Windows program under Mast's Linux engine\n";

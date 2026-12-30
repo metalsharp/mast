@@ -78,6 +78,7 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
     echo "uname|20|x86_64 GNU/Linux|uname -a"
     echo "win hello|40|hello from a Windows program|./hello.exe"
     echo "win maps|40|mast-win-starter|./hello.exe"
+    echo "win runtime|40||./hello.exe"
     echo "wine|40||./wine"
     echo "shell|40|100000 100000|sh ./shell.sh"
     for name in click gl vulkan cube gears sound d3d9 d3d11 d3d12 sdl; do echo "$name|40||sh ./desktop.sh $name"; done
