@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "linux.h"
+#include "win.h"
 #include "calls.h"
 #include "task.h"
 #include "mm.h"
@@ -257,6 +258,15 @@ static void graphics_load(void) {
 
 static void system_call(struct thread *t) {
     uint64_t *r = t->cpu;
+    if (r[RAX] == MAST_WIN_BEGIN) {
+        // A Windows program's first half, linux/windows/starter.c, hands this thread to the Windows program's entry.
+        int r0 = win_load(t, r[RDI]);
+        if (!r0) return;
+        r[RAX] = (uint64_t)(int64_t)r0;
+        return;
+    }
+    // The top bit set is Mast's API, answered by Mast's runtime; ordinary numbers are Linux's, answered by LKD.
+    if (r[RAX] >= 0x80000000u && win_call(t)) return;
     if (r[RAX] >= FIRST_CALL && r[RAX] < FIRST_CALL + 0x100000) {
         if (!graphics) graphics_load();
         graphics->call(r, (uint32_t)r[RAX]);
@@ -496,8 +506,8 @@ int main(int argc, char **argv) {
         setenv("MAST_LINUX_PAGES", "1", 1);
         start_again(argv);
     }
-    static char *given[1040];
-    int count = 0, i = 1, again = argc > 1 && !strcmp(argv[1], "--again");
+    static char *given[1040], *win_args[3];
+    int count = 0, i = 1, again = argc > 1 && !strcmp(argv[1], "--again"), windows = 0, libraries = 0;
     const char *folder = NULL;
     if (!again) {
         unsetenv("MAST_LINUX_SHARED");
@@ -505,6 +515,7 @@ int main(int argc, char **argv) {
         unsetenv("MAST_LINUX_READ_ONLY");
         for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
             if (!strcmp(argv[i], "--read-only")) setenv("MAST_LINUX_READ_ONLY", "1", 1);
+            else if (!strcmp(argv[i], "--win")) windows = 1;
             else if (i + 1 >= argc) break;
             else if (!strcmp(argv[i], "--root")) setenv("MAST_LINUX_ROOT", argv[++i], 1);
             else if (!strcmp(argv[i], "--share")) add("MAST_LINUX_SHARED", argv[++i]);
@@ -513,12 +524,12 @@ int main(int argc, char **argv) {
             else break;
         }
         if (i >= argc || !strncmp(argv[i], "--", 2))
-            linux_end(2, "usage: mast-linux [--root FOLDER [--read-only]] [--share PATH[=FOLDER]]... [--folder PATH] [--set NAME=VALUE]... PROGRAM [ARGUMENT]...");
+            linux_end(2, "usage: mast-linux [--root FOLDER [--read-only]] [--share PATH[=FOLDER]]... [--folder PATH] [--set NAME=VALUE]... [--win] PROGRAM [ARGUMENT]...");
         char first[16];
         snprintf(first, sizeof first, "%d", getpid());
         setenv("MAST_LINUX_FIRST", first, 1);
         unsetenv("MAST_LINUX_DESKTOP");
-        int libraries = session_libraries(share);
+        libraries = session_libraries(share);
         if (!getenv("MAST_LINUX_NO_DESKTOP") && session_begin(share)) {
             count = also_given(given, count, "DISPLAY=:0");
             count = also_given(given, count, "PULSE_SERVER=unix:/run/mast/sound/native");
@@ -544,6 +555,13 @@ int main(int argc, char **argv) {
             if (asprintf(&all, "LD_PRELOAD=/run/mast/lib/libwine.so.1%s%s", k < count ? ":" : "", k < count ? given[k] + 11 : "") < 0) linux_end(126, "no memory");
             given[k] = all;
             if (k == count) count++;
+        }
+        if (windows) {
+            // A Windows program starts with the Linux half, linux/windows/starter.c, which gives it this process and memory.
+            if (!libraries) linux_end(126, "--win needs the Linux engine's libraries");
+            win_args[0] = (char *)"mast-win-starter";
+            win_args[1] = argv[i];
+            win_args[2] = NULL;
         }
     }
     need_order();
@@ -592,9 +610,11 @@ int main(int argc, char **argv) {
     // LKD keeps `cwd` of the specification for nobody.
     if (folder && (r = lkd_fsctx_restore(t->task, folder, "/", 022)) < 0) linux_end(126, "%s is no folder that the program sees", folder);
     if ((r = lkd_fs_install_stdio(t->task)) < 0) linux_end(126, "no standard input and output (%d)", r);
+    const char *load_path = windows ? "/run/mast/lib/mast-win-starter" : argv[i];
+    char **load_args = windows ? win_args : &argv[i];
     lkd_exec_image image;
-    r = lkd_exec_prepare(t->task, argv[i], &argv[i], given, &image);
-    if (r) linux_end(r == -LX_ENOENT ? 127 : 126, "%s: %s", argv[i], r == -LX_ENOENT ? "there is no such program" : r == -LX_ENOEXEC ? "that is no program for x86-64 Linux" : "it can't be started");
+    r = lkd_exec_prepare(t->task, load_path, load_args, given, &image);
+    if (r) linux_end(r == -LX_ENOENT ? 127 : 126, "%s: %s", windows ? argv[i] : load_path, r == -LX_ENOENT ? "there is no such program" : r == -LX_ENOEXEC ? "that is no program for x86-64 Linux" : "it can't be started");
     strlcpy(program, image.guest_path, sizeof program);
     r = load_program(t, image.guest_path, image.original_path ? image.original_path : image.guest_path, image.argv, image.envp);
     if (r) linux_end(126, "%s can't be loaded (%d)", image.guest_path, r);

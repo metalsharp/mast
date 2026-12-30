@@ -38,6 +38,7 @@ compile() { # LKD's: NAME, without a C library or with glibc
 }
 export -f compile
 cp "$here/shell.sh" "$here/desktop.sh" "$out/"
+python3 "$here/win.py" "$out/hello.exe"
 [ -z "${MAST_LINUX_SDL:-}" ] || cp "$MAST_LINUX_SDL" "$out/libSDL3.so.0"
 # w39 goes to 32-bit code, which Mast has only in Windows programs. w25 are about LKD's own runner.
 all=$(ls "$cases"/elf-x86_64/src/w*.c | grep -v w39_)
@@ -75,6 +76,8 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
     echo "pads|40||./pad pads.txt"
     echo "udev|40||./pad udev.txt udev"
     echo "uname|20|x86_64 GNU/Linux|uname -a"
+    echo "win hello|40|hello from a Windows program|./hello.exe"
+    echo "win maps|40|mast-win-starter|./hello.exe"
     echo "wine|40||./wine"
     echo "shell|40|100000 100000|sh ./shell.sh"
     for name in click gl vulkan cube gears sound d3d9 d3d11 d3d12 sdl; do echo "$name|40||sh ./desktop.sh $name"; done

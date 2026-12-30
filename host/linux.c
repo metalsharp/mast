@@ -25,6 +25,16 @@ static int is_elf(const char *path) {
     close(file);
     return is;
 }
+// A program of Windows', which the Linux engine runs on Mast's own runtime, see docs/windows-on-linux.md.
+static int is_pe(const char *path) {
+    char begin[2];
+    int file = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK), is = 0;
+    if (file < 0) return 0;
+    struct stat s;
+    if (!fstat(file, &s) && S_ISREG(s.st_mode)) is = pread(file, begin, 2, 0) == 2 && !memcmp(begin, "MZ", 2);
+    close(file);
+    return is;
+}
 // Whether the folder with Linux's files has something there. Links in it are for a program that has the folder as /, so none is followed.
 static int in_root(const char *root, const char *path) {
     char all[PATH_MAX];
@@ -66,9 +76,11 @@ int64_t mast_linux_run(const char *framework, const char *const *arguments, cons
         else if (*program == '/' && in_root(real_root, program)) file = program;
     }
     // A file of the Mac's: the program sees the folder that has it, in its place.
+    int windows = 0;
     if (!file) {
         if (!realpath(program, real)) return refused(program, "there is no such program", 127);
-        if (!is_elf(real)) return refused(program, "that is no program for Linux", 126);
+        windows = is_pe(real);
+        if (!windows && !is_elf(real)) return refused(program, "that is no program for Linux", 126);
         file = real;
         if (linux_root) {
             snprintf(name, sizeof name, "%s", real);
@@ -111,6 +123,7 @@ int64_t mast_linux_run(const char *framework, const char *const *arguments, cons
     for (size_t i = 0; i < set; i++)
         if (!is_named(variables, usual[i])) { a[n++] = "--set"; a[n++] = usual[i]; }
     for (size_t i = 0; i < given; i++) { a[n++] = "--set"; a[n++] = variables[i]; }
+    if (windows) a[n++] = "--win";
     a[n++] = file;
     for (size_t i = 1; i < many; i++) a[n++] = arguments[i];
     if (flags & 1) setenv("LKD_TRACE", "1", 1);
