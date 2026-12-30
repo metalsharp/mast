@@ -53,7 +53,9 @@ Lenter:
     bl _os_set_custom_x18_abi_enabled
     ldr x18, [x19, #0x308]
     mov x9, #1
-    str x9, [x19, #E_RUNS]
+    mov x10, #E_RUNS
+    add x10, x19, x10
+    stlr x9, [x10]
 // From here until the program's code runs, a signal that wants the thread to stop sends it to Lagain, and nothing of its records
 // has changed.
 .globl _mast_ec_enters
@@ -263,6 +265,7 @@ _mast_ec_again:
 // Out of the program's code: the host's stack, its way to round, and x18 as the Mac has it. The thread is in x19.
 .macro out
     str xzr, [x19, #E_RUNS]
+    dmb ish
     ldr x9, [x19, #E_HOST]
     mov sp, x9
     mov x29, sp

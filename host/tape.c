@@ -20,6 +20,7 @@
 // chunks of OPEN bytes packed with LZ4, each after its size and its packed size.
 
 #include "host/tape.h"
+#include "host/state.h"
 
 #include <arpa/inet.h>
 #include <compression.h>
@@ -586,10 +587,16 @@ u64 x86_host_clock_page(u64 state, u64 page) {
         if (now - last >= 500000 && atomic_compare_exchange_strong(&written, &last, now)) mast_write_clocks(page);
         return 0;
     }
+    uint64_t was = *(volatile uint64_t *)(state + THREAD_IN_GUEST);
+    if (was == 1) __atomic_store_n((uint64_t *)(state + THREAD_IN_GUEST), 2, __ATOMIC_RELEASE);
     mast_runtime_lock();
     mast_clock_page(state, page);
     atomic_store_explicit(&written, now, memory_order_release);
     mast_runtime_unlock();
+    if (was == 1) {
+        __atomic_store_n((uint64_t *)(state + THREAD_IN_GUEST), 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
     return 0;
 }
 

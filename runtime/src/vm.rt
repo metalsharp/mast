@@ -404,15 +404,67 @@ fn make_parts<S: Vm>(s: &S, at: u64, size: u64) {
     let mut here = at;
     while here < at + size { make_part(s.t(PAGES), here); here = part_end(here, at + size); }
 }
+fn host_prot(value: u64) -> u64 {
+    if value & COMMITTED_PAGE == 0 || value & GUARD != 0 || value & (READ | EXECUTE) == 0 { 0 } else if value & WRITE != 0 { READ | WRITE } else { READ }
+}
 fn set_like_pages<S: Vm>(s: &S, at: u64, size: u64, value: u64, done: bool) {
     make_parts(s, at, size);
-    let mut here;
+    if !s.mixed() || done {
+        let mut here;
+        if !s.rights(at, size, value) {
+            if has_code(s.t(PAGES), at, size) { s.forget_code(at, size); }
+            here = at;
+            while here < at + size { set_page(s.t(PAGES), here, value); here += 4096; }
+        }
+        if done { s.table_changed(at, size); } else { s.guard(at, size, value); }
+        return;
+    }
+    let new_prot = host_prot(value);
+    let mut tightened = false;
+    let mut had_uncommitted = false;
+    if new_prot == READ | WRITE {
+        let mut here = at;
+        let mut widened = false;
+        while here < at + size {
+            if host_prot(page(s.t(PAGES), here)) < READ | WRITE { widened = true; break; }
+            here += 4096;
+        }
+        if widened { s.host_guard(at, size, value); }
+    } else if new_prot == READ {
+        let mut here = at;
+        while here < at + size {
+            let old = host_prot(page(s.t(PAGES), here));
+            if old == 0 {
+                let sub_start = here;
+                here += 4096;
+                while here < at + size && host_prot(page(s.t(PAGES), here)) == 0 { here += 4096; }
+                s.host_guard(sub_start, here - sub_start, value);
+            } else {
+                if old == READ | WRITE { tightened = true; }
+                here += 4096;
+            }
+        }
+    } else {
+        let mut here = at;
+        while here < at + size {
+            let p = page(s.t(PAGES), here);
+            if host_prot(p) > 0 { tightened = true; }
+            if p & COMMITTED_PAGE == 0 { had_uncommitted = true; }
+            here += 4096;
+        }
+    }
     if !s.rights(at, size, value) {
         if has_code(s.t(PAGES), at, size) { s.forget_code(at, size); }
-        here = at;
+        let mut here = at;
         while here < at + size { set_page(s.t(PAGES), here, value); here += 4096; }
     }
-    if done { s.table_changed(at, size); } else { s.guard(at, size, value); }
+    s.table_changed(at, size);
+    if tightened {
+        s.quiesce_x86();
+        s.host_guard(at, size, value);
+    } else if new_prot == 0 && had_uncommitted {
+        s.host_guard(at, size, value);
+    }
 }
 
 // Pages of ARM64EC code, see `ec`. The translator goes by the table of pages, and so none of these has EXECUTE there: the program's own
@@ -451,16 +503,19 @@ pub fn make_ec<S: Vm>(s: &S, at: u64, size: u64, protect: u64) {
 }
 fn set_ec_pages<S: Vm>(s: &S, at: u64, size: u64, value: u64) {
     let (run, write) = (value & EXECUTE != 0, value & WRITE != 0);
+    let mut was_made = false;
     let mut here = at;
     while here < at + size {
         // What was given back is the Mac's already.
-        if value & COMMITTED_PAGE != 0 && ec_bit(s, MADE, here) { s.ec_data(here, 4096); }
+        if value & COMMITTED_PAGE != 0 && ec_bit(s, MADE, here) { s.ec_data(here, 4096); was_made = true; }
         set_ec_bit(s, MADE, here, false);
         set_ec_bit(s, MAY_RUN, here, run);
         set_ec_bit(s, MAY_WRITE, here, write);
         here += 4096;
     }
-    set_like_pages(s, at, size, value & if write { !EXECUTE } else { !(EXECUTE | ONLY_EXECUTE) }, false);
+    let masked = value & if write { !EXECUTE } else { !(EXECUTE | ONLY_EXECUTE) };
+    set_like_pages(s, at, size, masked, false);
+    if was_made && host_prot(masked) < READ | WRITE { s.host_guard(at, size, masked); }
     // One that can be written, too, is made to run when it does.
     if run && !write && value & GUARD == 0 { close_ec(s, at, size); }
 }
@@ -845,6 +900,7 @@ pub fn release_alone<S: Sys>(s: &S, at: u64, size: u64, kind: u64) -> Option<(u6
     let had = committed_in(s.t(PAGES), base, base + length);
     set_pages(s, base, length, 0, true);
     if kind == MEM_RELEASE { mark_ec(s, base, length, false); }
+    if s.mixed() && (open || had != 0) { s.quiesce_x86(); }
     s.let_lock_go();
     // Pages that weren't there have nothing to give back.
     if open && kind == MEM_DECOMMIT { if had != 0 { s.renew(base, length); } } else if open || had != 0 { s.decommit(base, length); }
@@ -1055,6 +1111,7 @@ fn clear_pages<S: Vm>(s: &S, at: u64, size: u64) {
 }
 fn drop_pages<S: Vm>(s: &S, at: u64, size: u64) {
     clear_pages(s, at, size);
+    if s.mixed() { s.quiesce_x86(); }
     s.decommit(at, size);
     if at + size > s.p(GIVEN_BACK) { s.set_p(GIVEN_BACK, at + size); }
 }
@@ -1306,8 +1363,14 @@ pub fn grow<S: Vm>(s: &S, at: u64) -> bool {
     if at < s.t(STACK_LOW) || at >= s.t(STACK_HIGH) || page(s.t(PAGES), page_at) & GUARD == 0 { return false; }
     enter(s);
     let _ = own(s, page_at);
-    set_page(s.t(PAGES), page_at, READ | WRITE | COMMITTED_PAGE);
-    s.guard(page_at, 4096, READ | WRITE | COMMITTED_PAGE);
+    if s.mixed() {
+        s.host_guard(page_at, 4096, READ | WRITE | COMMITTED_PAGE);
+        set_page(s.t(PAGES), page_at, READ | WRITE | COMMITTED_PAGE);
+        s.table_changed(page_at, 4096);
+    } else {
+        set_page(s.t(PAGES), page_at, READ | WRITE | COMMITTED_PAGE);
+        s.guard(page_at, 4096, READ | WRITE | COMMITTED_PAGE);
+    }
     let next = page_at - 4096;
     // The last page stays out of reach.
     let good = next > s.t(STACK_LOW) && commit(s, next, 4096, READ | WRITE | GUARD | COMMITTED_PAGE);
@@ -1324,8 +1387,14 @@ pub fn unguard<S: Vm>(s: &S, at: u64) -> bool {
     let value = page(s.t(PAGES), at);
     let had = value & GUARD != 0;
     if had {
-        set_page(s.t(PAGES), at, value & !GUARD);
-        s.guard(at & !0xFFF, 4096, value & !GUARD);
+        if s.mixed() {
+            s.host_guard(at & !0xFFF, 4096, value & !GUARD);
+            set_page(s.t(PAGES), at, value & !GUARD);
+            s.table_changed(at & !0xFFF, 4096);
+        } else {
+            set_page(s.t(PAGES), at, value & !GUARD);
+            s.guard(at & !0xFFF, 4096, value & !GUARD);
+        }
     }
     leave(s);
     had

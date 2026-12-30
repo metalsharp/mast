@@ -51,6 +51,10 @@ pub fn reserve_free(at: u64, size: u64) -> bool {
 /// Memory of the host's that costs nothing before it is touched.
 pub fn large(size: u64) -> u64 { host::mmap(0, size, READ_WRITE, PRIVATE | NORESERVE | ANONYMOUS, FAILED, 0) }
 
+fn allowed_of(value: u64) -> u64 {
+    if value & vm::COMMITTED_PAGE == 0 || value & vm::GUARD != 0 || value & (READ | vm::EXECUTE) == 0 { 0 } else if value & WRITE != 0 { READ_WRITE } else { 1 }
+}
+
 impl Vm for Mac {
     fn commit(&self, at: u64, size: u64) -> bool { host::mprotect(at, size, READ_WRITE) & 0xFFFFFFFF == 0 }
     fn decommit(&self, at: u64, size: u64) { reserve(at, size); }
@@ -70,7 +74,41 @@ impl Vm for Mac {
         if !self.arm() && !self.mixed() { return; }
         // PROT_READ and PROT_WRITE. What may run is made to when it does.
         let allowed = if value & vm::COMMITTED_PAGE == 0 || value & vm::GUARD != 0 || value & (READ | vm::EXECUTE) == 0 { 0 } else if value & WRITE != 0 { READ_WRITE } else { 1 };
+        if self.mixed() && allowed != READ_WRITE { self.quiesce_x86(); }
         host::mprotect(at, size, allowed);
+    }
+    fn host_guard(&self, at: u64, size: u64, value: u64) {
+        if !self.arm() && !self.mixed() { return; }
+        // PROT_READ and PROT_WRITE. What may run is made to when it does.
+        host::mprotect(at, size, allowed_of(value));
+    }
+    fn quiesce_x86(&self) {
+        if !self.mixed() { return; }
+        let me = self.thread();
+        let at = me + SAFEPOINT;
+        let v = peek(at);
+        let _ = self.exchange(at, 8, v, v);
+        let mut waited = false;
+        loop {
+            let mut busy = false;
+            let mut t = self.p(THREADS);
+            while t != 0 {
+                if t != me && peek(t + IN_GUEST) == 1 && peek(t + E_RUNS) == 0 {
+                    if peek(t + SAFEPOINT) == 0 { poke(t + SAFEPOINT, 1); }
+                    busy = true;
+                }
+                t = peek(t + NEXT_THREAD);
+            }
+            if !busy {
+                if waited {
+                    let v = peek(at);
+                    let _ = self.exchange(at, 8, v, v);
+                }
+                return;
+            }
+            waited = true;
+            self.pause();
+        }
     }
     // Translated code looks at a table of its own first.
     fn table_changed(&self, at: u64, size: u64) { if !self.arm() { host::x86_plain(self.thread, at, size); } }

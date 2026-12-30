@@ -116,6 +116,7 @@ if wanted ec; then
         && MAST_BRIDGE_FOLDER="$out/bridge/bridges" try "ARM64EC: a DLL that comes late" "$out/ec/late/late.exe" || failed=$((failed + 1))
     mkdir -p "$out/ec/freed" && "$tools/arm64ec-w64-mingw32-clang" -O1 -Wall -shared -DDLL tests/arm/ec/freed.c -o "$out/ec/freed/freed.dll" \
         && "$tools/x86_64-w64-mingw32-clang" -O1 -Wall tests/arm/ec/freed.c -o "$out/ec/freed/freed.exe" && try "ARM64EC: memory that was freed before such code came" "$out/ec/freed/freed.exe" || failed=$((failed + 1))
+    "$tools/arm64ec-w64-mingw32-clang" -O1 -Wall tests/arm/ec/protect.c -o "$out/ec/protect.exe" && try "ARM64EC: x86-64 writes while VirtualProtect tightens pages" "$out/ec/protect.exe" || failed=$((failed + 1))
 fi
 
 if wanted quick; then
