@@ -100,9 +100,15 @@ One `mast-linux` process holds both halves in the same LKD task and the same add
   runtime's files go through LKD's VFS too. `linux/build.sh` renames `mprotect` and `mincore` in its copy of
   `runtime.o` (with `llvm-objcopy`): LKD's own code calls the Mac's `mprotect` for its host pages, so the runtime's
   calls take `mast_win_mprotect` and `mast_win_mincore` instead.
+- `mast_own_places` gives the Windows `PLACES` inside LKD's window (programs at `0x200000000000`, allocations at
+  `0x201000000000`, libraries at `0x242000000000`, Windows' own programs at `0x244000000000`; none below 4 GB, where the
+  starter and glibc live), maps them `PROT_NONE` through LKD, and puts a `KUSER_SHARED_DATA` page at `0x7FFE0000` when
+  the low 4 GB take it. The runtime lock, `mast_set_first_thread`, `mast_many_files`, `mast_lock_word`, `tape_yield`,
+  `tape_wake` and `tape_confine` (no sandbox) have first answers; threads are next.
 - The test PE also calls `lstrlenW` (reads the guest's memory through the runtime's span and `mast_span_quick`),
-  `GetCurrentProcessId` (the host's `tape_getpid`) and `GetTickCount64` (the host's `tape_clock`); exit code 0 means
-  all answers are right.
+  `GetCurrentProcessId` (the host's `tape_getpid`) and `GetTickCount64` (the host's `tape_clock`); the milestone's number
+  `0x4D300003` checks the host's memory (a page mapped in the programs place, written, made read-only, unmapped).
+  Exit code 0 means all answers are right.
 - `tests/linux/win.py` writes the test PE; `tests/linux/run.sh` runs it (`win hello`, `win maps`, `win runtime`).
 
 Still placeholder: the two milestone numbers are answered by a few lines in `linux/windows/win.c`, and many of the

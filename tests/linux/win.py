@@ -32,6 +32,13 @@ def code():
     b += b"\x0F\x94\xC0"                             # sete al
     b += b"\x0F\xB6\xC0"                             # movzx eax, al
     b += b"\x01\xC7"                                 # add edi, eax
+    # The host's memory: the milestone's number 0x4D300003 maps a page at its place, writes and reads it, protects and
+    # gives it back (linux/windows/win.c's memory_test); 0 means all held.
+    b += b"\xB8" + struct.pack("<I", 0x4D300003) + b"\x0F\x05"
+    b += b"\x48\x85\xC0"                             # test rax, rax
+    b += b"\x0F\x95\xC0"                             # setne al
+    b += b"\x0F\xB6\xC0"                             # movzx eax, al
+    b += b"\x01\xC7"                                 # add edi, eax
     # GetTickCount64(), API number 0x80000000 | 692: asks the host (tape_clock), which answers with the Mac's clock.
     b += b"\xB8" + struct.pack("<I", 0x80000000 | 692) + b"\x0F\x05"
     b += b"\x48\x85\xC0"                             # test rax, rax

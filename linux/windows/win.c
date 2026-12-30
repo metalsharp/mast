@@ -172,6 +172,25 @@ static int map_dump(struct thread *t) {
     return 0;
 }
 
+// The milestone's test of the host's memory: the places are LKD's, and a page mapped there can be written, made read-only
+// by mast_win_mprotect and given back by tape_munmap. 0 if all of it held.
+static int memory_test(void) {
+    extern uint64_t mast_own_places(void), tape_mmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    extern uint64_t tape_munmap(uint64_t, uint64_t);
+    extern int mast_win_mprotect(void *, uint64_t, int);
+    uint64_t *table = (uint64_t *)(uintptr_t)mast_own_places();
+    if (!table || !table[4] || !table[5] || !table[14]) return 1;
+    uint64_t at = table[4] + 0x10000000;               // inside the programs place, away from this test's own image
+    uint64_t page = tape_mmap(at, 0x1000, 3, 0x1012, ~0ull, 0);       // MAP_PRIVATE | MAP_FIXED | MAP_ANON
+    if (page != at) return 2;
+    *(volatile uint64_t *)(uintptr_t)at = 0x1122334455667788ull;
+    if (*(volatile uint64_t *)(uintptr_t)at != 0x1122334455667788ull) return 3;
+    if (mast_win_mprotect((void *)(uintptr_t)at, 0x1000, 1) != 0) return 4;     // PROT_READ
+    if (*(volatile uint64_t *)(uintptr_t)at != 0x1122334455667788ull) return 5;
+    if (tape_munmap(at, 0x1000) != 0) return 6;
+    return 0;
+}
+
 // Answers one call of Mast's API, or of the milestone's own test numbers, from the task's registers. 1 if it was one of
 // them, 0 if not (then it is Linux's, for LKD).
 int win_call(struct thread *t) {
@@ -184,6 +203,10 @@ int win_call(struct thread *t) {
     }
     if (number == MAST_WIN_TEST + 2) {
         r[RAX] = (uint64_t)(int64_t)map_dump(t);
+        return 1;
+    }
+    if (number == MAST_WIN_TEST + 3) {
+        r[RAX] = (uint64_t)(int64_t)memory_test();
         return 1;
     }
     // The top bit set is a Windows API: its number is its row in the table, and its thunk reads the arguments from the

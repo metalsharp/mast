@@ -13,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,8 +97,52 @@ uint64_t tape_msync(uint64_t at, uint64_t size, uint64_t how) {
     int64_t r = call_lkd(LKD_NR_msync, at, size, how, 0, 0, 0);
     return r < 0 ? FAILED : 0;
 }
+// Where the Windows guest may have memory, inside LKD's own window. A host that answers here has already given the ranges,
+// as ios/memory.c does: `vm::take_space` asks first and takes these as they are. The places are the seven of
+// runtime/src/vm.rt's PLACES, each a low and a high address, then where the host has KUSER_SHARED_DATA. Mast-host has the
+// low ones free and uses the usual Windows addresses; LKD's window is above 0x200000000000 (and the low 4 GB), so the
+// places that Windows puts above 4 GB move there, in their order: programs, allocations, libraries, Windows' own.
+// Nothing is given below 4 GB as a place for the guest's programs: the starter and glibc are there.
+static uint64_t places_table[15];
+uint64_t mast_own_places(void) {
+    if (places_table[14]) return (uint64_t)(uintptr_t)places_table;
+    static const uint64_t pairs[7][2] = {
+        {0, 0},
+        {0, 0},
+        {0x200000000000ull, 0x200400000000ull},      // programs
+        {0x201000000000ull, 0x241000000000ull},      // allocations
+        {0x242000000000ull, 0x244000000000ull},      // libraries
+        {0x244000000000ull, 0x244400000000ull},      // Windows' own programs
+        {0, 0},
+    };
+    for (int i = 0; i < 7; i++) {
+        places_table[2 * i] = pairs[i][0];
+        places_table[2 * i + 1] = pairs[i][1];
+        if (!pairs[i][0]) continue;
+        int64_t r = call_lkd(LKD_NR_mmap, pairs[i][0], pairs[i][1] - pairs[i][0], 0, 0x4032, ~0ull, 0);    // PRIVATE | FIXED | ANON | NORESERVE
+        if (r < 0 || (uint64_t)r != pairs[i][0]) return 0;
+    }
+    // KUSER_SHARED_DATA: where the guest expects it, if the low 4 GB can take it, else somewhere of the host's.
+    int64_t shared = call_lkd(LKD_NR_mmap, 0x7FFE0000ull, 0x1000, 1 | 2, 0x32, ~0ull, 0);
+    if (shared < 0) shared = call_lkd(LKD_NR_mmap, 0, 0x1000, 1 | 2, 0x22, ~0ull, 0);
+    if (shared < 0) return 0;
+    places_table[14] = (uint64_t)shared;
+    return (uint64_t)(uintptr_t)places_table;
+}
 uint64_t mast_release_low(void) { return 0; }         // 0: the low 4 GB are LKD's to give, see linux.h
-uint64_t mast_own_places(void) { return 0; }           // later: the Windows places inside LKD's window
+
+// The runtime's own lock, for the first milestone's single thread: no other thread holds it, so it is free.
+uint64_t mast_runtime_lock(void) { return 0; }
+uint64_t mast_runtime_unlock(void) { return 0; }
+uint64_t tape_yield(void) { sched_yield(); return 0; }
+uint64_t tape_wake(uint64_t thread) { (void)thread; return 0; }
+uint64_t mast_set_first_thread(uint64_t thread) { (void)thread; return 0; }
+uint64_t mast_many_files(void) { return 0; }
+uint64_t mast_lock_word(uint64_t word) { return __atomic_exchange_n((uint64_t *)(uintptr_t)word, 1, __ATOMIC_ACQ_REL); }
+uint64_t tape_confine(uint64_t container, uint64_t resources, uint64_t program, uint64_t work) {
+    (void)container, (void)resources, (void)program, (void)work;
+    return 0;                                          // no sandbox: the program has the user's rights here
+}
 
 // ---- The rest of what a console program needs, forward to the Mac's library for the first milestone. ----
 
