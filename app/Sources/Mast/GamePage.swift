@@ -38,29 +38,40 @@ struct GamePage: View {
         let choice = model.choice(game)
         Page(title: nil, back: (L("games.back"), { model.open(.games) })) {
             hero(choice)
-            Honest()
-            if let shared = game.own?.shared { FolderPrograms(game: game, shared: shared) }
-            Part(title: L("graphics.engine"), text: L("graphics.this.text")) { engines(choice) }
-            VStack(spacing: 10) { ForEach(Group.allCases.filter { !Group.experts.contains($0) && ($0 != .start || game.own?.shared == nil) }, id: \.self) { box($0, choice) } }
-            Part(title: L("group.experts")) {
-                if let container {
-                    Table {
-                        Row(title: L("inside.title"), text: L("inside.text")) {
-                            Button(L("choose")) { model.install(into: container, name: game.name) }.buttonStyle(SkeletonButton()).disabled(model.framework == nil)
-                        }
-                    }
+            if model.offersLinux(game) {
+                Table {
+                    Toggle(isOn: Binding { choice.linux == true } set: { on in set { $0.linux = on ? true : nil } }) { Words(title: L("linux.run"), text: L("linux.run.text")) }.padding(14)
                 }
-                VStack(spacing: 10) { ForEach(Group.experts, id: \.self) { box($0, choice) } }
+                .toggleStyle(SkeletonToggle())
             }
+            // What follows is about Windows programs, but for these two.
+            if choice.linux == true { VStack(spacing: 10) { ForEach([Group.start, .this], id: \.self) { box($0, choice) } } } else { windows(choice) }
         }
         .task { await model.countCaches(of: game) }
-        .task(id: Asked(choice: choice, own: game.own)) { container = await model.container(of: game) }
+        .task(id: Asked(choice: choice, own: game.own)) { container = choice.linux == true ? nil : await model.container(of: game) }
         .task {
             let folder = game.folder
             files = try? await Command.aside { GameFiles(in: folder) }
             #if DEBUG
             if let given = model.environment["MAST_APP_GROUP"].flatMap(Group.init) { model.unfolded.insert(given.id) }
             #endif
+        }
+    }
+
+    @ViewBuilder private func windows(_ choice: GameChoice) -> some View {
+        Honest()
+        if let shared = game.own?.shared { FolderPrograms(game: game, shared: shared) }
+        Part(title: L("graphics.engine"), text: L("graphics.this.text")) { engines(choice) }
+        VStack(spacing: 10) { ForEach(Group.allCases.filter { !Group.experts.contains($0) && ($0 != .start || game.own?.shared == nil) }, id: \.self) { box($0, choice) } }
+        Part(title: L("group.experts")) {
+            if let container {
+                Table {
+                    Row(title: L("inside.title"), text: L("inside.text")) {
+                        Button(L("choose")) { model.install(into: container, name: game.name) }.buttonStyle(SkeletonButton()).disabled(model.framework == nil)
+                    }
+                }
+            }
+            VStack(spacing: 10) { ForEach(Group.experts, id: \.self) { box($0, choice) } }
         }
     }
 
@@ -155,7 +166,7 @@ struct GamePage: View {
     }
 
     @ViewBuilder private func about(_ choice: GameChoice) -> some View {
-        if model.framework?.hasRules == true {
+        if model.framework?.hasRules == true, choice.linux != true {
             Words(title: L("app.title"), text: L("app.text"))
             AppRow(game: game)
         }

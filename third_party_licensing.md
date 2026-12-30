@@ -45,7 +45,13 @@ Each is a dylib of its own in `Bridges/`, which anyone can replace.
 | MetalCL | LGPL-3.0-or-later | MetalSharp | https://github.com/metalsharp/MetalCL |
 | D3DMetal's bridge | MIT | 2026 Turing Software LLC; changes by MetalSharp | https://github.com/metalsharp/MetalSharp-Wine, branch `source/d3dmetal-native` |
 
-What is built into them:
+One more that isn't an engine, in `Helpers/mast-linux.app` alone, which runs [Linux programs](docs/linux.md):
+
+| Part | Licence | Copyright | Repository |
+| --- | --- | --- | --- |
+| LKD, from voile-lkd | GPL-3.0; some parts Apache-2.0 and MIT, as `Resources/Licenses/lkd` lists | voile-lkd's authors; changes by MetalSharp | https://github.com/metalsharp/MetalSharp-Wine, branch `source/lkd` |
+
+What is built into the engines:
 
 | Part | In | Licence | Copyright |
 | --- | --- | --- | --- |

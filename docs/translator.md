@@ -43,4 +43,4 @@ More, in the Full Mast Specification: [The translator](specification.md#5-the-tr
 
 ---
 
-← [Kinds of programs](programs.md) · [Docs](../README.md#docs) · Next: [Speed](speed.md) →
+← [Linux programs](linux.md) · [Docs](../README.md#docs) · Next: [Speed](speed.md) →

@@ -67,6 +67,8 @@ public struct GameChoice: Sendable, Equatable, Codable {
     public var start: String?
     /// Whether Mast's own rule for the game counts, see docs/games.md.
     public var rules: Bool?
+    /// Whether the program runs as a Linux process. Only for one that the person added.
+    public var linux: Bool?
     /// Where the game was last. Its drive may be away while the choices are written.
     public var folder: String?
 
@@ -79,7 +81,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
         self.folder = folder
     }
 
-    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty && overrides.isEmpty && arguments == nil && start == nil && rules == nil }
+    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty && overrides.isEmpty && arguments == nil && start == nil && rules == nil && linux == nil }
 
     /// Arguments as they can be kept, or nil if there are none or too many.
     public static func arguments(_ text: String) -> String? {
@@ -99,6 +101,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
         arguments = (try? c.decodeIfPresent(String.self, forKey: .arguments)).flatMap(Self.arguments)
         start = (try? c.decodeIfPresent(String.self, forKey: .start)).flatMap { GameFiles.canStart($0) ? $0 : nil }
         rules = try? c.decodeIfPresent(Bool.self, forKey: .rules)
+        linux = try? c.decodeIfPresent(Bool.self, forKey: .linux)
         folder = try? c.decodeIfPresent(String.self, forKey: .folder)
     }
 }
@@ -177,6 +180,9 @@ public struct Preferences: Sendable, Equatable, Codable {
     public var rules = true
     /// Whether Windows programs get apps of the Mac's by themselves.
     public var makesApps = true
+    /// Whether the app offers to run Linux programs, and the folder with the files of a Linux system that they get as their /.
+    public var linux = false
+    public var linuxRoot: String?
     /// The launcher whose games were shown last.
     public var shelf = "steam"
     public var vr = VRSettings()
@@ -218,6 +224,8 @@ public struct Preferences: Sendable, Equatable, Codable {
         get(.started, &started)
         get(.rules, &rules)
         get(.makesApps, &makesApps)
+        get(.linux, &linux)
+        linuxRoot = try? c.decodeIfPresent(String.self, forKey: .linuxRoot)
         get(.shelf, &shelf)
         get(.vr, &vr)
     }
@@ -248,5 +256,5 @@ public struct PreferencesFile: Sendable {
 
 extension Preferences {
     static let names = ["engine", "metalHUD", "rayTracing", "defaults", "more", "next", "games", "own", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
-                        "automaticUpdates", "openingAnimation", "started", "rules", "makesApps", "shelf", "vr"]
+                        "automaticUpdates", "openingAnimation", "started", "rules", "makesApps", "linux", "linuxRoot", "shelf", "vr"]
 }

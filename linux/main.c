@@ -1,0 +1,495 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// mast-linux [--root FOLDER [--read-only]] [--share PATH[=FOLDER]]... [--folder PATH] [--set NAME=VALUE]... PROGRAM [ARGUMENT]...
+//
+// Runs an x86-64 Linux program. Each of its processes is one of the Mac's, and each of its threads too. The program sees
+// FOLDER as its root, and PATH there is the Mac's FOLDER.
+#include <dlfcn.h>
+#include <errno.h>
+#include <mach-o/dyld.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "linux.h"
+#include "task.h"
+#include "mm.h"
+#include "lkd_mm_watch.h"
+#include "vfs.h"
+#include "../src/lkd/lkd/src/fs/lkd_fs.h"
+#include "../src/lkd/lkd/src/procfs/lkd_procfs.h"
+
+extern char **environ;
+int lkd_fsctx_restore(lkd_task *t, const char *cwd, const char *root, uint32_t umask);
+
+uint64_t x86_wants_collect(void);
+uint64_t x86_collect(uint64_t *state);
+void x86_host_lock(void);
+void x86_host_unlock(void);
+void x86_host_forked(void);
+
+// What stops a system call that waits. Nothing of the Mac's sends it.
+#define KICK SIGUSR2
+
+static _Thread_local struct thread *self;
+struct thread *linux_self(void) { return self; }
+
+void linux_end(int status, const char *format, ...) {
+    va_list list;
+    va_start(list, format);
+    fputs("mast: ", stderr);
+    vfprintf(stderr, format, list);
+    fputc('\n', stderr);
+    _exit(status);
+}
+
+// All threads, and the pause of all of them in which translations are dropped, see x86_collect.
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t change = PTHREAD_COND_INITIALIZER;
+static struct thread *threads, *spare;
+static _Atomic int pausing;
+
+static struct thread *thread_new(void) {
+    pthread_mutex_lock(&lock);
+    struct thread *t = spare;
+    if (t) spare = t->next;
+    pthread_mutex_unlock(&lock);
+    if (!t) {
+        t = mmap(NULL, sizeof *t, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (t == MAP_FAILED) return NULL;
+    }
+    memset(t, 0, sizeof *t);
+    registers_reset(t);
+    return t;
+}
+static void thread_add(struct thread *t) {
+    pthread_mutex_lock(&lock);
+    t->next = threads;
+    threads = t;
+    pthread_mutex_unlock(&lock);
+}
+// Its memory stays, for the next thread: who stops threads may still look at it.
+static void thread_remove(struct thread *t) {
+    pthread_mutex_lock(&lock);
+    for (struct thread **p = &threads; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
+    t->next = spare;
+    spare = t;
+    pthread_mutex_unlock(&lock);
+}
+
+static uint64_t run(struct thread *t) {
+    for (;;) {
+        atomic_store(&t->running, 1);
+        if (!atomic_load(&pausing)) break;
+        atomic_store(&t->running, 0);
+        pthread_mutex_lock(&lock);
+        pthread_cond_broadcast(&change);
+        while (atomic_load(&pausing)) pthread_cond_wait(&change, &lock);
+        pthread_mutex_unlock(&lock);
+    }
+    WORD(t, CPU_BOUND) = lkd_task_affinity(t->task);
+    uint64_t stop = x86_run(t->cpu, 0);
+    atomic_store(&t->running, 0);
+    if (atomic_load(&pausing)) {
+        pthread_mutex_lock(&lock);
+        pthread_cond_broadcast(&change);
+        pthread_mutex_unlock(&lock);
+    }
+    return stop;
+}
+
+static void stop_at_branch(struct thread *t) { __atomic_store_n(&WORD(t, CPU_SAFEPOINT), 1, __ATOMIC_SEQ_CST); }
+
+static void collect(struct thread *t) {
+    pthread_mutex_lock(&lock);
+    if (x86_wants_collect()) {
+        atomic_store(&pausing, 1);
+        for (struct thread *o = threads; o; o = o->next) if (o != t) stop_at_branch(o);
+        for (struct thread *o = threads; o; o = o->next) while (atomic_load(&o->running)) pthread_cond_wait(&change, &lock);
+        x86_collect(t->cpu);
+        atomic_store(&pausing, 0);
+        pthread_cond_broadcast(&change);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+static _Noreturn void thread_end(struct thread *t) {
+    int status = 0;
+    lkd_task *task = t->task;
+    thread_remove(t);
+    if (lkd_task_release(task, &status)) {
+        fflush(NULL);
+        _exit(status);
+    }
+    pthread_exit(NULL);
+}
+
+static void signals(struct thread *t) {
+    while (lkd_signal_pending(t->task)) {
+        int r = lkd_signal_next(t->task);
+        if (r < 0) thread_end(t);
+        if (!r) break;
+    }
+}
+
+static void fault(struct thread *t, int signal, int code, uint64_t at, uint64_t trap, uint64_t error) {
+    t->trap = trap, t->error = error, t->at = trap == 14 ? at : 0;
+    lkd_fault(t->task, signal, code, at, error, trap);
+}
+
+static void access_fault(struct thread *t) {
+    uint64_t at = WORD(t, CPU_FAULT_AT), kind = WORD(t, CPU_FAULT_KIND);
+    // An address that no table can have is no page's.
+    if ((uint64_t)((int64_t)(at << 16) >> 16) != at) { fault(t, LX_SIGSEGV, LX_SI_KERNEL, 0, 13, 0); return; }
+    struct lkd_vma_info page;
+    int mapped = !lkd_mm_find(t->task->mm, at, 0, &page);
+    uint32_t needs = kind == 1 ? LX_PROT_WRITE : kind == 8 ? LX_PROT_EXEC : LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC;
+    if (mapped && page.prot & needs) {
+        if (lkd_mm_past_end(t->task->mm, at)) { fault(t, LX_SIGBUS, 2, at, 14, 4 | (kind == 1 ? 2 : 0) | (kind == 8 ? 0x10 : 0)); return; }
+        // Code that has to be watched first, a file that has grown, or another thread gave the page its rights meanwhile. An
+        // instruction that never gets on would be a mistake of ours, and the program hears of that.
+        if (t->tries++ < 1000 || t->tried != at) {
+            if (t->tried != at) t->tries = 0;
+            t->tried = at;
+            if (kind != 8 || !pages_arm(at)) lkd_mm_tell_again(t->task->mm, at & ~0xFFFull, 0x1000);
+            return;
+        }
+    }
+    uint64_t error = 4 | (kind == 1 ? 2 : 0) | (kind == 8 ? 0x10 : 0) | (mapped && page.prot ? 1 : 0);
+    fault(t, LX_SIGSEGV, mapped ? LX_SEGV_ACCERR : LX_SEGV_MAPERR, at, 14, error);
+}
+
+// Which of the marks that count is the reason, in the order in which Linux looks.
+static int float_reason(uint64_t marks) {
+    return marks & 1 ? 7 : marks & 4 ? 3 : marks & 8 ? 4 : marks & 0x12 ? 5 : marks & 0x20 ? 6 : 0;
+}
+
+static void stopped(struct thread *t, uint64_t stop) {
+    uint64_t rip = WORD(t, CPU_RIP);
+    t->call = ~0ull;
+    switch (stop) {
+    case STOP_SAFEPOINT:
+        __atomic_store_n(&WORD(t, CPU_SAFEPOINT), 0, __ATOMIC_SEQ_CST);
+        break;
+    case STOP_ENOUGH: break;
+    case STOP_ACCESS: access_fault(t); break;
+    case STOP_ILLEGAL: fault(t, LX_SIGILL, 2, rip, 6, 0); break;
+    case STOP_PRIVILEGED:
+    case STOP_PROTECTION: fault(t, LX_SIGSEGV, LX_SI_KERNEL, 0, 13, 0); break;
+    case STOP_DIVIDE: fault(t, LX_SIGFPE, 1, rip, 0, 0); break;
+    case STOP_BREAKPOINT: fault(t, LX_SIGTRAP, LX_SI_KERNEL, 0, 3, 0); break;
+    case STOP_SINGLE_STEP: fault(t, LX_SIGTRAP, 2, rip, 1, 0); break;
+    case STOP_FLOAT: {
+        uint64_t m = WORD(t, CPU_MXCSR);
+        fault(t, LX_SIGFPE, float_reason(m & ~(m >> 7) & 0x3F), rip, 19, 0);
+        break;
+    }
+    case STOP_X87: fault(t, LX_SIGFPE, float_reason(WORD(t, CPU_X87_STATUS) & ~WORD(t, CPU_X87_CONTROL) & 0x3F), rip, 16, 0); break;
+    case STOP_INTERRUPT:
+        // `int n` has two bytes, and the kernel sees the fault at its start.
+        WORD(t, CPU_RIP) = rip - 2;
+        fault(t, LX_SIGSEGV, LX_SI_KERNEL, 0, 13, WORD(t, CPU_FAULT_AT) << 3 | 2);
+        break;
+    case STOP_LACKING: {
+        uint8_t code[15] = {0};
+        lkd_user_read(rip, code, sizeof code);
+        fprintf(stderr, "mast: an instruction at 0x%llx that Mast doesn't have:", rip);
+        for (size_t i = 0; i < sizeof code; i++) fprintf(stderr, " %02x", code[i]);
+        fputc('\n', stderr);
+        fault(t, LX_SIGILL, 2, rip, 6, 0);
+        break;
+    }
+    default: linux_end(126, "the processor stopped for %llu at 0x%llx", stop, rip);
+    }
+}
+
+static void system_call(struct thread *t) {
+    uint64_t *r = t->cpu;
+    lkd_sysreq request = {r[RAX], {r[RDI], r[RSI], r[RDX], r[10], r[8], r[9]}};
+    t->call = request.nr;
+    int64_t result = 0;
+    switch (lkd_syscall(t->task, &request, &result)) {
+    case LKD_RETURN: r[RAX] = (uint64_t)result; break;
+    case LKD_CONTEXT_REPLACED: break;
+    case LKD_RESTART:
+        WORD(t, CPU_RIP) -= 2;
+        r[RAX] = (uint64_t)result;
+        break;
+    case LKD_EXIT_THREAD:
+    case LKD_EXIT_GROUP: thread_end(t);
+    }
+}
+
+static _Noreturn void loop(struct thread *t) {
+    for (;;) {
+        signals(t);
+        uint64_t stop = run(t);
+        if (stop == STOP_SYSCALL) system_call(t); else stopped(t, stop);
+        if (x86_wants_collect()) collect(t);
+    }
+}
+
+// x86's order of memory accesses, which programs with threads count on. Every thread that runs translated code asks for it.
+static int ordered(void) {
+    static int (*order)(int);
+    if (!order) order = (int (*)(int))dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat");
+    return order && order(1) == 0;
+}
+static void need_order(void) {
+    if (!ordered() && !getenv("MAST_LINUX_UNORDERED"))
+        linux_end(126, "a thread can't have the memory ordering of x86. The signature needs the entitlement for it.");
+}
+
+static void *thread_main(void *of) {
+    struct thread *t = self = of;
+    lkd_set_current(t->task);
+    need_order();
+    loop(t);
+}
+
+static int spawn(lkd_task *child, const lkd_regs *start) {
+    struct thread *t = thread_new();
+    if (!t) return -LX_ENOMEM;
+    // The numbers that the parent computes with come along, as in Linux.
+    memcpy((char *)t->cpu + CPU_VECTORS, (char *)self->cpu + CPU_VECTORS, 256);
+    memcpy((char *)t->cpu + CPU_UPPERS, (char *)self->cpu + CPU_UPPERS, 256);
+    memcpy((char *)t->cpu + CPU_X87, (char *)self->cpu + CPU_X87, 128);
+    static const int also[] = {CPU_MXCSR, CPU_X87_CONTROL, CPU_X87_STATUS, CPU_X87_TAGS, CPU_X87_FORMS};
+    for (size_t i = 0; i < sizeof also / sizeof *also; i++) WORD(t, also[i]) = WORD(self, also[i]);
+    t->task = child;
+    lkd_task_set_engine_data(child, t);
+    registers_set(child, start);
+    t->call = ~0ull;
+    pthread_attr_t how;
+    pthread_attr_init(&how);
+    pthread_attr_setstacksize(&how, 0x100000);
+    pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
+    thread_add(t);
+    int e = pthread_create(&t->host, &how, thread_main, t);
+    pthread_attr_destroy(&how);
+    if (!e) return 0;
+    lkd_task_set_engine_data(child, NULL);
+    thread_remove(t);
+    return -LX_EAGAIN;
+}
+
+static void kicked(int number) {}
+
+// A store that the Mac refuses while the program runs: its bytes are code by another address, see `pages_arm`. LKD opens them, and
+// the store is done again. All else is for those who had the signal before.
+static struct sigaction before_segv, before_bus;
+static void host_fault(int number, siginfo_t *info, void *context) {
+    struct thread *t = self;
+    const ucontext_t *u = context;
+    uint64_t syndrome = u->uc_mcontext->__es.__esr;
+    if (t && atomic_load(&t->running) && syndrome >> 26 == 0x24 && syndrome & 1 << 6 && lkd_mm_code_write_fault(u->uc_mcontext->__es.__far)) return;
+    const struct sigaction *before = number == SIGBUS ? &before_bus : &before_segv;
+    if (before->sa_flags & SA_SIGINFO) before->sa_sigaction(number, info, context);
+    else if (before->sa_handler != SIG_DFL && before->sa_handler != SIG_IGN) before->sa_handler(number);
+    else signal(number, SIG_DFL);
+}
+static void hear_faults(void) {
+    struct sigaction action = {.sa_sigaction = host_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigaction(SIGSEGV, &action, &before_segv);
+    sigaction(SIGBUS, &action, &before_bus);
+}
+static void kick(lkd_task *task) {
+    struct thread *t = lkd_task_engine_data(task);
+    if (!t || t == self) return;
+    stop_at_branch(t);
+    if (t->host) pthread_kill(t->host, KICK);
+}
+
+// No process of a program outlives the first one, whatever ends that.
+static void *watch(void *of) {
+    pid_t first = (pid_t)(intptr_t)of;
+    int queue = kqueue();
+    struct kevent e;
+    EV_SET(&e, first, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+    if (queue >= 0 && kevent(queue, &e, 1, NULL, 0, NULL) == 0) {
+        while (kevent(queue, NULL, 0, &e, 1, NULL) < 1) if (errno != EINTR) break;
+    } else if (errno != ESRCH) {
+        while (kill(first, 0) == 0) usleep(500000);
+    }
+    kill(getpid(), SIGKILL);
+    return NULL;
+}
+static void watch_first(void) {
+    const char *first = getenv("MAST_LINUX_FIRST");
+    if (!first || atoi(first) == getpid()) return;
+    pthread_attr_t how;
+    pthread_t id;
+    pthread_attr_init(&how);
+    pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&id, &how, watch, (void *)(intptr_t)atoi(first))) linux_end(126, "no thread that watches the first process");
+    pthread_attr_destroy(&how);
+}
+
+// The translator's locks are held while the Mac makes the copy, after LKD took its own: only the thread that asks goes on in it.
+static void fork_before(void) { pthread_mutex_lock(&lock); x86_host_lock(); }
+static void fork_parent(void) { x86_host_unlock(); pthread_mutex_unlock(&lock); }
+static void fork_child(void) {
+    x86_host_forked();
+    pages_forked();
+    pthread_jit_write_protect_np(1);
+    lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    change = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
+    atomic_store(&pausing, 0);
+}
+static void forked(lkd_task *task) {
+    struct thread *t = lkd_task_engine_data(task);
+    t->next = NULL;
+    t->host = pthread_self();
+    threads = t;
+    watch_first();
+}
+
+// This program again in the same process, with pages of 4 KB as x86 has them, if the signature allows it.
+static int start_again(char **arguments) {
+    char path[4096];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size)) return ENOMEM;
+    int (*small)(posix_spawnattr_t *) = (int (*)(posix_spawnattr_t *))dlsym(RTLD_DEFAULT, "posix_spawnattr_set_4k_page_size_np");
+    posix_spawnattr_t how;
+    posix_spawnattr_init(&how);
+    posix_spawnattr_setflags(&how, POSIX_SPAWN_SETEXEC);
+    if (small && !getenv("MAST_LINUX_UNORDERED")) small(&how);
+    arguments[0] = path;
+    return posix_spawn(NULL, path, NULL, &how, arguments, environ);
+}
+
+// The new program gets a new process of the Mac's, which finds in a file that it inherits who it is.
+static int exec_image(lkd_task *task, const lkd_exec_image *image) {
+    int file = lkd_reexec_export(task, image);
+    if (file < 0) return file;
+    fflush(NULL);
+    start_again((char *[]){NULL, "--again", NULL});
+    return -LX_ENOEXEC;
+}
+
+static int about_cpu(uint32_t leaf, uint32_t part, int cpu, struct lkd_cpuid_regs *out) {
+    uint32_t r[4];
+    pages_cpuid(leaf, part, r);
+    *out = (struct lkd_cpuid_regs){r[0], r[1], r[2], r[3]};
+    return 0;
+}
+static uint32_t cpu_speed(void) {
+    uint32_t r[4];
+    pages_cpuid(0x16, 0, r);
+    return r[0] * 1000;
+}
+
+static const lkd_engine_ops ops = {
+    .size = sizeof ops, .get_regs = registers_get, .set_regs = registers_set, .get_fp = registers_get_float, .set_fp = registers_set_float,
+    .kick = kick, .spawn_thread = spawn, .invalidate_code = pages_forget, .invalidate_code_then = pages_forget_then, .frame_build = frame_build, .frame_restore = frame_restore,
+    .exec_image = exec_image, .fork_child = forked, .pages_changed = pages_changed, .pages_written = pages_written,
+};
+
+// Options travel to the next program's process in the Mac's environment, which programs don't see.
+static void add(const char *name, const char *value) {
+    const char *before = getenv(name);
+    char *all;
+    if (asprintf(&all, "%s%s%s", before ? before : "", before ? "\n" : "", value) < 0) linux_end(126, "no memory");
+    setenv(name, all, 1);
+    free(all);
+}
+
+static void share_all(void) {
+    char *all = getenv("MAST_LINUX_SHARED"), *next;
+    if (!all || !(all = strdup(all))) return;
+    for (char *one = strtok_r(all, "\n", &next); one; one = strtok_r(NULL, "\n", &next)) {
+        char *folder = strchr(one, '=');
+        if (folder) *folder++ = 0;
+        int r = lkd_vfs_mount_bind(one, folder ? folder : one, 0);
+        if (r < 0) linux_end(126, "%s can't be shared (%d)", one, r);
+    }
+    free(all);
+}
+
+int main(int argc, char **argv) {
+    // Once: where the Mac gives no such pages, LKD does with larger ones.
+    if (getpagesize() != 4096 && !getenv("MAST_LINUX_UNORDERED") && !getenv("MAST_LINUX_PAGES")) {
+        setenv("MAST_LINUX_PAGES", "1", 1);
+        start_again(argv);
+    }
+    static char *given[1024];
+    int count = 0, i = 1, again = argc > 1 && !strcmp(argv[1], "--again");
+    const char *folder = NULL;
+    if (!again) {
+        unsetenv("MAST_LINUX_SHARED");
+        unsetenv("MAST_LINUX_ROOT");
+        unsetenv("MAST_LINUX_READ_ONLY");
+        for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
+            if (!strcmp(argv[i], "--read-only")) setenv("MAST_LINUX_READ_ONLY", "1", 1);
+            else if (i + 1 >= argc) break;
+            else if (!strcmp(argv[i], "--root")) setenv("MAST_LINUX_ROOT", argv[++i], 1);
+            else if (!strcmp(argv[i], "--share")) add("MAST_LINUX_SHARED", argv[++i]);
+            else if (!strcmp(argv[i], "--folder")) folder = argv[++i];
+            else if (!strcmp(argv[i], "--set") && count < 1023) given[count++] = argv[++i];
+            else break;
+        }
+        if (i >= argc || !strncmp(argv[i], "--", 2))
+            linux_end(2, "usage: mast-linux [--root FOLDER [--read-only]] [--share PATH[=FOLDER]]... [--folder PATH] [--set NAME=VALUE]... PROGRAM [ARGUMENT]...");
+        char first[16];
+        snprintf(first, sizeof first, "%d", getpid());
+        setenv("MAST_LINUX_FIRST", first, 1);
+    }
+    need_order();
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction action = {.sa_handler = kicked};
+    sigaction(KICK, &action, NULL);
+
+    pages_begin();
+    const char *root = getenv("MAST_LINUX_ROOT");
+    lkd_config config = {.size = sizeof config, .guest_root = root ? root : "/", .hostname = "mast", .guest_window_bytes = WINDOW_SIZE,
+                         .guest_window_base = WINDOW_LOW, .guest_window_direct = 1, .guest_window_low = 1ull << 32};
+    lkd_init_config(&config);
+    int r = lkd_init(&ops);
+    if (r < 0) linux_end(126, "LKD can't start (%d)", r);
+    if (!lkd_mm_window_size()) linux_end(126, "the place for the program's memory isn't free");
+    // The translator's own handler comes with its first instruction, and this has to be before it.
+    cpu_speed();
+    hear_faults();
+    lkd_procfs_set_cpuid(about_cpu);
+    lkd_procfs_set_cpu_max_khz(cpu_speed);
+    if (getenv("MAST_LINUX_READ_ONLY")) lkd_fs_set_root_ro(1);
+    share_all();
+    pthread_atfork(fork_before, fork_parent, fork_child);
+    watch_first();
+
+    struct thread *t = self = thread_new();
+    if (!t) linux_end(126, "no memory");
+    t->host = pthread_self();
+    thread_add(t);
+    if (again) {
+        lkd_reexec_info info;
+        if (!lkd_reexec_pending() || !(t->task = lkd_reexec_import(&info))) linux_end(126, "the next program's process has nothing to run");
+        lkd_task_set_engine_data(t->task, t);
+        r = load_program(t, info.guest_path, info.original_path ? info.original_path : info.guest_path, info.argv, info.envp);
+        if (r) linux_end(126, "%s can't be loaded (%d)", info.guest_path, r);
+        int32_t before = info.old_tid;
+        lkd_reexec_info_free(&info);
+        lkd_exec_finish_reexec(t->task, before);
+        loop(t);
+    }
+    lkd_main_spec spec = {.size = sizeof spec, .exe_path = argv[i], .argv = (const char *const *)&argv[i], .envp = (const char *const *)given,
+                          .cwd = folder, .engine_data = t};
+    if (!(t->task = lkd_task_create_main(&spec))) linux_end(126, "no first process: %s", strerror(errno));
+    lkd_set_current(t->task);
+    // LKD keeps `cwd` of the specification for nobody.
+    if (folder && (r = lkd_fsctx_restore(t->task, folder, "/", 022)) < 0) linux_end(126, "%s is no folder that the program sees", folder);
+    if ((r = lkd_fs_install_stdio(t->task)) < 0) linux_end(126, "no standard input and output (%d)", r);
+    lkd_exec_image image;
+    r = lkd_exec_prepare(t->task, argv[i], &argv[i], given, &image);
+    if (r) linux_end(r == -LX_ENOENT ? 127 : 126, "%s: %s", argv[i], r == -LX_ENOENT ? "there is no such program" : r == -LX_ENOEXEC ? "that is no program for x86-64 Linux" : "it can't be started");
+    r = load_program(t, image.guest_path, image.original_path ? image.original_path : image.guest_path, image.argv, image.envp);
+    if (r) linux_end(126, "%s can't be loaded (%d)", image.guest_path, r);
+    lkd_exec_image_free(&image);
+    loop(t);
+}

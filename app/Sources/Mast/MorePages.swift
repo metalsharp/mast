@@ -305,6 +305,19 @@ struct SettingsPage: View {
                 }
                 .toggleStyle(SkeletonToggle())
             }
+            if model.framework?.runsLinux == true {
+                Part(title: L("linux.title"), text: L("linux.text")) {
+                    Table {
+                        Toggle(isOn: $model.settings.linux) { Words(title: L("linux.toggle"), text: L("linux.toggle.text")) }.toggleStyle(SkeletonToggle()).padding(14)
+                        if model.settings.linux {
+                            Row(title: L("linux.root"), text: model.settings.linuxRoot ?? L("linux.root.text")) {
+                                if model.settings.linuxRoot != nil { Button(L("remove")) { model.settings.linuxRoot = nil }.buttonStyle(SkeletonButton(kind: .light)) }
+                                Button(L("choose")) { if let folder = model.pickFolder() { model.settings.linuxRoot = folder.path } }.buttonStyle(SkeletonButton())
+                            }
+                        }
+                    }
+                }
+            }
             Part(title: L("settings.libraries"), text: L("settings.libraries.text")) {
                 if let libraries = model.libraries, !libraries.isEmpty {
                     Table {

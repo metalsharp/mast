@@ -19,7 +19,8 @@ PAGES = {"welcome": ("games", ""), "games": ("games", ""), "grid": ("games", "")
          "big-starting": ("games", "big down,starting"), "big-trouble": ("games", "big trouble"), "big-none": ("games", "big"),
          "graphics": ("graphics", ""), "graphics-open": ("graphics", "folds"), "engines": ("engines", ""), "toolkit": ("toolkit", ""), "vr": ("vr", ""),
          "updates": ("updates", ""), **{"updates-" + u: ("updates", u) for u in ("newest", "found", "loading", "ready", "held", "installing", "updated", "none", "unsigned", "space")},
-         "storage": ("storage", ""), "logs": ("logs", ""), "logs-watch": ("logs", "watch"), "settings": ("settings", ""), "settings-open": ("settings", "folds")}
+         "storage": ("storage", ""), "logs": ("logs", ""), "logs-watch": ("logs", "watch"), "settings": ("settings", ""), "settings-open": ("settings", "folds"),
+         "linux": ("games", "own-linux"), "settings-linux": ("settings", "")}
 # The pages of a person who has only just begun: no launcher, no engine of Apple's.
 NEW = {"welcome", "ubisoft", "ubisoft-fetched"}
 # The pages with more games, as many as a person has.
@@ -70,6 +71,11 @@ def stand(root, page, o):
     if page.startswith("other-") or page in ("big", "big-options", "big-menu"):
         shared = {"container": "0123456789abcdef0123456789abcdef", "programs": [{"path": "Launcher.exe"}, {"path": "bin/Kite.exe", "arguments": "-windowed"}, {"path": "tools/Settings.exe"}]}
         settings["own"] = [{"id": "own-" + i, "name": n, "folder": str(root / "Volumes" / f), "program": "Launcher.exe", "number": "", "shared": shared} for i, n, f in (("kite", "Kite Racer", "Games/Kite Racer"), ("gone", "Paper Fleet", "Backup/Paper Fleet"))]
+    if "linux" in page:
+        put(framework / "Helpers/mast-linux.app/Contents/MacOS/mast-linux"); (framework / "Helpers/mast-linux.app/Contents/MacOS/mast-linux").chmod(0o755)
+        put(root / "Volumes/Games/tools/tally", "\x7fELF")
+        settings |= {"linux": True, "linuxRoot": str(root / "Volumes/Games/debian") if page == "linux" else None, "shelf": "other", "games": {"own-linux": {"linux": True}},
+                     "own": [{"id": "own-linux", "name": "tally", "folder": str(root / "Volumes/Games/tools"), "program": "tally", "number": ""}]}
     put(support / "App/settings.json", json.dumps(settings))
     return support
 

@@ -46,6 +46,7 @@ extension Model {
         trouble = nil
         guard game.isSteams else {
             let choice = choice(game), launchers = launchers
+            if choice.linux == true { return playInTerminal(game, choice) }
             begins(game.name, game: game.id, phase: .window)
             Task {
                 guard let start = (try? await Command.aside { Start(game, choice: choice, launchers: launchers) }) ?? nil else {
@@ -56,6 +57,17 @@ extension Model {
             return
         }
         startInSteam(game)
+    }
+
+    /// A Linux program, which has no windows yet: Terminal shows what it says.
+    private func playInTerminal(_ game: Game, _ choice: GameChoice) {
+        guard let framework else { return }
+        guard settings.linux, framework.runsLinux else { return explain(game, L("linux.off")) }
+        let settings = settings, places = places
+        Task {
+            guard let file = (try? await Command.aside { try Start(game, choice: choice, launchers: []).map { try framework.terminal(for: $0, settings: settings, places: places) } }) ?? nil,
+                  NSWorkspace.shared.open(file) else { return explain(game, L("run.failed", game.name)) }
+        }
     }
 
     /// By way of the program's own entry for headsets, as SteamVR's library does it.
@@ -187,8 +199,11 @@ extension Model {
 
     func addGame() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = ["exe"].compactMap { UTType(filenameExtension: $0) }
+        // Linux programs have no ending by which the Mac knows them.
+        let linux = settings.linux && framework?.runsLinux == true
+        if !linux { panel.allowedContentTypes = ["exe"].compactMap { UTType(filenameExtension: $0) } }
         guard panel.runModal() == .OK, let program = panel.url.map(Files.real) else { return }
+        if linux, program.pathExtension.lowercased() != "exe" { return addLinux(program) }
         let folder = program.deletingLastPathComponent()
         // It is in a folder that is one game already.
         if let around = settings.folderGame(around: program) {
@@ -205,6 +220,18 @@ extension Model {
             if (try? await Command.aside { framework.fit(folder) }) == .yes { look(into: folder, adding: [program.lastPathComponent]) } else { add(new) }
         }
     }
+    private func addLinux(_ program: URL) {
+        guard LinuxPrograms.isOne(program) else { return fail(L("linux.not", program.lastPathComponent)) }
+        let folder = program.deletingLastPathComponent().path, name = program.lastPathComponent
+        if let there = settings.own.first(where: { $0.folder == folder && $0.program == name }) { game = there.id; return }
+        let new = OwnGame(name: name, folder: folder, program: name)
+        var choice = GameChoice(folder: folder)
+        choice.linux = true
+        settings.games[new.id] = choice
+        add(new)
+    }
+    /// Whether the page of a game has the switch for it.
+    func offersLinux(_ game: Game) -> Bool { settings.linux && framework?.runsLinux == true && isOwn(game) && game.own?.shared == nil || choice(game).linux == true }
     private func add(_ new: OwnGame) {
         settings.own.append(new)
         game = new.id

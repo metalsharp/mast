@@ -9,7 +9,7 @@
 #   tools/engines.sh status            each engine's commit, and how far MetalSharp-Wine's or the repository's is
 #   tools/engines.sh update [ENGINE]   merges the commit that MetalSharp-Wine has, else the repository's branch
 #   tools/engines.sh collect FOLDER    the built bridges, for MAST_MORE_BRIDGES, see host/build.sh
-#   tools/engines.sh save              Mast's commits of each engine as src/engines/NAME.bundle, and src/engines.lock
+#   tools/engines.sh save [ENGINE]     Mast's commits of each engine as src/engines/NAME.bundle, and src/engines.lock
 #   tools/engines.sh fetch [ENGINE]    makes src/ from these two and the engines' public repositories
 #
 # METALSHARP_WINE names a checkout of MetalSharp-Wine, which is only read. Nothing is ever pushed: the engines'
@@ -17,8 +17,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 wine=${METALSHARP_WINE:-$(dirname "$PWD")/MetalSharp-Wine}
-# The folder in src/, the branch of its repository, and the names of its bridges.
-engines="mullion:metalsharp-2.1-main:Mullion metalvulkan:main:MetalVulkan,DXVK metalcl:main:MetalCL winemetalgl:source/winemetalgl:WineMetalGL d3dmetal-native:source/d3dmetal-native:D3DMetal"
+# The folder in src/, the branch of its repository, and the names of its bridges. LKD has none: see linux/README.md.
+engines="mullion:metalsharp-2.1-main:Mullion metalvulkan:main:MetalVulkan,DXVK metalcl:main:MetalCL winemetalgl:source/winemetalgl:WineMetalGL d3dmetal-native:source/d3dmetal-native:D3DMetal lkd:source/lkd:"
 
 # The engine's newest commit, fetched: MetalSharp-Wine's if there is a checkout with this engine.
 newest() { # NAME BRANCH
@@ -40,17 +40,21 @@ if [ "$what" = fetch ]; then
     git -C "src/$name" fetch -q "$PWD/src/engines/$name.bundle" mast
     [ "$(git -C "src/$name" rev-parse FETCH_HEAD)" = "$commit" ] || { echo "$name: the bundle isn't of $commit" >&2; exit 1; }
     git -C "src/$name" checkout -q -B mast "$commit"
-    git -C "src/$name" submodule -q update --init --recursive
+    # LKD's only submodule is FEX, which Mast doesn't use.
+    [ "$name" = lkd ] || git -C "src/$name" submodule -q update --init --recursive
     echo "$name: $commit"
   done < src/engines.lock
   exit
 fi
 if [ "$what" = save ]; then
   mkdir -p src/engines
+  saved=$(grep -v '^#' src/engines.lock 2> /dev/null || true)
   echo "# The engines in src/, by tools/engines.sh save: folder|repository|its branch|the commits of it that Mast's stand on|Mast's commit" > src/engines.lock
 fi
 for engine in $engines; do
   IFS=: read -r name branch bridges <<< "$engine"
+  # What isn't saved now stays as it was.
+  if [ "$what" = save ] && [ -n "$only" ] && [ "$only" != "$name" ]; then grep "^$name|" <<< "$saved" >> src/engines.lock || true; continue; fi
   [ -d "src/$name/.git" ] || { [ "$what" != status ] || echo "$name: not here"; continue; }
   case $what in
   status)

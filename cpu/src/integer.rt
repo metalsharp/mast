@@ -655,8 +655,8 @@ fn cpuid(cpu: Cpu) {
         // MONITOR's lines, which those who ask here for the size of a line divide by. 6 and 0xA stay 0: no sensor of heat, and no
         // counters of events, version 0, which is what a program has to look at before it uses their number.
         5 => (0x40, 0x40, 0, 0),
-        // BMI1, AVX2 and BMI2.
-        7 => if part == 0 { (0, 0x128, 0, 0) } else { (0, 0, 0, 0) },
+        // BMI1, AVX2 and BMI2, and RDPID.
+        7 => if part == 0 { (0, 0x128, 0x400000, 0) } else { (0, 0, 0, 0) },
         // The levels that the numbers of processors have: one thread in each core, then the cores of the package, with by how many
         // bits a number goes right for the next level, how many processors there are, the level and its kind.
         0xB => match part {
@@ -695,6 +695,13 @@ fn cpuid(cpu: Cpu) {
     cpu.set_reg(RBX, b);
     cpu.set_reg(RCX, c);
     cpu.set_reg(RDX, d);
+}
+
+/// IA32_TSC_AUX, which rdtscp and rdpid give: the number of the processor, the same as GetCurrentProcessorNumber and Linux's getcpu
+/// say, one of those that the thread bound itself to.
+fn processor(cpu: Cpu) -> u64 {
+    let (at, bound) = (crate::host::processor(), cpu.get(crate::state::BOUND));
+    if bound == 0 || bound >> (at as u32 & 63) & 1 != 0 { at } else { bound.trailing_zeros() as u64 }
 }
 
 /// The selectors that 64-bit Windows has in ES, CS, SS, DS, FS and GS, for a 64-bit program or a 32-bit one.
@@ -839,6 +846,7 @@ fn narrow(cpu: Cpu, insn: &Insn) -> Result<u64, Stop> {
         ops::JMP_FAR => { let (offset, x) = far_operand(cpu, insn)?; return far(insn, x, offset); }
         // RET_FAR and IRET, which has the flags after the selector.
         _ => {
+            if !insn.low { return far_return(cpu, size); }
             let at = cpu.reg(RSP);
             let back = insn.sub == ops::IRET;
             let count = if back { 3 } else { 2 };
@@ -850,6 +858,24 @@ fn narrow(cpu: Cpu, insn: &Insn) -> Result<u64, Stop> {
         }
     }
     Ok(next)
+}
+
+/// 64-bit code's IRET always takes the stack pointer and its selector as well: SDM 2, IRET. The selectors are the ones that there are,
+/// and 32-bit code in such a process is what the interpreter lacks.
+fn far_return(cpu: Cpu, size: u64) -> Result<u64, Stop> {
+    let width = 1u64 << (size as u32);
+    let at = cpu.reg(RSP);
+    check(cpu, at, width.wrapping_mul(5), READ)?;
+    let target = peek(at, size);
+    let code = peek(at.wrapping_add(width), size) & 0xFFFF;
+    let flags = peek(at.wrapping_add(width << 1), size);
+    let stack = peek(at.wrapping_add(width.wrapping_mul(3)), size);
+    let data = peek(at.wrapping_add(width << 2), size) & 0xFFFF;
+    if code == NARROW_CODE { return Err(crate::state::LACKING); }
+    if code != 0x33 || data != 0x2B || !canonical(target) { return Err(PROTECTION); }
+    cpu.set_flags(POPPED & mask(size), flags);
+    cpu.set_reg(RSP, stack);
+    Ok(target)
 }
 
 /// The flags that a program may load.
@@ -1029,11 +1055,10 @@ pub fn execute(cpu: Cpu, insn: &Insn, paged: bool) -> Result<Option<u64>, Stop> 
             let time = stamp(cpu);
             cpu.set_reg(RAX, time & 0xFFFFFFFF);
             cpu.set_reg(RDX, time >> 32);
-            if insn.sub == 1 {
-                let (at, bound) = (crate::host::processor(), cpu.get(crate::state::BOUND));
-                cpu.set_reg(RCX, if bound == 0 || bound >> (at as u32 & 63) & 1 != 0 { at } else { bound.trailing_zeros() as u64 });
-            }
+            if insn.sub == 1 { cpu.set_reg(RCX, processor(cpu)); }
         }
+        // All of the register, whatever its size: SDM 2, RDPID.
+        ops::RDPID => cpu.set_reg(insn.rm, processor(cpu)),
         ops::XLAT => {
             let x = read(cpu, insn.place(cpu.reg(RBX).wrapping_add(cpu.reg(RAX) & 0xFF)), 0)?;
             cpu.set_part(RAX, 0, true, x);

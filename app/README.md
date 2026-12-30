@@ -131,6 +131,7 @@ The letters are an Xbox controller's. The view shows the buttons as they are on 
 | Frame limit, MetalFX, Reflex, Mullion's switches, variables | ◐ Given to the engines by the variables that they read. No game has shown the effect yet |
 | A person's own DLLs as an engine | ◐ Made, checked and kept, and needs a framework with `engines 1` |
 | A person's own [graphics runtime](CORE.md#graphics-runtimes), with a Mac library | ◐ The same, with `runtimes 1`. Tried with a small one of Mast's tests |
+| Linux programs | ◐ Off unless switched on in Settings. A program's page has "Run as a Linux process", and Play opens it in Terminal: see [Linux programs](../docs/linux.md) |
 | Logs, watching the next game, and reports | ● Work, with `watch 1` for the next game. Nothing is sent by the app |
 | What the last game really got | ◐ Shown as soon as the core writes it |
 | D3DMetal's setup | ● Works with a stand-in image. Nobody has gone through it with Apple's yet, as that takes a person's own yes to Apple's licence |

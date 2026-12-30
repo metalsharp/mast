@@ -63,6 +63,7 @@ compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 compile -Wall -Werror -O2 -I . -c host/logs.c -o build/host/logs.o
 compile -Wall -Werror -O2 -c host/leftovers.c -o build/host/leftovers.o
 compile -Wall -Werror -O2 -c host/home.c -o build/host/home.o
+compile -Wall -Werror -O2 -c host/linux.c -o build/host/linux.o
 compile -Wall -Werror -O2 -I . -c host/arm.c -o build/host/arm-signals.o
 compile -Wall -Werror -O2 -I . -c host/ec.c -o build/host/ec-signals.o
 compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o
@@ -168,6 +169,9 @@ for one in mast-host mast-host-game; do
   plutil -replace CFBundleIdentifier -string "${identifier#*.}.own" "$own/Contents/Info.plist"
   sign --entitlements "$work/entitlements.plist" "$own"
 done
+# What runs Linux programs, from src/lkd.
+if [ -d src/lkd/lkd ]; then CPU=build bash linux/build.sh "$version/Helpers" > /dev/null
+else echo "host/build.sh: src/lkd isn't there, so this package runs no Linux programs: tools/engines.sh fetch lkd" >&2; fi
 sign --identifier framework.mast.command "$version/Helpers/mast"
 sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
 sign "$framework"

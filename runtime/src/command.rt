@@ -10,7 +10,7 @@ use crate::mac::Mac;
 use crate::own::{Buffer, fill, scratch};
 use crate::state::*;
 
-const HELP: &[u8] = b"mast runs Windows programs.
+const HELP: &[u8] = b"mast runs Windows programs, and Linux ones for the command line.
 
   mast run [options] program.exe [arguments]   starts a program and waits; the exit code is the program's
       --in folder                              it starts in this folder, which it sees as E:
@@ -20,6 +20,10 @@ const HELP: &[u8] = b"mast runs Windows programs.
       --no-network                             it reaches nothing beyond this Mac
       --sandbox                                it reaches its container, its folder and what you grant it, and no
                                                other file of yours
+  mast run -linux [--root FOLDER] program [arguments]
+                                               starts a 64-bit Linux program as a Linux process; FOLDER has the files of a
+                                               Linux system, which most programs need, and is / for it. --in, --env and
+                                               --trace are as above
   mast inspect program.exe                     says what a file is, without running it
   mast check program.exe                       lists what it imports and whether Mast has each, and whether it
                                                is expected to run; the exit code is 0, 1 with gaps, 2 blocked
@@ -77,20 +81,20 @@ fn command(s: &Mac, count: u64, a: u64) -> u64 {
     if count < 2 { return usage(s, 2); }
     let (what, rest) = (peek(a + 8), a + 16);
     let more = count - 2;
-    if text_is(what, b"run") { return run_program(s, rest); }
+    if text_is(what, b"run") { return run_program(s, rest, false); }
     if text_is(what, b"trace") {
         let (mut a, mut only) = (rest, 0u64);
         if more > 2 && text_is(peek(a), b"--only") { only = peek(a + 8); a += 16; }
         if peek(a) == 0 || peek(a + 8) == 0 { return usage(s, 2); }
         let status = host::mast_trace_to(peek(a), only) & 0xFFFFFFFF;
         if status != 0 { line(s, 2, &[w(s, b"mast: "), peek(a), w(s, b" can't be made or isn't a folder")]); return 1; }
-        return run_program(s, a + 8);
+        return run_program(s, a + 8, true);
     }
     if text_is(what, b"record") {
         let (mut a, mut to) = (rest, w(s, b"program.tape"));
         if more > 2 && text_is(peek(a), b"--to") { to = peek(a + 8); a += 16; }
         let why = taped(s, to, 0);
-        return if why != 0 { why } else { run_program(s, a) };
+        return if why != 0 { why } else { run_program(s, a, true) };
     }
     if text_is(what, b"replay") {
         let (mut a, mut traced) = (rest, 0u64);
@@ -104,7 +108,7 @@ fn command(s: &Mac, count: u64, a: u64) -> u64 {
         let (mut a, mut port) = (rest, w(s, b"1234"));
         if more > 2 && text_is(peek(a), b"--port") { port = peek(a + 8); a += 16; }
         host::mast_debug_on(port);
-        return run_program(s, a);
+        return run_program(s, a, true);
     }
     if text_is(what, b"inspect") && more == 1 { return inspect(s, peek(rest)); }
     if text_is(what, b"check") && more == 1 { return check(s, peek(rest)); }
@@ -124,19 +128,23 @@ fn command(s: &Mac, count: u64, a: u64) -> u64 {
 }
 
 /// `a` is the list of arguments after `run`, up to a 0.
-fn run_program(s: &Mac, a: u64) -> u64 {
+/// `windows_only` is for what is done to the program beside running it, which Linux ones know nothing of.
+fn run_program(s: &Mac, a: u64, windows_only: bool) -> u64 {
     let o = scratch(s, 40);
     fill(o, 0, 40);
     poke32(o, 40);
     let mut variables = Buffer::new(s);
     let mut a = a;
     let mut chosen = 0u64;
+    // What -linux and --root say.
+    let (mut linux, mut root) = (false, 0u64);
     loop {
         let it = peek(a);
         if it == 0 { return usage(s, 2); }
         if peek8(it) != 45 { break; }
         a += 8;
         if text_is(it, b"--") { break; }
+        if text_is(it, b"-linux") || text_is(it, b"--linux") { linux = true; continue; }
         if text_is(it, b"--trace") { poke32(o + 36, peek32(o + 36) | 1); continue; }
         if text_is(it, b"--no-network") { poke32(o + 36, peek32(o + 36) | 2); continue; }
         if text_is(it, b"--sandbox") { poke32(o + 36, peek32(o + 36) | 4); continue; }
@@ -144,6 +152,7 @@ fn run_program(s: &Mac, a: u64) -> u64 {
         if value == 0 { return usage(s, 2); }
         a += 8;
         if text_is(it, b"--in") { poke(o + 8, value); }
+        else if text_is(it, b"--root") { root = value; }
         else if text_is(it, b"--env") { variables.u64(value); }
         else if text_is(it, b"--container") {
             let to = scratch(s, 8);
@@ -157,6 +166,12 @@ fn run_program(s: &Mac, a: u64) -> u64 {
     if program == 0 { return usage(s, 2); }
     variables.u64(0);
     poke(o + 16, variables.at);
+    // It doesn't come back from a program for Linux that starts. Without -linux it only says so of one.
+    if let Ok(home) = launch::installation(s) {
+        let flags = peek32(o + 36) | if chosen != 0 || windows_only { 0x100 } else { 0 } | if linux { 0x200 } else { 0 };
+        let code = host::mast_linux_run(home, a, root, peek(o + 8), variables.at, flags);
+        if code != 0xFFFFFFFFFFFFFFFF { launch::free_container(chosen); return code; }
+    }
     let to = scratch(s, 8);
     let status = launch::launch(program, a + 8, o, to);
     if status != 0 { launch::free_container(chosen); return failed(s, program, status); }
