@@ -11,15 +11,21 @@
 #include <string.h>
 #include <unistd.h>
 #include "../linux.h"
+#include "../win.h"
 #include "task.h"
 #include "mm.h"
 #include <lkd/syscall_nr.h>
 
 int64_t lkd_dispatch(lkd_task *task, const lkd_sysreq *request);
 
-// Mast's runtime, built by tools/quick.py or Rattle. In this first step only its own API wrappers are called, and only one
-// that needs nothing of the Mac; the rest of its functions come with the host below, see docs/windows-on-linux.md.
-extern uint64_t mast_k_base_MulDiv(uint64_t t, uint64_t a, uint64_t b, uint64_t c) __attribute__((weak_import));
+// Mast's runtime, built by tools/quick.py or Rattle, and the table of its API functions that build/thunks.s makes.
+struct win_export {
+    uint64_t thunk, function, name, flags;
+};
+extern struct win_export mast_exports[] __attribute__((weak_import));
+extern const uint64_t mast_export_limit __attribute__((weak_import));
+// linux/windows/invoke.s: calls a function through its thunk, from this loop rather than mast-host's.
+extern uint64_t win_invoke(uint64_t thread, uint64_t thunk, uint64_t function) __attribute__((weak_import));
 
 // Where the runtime's records of the process and its scratch space are, in the thread record at runtime/src/state.rt's offsets.
 static uint8_t process_space[0x4000] __attribute__((aligned(16)));
@@ -166,26 +172,28 @@ static int map_dump(struct thread *t) {
     return 0;
 }
 
-// Answers one call of Mast's API from the task's registers. 1 if it was one, 0 if not.
+// Answers one call of Mast's API, or of the milestone's own test numbers, from the task's registers. 1 if it was one of
+// them, 0 if not (then it is Linux's, for LKD).
 int win_call(struct thread *t) {
-    uint64_t *r = t->cpu;
-    // The runtime's own API wrapper, by the number that build/thunks.s gives MulDiv: 0x80000000 | 985. As Mast's stubs
-    // do, the program puts the first argument in R10 (the syscall instruction itself overwrites RCX), then RDX and R8, and
-    // the thread record is the thread's own first 0x2000 bytes.
-    if (r[RAX] == 0x800003D9u && mast_k_base_MulDiv) {
-        r[RAX] = mast_k_base_MulDiv((uint64_t)(uintptr_t)t, r[10], r[RDX], r[8]);
-        return 1;
-    }
-    switch (r[RAX] & 0x7FFFFFFF) {
-    case 1: {
+    uint64_t *r = t->cpu, number = r[RAX];
+    if (number == MAST_WIN_TEST + 1) {
         static const char line[] = "hello from a Windows program under Mast's Linux engine\n";
         write_text(line, sizeof line - 1);
         r[RAX] = 1;
         return 1;
     }
-    case 2:
+    if (number == MAST_WIN_TEST + 2) {
         r[RAX] = (uint64_t)(int64_t)map_dump(t);
         return 1;
     }
-    return 0;
+    // The top bit set is a Windows API: its number is its row in the table, and its thunk reads the arguments from the
+    // thread record (the first in R10, as Mast's stubs put it; the rest in RDX, R8 and R9, and beyond on the stack).
+    if (number < 0x80000000u) return 0;
+    uint32_t index = (uint32_t)number & 0x7FFFFFFFu;
+    if (!index || !mast_exports || !mast_export_limit || index >= mast_export_limit || !mast_exports[index].thunk || !win_invoke) {
+        r[RAX] = 0xC0000004u;          // STATUS_INVALID_SYSTEM_SERVICE: no such function
+        return 1;
+    }
+    r[RAX] = win_invoke((uint64_t)(uintptr_t)t, mast_exports[index].thunk, mast_exports[index].function);
+    return 1;
 }

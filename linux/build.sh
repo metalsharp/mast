@@ -9,14 +9,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cpu=${CPU:-build} out=build/linux
-RT=${RUNTIME_OBJ:-build/runtime.o}; [ -f "$RT" ] || RT=
+RT=${RUNTIME_OBJ:-build/runtime.o}; TH=${THUNKS_OBJ:-build/host/thunks.o}
+[ -f "$RT" ] && [ -f "$TH" ] || { RT=; TH=; }
 [ -d src/lkd ] || { echo "src/lkd isn't there: tools/engines.sh fetch lkd" >&2; exit 1; }
 mkdir -p "$out"
 cmake -S src/lkd/lkd -B "$out/lkd" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 > "$out/lkd.log"
 cmake --build "$out/lkd" --target lkd -- -j "${JOBS:-4}" >> "$out/lkd.log" || { tail -20 "$out/lkd.log" >&2; exit 1; }
+clang -target arm64-apple-macos27.0 -I. -x assembler-with-cpp -c linux/windows/invoke.s -o "$out/win-invoke.o"
 clang -target arm64-apple-macos27.0 -std=gnu17 -O2 -g -Wall -Werror -Wno-unused-parameter -Isrc/lkd/lkd/include -Isrc/lkd/lkd/src/include -Isrc/lkd/lkd/src/mm \
-  linux/*.c linux/windows/win.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 \
-  ${RT:+$RT -Wl,-undefined,dynamic_lookup} -o "$out/mast-linux"
+  linux/*.c linux/windows/win.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" "$out/win-invoke.o" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 \
+  ${RT:+$RT $TH -Wl,-undefined,dynamic_lookup} -o "$out/mast-linux"
 clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror -Wno-unused-parameter -fvisibility=hidden -dynamiclib linux/graphics/*.c linux/graphics/frames.m \
   -framework CoreVideo -framework Foundation -framework IOSurface -framework Metal -framework QuartzCore -framework CoreGraphics -install_name @rpath/libmast-graphics.dylib \
   -o "$out/libmast-graphics.dylib"

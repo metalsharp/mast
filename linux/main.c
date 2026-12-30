@@ -266,7 +266,7 @@ static void system_call(struct thread *t) {
         return;
     }
     // The top bit set is Mast's API, answered by Mast's runtime; ordinary numbers are Linux's, answered by LKD.
-    if (r[RAX] >= 0x80000000u && win_call(t)) return;
+    if (win_call(t)) return;
     if (r[RAX] >= FIRST_CALL && r[RAX] < FIRST_CALL + 0x100000) {
         if (!graphics) graphics_load();
         graphics->call(r, (uint32_t)r[RAX]);
