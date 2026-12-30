@@ -64,7 +64,7 @@ static uint64_t lane(void) {
 // 16 bytes of floats or doubles with exponents at the ends of what the templates take, and such that products and quotients of two of
 // them are the least normal numbers and those around them, with fractions that round up or not at all.
 static void edges(uint8_t *to) {
-    static const int exponents[] = {0, 0, 1, 1, 2, 23, 24, 25, 26, 54, 62, 63, 63, 64, 64, 65, 66, 67, 68, 126, 127, 127, 128, 128, 187, 188, 191, 253, 254, 255};
+    static const int exponents[] = {0, 0, 1, 1, 2, 23, 24, 25, 26, 54, 62, 63, 63, 64, 64, 65, 66, 67, 68, 31, 32, 32, 33, 126, 127, 127, 128, 128, 187, 188, 191, 253, 254, 255};
     int count = sizeof exponents / sizeof exponents[0], both = rand() % 2, doubles = rand() % 3 == 0;
     for (int i = 0; i < (doubles ? 2 : 4); i++) {
         int e = exponents[both ? rand() % count : 10 + rand() % 9], k = rand() % 6;
