@@ -397,6 +397,8 @@ final class Model {
         }
         do {
             try process.run()
+            // The log of a Linux program ends when nobody has its pipe any more.
+            if let said = process.standardOutput as? FileHandle, said !== FileHandle.nullDevice { try? said.close() }
             trouble = nil
             runs.append(run)
             // The core says for itself when it has used it.

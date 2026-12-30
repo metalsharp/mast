@@ -44,9 +44,20 @@ extension Model {
     func play(_ game: Game) {
         guard let framework else { return }
         trouble = nil
+        guard choice(game).linux == true, framework.runsLinux else { return playForWindows(game) }
+        let choice = choice(game), places = places
+        begins(game.name, game: game.id, phase: .window)
+        Task {
+            // One that has no Linux version starts as it does without the switch.
+            guard let start = (try? await Command.aside { Start(linux: game, choice: choice) }) ?? nil else { starting = nil; return playForWindows(game) }
+            playForLinux(game, start, framework, places)
+        }
+    }
+
+    private func playForWindows(_ game: Game) {
+        guard let framework else { return }
         guard game.isSteams else {
             let choice = choice(game), launchers = launchers
-            if choice.linux == true { return playInTerminal(game, choice) }
             begins(game.name, game: game.id, phase: .window)
             Task {
                 guard let start = (try? await Command.aside { Start(game, choice: choice, launchers: launchers) }) ?? nil else {
@@ -59,14 +70,18 @@ extension Model {
         startInSteam(game)
     }
 
-    /// A Linux program: Terminal shows what it says, and windows it opens itself.
-    private func playInTerminal(_ game: Game, _ choice: GameChoice) {
-        guard let framework else { return }
-        guard settings.linux, framework.runsLinux else { return explain(game, L("linux.off")) }
-        let settings = settings, places = places
-        Task {
-            guard let file = (try? await Command.aside { try Start(game, choice: choice, launchers: []).map { try framework.terminal(for: $0, settings: settings, places: places) } }) ?? nil,
-                  NSWorkspace.shared.open(file) else { return explain(game, L("run.failed", game.name)) }
+    /// The game's Linux version, by itself: Steam and other launchers have no part in it.
+    private func playForLinux(_ game: Game, _ start: Start, _ framework: Framework, _ places: Places) {
+        let process = framework.linuxProcess(for: start, places: places)
+        run(process, name: game.name) {
+            // Its reason is worth more than the number.
+            let said = self.trouble
+            guard process.terminationStatus != 0, said != nil else { return }
+            Task {
+                // What it said last may still be on its way.
+                try? await Task.sleep(for: .milliseconds(400))
+                if self.trouble == said, let said, let words = LinuxPrograms.lastWords(places.linuxLog(of: start)) { self.fail(said + "\n" + words) }
+            }
         }
     }
 
@@ -200,7 +215,7 @@ extension Model {
     func addGame() {
         let panel = NSOpenPanel()
         // Linux programs have no ending by which the Mac knows them.
-        let linux = settings.linux && framework?.runsLinux == true
+        let linux = framework?.runsLinux == true
         if !linux { panel.allowedContentTypes = ["exe"].compactMap { UTType(filenameExtension: $0) } }
         guard panel.runModal() == .OK, let program = panel.url.map(Files.real) else { return }
         if linux, program.pathExtension.lowercased() != "exe" { return addLinux(program) }
@@ -230,8 +245,6 @@ extension Model {
         settings.games[new.id] = choice
         add(new)
     }
-    /// Whether the page of a game has the switch for it.
-    func offersLinux(_ game: Game) -> Bool { settings.linux && framework?.runsLinux == true && isOwn(game) && game.own?.shared == nil || choice(game).linux == true }
     private func add(_ new: OwnGame) {
         settings.own.append(new)
         game = new.id

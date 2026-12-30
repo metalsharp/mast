@@ -120,6 +120,8 @@ public enum Overrides {
 public struct GameFiles: Sendable, Equatable {
     /// Its programs, as paths from the folder on: those nearest to it first.
     public let programs: [String]
+    /// Its programs for Linux, the likeliest first.
+    public let linux: [String]
     /// DLLs beside them that loaders of mods come as. Mast has its own of these names, which come first unless a person says otherwise.
     public let loaders: [String]
 
@@ -139,6 +141,7 @@ public struct GameFiles: Sendable, Equatable {
                 if Self.loaderNames.contains(name) { found.append((Self.folder(path), name)) }
             }
         }
+        linux = LinuxPrograms.all(in: game)
         let folders = Set(programs.map(Self.folder))
         loaders = Set(found.filter { folders.contains($0.folder) }.map(\.name)).sorted()
         self.programs = programs.sorted { a, b in

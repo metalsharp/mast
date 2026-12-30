@@ -73,16 +73,17 @@ struct SystemRows: View {
 struct StartRows: View {
     @Environment(\.paint) private var paint
     let choice: GameChoice
-    let files: GameFiles?
+    /// Those in its folder, or nil if they aren't known yet.
+    let known: [String]?
     let set: ((inout GameChoice) -> Void) -> Void
     @Held private var typed: String
-    init(choice: GameChoice, files: GameFiles?, set: @escaping ((inout GameChoice) -> Void) -> Void) {
-        self.choice = choice; self.files = files; self.set = set
+    init(choice: GameChoice, programs: [String]?, set: @escaping ((inout GameChoice) -> Void) -> Void) {
+        self.choice = choice; known = programs; self.set = set
         _typed = Held(wrappedValue: choice.arguments ?? "")
     }
 
     private var programs: [PickerRequest.Option] {
-        let there = (files?.programs ?? []).filter(GameFiles.canStart)
+        let there = (known ?? []).filter(GameFiles.canStart)
         let all = there + (choice.start.map { there.contains($0) ? [] : [$0] } ?? [])
         return [.init(id: "", title: L("launch.usual"))] + all.map { path in
             let parts = path.split(separator: "/")
@@ -107,7 +108,7 @@ struct StartRows: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 11)
         }
-        if let start = choice.start, let files, !files.programs.contains(start) { Note(title: L("launch.gone", start)) }
+        if let start = choice.start, let known, !known.contains(start) { Note(title: L("launch.gone", start)) }
     }
     private func keep() {
         set { $0.arguments = GameChoice.arguments(typed) }

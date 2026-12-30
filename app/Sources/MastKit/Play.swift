@@ -37,7 +37,7 @@ public struct Start: Sendable, Equatable {
         guard Files.isFile(program) else { return nil }
         self.init(program: program, container: launcher?.container, arguments: choice.arguments.map(Self.words) ?? [])
     }
-    private init(program: URL, container: String?, arguments: [String]) { self.program = program; self.container = container; self.arguments = arguments }
+    init(program: URL, container: String? = nil, arguments: [String]) { self.program = program; self.container = container; self.arguments = arguments }
 
     /// A line of arguments as Windows programs take it apart: at spaces, but not between quotes. Backslashes count only before a quote:
     /// two are one, and one that is left over makes the quote a letter. So `"D:\Mods\\" -x` is two words.

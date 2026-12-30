@@ -45,8 +45,11 @@ Mast brings no Linux system. A folder with one comes from a distribution's own a
 
 ## In the app
 
-Settings > Linux programs > **Run Linux programs**, and there the folder with the Linux system. Then "Add a game…" takes Linux programs too,
-and the program's page has the switch **Run as a Linux process**. Play opens it in Terminal.
+A game's page has the switch **Linux mode**, for Steam's games too. Mast finds the game's Linux version in its folder by itself, and Play then
+starts it without Steam or another launcher. A game without one starts as a Windows program as usual, and the page says so. "Add a game…" takes Linux programs too. What a program says
+is on the Logs page.
+
+There is nothing to set up. If `~/Library/Application Support/Mast/Linux` has the files of a Linux system, programs get it as with `--root`.
 
 ## What works
 

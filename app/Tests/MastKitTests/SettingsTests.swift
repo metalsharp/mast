@@ -19,7 +19,7 @@ import Testing
 
     @Test func everyValueIsWrittenByName() throws {
         var s = Preferences()
-        s.language = "de"; s.framework = "/f"; s.linuxRoot = "/r"; s.next = NextGame(engine: .dxvk, number: 1)
+        s.language = "de"; s.framework = "/f"; s.next = NextGame(engine: .dxvk, number: 1)
         let keys = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as? [String: Any]).keys
         #expect(Set(keys) == Set(Preferences.names))
     }

@@ -67,7 +67,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
     public var start: String?
     /// Whether Mast's own rule for the game counts, see docs/games.md.
     public var rules: Bool?
-    /// Whether the program runs as a Linux process. Only for one that the person added.
+    /// Whether the game's Linux version runs, and not the one for Windows.
     public var linux: Bool?
     /// Where the game was last. Its drive may be away while the choices are written.
     public var folder: String?
@@ -180,9 +180,6 @@ public struct Preferences: Sendable, Equatable, Codable {
     public var rules = true
     /// Whether Windows programs get apps of the Mac's by themselves.
     public var makesApps = true
-    /// Whether the app offers to run Linux programs, and the folder with the files of a Linux system that they get as their /.
-    public var linux = false
-    public var linuxRoot: String?
     /// The launcher whose games were shown last.
     public var shelf = "steam"
     public var vr = VRSettings()
@@ -224,8 +221,6 @@ public struct Preferences: Sendable, Equatable, Codable {
         get(.started, &started)
         get(.rules, &rules)
         get(.makesApps, &makesApps)
-        get(.linux, &linux)
-        linuxRoot = try? c.decodeIfPresent(String.self, forKey: .linuxRoot)
         get(.shelf, &shelf)
         get(.vr, &vr)
     }
@@ -256,5 +251,5 @@ public struct PreferencesFile: Sendable {
 
 extension Preferences {
     static let names = ["engine", "metalHUD", "rayTracing", "defaults", "more", "next", "games", "own", "favourites", "hidden", "showHidden", "layout", "loadPictures", "libraries", "knownLibraries", "theme", "appearance", "language", "framework",
-                        "automaticUpdates", "openingAnimation", "started", "rules", "makesApps", "linux", "linuxRoot", "shelf", "vr"]
+                        "automaticUpdates", "openingAnimation", "started", "rules", "makesApps", "shelf", "vr"]
 }

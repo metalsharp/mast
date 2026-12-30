@@ -26,28 +26,60 @@ import Testing
         #expect(!LinuxPrograms.isOne(stand.places.support))
     }
 
-    @Test func aShellTakesEveryWordAsItIs() throws {
-        let stand = try Stand(), folder = stand.places.support.appending(path: "It's $HOME `here`")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        // In place of the command, a program that says its arguments.
-        let command = folder.appending(path: "say")
-        try Files.write(Data("#!/bin/sh\npwd\nfor a; do echo \"$a\"; done\n".utf8), to: command)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
-        try Files.write(Self.elf(), to: folder.appending(path: "tool"))
+    @Test func findsTheLinuxVersionOfAGame() throws {
+        let stand = try Stand(), folder = stand.places.support.appending(path: "G")
+        func put(_ path: String, _ data: Data) throws { try Files.write(data, to: folder.appending(path: path)) }
+        try put("game.exe", Data("MZ".utf8))
+        let game = Game(OwnGame(name: "G", folder: folder.path, program: "game.exe"))
         var choice = GameChoice()
-        choice.arguments = "-a \"two words\" $HOME it's"
-        let start = try #require(Start(Game(OwnGame(name: "tool", folder: folder.path, program: "tool")), choice: choice, launchers: []))
-        let script = LinuxPrograms.script(command, start, root: "/A 'root'").replacingOccurrences(of: "clear\n", with: "")
-        let said = try Command.run("/bin/sh", ["-c", script])
-        #expect(String(decoding: said.output, as: UTF8.self).split(separator: "\n").dropFirst().map(String.init) == ["run", "-linux", "--root", "/A 'root'", start.program.path, "-a", "two words", "$HOME", "it's"])
+        choice.arguments = "-a \"two words\""
+        #expect(GameFiles(in: folder).linux.isEmpty)
+        #expect(Start(linux: game, choice: choice) == nil)
+        // The largest that isn't something beside the game. Libraries aren't programs.
+        try put("BinLinux/Game.x64", Self.elf() + Data(count: 500))
+        try put("BinLinux/console.x64", Self.elf() + Data(count: 900))
+        try put("BinLinux/libbig.so", Self.elf() + Data(count: 5000))
+        try put("BinLinux/small", Self.elf())
+        #expect(GameFiles(in: folder).linux == ["BinLinux/Game.x64", "BinLinux/small", "BinLinux/console.x64"])
+        #expect(GameFiles(in: folder).programs == ["game.exe"])
+        let start = try #require(Start(linux: game, choice: choice))
+        #expect(start.program.lastPathComponent == "Game.x64" && start.arguments == ["-a", "two words"])
+        // What the person chose, but not a program for Windows.
+        choice.start = "BinLinux/small"
+        #expect(Start(linux: game, choice: choice)?.program.lastPathComponent == "small")
+        choice.start = "game.exe"
+        #expect(Start(linux: game, choice: choice)?.program.lastPathComponent == "Game.x64")
     }
 
-    @Test func theSwitchIsOffAndIsKept() throws {
-        var settings = Preferences()
-        #expect(!settings.linux)
-        settings.linux = true
-        settings.linuxRoot = "/Volumes/Debian"
-        var choice = GameChoice()
+    @Test func startsWithTheSystemThatIsThere() throws {
+        let stand = try Stand(), folder = stand.root.appending(path: "mast.framework")
+        try Files.write(Data(), to: folder.appending(path: "Helpers/mast"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.appending(path: "Helpers/mast").path)
+        let framework = try #require(Framework(folder))
+        let start = Start(program: URL(filePath: "/G/bin/game"), arguments: ["-x"])
+        #expect(framework.linuxProcess(for: start, places: stand.places).arguments == ["run", "-linux", "/G/bin/game", "-x"])
+        try Files.write(Data([1]), to: stand.places.linux.appending(path: "usr/lib/x86_64-linux-gnu/libc.so.6"))
+        let process = framework.linuxProcess(for: start, places: stand.places)
+        #expect(process.arguments == ["run", "-linux", "--root", stand.places.linux.path, "/G/bin/game", "-x"])
+        #expect(process.currentDirectoryURL?.path == "/G/bin")
+    }
+
+    @Test func whatAProgramSaysIsKeptButNotAllOfIt() async throws {
+        let stand = try Stand(), file = stand.places.logs.appending(path: "linux-game.log")
+        let pipe = try LinuxPrograms.keep(file, most: 1000), said = pipe.fileHandleForWriting
+        // More than fits, and more than a pipe holds: nobody has to wait.
+        for _ in 0..<50 { try said.write(contentsOf: Data(repeating: 0x61, count: 10_000)) }
+        try said.close()
+        for _ in 0..<50 where try Data(contentsOf: file).count < 1000 { try await Task.sleep(for: .milliseconds(100)) }
+        #expect(try Data(contentsOf: file).count == 1000)
+        try Files.write(Data("one\nno libnspr4.so\n\n".utf8), to: file)
+        #expect(LinuxPrograms.lastWords(file) == "no libnspr4.so")
+        try Files.write(Data(), to: file)
+        #expect(LinuxPrograms.lastWords(file) == nil)
+    }
+
+    @Test func theSwitchIsKept() throws {
+        var settings = Preferences(), choice = GameChoice()
         choice.linux = true
         #expect(!choice.isEmpty)
         settings.games["own-1"] = choice
