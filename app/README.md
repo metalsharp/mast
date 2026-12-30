@@ -35,7 +35,7 @@ Logs makes one to send along.
 | **Languages** | English, German, Spanish, French, Italian, Portuguese (Brazil), Russian, Arabic, Chinese (simplified and traditional), Japanese and Korean |
 | **Themes** | Black and white, baby blue and soft red, each light and dark |
 
-**On this page:** [Building](#building) · [The pages](#the-pages) · [What works](#what-works) · [What is where](#what-is-where) · [Where things are kept](#where-things-are-kept) · [Migrating](#migrating) · [Updates](#updates) · [D3DMetal](#d3dmetal) · [Memory and work](#memory-and-work) · [Languages and looks](#languages-and-looks) · [Trying things](#trying-things)
+**On this page:** [Building](#building) · [The pages](#the-pages) · [Big Picture](#big-picture) · [What works](#what-works) · [What is where](#what-is-where) · [Where things are kept](#where-things-are-kept) · [Migrating](#migrating) · [Updates](#updates) · [D3DMetal](#d3dmetal) · [Memory and work](#memory-and-work) · [Languages and looks](#languages-and-looks) · [Trying things](#trying-things)
 
 ## Building
 
@@ -68,6 +68,7 @@ After the opening, which takes under a second and ends at a click or a key, a ne
 | Games | Plays. A tab for each launcher has its games and a button to launch it. Where the launcher is missing, the tab says the next step: get the installer from the store's own page, then open it |
 | Add a game folder | Makes a folder with several programs [one game](../docs/containers.md#a-game-with-several-programs): which ones it has, what Play starts, and their container |
 | A game's page | Plays, and chooses the engine right below. Everything else is in boxes to open, each with a sentence on what is in it and how much was changed. Those for mods and problems come last |
+| [Big Picture](#big-picture) | Plays from the sofa, with a controller, over the whole screen |
 | Graphics | Chooses the engine for all games, with the same boxes |
 | Your engines, D3DMetal, VR headset | Adds what Mast comes without, step by step. The build for Rosetta 2 shows D3DMetal only if its framework has the bridge to it |
 | Updates | [Updates](#updates), opens a new version's release notes on GitHub, and sees what is installed |
@@ -80,6 +81,30 @@ or the program's first window. It goes when that window is there. What fails is 
 another engine, the missing launcher, or a library to add.
 
 The programs that run are listed at the bottom of the sidebar. The red button there, **Stop all**, asks once and then ends all of them. The app stays open.
+
+## Big Picture
+
+The games as large pictures over the whole screen, for a controller and a screen that is far away. The controller's menu button opens it from
+any page, and so do View > Big Picture (⇧⌘B) and, while a controller is connected, a button on the page Games. The Home button does it too where
+macOS passes it on; usually macOS keeps it for itself.
+
+| Controller | Key | What it does |
+| --- | --- | --- |
+| Stick or cross | Arrows | Goes from game to game. Held, it goes on |
+| L1 and R1 | ⇧⇥ and ⇥ | The shelf before and the next: all games, each launcher's, and the others |
+| A | Return | Plays the game, or shows it if it runs |
+| X | ⌫ | Stops the game that runs, after a question. Steam and other programs go on |
+| Y | Space | The game's engine, frame limit, Metal HUD and favourite, and with a headset "Play in VR" |
+| B or the menu button | Escape | Goes back. From the games it opens a menu: the launchers, "Stop all" and the way out |
+
+The letters are an Xbox controller's. The view shows the buttons as they are on the one that was used last.
+
+- **The app hears a controller only while it is in front.** What is pressed in a game does nothing here, and a button that is still held when a game
+  ends counts only after it was let go.
+- When the game that was in front ends, the view comes to the front again, with the same game chosen.
+- **What needs a pointer or a text is left to the window:** adding games, signing in to Steam, all other settings. A launcher's own window needs a
+  mouse, unless the launcher knows controllers itself.
+- Controllers that only SDL knows, such as some of Valve's, work in games and not here: the app has just what macOS knows.
 
 ## What works
 
@@ -96,6 +121,7 @@ The programs that run are listed at the bottom of the sidebar. The red button th
 | [Game folders](CORE.md#game-folders) with several programs | ● Work, with `folders 1`: the core's tests read such a file. Found by names and sizes, at most eight levels down and for ten seconds; no program is run and no link followed |
 | MetalVR: its install, its server, SteamVR's set-up, and this app as the headset's home | ◐ [Tried with MetalVR's made-up headset](../docs/vr.md), not with a real one |
 | Several versions of D3DMetal | ● One is in use, the others stay beside it |
+| Big Picture | ◐ Tested with made-up controller values and with the keyboard, not with a real controller yet |
 | Pictures of games | ● From Steam's cache on the Mac, else from its public server by the game's number, or the person's own. A game or program without one shows the icon of its `.exe` |
 | Clearing shader caches, of one game or of all, by engine | ● Works, tried on made-up folders. A game that runs keeps its own. D3DMetal's is [shared with MetalSharp](CORE.md#the-caches-that-the-app-clears) |
 | Engine and switches for a program started in the app | ● Works, by the variables that Mast has now |
@@ -118,7 +144,7 @@ do. Until then the pages say "Kept, but not used yet", and the drawing on the Gr
 | Folder | What it has |
 | --- | --- |
 | `Sources/MastKit` | Everything that the app does, without a window: Steam's files, preferences, engines, caches, pictures, disk images, updates |
-| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Starting.swift` what goes on after a click on Play and what helps when it fails, `Updating.swift` the update as the window sees it, `Theme.swift` its colours, `Emblem.swift` its drawings, `Games.swift`, `GamePage.swift`, `FolderPage.swift`, `Pages.swift`, `MorePages.swift`, `UpdatesPage.swift` and `HeadsetPage.swift` its pages, `HeadsetPanel.swift` the window in the headset, `Kept.swift` and `OptionRows.swift` the rows for settings and caches |
+| `Sources/Mast` | The window. `Model.swift` has its state, `Skeleton.swift` its parts, `Starting.swift` what goes on after a click on Play and what helps when it fails, `Updating.swift` the update as the window sees it, `Theme.swift` its colours, `Emblem.swift` its drawings, `Games.swift`, `GamePage.swift`, `FolderPage.swift`, `Pages.swift`, `MorePages.swift`, `UpdatesPage.swift` and `HeadsetPage.swift` its pages, `HeadsetPanel.swift` the window in the headset, `Pads.swift` the controllers, `BigPicture.swift` what they do in Big Picture and `BigPictureView.swift` its drawing, `Kept.swift` and `OptionRows.swift` the rows for settings and caches |
 | `Resources` | `Info.plist`, and a folder of texts for each language |
 | `Tests` | `MastKitTests` for the first and `MastTests` for texts and colours. All data in them is made up |
 
@@ -234,7 +260,7 @@ Measured before the pages got their present form, with the release build on an A
 | Processor time in 30 idle seconds | 0.00 s |
 | Threads when idle | 4 |
 
-Nothing is asked for again and again when nobody uses the app. Only while a program starts does it look twice a second for its window, for three minutes at most. Folders are watched by the kernel's events, drives by the workspace's, long lists and their pictures are made as they come into view, at most 12 MB of pictures are kept in memory, and
+Nothing is asked for again and again when nobody uses the app. Only while a program starts does it look twice a second for its window, for three minutes at most, and Big Picture looks every other second which games run. Folders are watched by the kernel's events, drives by the workspace's, long lists and their pictures are made as they come into view, at most 12 MB of pictures are kept in memory, and
 an animation is only there while something goes on. Libraries and pictures that are still being read have empty frames in their places. With Reduce Motion on, the drawings stand still.
 
 ## Languages and looks

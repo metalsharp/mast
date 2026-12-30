@@ -31,6 +31,9 @@ Sound is heard 32 ms after a program writes it.
 > [!NOTE]
 > Tested with virtual controllers. Of real ones, a person has played with an Xbox One controller on a cable.
 
+**Mast's app works with a controller, too.** Press its menu button while the app is in front, and [Big Picture](../app/README.md#big-picture) shows your games
+over the whole screen.
+
 ## Video
 
 H.264, HEVC, AAC, MP3 and other common formats play. **Windows Media (WMV, WMA, VC-1) doesn't**, as its licence isn't settled.

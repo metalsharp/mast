@@ -140,6 +140,41 @@ public enum Hosts {
         return all().isEmpty
     }
 
+    /// The processes that run programs of these games, by the games' ids. Steam and other launchers are none of theirs.
+    public static func running(of games: [Game]) -> [String: [pid_t]] {
+        let hosts = running()
+        guard !hosts.isEmpty else { return [:] }
+        let known = hosts.map { ($0, program(of: $0.id), arguments(of: $0.id)) }
+        var all: [String: [pid_t]] = [:]
+        for game in games {
+            let ids = known.filter { runs($0.1, files: $0.0.files, arguments: $0.2, in: game.folder) }.map(\.0.id)
+            if !ids.isEmpty { all[game.id] = ids }
+        }
+        return all
+    }
+
+    /// Whether a process runs a program in a folder. Its own record of the program counts first: a game that Steam started has Steam's
+    /// arguments, and Steam has files of a game open while it updates it. The record has the path in Windows, where the folder's drive has
+    /// a letter that isn't known here, so the folder and the one around it are looked for. A folder that is a drive of its own has
+    /// neither, and is found by what the process was started with.
+    static func runs(_ program: String?, files: [String]?, arguments: [String], in folder: URL) -> Bool {
+        let real = Files.real(folder), names = real.pathComponents.suffix(2)
+        if let program, names.count == 2, !names.contains("/"), program.lowercased().contains("\\" + names.joined(separator: "\\").lowercased() + "\\") { return true }
+        let start = real.path + "/"
+        if arguments.contains(where: { $0.hasPrefix(start) }) { return true }
+        return program == nil && (files ?? []).contains { $0.hasPrefix(start) }
+    }
+
+    /// Ends these games' processes: asks them as the Dock would, so that they can still save, and ends what is left after some seconds.
+    /// Everything else goes on. Says whether none of them runs any more.
+    public static func stop(_ game: Game, patience: Int = 6) -> Bool {
+        let ids = { running(of: [game])[game.id] ?? [] }
+        for id in ids() { NSRunningApplication(processIdentifier: id)?.terminate() }
+        for _ in 0..<patience * 5 where !ids().isEmpty { usleep(200_000) }
+        for _ in 0..<3 where !ids().isEmpty { _ = end(ids()) { path(of: $0)?.contains("/Helpers/mast-host") ?? false } }
+        return ids().isEmpty
+    }
+
     private static func end(_ ids: [pid_t], while ours: (pid_t) -> Bool) -> Int {
         for id in ids where ours(id) { kill(id, SIGTERM) }
         for _ in 0..<20 where ids.contains(where: ours) { usleep(100_000) }

@@ -83,6 +83,8 @@ struct GamesPage: View {
     var body: some View {
         let all = games(launcher)
         Page(title: L("games.title"), wide: model.settings.layout == .grid) {
+            // It is offered where it is of use. The menu has it always.
+            if model.pads.connected { Button(L("big.title")) { model.enterBigPicture() }.buttonStyle(SkeletonButton()) }
             if !all.isEmpty {
                 Field(title: L("games.search"), text: $search, finds: true).frame(width: 200)
                 LayoutSwitch()

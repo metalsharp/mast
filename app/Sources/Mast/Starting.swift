@@ -14,6 +14,15 @@ struct Starting: Equatable, Identifiable {
     /// The game's page, if it is one.
     var game: String?
     var phase: Phase
+
+    @MainActor var text: String {
+        switch phase {
+        case .signIn: L("starting.steam")
+        case .steam: L("starting.asked")
+        case .window: L("starting.program")
+        case .slow: L("starting.slow")
+        }
+    }
 }
 
 /// The next step when something failed.
@@ -22,6 +31,17 @@ enum Remedy: Equatable {
     /// Steam and what else runs in its container is quit, and then what it was in the way of goes on.
     case quitSteam(Then)
     enum Then: Equatable { case library(URL), takeOver }
+
+    @MainActor var title: String {
+        switch self {
+        case .engine: L("trouble.engine")
+        case .launcher(let launcher): L("store.absent", launcher.name)
+        case .library: L("library.add")
+        case .framework: L("framework.choose")
+        case .privacy: L("run.allow")
+        case .quitSteam: L("library.quit")
+        }
+    }
 }
 
 extension Model {
@@ -89,7 +109,7 @@ struct StartingBar: View {
     var body: some View {
         HStack(spacing: 14) {
             Spinner()
-            Words(title: L("starting.title", starting.name), text: text)
+            Words(title: L("starting.title", starting.name), text: starting.text)
             Spacer(minLength: 8)
             switch starting.phase {
             case .signIn: Button(L("cancel")) { model.stopWaiting() }.buttonStyle(SkeletonButton())
@@ -104,14 +124,6 @@ struct StartingBar: View {
         .accessibilityElement(children: .contain)
     }
     private var hide: some View { Button(L("starting.hide")) { model.starting = nil }.buttonStyle(SkeletonButton(kind: .quiet)) }
-    private var text: String {
-        switch starting.phase {
-        case .signIn: L("starting.steam")
-        case .steam: L("starting.asked")
-        case .window: L("starting.program")
-        case .slow: L("starting.slow")
-        }
-    }
 }
 
 /// What went wrong and what to do about it, on whichever page the person is.
@@ -121,19 +133,9 @@ struct Trouble: View {
         if let trouble = model.trouble {
             StateCard(title: L("trouble.title"), text: trouble, sign: .mark(.empty), lit: true) {
                 if model.quitsSteam { Spinner() }
-                if let remedy = model.remedy { Button(title(remedy)) { model.follow(remedy) }.buttonStyle(SkeletonButton(kind: .main)).disabled(model.quitsSteam) }
+                if let remedy = model.remedy { Button(remedy.title) { model.follow(remedy) }.buttonStyle(SkeletonButton(kind: .main)).disabled(model.quitsSteam) }
                 Button(L("trouble.close")) { model.trouble = nil }.buttonStyle(SkeletonButton(kind: .light))
             }
-        }
-    }
-    private func title(_ remedy: Remedy) -> String {
-        switch remedy {
-        case .engine: L("trouble.engine")
-        case .launcher(let launcher): L("store.absent", launcher.name)
-        case .library: L("library.add")
-        case .framework: L("framework.choose")
-        case .privacy: L("run.allow")
-        case .quitSteam: L("library.quit")
         }
     }
 }

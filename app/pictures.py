@@ -15,11 +15,15 @@ PAGES = {"welcome": ("games", ""), "games": ("games", ""), "grid": ("games", "")
          "other-folder": ("games", "folder"), "other-options": ("games", "folder options"), "other-wide": ("games", "folder wide"), "other-programs": ("games", "own-kite"), "other-gone": ("games", "own-gone"),
          "games-looking": ("games", "looking"), "games-starting": ("games", "starting"), "games-signin": ("games", "waiting"), "games-trouble": ("games", "trouble"),
          "game": ("games", "1245620"), **{"game-" + g: ("games", "1245620") for g in ("graphics", "mullion", "screen", "system", "start", "this", "dlls", "variables", "caches")},
+         "big": ("games", "big right,right"), "big-options": ("games", "big right,options,down"), "big-menu": ("games", "big menu,down"), "big-epic": ("games", "big next,next"),
+         "big-starting": ("games", "big down,starting"), "big-trouble": ("games", "big trouble"), "big-none": ("games", "big"),
          "graphics": ("graphics", ""), "graphics-open": ("graphics", "folds"), "engines": ("engines", ""), "toolkit": ("toolkit", ""), "vr": ("vr", ""),
          "updates": ("updates", ""), **{"updates-" + u: ("updates", u) for u in ("newest", "found", "loading", "ready", "held", "installing", "updated", "none", "unsigned", "space")},
          "storage": ("storage", ""), "logs": ("logs", ""), "logs-watch": ("logs", "watch"), "settings": ("settings", ""), "settings-open": ("settings", "folds")}
 # The pages of a person who has only just begun: no launcher, no engine of Apple's.
 NEW = {"welcome", "ubisoft", "ubisoft-fetched"}
+# The pages with more games, as many as a person has.
+MANY = [(str(9000200 + n), name) for n, name in enumerate(("Salt and Sail", "Night Tram", "Glasshouse", "Copper Sky", "Wolves of Ashford", "Tidewater", "Last Signal", "Moss Kingdom", "Rail Baron 1899", "Drift Season", "A Very Long Name of a Game: The Definitive Anniversary Edition", "Zero Harbour"))]
 
 def put(path, text=""):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,7 +34,7 @@ def stand(root, page, o):
     shutil.rmtree(root, ignore_errors=True)
     drive = root / "Volumes/Games/SteamLibrary/steamapps"
     put(drive.parent / "libraryfolder.vdf", '"libraryfolder"\n{\n}\n')
-    for number, name in GAMES:
+    for number, name in ([] if page == "big-none" else GAMES + MANY if page.startswith("big") else GAMES):
         put(drive / f"appmanifest_{number}.acf", f'"AppState"\n{{\n"appid" "{number}"\n"name" "{name}"\n"StateFlags" "4"\n"installdir" "{name}"\n"SizeOnDisk" "{(int(number) % 97 + 3) << 29}"\n}}\n')
         put(drive / f"common/{name}/{name}.exe", "MZ")
     support = root / "Support"
@@ -63,7 +67,7 @@ def stand(root, page, o):
         put(support / "Logs/ELDEN RING.exe-display.log", "06:30:00.120 a window of 1920x1080\n")
     settings = {"framework": str(framework), "started": page != "welcome", "openingAnimation": False, "automaticUpdates": False, "loadPictures": False, "appearance": "dark" if o.dark else "light", "theme": o.theme,
                 "language": o.language, "layout": "grid" if page == "grid" else "list", "shelf": page.split("-")[0] if page.split("-")[0] in ("epic", "ubisoft", "other") else "steam", "vr": {"on": False, "headset": o.headset, "client": ""}}
-    if page.startswith("other-"):
+    if page.startswith("other-") or page in ("big", "big-options", "big-menu"):
         shared = {"container": "0123456789abcdef0123456789abcdef", "programs": [{"path": "Launcher.exe"}, {"path": "bin/Kite.exe", "arguments": "-windowed"}, {"path": "tools/Settings.exe"}]}
         settings["own"] = [{"id": "own-" + i, "name": n, "folder": str(root / "Volumes" / f), "program": "Launcher.exe", "number": "", "shared": shared} for i, n, f in (("kite", "Kite Racer", "Games/Kite Racer"), ("gone", "Paper Fleet", "Backup/Paper Fleet"))]
     put(support / "App/settings.json", json.dumps(settings))

@@ -102,6 +102,9 @@ final class Model {
     var around: Surroundings.Result?
 
     var picker: PickerRequest?
+    /// The view for a controller, while it is there.
+    var big: BigPicture?
+    let pads = Pads()
 
     /// The engines' caches, counted when a page shows them. `nil` while they are.
     private(set) var caches: [ShaderCaches.Program]?
@@ -140,6 +143,7 @@ final class Model {
 
     /// From the sidebar, Games is the list again, not the game that was open.
     func open(_ new: Section) {
+        leaveBigPicture()
         (game, folderWork) = (nil, nil)
         old = moving == nil ? nil : old
         (said, trouble) = (nil, nil)
@@ -177,6 +181,8 @@ final class Model {
         }
         afterUpdate()
         lookForServer()
+        pads.act = { [weak self] in self?.act($0) }
+        pads.start()
     }
 
     func findFramework() {

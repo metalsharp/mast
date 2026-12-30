@@ -83,6 +83,19 @@ enum Picture {
         case "slow": model.starting = Starting(name: "ELDEN RING", game: model.game, phase: .slow)
         case "trouble": model.fail(L("run.early", "Frostline", "3"), model.libraries?.flatMap(\.games).first.map { .engine($0.id) })
         case "folds": model.unfolded = ["switches", "settings", "caches", "once"]
+        // The view for controllers, and what is pressed in it: `big right,right,options`.
+        case _ where name.hasPrefix("big"):
+            let words: [String: PadCommand] = ["up": .up, "down": .down, "left": .left, "right": .right, "choose": .choose, "back": .back, "stop": .stop, "options": .options, "previous": .previous, "next": .next, "menu": .menu]
+            model.opened = true
+            model.enterBigPicture()
+            // The view says first how many pictures are side by side.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                for word in name.dropFirst(3).split(whereSeparator: { ", ".contains($0) }) {
+                    if word == "starting" { model.starting = Starting(name: model.big?.game?.name ?? "", game: model.big?.game?.id, phase: .signIn) }
+                    if word == "trouble" { model.fail(L("run.early", "Frostline", "3"), model.big?.game.map { .engine($0.id) }) }
+                    words[String(word)].map(model.act)
+                }
+            }
         // A folder with a made-up game's programs, beside the others that were added.
         case _ where name.hasPrefix("folder"):
             let drive = model.places.volumes.appending(path: "Games")

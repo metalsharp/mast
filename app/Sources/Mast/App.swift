@@ -32,7 +32,10 @@ struct MastApp: App {
                     Button(section.title) { model.open(section) }.keyboardShortcut(KeyEquivalent(Character("\(n + 1)")))
                 }
             }
-            CommandGroup(replacing: .toolbar) {}
+            CommandGroup(replacing: .toolbar) {
+                Button(L(model.big == nil ? "big.title" : "big.leave")) { if model.big == nil { model.enterBigPicture() } else { model.leaveBigPicture() } }
+                    .keyboardShortcut("b", modifiers: [.command, .shift]).disabled(!model.canBePicture)
+            }
             CommandGroup(replacing: .help) {
                 Button(L("trouble.report")) { NSWorkspace.shared.open(EarlyNote.issues) }
                 Button(L("report.button")) { model.open(.logs) }
@@ -69,6 +72,8 @@ struct Root: View {
         ZStack {
             if model.welcomes {
                 WelcomePage().transition(.opacity)
+            } else if let big = model.big {
+                BigPictureView(big: big).transition(.opacity)
             } else {
                 HStack(spacing: 0) {
                     Sidebar()
@@ -100,6 +105,7 @@ struct Root: View {
         .environment(\.layoutDirection, Language.isRightToLeft ? .rightToLeft : .leftToRight)
         .tint(paint.path)
         .background(WindowPaint(color: paint.palette.paper))
+        .background(FullScreen(on: model.big != nil))
         // A new language makes every text anew.
         .id(model.settings.language ?? "")
         .onAppear { if model.libraries == nil { model.applyAppearance(); model.start() } }
