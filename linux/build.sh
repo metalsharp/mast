@@ -29,9 +29,11 @@ if [ -n "${HALF:-}" ]; then
   command -v zig > /dev/null || { echo "zig is needed for linux/windows/starter.c" >&2; exit 1; }
   zig cc -target x86_64-linux-gnu.2.36 -O2 -g0 -Wall -Werror -fPIE -pie linux/windows/starter.c -o "$out/lib/mast-win-starter"
   # The half's program is named as a Wine process's loader is, as a program that looks asks /proc/self/exe: EAC's launcher starts the
-  # game again through it (see linux/main.c, exec_image). wine64 beside it is what its arguments name.
+  # game again through it (see linux/main.c, exec_image). wine64 beside it is what its arguments name: the starter, which the
+  # preloader maps and starts, as Wine's preloader starts wine64 (linux/windows/preloader.c).
   mkdir -p "$out/lib/wine/bin"
-  cp "$out/lib/mast-win-starter" "$out/lib/wine/bin/wine64-preloader"
+  zig cc -target x86_64-linux-musl -O2 -g0 -Wall -Werror -static -fPIE -pie -Wl,-e,preloader_entry \
+    linux/windows/preloader.c linux/windows/preloader.S -o "$out/lib/wine/bin/wine64-preloader"
   cp "$out/lib/mast-win-starter" "$out/lib/wine/bin/wine64"
 fi
 # Controllers come from the same code as for Windows programs. SDL's headers are third_party's, see third_party/build.sh.
