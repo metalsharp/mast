@@ -113,6 +113,8 @@ if [ -n "${MAST_LINUX_SYSTEM:-}" ]; then
   windows "switch, the game" ./windows.exe start on 'D:\library\Game\game.exe'
   windows "switch, another game" ./windows.exe start off 'D:\library\Other\other.exe'
   windows "switch, the launcher" ./windows.exe off
+  (cd "$out" && MAST_TRACE='*' "$limit" 40 "$mast" run -linux --root "$MAST_LINUX_SYSTEM" ./windows.exe call) > "$out/said/win trace" 2>&1
+  { grep -q 'service 0x002.*"/proc/self/maps"' "$out/said/win trace" && echo "passed: win trace" || echo "FAILED: win trace"; } | tee -a "$out/result"
   unset MAST_CHOICES
 fi
 

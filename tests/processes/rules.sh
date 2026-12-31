@@ -53,6 +53,13 @@ expect "a person's program" 77 "$start\\Ring\\Game\\protected.exe" "other.exe|-o
 printf 'choices 1\nlibrary %s\n\ngame\n\ngame %s/Ring\nrules off\n' "$common" "$common" > "$MAST_CHOICES"
 expect "turned off for a game" 77 "$start\\Ring\\Game\\protected.exe" "protected.exe|-own|none"; lacks "turned off" "^rule"
 expect "another game's stay" 0 "$start\\Other\\alone.exe" "alone.exe|-own|2"
+# Steam has a rule and is no game: another of it, which tells the running one what to start, leaves the choice to the game.
+printf 'choices 1\nlibrary %s\n\nnext 7\nbridges none\n' "$out/lib/steamapps/common" > "$MAST_CHOICES"
+printf '\ngame Shop\nprogram shop.exe\nvariable SteamDeck=4\n' >> "$MAST_RULES"
+expect "a launcher with a rule" 0 'D:\Program Files\Shop\shop.exe' "shop.exe|-own|4"
+[ ! -e "$out/app/next-used.conf" ] || { echo "a launcher with a rule took the next game's choice"; bad=1; }
+expect "the game after it" 0 "$start\\Other\\plain.exe" "plain.exe|-own|none"
+grep -q "plain.exe" "$out/app/next-used.conf" 2>/dev/null || { echo "the game after it didn't get the next game's choice"; bad=1; }
 printf 'choices 1\n\ngame\nrules off\n' > "$MAST_CHOICES"
 expect "turned off for all" 0 "$start\\Other\\alone.exe" "alone.exe|-own|none"
 MAST_CHOICES=none expect "no choices, as in tests" 77 "$start\\Ring\\Game\\protected.exe" "protected.exe|-own|none"

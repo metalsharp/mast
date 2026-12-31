@@ -50,9 +50,21 @@ static int start(const char *word, const char *program) {
     return (int)code;
 }
 
+#ifdef _WIN64
+// A call that is Linux's, open, from Windows code. It isn't answered as Linux does yet, but the trace tells of it.
+static long long linux_open(const char *path) {
+    long long r = 2;
+    __asm__ volatile("syscall" : "+a"(r) : "D"(path), "S"(0LL), "d"(0LL) : "rcx", "r11", "r8", "r9", "r10", "memory");
+    return r;
+}
+#endif
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 4 && !strcmp(argv[1], "start")) return start(argv[2], argv[3]);
+#ifdef _WIN64
+    if (argc == 2 && !strcmp(argv[1], "call")) { linux_open("/proc/self/maps"); return 0; }
+#endif
     int on = argc == 2 && !strcmp(argv[1], "on");
     if (!on && (argc != 2 || strcmp(argv[1], "off"))) return 2;
     printf("hello from a Windows program of %d bits\n", (int)sizeof(void *) * 8);
