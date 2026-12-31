@@ -89,6 +89,21 @@ int main(void) {
         call(231, own > 0 ? 0 : 1, 0, 0, 0, 0, 0);
     }
     check("a fork", kid > 0);
+    // A child that asks to be traced stops for its parent, which continues it.
+    long long traced = call(56, 0x1200011, 0, 0, 0, 0, 0);
+    if (traced == 0) {
+        call(101, 0, 0, 0, 0, 0, 0);          // PTRACE_TRACEME
+        long long own = call(GETPID, 0, 0, 0, 0, 0, 0);
+        call(234, own, own, 19, 0, 0, 0);     // tgkill(SIGSTOP)
+        call(231, 0, 0, 0, 0, 0, 0);
+        for (;;) {}
+    }
+    int stop_status = 0;
+    long long got = call(61, traced, (long long)&stop_status, 0, 0, 0, 0);
+    check("a traced child stops", traced > 0 && got == traced && stop_status == 0x137f);
+    call(101, 7, traced, 0, 0, 0, 0);         // PTRACE_CONT
+    got = call(61, traced, (long long)&stop_status, 0, 0, 0, 0);
+    check("and goes on to its end", got == traced && stop_status == 0);
     check("Windows' own calls are Windows'", GetTickCount64() > 0 && CloseHandle(CreateEventA(NULL, 0, 0, NULL)));
 
     // The program's own file, by its Linux path.

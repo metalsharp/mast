@@ -739,7 +739,6 @@ static int half_refuses(const uint64_t *r) {
 static int half_calls(uint64_t *cpu) {
     struct thread *t = self;
     if (!t) return 0;
-    if (cpu[RAX] == 231) { fflush(NULL); _exit((int)cpu[RDI] & 0xFF); }     // exit_group
     if (half_refuses(cpu)) {
         fprintf(stderr, "mast: Linux's system call %llu isn't there for a Windows program's code\n", cpu[RAX]);
         cpu[RAX] = (uint64_t)-LX_ENOSYS;
@@ -757,8 +756,15 @@ static int half_calls(uint64_t *cpu) {
     t->call = request.nr;
     while ((how = lkd_syscall(t->task, &request, &result)) == LKD_RESTART) request.nr = (uint64_t)result;
     t->call = ~0ull;
-    if (how == LKD_CONTEXT_REPLACED) memcpy(cpu, t->cpu, CPU_FS);
-    else cpu[RAX] = (uint64_t)result;
+    if (how == LKD_EXIT_THREAD || how == LKD_EXIT_GROUP) thread_end(t);
+    if (how != LKD_CONTEXT_REPLACED) WORD(t, RAX) = (uint64_t)result;
+    // Its signals at this safe point, as the loop does: a stop (a tracer's or a job control one) waits here, and a
+    // handler moves where the thread goes on. The state is the Windows thread's too from here.
+    signals(t);
+    memcpy(cpu, t->cpu, CPU_FS);
+    memcpy((char *)cpu + CPU_VECTORS, (char *)t->cpu + CPU_VECTORS, 256);
+    memcpy((char *)cpu + CPU_UPPERS, (char *)t->cpu + CPU_UPPERS, 256);
+    cpu[CPU_MXCSR / 8] = WORD(t, CPU_MXCSR);
     cpu[CPU_FS / 8] = WORD(t, CPU_FS);
     return 1;
 }
