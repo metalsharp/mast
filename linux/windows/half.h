@@ -30,6 +30,12 @@ struct linux_half {
     // The Linux half's process ran the Wine-style preloader: the Windows half starts again as the program it was given. `cpu` is
     // the calling thread's records, `program` its Windows path and `arguments` its own, as C texts. When it works it doesn't come back.
     void (*renew)(uint64_t *cpu, const char *program, char **arguments, int count);
+    // The Windows half has its program and the DLLs it needs, in /proc/<pid>/maps as well, and none of them has run: as Wine's process
+    // is when another process may look at it.
+    void (*ready)(void);
+    // A function of the Linux half's, for the Windows ABI: (path, base) maps the image there from its Linux path, as Wine's process
+    // maps each, by the thread that loads it. 0 until the half's program is up.
+    uint64_t (*mapper)(void);
 };
 // `collect` drops translations, with all threads of both halves standing.
 typedef const struct linux_half *(*linux_half_begin)(const char *root, void (*collect)(void));

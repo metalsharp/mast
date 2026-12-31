@@ -280,7 +280,9 @@ static void graphics_load(void) {
 #define HALF_WAITS 0x4D200000u      // the C library is there. It comes back when a thread is wanted
 #define HALF_LENDS 0x4D200001u      // this is that thread. It comes back when the thread of the Windows half has ended
 #define HALF_LACKS 0x4D200002u      // there is none
+#define HALF_MAPS 0x4D200003u       // the function that maps an image of the Windows half's, see `map_image` in starter.c
 static dispatch_semaphore_t half_ready, half_wanted, half_given;
+static uint64_t half_mapper;
 static struct thread *half_lent;
 static int half_call(struct thread *t) {
     static int ready;
@@ -308,6 +310,9 @@ static int half_call(struct thread *t) {
         half_lent = NULL;
         dispatch_semaphore_signal(half_given);
         break;
+    case HALF_MAPS:
+        half_mapper = t->cpu[RDI];
+        break;
     default: return 0;
     }
     t->cpu[RAX] = 0;
@@ -315,6 +320,34 @@ static int half_call(struct thread *t) {
 }
 #endif
 
+#ifdef MAST_LINUX_HALF
+static const struct linux_half *fork_half;
+// The runtime's lock, when a thread of the half took it before a call that may fork the Mac's process. The Mac's fork takes
+// dyld's lock before it runs the handlers of pthread_atfork, so a handler that waits there for the runtime's lock waits forever
+// on a thread of the runtime that loads a library (Security does, for the Keychain). Taken first, the order is the runtime's lock,
+// then dyld's.
+static _Thread_local int runtime_held;
+static _Thread_local pid_t runtime_held_in;
+// A call of a Linux program of the half that may make LKD fork the Mac's process: fork, a clone that shares no memory, and an
+// execve, which LKD makes in a new process when a vfork's child calls it. The execve of the preloader starts the Windows program
+// again in this process, and that one is left as it was.
+static int may_fork_host(const uint64_t *r) {
+    uint64_t flags = 0;
+    switch (r[RAX]) {
+    case 57: return 1;
+    // A vfork's child shares the memory and runs as a thread here until its execve; the parent waits for it, so it holds nothing.
+    case 56: return !(r[RDI] & (LX_CLONE_THREAD | LX_CLONE_VM));
+    case 435: if (lkd_user_read(r[RDI], &flags, sizeof flags)) return 0; return !(flags & (LX_CLONE_THREAD | LX_CLONE_VM));
+    case 59: case 322: {
+        static const char tail[] = "/wine64-preloader";
+        char path[512];
+        int64_t n = lkd_user_strn(r[RAX] == 59 ? r[RDI] : r[RSI], path, sizeof path);
+        return !(n >= (int64_t)(sizeof tail - 1) && !strcmp(path + n - (int64_t)(sizeof tail - 1), tail));
+    }
+    default: return 0;
+    }
+}
+#endif
 static void system_call(struct thread *t) {
     uint64_t *r = t->cpu;
 #ifdef MAST_LINUX_HALF
@@ -328,7 +361,18 @@ static void system_call(struct thread *t) {
     lkd_sysreq request = {r[RAX], {r[RDI], r[RSI], r[RDX], r[10], r[8], r[9]}};
     t->call = request.nr;
     int64_t result = 0;
+#ifdef MAST_LINUX_HALF
+    int held = may_fork_host(r) && fork_half && fork_half->runtime_lock;
+    if (held) { fork_half->runtime_lock(); runtime_held = 1; runtime_held_in = getpid(); }
+    lkd_disp how = lkd_syscall(t->task, &request, &result);
+    if (held && runtime_held) {
+        runtime_held = 0;
+        if (runtime_held_in == getpid()) fork_half->runtime_unlock();
+    }
+    switch (how) {
+#else
     switch (lkd_syscall(t->task, &request, &result)) {
+#endif
     case LKD_RETURN: r[RAX] = (uint64_t)result; break;
     case LKD_CONTEXT_REPLACED: break;
     case LKD_RESTART:
@@ -458,20 +502,20 @@ static void watch_first(void) {
 
 // The translator's locks are held while the Mac makes the copy, after LKD took its own: only the thread that asks goes on in it.
 #ifdef MAST_LINUX_HALF
-static const struct linux_half *fork_half, *half_ops;
+static const struct linux_half *half_ops;
 static uint64_t *half_cpu;     // the calling thread's records, for the exec of the preloader
 #endif
 static void fork_before(void) {
 #ifdef MAST_LINUX_HALF
     // The threads of the Windows half stand too, and none of them is in the child.
-    if (fork_half && fork_half->runtime_lock) fork_half->runtime_lock();
+    if (!runtime_held && fork_half && fork_half->runtime_lock) fork_half->runtime_lock();
 #endif
     pthread_mutex_lock(&lock); x86_host_lock();
 }
 static void fork_parent(void) {
     x86_host_unlock(); pthread_mutex_unlock(&lock);
 #ifdef MAST_LINUX_HALF
-    if (fork_half && fork_half->runtime_unlock) fork_half->runtime_unlock();
+    if (!runtime_held && fork_half && fork_half->runtime_unlock) fork_half->runtime_unlock();
 #endif
 }
 static void fork_child(void) {
@@ -483,6 +527,7 @@ static void fork_child(void) {
     atomic_store(&pausing, 0);
 #ifdef MAST_LINUX_HALF
     if (fork_half && fork_half->runtime_for_forked) fork_half->runtime_for_forked();
+    runtime_held = 0;
 #endif
 }
 static void forked(lkd_task *task) {
@@ -604,6 +649,68 @@ static int also_given(char **given, int count, const char *one) {
     return count + 1;
 }
 
+// Easy Anti-Cheat's bootstrapper on Wine polls for a file named by the process id of the game's Linux side, /tmp/eac_wine_pid_<id
+// in hex>, which holds the game's Windows process id as 4 bytes. Wine's server makes it for a program whose environment has
+// EAC_LAUNCHERDIR, and its bootstrapper waits for it before its module mapping is over. The Linux half's /tmp is the Mac's
+// per-user temp folder under lkd-<uid>/tmp (src/lkd/lkd/src/fs/fs_init.c), so the host writes it there.
+static char eac_made[PATH_MAX + 64];
+static void eac_pid_dropped(void) { if (eac_made[0]) unlink(eac_made); }
+static int given_has(char *const *given, const char *name) {
+    size_t n = strlen(name);
+    for (int i = 0; given && given[i]; i++) if (!strncmp(given[i], name, n)) return 1;
+    return 0;
+}
+static void guest_tmp(char *dir, size_t size) {
+    char path[PATH_MAX + 64];
+    const char *own = getenv("LKD_HOST_TMP");
+    if (own && own[0]) { snprintf(dir, size, "%s", own); return; }
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, dir, size);
+    if (!n) snprintf(dir, size, "/tmp");
+    else { size_t l = strlen(dir); if (l && dir[l - 1] == '/') dir[l - 1] = 0; }
+    snprintf(path, sizeof path, "%s/lkd-%u/tmp", dir, (unsigned)getuid());
+    snprintf(dir, size, "%s", path);
+}
+// One left by a process that ended without its atexit (a kill) names a Windows process that is gone. The bootstrapper of a new
+// game would read it as its game's before the game writes its own, and stops with 210 "Unexpected error. (#1)". The Linux ids
+// start again at the same numbers for each program, so such a file is soon read.
+static void eac_pid_files_dropped(void) {
+    char dir[PATH_MAX], path[PATH_MAX + 64];
+    guest_tmp(dir, sizeof dir);
+    for (unsigned id = 1; id < 64; id++) {
+        snprintf(path, sizeof path, "%s/eac_wine_pid_%X", dir, id);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        uint32_t windows = 0;
+        ssize_t n = read(fd, &windows, sizeof windows);
+        close(fd);
+        pid_t host = (pid_t)(windows >> 12);
+        if (n != (ssize_t)sizeof windows || host <= 0 || (kill(host, 0) < 0 && errno == ESRCH)) unlink(path);
+    }
+}
+static void eac_pid_file(int32_t linux_pid) {
+    char dir[PATH_MAX];
+    guest_tmp(dir, sizeof dir);
+    snprintf(eac_made, sizeof eac_made, "%s/eac_wine_pid_%X", dir, (unsigned)linux_pid);
+    uint32_t windows = (uint32_t)((getpid() & 0xFFFFF) << 12);
+    int fd = open(eac_made, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) { eac_made[0] = 0; return; }
+    if (write(fd, &windows, sizeof windows) != (ssize_t)sizeof windows) { close(fd); unlink(eac_made); eac_made[0] = 0; return; }
+    close(fd);
+    atexit(eac_pid_dropped);
+}
+// The file waits until the Windows half has its images: the bootstrapper maps its module into the game as soon as it sees the file,
+// and that module looks then at what the process has. Wine's process has its program and ntdll.dll by then.
+#ifdef MAST_LINUX_HALF
+static int32_t eac_pending;
+static void half_images(void) {
+    int32_t pid = eac_pending;
+    eac_pending = 0;
+    if (pid) eac_pid_file(pid);
+}
+#define EAC_SOON(pid) (eac_pending = (pid))
+#else
+#define EAC_SOON(pid) eac_pid_file(pid)
+#endif
 #ifdef MAST_LINUX_HALF
 static int linux_main(int argc, char **argv) {
 #else
@@ -713,9 +820,24 @@ int main(int argc, char **argv) {
         if (!lkd_reexec_pending() || !(t->task = lkd_reexec_import(&info))) linux_end(126, "the next program's process has nothing to run");
         lkd_task_set_engine_data(t->task, t);
         strlcpy(program, info.guest_path, sizeof program);
+        // The program that EAC's bootstrapper starts again has the environment the bootstrapper gave it, without the half's
+        // LD_PRELOAD: Mast's libwine.so.1 (ntdll.so) goes in again, as Wine's loader always has its ntdll.so in the process.
+        {
+            int k = 0, at = -1;
+            while (info.envp && info.envp[k]) { if (!strncmp(info.envp[k], "LD_PRELOAD=", 11)) at = k; k++; }
+            char **more = calloc(k + 2, sizeof *more);
+            for (int j = 0; j < k; j++) more[j] = info.envp[j];
+            char *all = NULL;
+            const char *was = at >= 0 ? info.envp[at] + 11 : "";
+            if (!strstr(was, "/run/mast/lib/libwine.so.1") && asprintf(&all, "LD_PRELOAD=/run/mast/lib/libwine.so.1%s%s", *was ? ":" : "", was) >= 0) {
+                if (at >= 0) more[at] = all; else more[k++] = all;
+            }
+            info.envp = more;
+        }
         r = load_program(t, info.guest_path, info.original_path ? info.original_path : info.guest_path, info.argv, info.envp);
         if (r) linux_end(126, "%s can't be loaded (%d)", info.guest_path, r);
         int32_t before = info.old_tid;
+        if (given_has(info.envp, "EAC_LAUNCHERDIR=")) EAC_SOON(lkd_task_pid(t->task));
         lkd_reexec_info_free(&info);
         lkd_exec_finish_reexec(t->task, before);
         loop(t);
@@ -724,6 +846,8 @@ int main(int argc, char **argv) {
                           .cwd = folder, .engine_data = t};
     if (!(t->task = lkd_task_create_main(&spec))) linux_end(126, "no first process: %s", strerror(errno));
     lkd_set_current(t->task);
+    eac_pid_files_dropped();
+    if (given_has(given, "EAC_LAUNCHERDIR=")) EAC_SOON(lkd_task_pid(t->task));
     // LKD keeps `cwd` of the specification for nobody.
     if (folder && (r = lkd_fsctx_restore(t->task, folder, "/", 022)) < 0) linux_end(126, "%s is no folder that the program sees", folder);
     if ((r = lkd_fs_install_stdio(t->task)) < 0) linux_end(126, "no standard input and output (%d)", r);
@@ -837,10 +961,14 @@ static void half_pause(int on) {
 }
 
 // The Windows half's images, which the Linux half's maps lacks: it has no VMA for them.
+static void half_share(const char *folder, const char *file);
 static void half_show(uint64_t start, uint64_t end, const char *path) {
     struct thread *t = self;
     if (t && t->task) lkd_mm_show(t->task->mm, start, end, LX_PROT_READ | LX_PROT_EXEC, path);
+    // Its file is in the Linux half's folders as well, at the path that its line names, as in Wine's process.
+    if (path[0] == '/') half_share("/", path);
 }
+static uint64_t half_maps(void) { return half_mapper; }
 
 // Called with the runtime's lock, so by one thread at a time.
 static void half_share(const char *folder, const char *file) {
@@ -855,6 +983,12 @@ static void half_share(const char *folder, const char *file) {
         folder = macs_own[i];
     }
     if (strlcpy(top, folder, sizeof top) >= sizeof top) return;
+    // One that this process was started with, see share_all.
+    const char *before = getenv("MAST_LINUX_SHARED");
+    for (const char *at = before; at && *at; at += strcspn(at, "\n"), at += *at == '\n') {
+        size_t n = strcspn(at, "\n");
+        if (n == strlen(top) && !strncmp(at, top, n)) return;
+    }
     for (int i = 0; i < 64; i++) {
         if (had[i] && strcmp(had[i], top)) continue;
         if (had[i]) return;
@@ -862,6 +996,9 @@ static void half_share(const char *folder, const char *file) {
         if (r < 0) { fprintf(stderr, "mast: the Linux half can't have the folder %s (%d)\n", top, r); return; }
         lkd_vfs_bind_hooks(top, &macs);
         had[i] = strdup(top);
+        // And the process that a Linux program of the half starts again through the preloader has it from its start: what runs
+        // there before the Windows half names a file (Easy Anti-Cheat's module, which the launcher puts in at once) may look in it.
+        add("MAST_LINUX_SHARED", top);
         return;
     }
 }
@@ -880,10 +1017,17 @@ const struct linux_half *linux_half(char **arguments, void (*collect)(void)) {
     if (pthread_create(&id, &how, half_main, arguments)) linux_end(126, "the Linux half has no thread");
     pthread_attr_destroy(&how);
     dispatch_semaphore_wait(half_ready, DISPATCH_TIME_FOREVER);
+    // The Mac's own folders, from the start: a Wine process has all of the Linux system's, and Easy Anti-Cheat's module looks at
+    // the game's folder in a process that the launcher forks before the Windows half names any file.
+    static const char *const macs_own[] = {"/Users", "/Volumes", "/Applications", "/Library", "/System", "/private"};
+    for (size_t i = 0; i < sizeof macs_own / sizeof *macs_own; i++) half_share("/", macs_own[i]);
     half.pages = (uint64_t *)pages_state()[CPU_PAGES / 8];
     pages_windows_begin();
     fork_half = &half;
+    half.ready = half_images;
+    half.mapper = half_maps;
     half_ops = &half;
     return &half;
 }
 #endif
+
