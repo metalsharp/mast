@@ -123,6 +123,20 @@ static uint8_t *page_byte(uint64_t at) {
     uint8_t *part = at >> 47 ? NULL : (uint8_t *)parts[at >> PART_SHIFT];
     return part ? &part[(at >> 12) & 0xFFFFF] : NULL;
 }
+#ifdef MAST_LINUX_HALF
+// A system call may use the Windows half's memory: that half keeps its rights in the same table.
+static int windows_range(uint64_t at, size_t size, int write) {
+    if (!size || at + size < at || (at < WINDOW_LOW + WINDOW_SIZE && at + size > WINDOW_LOW)) return 0;
+    uint64_t needs = write ? PAGE_WRITE : PAGE_READ;
+    for (uint64_t page = at & ~0xFFFull; page < at + size; page += 0x1000) {
+        const uint8_t *has = page_byte(page);
+        if (!has || !(*has & needs) || *has & PAGE_GUARD) return 0;
+        if (write && *has & PAGE_CODE) x86_forget(state, page, 0x1000);
+    }
+    return 1;
+}
+void pages_windows_begin(void) { lkd_mm_set_foreign(windows_range); }
+#endif
 static void set_rights(uint64_t page, uint64_t value) {
     x86_rights(state, page, 0x1000, value & ~(uint64_t)PAGE_CODE);
     x86_plain(state, page, 0x1000);

@@ -27,9 +27,9 @@
 #define ABOVE 0x4000000ull
 
 // Where each of the PLACES in runtime/src/vm.rt begins and ends, in their order: below 2 GB, below 4 GB, programs, allocations,
-// DLLs, Windows' own programs, and those below 1 TB. An empty one is a place that iOS can't give. Then the host's page of
+// DLLs, Windows' own programs, those below 1 TB, and those beside Linux's. An empty one is a place that iOS can't give. Then the host's page of
 // KUSER_SHARED_DATA.
-enum { PROGRAMS = 4, ALLOCATIONS = 6, LIBRARIES = 8, OWN_PROGRAMS = 10, SHARED = 14 };
+enum { PROGRAMS = 4, ALLOCATIONS = 6, LIBRARIES = 8, OWN_PROGRAMS = 10, SHARED = 16 };
 static uint64_t places[SHARED + 1];
 // All that is the guest's: one block, and the usual place of programs if that was free, which it is for one copy of Mast's.
 static uint64_t block, block_size, image;

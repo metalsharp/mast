@@ -76,7 +76,7 @@ own name for it. Every call the program makes after that answer is served by Mas
 ```sh
 tools/engines.sh fetch lkd      # once
 tools/dev build quick           # has mast-linux.app if src/lkd is there
-tools/dev test linux            # 35 cases, or 70 with MAST_LINUX_SYSTEM=FOLDER, the files of a Linux system
+tools/dev test linux            # 35 cases, or 72 with MAST_LINUX_SYSTEM=FOLDER, the files of a Linux system
 ```
 
 LKD changes are committed on the branch `mast` in `src/lkd`, and `tools/engines.sh save lkd` records them.

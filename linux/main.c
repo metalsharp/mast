@@ -19,6 +19,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "linux.h"
+#ifdef MAST_LINUX_HALF
+#include "windows/half.h"
+#endif
 #include "calls.h"
 #include "task.h"
 #include "mm.h"
@@ -117,18 +120,31 @@ static uint64_t run(struct thread *t) {
 
 static void stop_at_branch(struct thread *t) { __atomic_store_n(&WORD(t, CPU_SAFEPOINT), 1, __ATOMIC_SEQ_CST); }
 
+// With the lock.
+static void pause_all(struct thread *but) {
+    atomic_store(&pausing, 1);
+    for (struct thread *o = threads; o; o = o->next) if (o != but) stop_at_branch(o);
+    for (struct thread *o = threads; o; o = o->next) while (atomic_load(&o->running)) pthread_cond_wait(&change, &lock);
+}
+static void go_on(void) {
+    atomic_store(&pausing, 0);
+    pthread_cond_broadcast(&change);
+}
+#ifdef MAST_LINUX_HALF
+// The Windows half's threads have to stand too, so that half does it, see `half_pause`.
+static void (*half_collect)(void);
+static void collect(struct thread *t) { half_collect(); }
+#else
 static void collect(struct thread *t) {
     pthread_mutex_lock(&lock);
     if (x86_wants_collect()) {
-        atomic_store(&pausing, 1);
-        for (struct thread *o = threads; o; o = o->next) if (o != t) stop_at_branch(o);
-        for (struct thread *o = threads; o; o = o->next) while (atomic_load(&o->running)) pthread_cond_wait(&change, &lock);
+        pause_all(t);
         x86_collect(t->cpu);
-        atomic_store(&pausing, 0);
-        pthread_cond_broadcast(&change);
+        go_on();
     }
     pthread_mutex_unlock(&lock);
 }
+#endif
 
 static const struct linux_graphics *graphics;
 static _Noreturn void thread_end(struct thread *t) {
@@ -257,20 +273,49 @@ static void graphics_load(void) {
 }
 
 #ifdef MAST_LINUX_HALF
-// The Linux half of a Windows program's process, see linux/windows/half.c: its starter says with this call that the Linux system's
-// loader and C library are there. The thread stays in the call as long as the process lives, and runs no translated code meanwhile.
-#define HALF_READY 0x4D200000u
-static dispatch_semaphore_t half_ready;
-static _Noreturn void half_stays(void) {
-    dispatch_semaphore_signal(half_ready);
-    for (;;) pause();
+// The Linux half of a Windows program's process, see linux/windows/half.c. Its starter makes these calls:
+#define HALF_WAITS 0x4D200000u      // the C library is there. It comes back when a thread is wanted
+#define HALF_LENDS 0x4D200001u      // this is that thread. It comes back when the thread of the Windows half has ended
+#define HALF_LACKS 0x4D200002u      // there is none
+static dispatch_semaphore_t half_ready, half_wanted, half_given;
+static struct thread *half_lent;
+static int half_call(struct thread *t) {
+    static int ready;
+    switch (t->cpu[RAX]) {
+    case HALF_WAITS:
+        if (!ready) dispatch_semaphore_signal(half_ready);
+        ready = 1;
+        dispatch_semaphore_wait(half_wanted, DISPATCH_TIME_FOREVER);
+        break;
+    case HALF_LENDS: {
+        // Meanwhile the state has the other's registers, whenever LKD wants to see them.
+        uint64_t own[CPU_WORDS];
+        memcpy(own, t->cpu, sizeof own);
+        dispatch_semaphore_t back = dispatch_semaphore_create(0);
+        t->back = back;
+        atomic_store(&t->lent, 1);
+        half_lent = t;
+        dispatch_semaphore_signal(half_given);
+        dispatch_semaphore_wait(back, DISPATCH_TIME_FOREVER);
+        dispatch_release(back);
+        memcpy(t->cpu, own, sizeof own);
+        break;
+    }
+    case HALF_LACKS:
+        half_lent = NULL;
+        dispatch_semaphore_signal(half_given);
+        break;
+    default: return 0;
+    }
+    t->cpu[RAX] = 0;
+    return 1;
 }
 #endif
 
 static void system_call(struct thread *t) {
     uint64_t *r = t->cpu;
 #ifdef MAST_LINUX_HALF
-    if (r[RAX] == HALF_READY) half_stays();
+    if (half_call(t)) return;
 #endif
     if (r[RAX] >= FIRST_CALL && r[RAX] < FIRST_CALL + 0x100000) {
         if (!graphics) graphics_load();
@@ -363,7 +408,7 @@ static void host_fault(int number, siginfo_t *info, void *context) {
         u->uc_mcontext->__ss.__pc = (uint64_t)graphics->enter;
         return;
     }
-    if (t && atomic_load(&t->running) && syndrome >> 26 == 0x24 && syndrome & 1 << 6 && lkd_mm_code_write_fault(u->uc_mcontext->__es.__far)) return;
+    if (t && (atomic_load(&t->running) || atomic_load(&t->lent)) && syndrome >> 26 == 0x24 && syndrome & 1 << 6 && lkd_mm_code_write_fault(u->uc_mcontext->__es.__far)) return;
     const struct sigaction *before = number == SIGBUS ? &before_bus : &before_segv;
     if (before->sa_flags & SA_SIGINFO) before->sa_sigaction(number, info, context);
     else if (before->sa_handler != SIG_DFL && before->sa_handler != SIG_IGN) before->sa_handler(number);
@@ -637,7 +682,88 @@ static void *half_main(void *of) {
     linux_main(count, arguments);
     return NULL;
 }
-void linux_half(char **arguments) {
+static void *half_join(uint64_t *cpu) {
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    dispatch_semaphore_signal(half_wanted);
+    dispatch_semaphore_wait(half_given, DISPATCH_TIME_FOREVER);
+    struct thread *t = half_lent;
+    pthread_mutex_unlock(&one);
+    if (!t) return NULL;
+    self = t;
+    t->host = pthread_self();
+    lkd_set_current(t->task);
+    cpu[CPU_FS / 8] = WORD(t, CPU_FS);
+    return t;
+}
+static void half_leave(void *joined) {
+    struct thread *t = joined;
+    t->host = NULL;
+    atomic_store(&t->lent, 0);
+    dispatch_semaphore_signal((dispatch_semaphore_t)t->back);
+}
+
+// What would make another process of this one, or end its thread behind the Windows half's back.
+static int half_refuses(const uint64_t *r) {
+    uint64_t flags = 0;
+    switch (r[RAX]) {
+    case 57: case 58: case 59: case 60: case 322: return 1;     // fork, vfork, execve, exit, execveat
+    case 56: flags = r[RDI]; break;                             // clone
+    case 435: if (lkd_user_read(r[RDI], &flags, sizeof flags)) return 0; break;     // clone3, whose flags come first
+    default: return 0;
+    }
+    return !(flags & LX_CLONE_THREAD);
+}
+static int half_calls(uint64_t *cpu) {
+    struct thread *t = self;
+    if (!t) return 0;
+    if (cpu[RAX] == 231) { fflush(NULL); _exit((int)cpu[RDI] & 0xFF); }     // exit_group
+    if (half_refuses(cpu)) {
+        fprintf(stderr, "mast: Linux's system call %llu isn't there for a Windows program's code\n", cpu[RAX]);
+        cpu[RAX] = (uint64_t)-LX_ENOSYS;
+        return 1;
+    }
+    // LKD asks for a thread's registers in its own state. GS stays the Windows half's.
+    memcpy(t->cpu, cpu, CPU_GS);
+    memcpy((char *)t->cpu + CPU_VECTORS, (char *)cpu + CPU_VECTORS, 256);
+    memcpy((char *)t->cpu + CPU_UPPERS, (char *)cpu + CPU_UPPERS, 256);
+    WORD(t, CPU_MXCSR) = cpu[CPU_MXCSR / 8];
+    uint64_t *r = t->cpu;
+    lkd_sysreq request = {r[RAX], {r[RDI], r[RSI], r[RDX], r[10], r[8], r[9]}};
+    int64_t result = 0;
+    lkd_disp how;
+    t->call = request.nr;
+    while ((how = lkd_syscall(t->task, &request, &result)) == LKD_RESTART) request.nr = (uint64_t)result;
+    t->call = ~0ull;
+    if (how == LKD_CONTEXT_REPLACED) memcpy(cpu, t->cpu, CPU_FS);
+    else cpu[RAX] = (uint64_t)result;
+    cpu[CPU_FS / 8] = WORD(t, CPU_FS);
+    return 1;
+}
+// As `access_fault`, for a thread of the Windows half.
+static int half_reached(uint64_t at, uint64_t kind) {
+    struct thread *t = self;
+    struct lkd_vma_info page;
+    if (!t || at < WINDOW_LOW || at >= WINDOW_LOW + WINDOW_SIZE || lkd_mm_find(t->task->mm, at, 0, &page)) return 0;
+    uint32_t needs = kind == 1 ? LX_PROT_WRITE : kind == 8 ? LX_PROT_EXEC : LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC;
+    if (!(page.prot & needs) || lkd_mm_past_end(t->task->mm, at)) return 0;
+    if (t->tried != at) t->tries = 0;
+    t->tried = at;
+    if (t->tries++ >= 1000) return 0;
+    if (kind != 8 || !pages_arm(at)) lkd_mm_tell_again(t->task->mm, at & ~0xFFFull, 0x1000);
+    return 1;
+}
+static void half_pause(int on) {
+    pthread_mutex_lock(&lock);
+    if (on) pause_all(NULL); else go_on();
+    pthread_mutex_unlock(&lock);
+}
+
+const struct linux_half *linux_half(char **arguments, void (*collect)(void)) {
+    static struct linux_half half = {NULL, half_join, half_leave, half_calls, half_reached, half_pause};
+    half_collect = collect;
+    half_wanted = dispatch_semaphore_create(0);
+    half_given = dispatch_semaphore_create(0);
     half_ready = dispatch_semaphore_create(0);
     pthread_attr_t how;
     pthread_t id;
@@ -647,5 +773,8 @@ void linux_half(char **arguments) {
     if (pthread_create(&id, &how, half_main, arguments)) linux_end(126, "the Linux half has no thread");
     pthread_attr_destroy(&how);
     dispatch_semaphore_wait(half_ready, DISPATCH_TIME_FOREVER);
+    half.pages = (uint64_t *)pages_state()[CPU_PAGES / 8];
+    pages_windows_begin();
+    return &half;
 }
 #endif

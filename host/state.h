@@ -27,3 +27,5 @@
 // Not 0 in a 32-bit program's process.
 #define PROCESS_NARROW 0x4D8
 #define PROCESS_TRACE 0x110
+// Not 0 if the process has a Linux half.
+#define PROCESS_LINUX 0x9A0

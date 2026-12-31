@@ -16,8 +16,7 @@ that runs already. Steam itself and other games stay as they are.
 `FOLDER` has the files of a Linux system. Without `--root` it is `~/Library/Application Support/Mast/Linux`. `--sandbox` and
 `--no-network` are refused, as for Linux programs.
 
-**This is a base, and no game with anti-cheat has been tried with it.** The two halves are there together, but neither calls the other. See
-"What isn't there".
+**This is a base, and no game with anti-cheat has been tried with it.** See "What isn't there".
 
 ## How it works
 
@@ -26,7 +25,7 @@ that runs already. Steam itself and other games stay as they are.
 | `host/linux.c` | Sees that the program is one of Windows', and sets `MAST_LINUX_HALF` to the folder with the Linux system |
 | `host/linux-half.c` | In `mast-host`, before the program's memory is taken: loads `libmast-linux.dylib` and starts the Linux half |
 | `linux/windows/half.c` | `libmast-linux.dylib`: the [Linux engine](linux.md) with LKD, on a thread of its own |
-| `linux/windows/starter.c` | The Linux half's program. The Linux system's loader starts it; then it says that it is there, and stays |
+| `linux/windows/starter.c` | The Linux half's program. The Linux system's loader starts it; then it makes a thread for each one of the Windows half |
 
 - **There is one translator.** Its table of plain pages is at a fixed place, so a process can't have two. `libmast-linux.dylib` uses that
   of `libmast.dylib`, which exports the few functions it needs.
@@ -35,6 +34,16 @@ that runs already. Steam itself and other games stay as they are.
   as LKD doesn't get the low 4 GB here.
 - **Processes that the program starts** have a Linux half too, as they get the variable. One that only translates for later has none.
 - **It costs about 16 ms** at the start of each process: a small program takes 48 ms instead of 31.
+
+## How Windows code uses Linux's
+
+- **System calls.** A `syscall` in `ntdll.dll` or `win32u.dll` is Windows'. Any other in a 64-bit program is Linux's, and LKD answers it. Its
+  pointers may lead to memory of either half. `fork`, `execve` and `exit` are refused, as they would take the Windows half along.
+- **Libraries.** `/proc/self/maps` shows where the C library is. A program can find `dlopen` there and call it, with Linux's rules for
+  arguments. Both halves have one table of pages, so each runs and reads the other's memory by the rights that it has.
+- **Threads.** Each thread of a 64-bit Windows program has one of Linux's for its own, made by the C library: FS leads to what that keeps for
+  it, and GS to the TEB. Threads that Linux code makes are Linux's only, and can't call Windows functions.
+- **Memory by its address.** Every program can have memory from `0x700000000000` to `0x701000000000` if it asks for it there.
 
 ## What the program is told
 
@@ -52,7 +61,7 @@ program can say or see.
 ## Tests
 
 
-`tests/linux/windows.c` looks at what a program is told, with the switch and without it, and `tests/linux/run.sh` starts it in each way: by
+`tests/linux/across.c` uses the Linux half from Windows code. `tests/linux/windows.c` looks at what a program is told, with the switch and without it, and `tests/linux/run.sh` starts it in each way: by
 `-linux`, by the switch of one game, and as another program's child. With `MAST_LINUX_HALF=FOLDER` in the environment, the suites for Windows
 programs run with a Linux half too:
 
@@ -64,12 +73,11 @@ MAST_LINUX_HALF=FOLDER python3 tools/dev test narrow cxx processes system socket
 
 ## What isn't there
 
-- **Windows code can't load or call Linux code.** That needs a way from one half into the other: a Linux library loaded for a Windows
-  program, calls with each side's own rules for arguments, and faults that go to the half they are from.
-- **The Linux half doesn't see the Windows half's memory.** `/proc/self/maps` has what is Linux's, and a system call of Linux's refuses an
-  address of the Windows half.
-- **So a Linux module of an anti-cheat doesn't run yet.** Its launcher may choose that module now, and it can't be loaded. Whether an
-  anti-cheat takes Mast at all is for its makers to say.
+- **`/proc/self/maps` has only what is Linux's**, and not the program and its DLLs.
+- **Linux code can't call Windows functions** on a thread that it made itself.
+- **Signals don't reach** the threads of the Windows half, and an exception of Windows' doesn't unwind through Linux code.
+- **32-bit programs** have the Linux process beside them, and can't use it.
+- **No Linux module of an anti-cheat has run yet.** Whether one takes Mast at all is for its makers to say.
 
 ---
 

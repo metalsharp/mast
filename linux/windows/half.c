@@ -11,12 +11,13 @@
 #include <string.h>
 #include <unistd.h>
 #include "../linux.h"
+#include "half.h"
 
-void linux_half(char **arguments);
+const struct linux_half *linux_half(char **arguments, void (*collect)(void));
 
 // Starts a Linux process here with the Linux system in the folder `root`, and comes back when that system's loader has loaded
 // its C library. What goes wrong is said, and ends the process.
-__attribute__((visibility("default"))) void mast_linux_half(const char *root) {
+__attribute__((visibility("default"))) const struct linux_half *mast_linux_half(const char *root, void (*collect)(void)) {
     static char lib[PATH_MAX + 64], share[PATH_MAX + 96], folder[PATH_MAX];
     Dl_info own;
     if (!dladdr((void *)mast_linux_half, &own) || !realpath(own.dli_fname, folder)) linux_end(126, "the Linux half doesn't know where it is");
@@ -34,5 +35,5 @@ __attribute__((visibility("default"))) void mast_linux_half(const char *root) {
     // For tests: the starter shows what is in its process.
     if (getenv("MAST_LINUX_HALF_TELLS")) { arguments[n++] = "--set"; arguments[n++] = "MAST_LINUX_HALF_TELLS=1"; }
     arguments[n++] = "/run/mast/lib/mast-win-starter";
-    linux_half(arguments);
+    return linux_half(arguments, collect);
 }

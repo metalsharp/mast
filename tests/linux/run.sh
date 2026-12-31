@@ -43,6 +43,7 @@ cp "$here/shell.sh" "$here/desktop.sh" "$out/"
 # One in a library, as a game that a running Steam starts, whose switch is in the choices, see app/CORE.md.
 mkdir -p "$out/library/Game" "$out/library/Other"
 make x86_64-w64-mingw32-gcc -O1 -Wall -static "$here/windows.c" -o "$out/windows.exe"
+make x86_64-w64-mingw32-gcc -O1 -Wall -static "$here/across.c" -o "$out/across.exe"
 make i686-w64-mingw32-gcc -O1 -Wall -static "$here/windows.c" -o "$out/windows32.exe"
 cp "$out/windows.exe" "$out/library/Game/game.exe" && cp "$out/windows.exe" "$out/library/Other/other.exe"
 [ -z "${MAST_LINUX_SDL:-}" ] || cp "$MAST_LINUX_SDL" "$out/libSDL3.so.0"
@@ -86,6 +87,7 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
     echo "win half|40|libc.so.6|./windows.exe on"
     echo "win|40||./windows.exe on"
     echo "win32|40||./windows32.exe on"
+    echo "across|60|all of it|./across.exe"
     echo 'win child|40||./windows.exe start on D:\\windows.exe'
     echo "wine|40||./wine"
     echo "shell|40|100000 100000|sh ./shell.sh"

@@ -32,6 +32,9 @@ struct thread {
     uint64_t trap, error, at;
     // Whether it runs translated code, or is about to: whoever drops translations waits until no thread does.
     _Atomic int running;
+    // In a Windows program's process: a thread of the Windows half has the task while this one waits, see `half_call` in main.c.
+    _Atomic int lent;
+    void *back;
     struct thread *next;
 };
 #define WORD(t, offset) ((t)->cpu[(offset) / 8])
@@ -54,6 +57,8 @@ uint64_t *pages_state(void);
 // Whether the program may use this memory of the Mac's own, which the graphics' libraries gave it. `pages_native_begin`: LKD asks too.
 int pages_native(uint64_t at, int write);
 void pages_native_begin(void);
+// The same of the Windows half's memory, in such a program's process.
+void pages_windows_begin(void);
 void pages_cpuid(uint32_t leaf, uint32_t part, uint32_t out[4]);
 
 // events.c: eventfds, see calls.h.

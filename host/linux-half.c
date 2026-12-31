@@ -6,10 +6,45 @@
 // processes that the program starts have the variable too, and so a Linux half each.
 #include <dlfcn.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "../linux/windows/half.h"
+
+extern void mast_runtime_lock(void), mast_runtime_unlock(void);
+extern uint64_t mast_linux_collect(uint64_t thread);
+
+static const struct linux_half *half;
+static uint64_t first;          // the records of the first thread
+static pthread_key_t joined;    // what each thread has of the Linux half, which gets it back as the thread ends
+
+static void collect(void) {
+    mast_runtime_lock();
+    if (first) mast_linux_collect(first);
+    mast_runtime_unlock();
+}
+
+// For the runtime, which has its lock. They do nothing without a Linux half.
+uint64_t mast_linux_pages(void) { return half ? (uint64_t)half->pages : 0; }
+uint64_t mast_linux_join(uint64_t t) {
+    if (!half || pthread_getspecific(joined)) return 0;
+    if (!first) first = t;
+    mast_runtime_unlock();
+    pthread_setspecific(joined, half->join((uint64_t *)t));
+    mast_runtime_lock();
+    return 0;
+}
+uint64_t mast_linux_call(uint64_t t) {
+    if (!half) return 0;
+    mast_runtime_unlock();
+    uint64_t did = (uint64_t)half->call((uint64_t *)t);
+    mast_runtime_lock();
+    return did;
+}
+uint64_t mast_linux_reached(uint64_t at, uint64_t kind) { return half ? (uint64_t)half->reached(at, kind) : 0; }
+uint64_t mast_linux_pause(uint64_t on) { if (half) half->pause((int)on); return 0; }
 
 // Before the runtime takes the program's memory.
 void mast_linux_half_start(void) {
@@ -25,10 +60,12 @@ void mast_linux_half_start(void) {
         strcpy(strrchr(path, '/'), "");
         if (strlcat(path, "/libmast-linux.dylib", sizeof path) < sizeof path) library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     }
-    void (*start)(const char *) = library ? (void (*)(const char *))dlsym(library, "mast_linux_half") : NULL;
+    linux_half_begin start = library ? (linux_half_begin)dlsym(library, "mast_linux_half") : NULL;
     if (!start) {
         fprintf(stderr, "mast: the Linux half of this program can't be loaded: %s\n", dlerror());
         _exit(126);
     }
-    start(root);
+    const struct linux_half *it = start(root, collect);
+    pthread_key_create(&joined, it->leave);
+    half = it;
 }

@@ -1,0 +1,24 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// linux/windows/half.h: what host/linux-half.c has of libmast-linux.dylib. A `cpu` is the state of a processor, see cpu/state.h, which
+// a thread's records of the runtime begin with.
+#pragma once
+#include <stdint.h>
+
+struct linux_half {
+    // The first level of the table of pages, which is both halves'.
+    uint64_t *pages;
+    // The calling thread, which is the Windows half's, gets a thread of the Linux half's for its own: its task, and what the C library
+    // finds by FS. NULL if there is none. `leave` gives that back, from any thread.
+    void *(*join)(uint64_t *cpu);
+    void (*leave)(void *joined);
+    // A system call of Linux's by the calling thread's registers. 0 if the thread has nothing of the Linux half.
+    int (*call)(uint64_t *cpu);
+    // An access that the table refused: 1 if the instruction is to run again. `kind` as CPU_FAULT_KIND.
+    int (*reached)(uint64_t at, uint64_t kind);
+    // From 1 to 0 no thread of the Linux half's own runs translated code.
+    void (*pause)(int on);
+};
+// `collect` drops translations, with all threads of both halves standing.
+typedef const struct linux_half *(*linux_half_begin)(const char *root, void (*collect)(void));
