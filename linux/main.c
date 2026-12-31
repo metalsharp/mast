@@ -453,8 +453,22 @@ static void watch_first(void) {
 }
 
 // The translator's locks are held while the Mac makes the copy, after LKD took its own: only the thread that asks goes on in it.
-static void fork_before(void) { pthread_mutex_lock(&lock); x86_host_lock(); }
-static void fork_parent(void) { x86_host_unlock(); pthread_mutex_unlock(&lock); }
+#ifdef MAST_LINUX_HALF
+static const struct linux_half *fork_half;
+#endif
+static void fork_before(void) {
+#ifdef MAST_LINUX_HALF
+    // The threads of the Windows half stand too, and none of them is in the child.
+    if (fork_half && fork_half->runtime_lock) fork_half->runtime_lock();
+#endif
+    pthread_mutex_lock(&lock); x86_host_lock();
+}
+static void fork_parent(void) {
+    x86_host_unlock(); pthread_mutex_unlock(&lock);
+#ifdef MAST_LINUX_HALF
+    if (fork_half && fork_half->runtime_unlock) fork_half->runtime_unlock();
+#endif
+}
 static void fork_child(void) {
     x86_host_forked();
     pages_forked();
@@ -462,6 +476,9 @@ static void fork_child(void) {
     lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     change = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
     atomic_store(&pausing, 0);
+#ifdef MAST_LINUX_HALF
+    if (fork_half && fork_half->runtime_for_forked) fork_half->runtime_for_forked();
+#endif
 }
 static void forked(lkd_task *task) {
     struct thread *t = lkd_task_engine_data(task);
@@ -713,8 +730,8 @@ static int half_refuses(const uint64_t *r) {
     uint64_t flags = 0;
     switch (r[RAX]) {
     case 57: case 58: case 59: case 60: case 322: return 1;     // fork, vfork, execve, exit, execveat
-    case 56: flags = r[RDI]; break;                             // clone
-    case 435: if (lkd_user_read(r[RDI], &flags, sizeof flags)) return 0; break;     // clone3, whose flags come first
+    case 56: flags = r[RDI]; return (flags & LX_CLONE_VM) != 0;     // clone: a new process of its own (a fork), not a thread
+    case 435: if (lkd_user_read(r[RDI], &flags, sizeof flags)) return 0; break;
     default: return 0;
     }
     return !(flags & LX_CLONE_THREAD);
@@ -810,6 +827,7 @@ const struct linux_half *linux_half(char **arguments, void (*collect)(void)) {
     dispatch_semaphore_wait(half_ready, DISPATCH_TIME_FOREVER);
     half.pages = (uint64_t *)pages_state()[CPU_PAGES / 8];
     pages_windows_begin();
+    fork_half = &half;
     return &half;
 }
 #endif

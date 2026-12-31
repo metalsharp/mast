@@ -81,6 +81,39 @@ Lplain:
     add x0, x0, Lruntime@PAGEOFF
     b _os_unfair_lock_unlock
 
+// mast_runtime_for_forked(): in a fork child, which has no other thread of the Windows half: the runtime's lock is as new.
+.globl _mast_runtime_for_forked
+_mast_runtime_for_forked:
+    adrp x0, Lruntime@PAGE
+    add x0, x0, Lruntime@PAGEOFF
+    mov x1, #0
+    mov x2, #0
+    stp x1, x2, [x0, #0]
+    stp x1, x2, [x0, #16]
+    stp x1, x2, [x0, #32]
+    stp x1, x2, [x0, #48]
+    stp x1, x2, [x0, #64]
+    stp x1, x2, [x0, #80]
+    stp x1, x2, [x0, #96]
+    stp x1, x2, [x0, #112]
+    stp x1, x2, [x0, #128]
+    stp x1, x2, [x0, #144]
+    stp x1, x2, [x0, #160]
+    stp x1, x2, [x0, #176]
+    stp x1, x2, [x0, #192]
+    stp x1, x2, [x0, #208]
+    stp x1, x2, [x0, #224]
+    stp x1, x2, [x0, #240]
+    stp x1, x2, [x0, #256]
+    stp x1, x2, [x0, #272]
+    stp x1, x2, [x0, #288]
+    stp x1, x2, [x0, #304]
+    stp x1, x2, [x0, #320]
+    stp x1, x2, [x0, #336]
+    stp x1, x2, [x0, #352]
+    stp x1, x2, [x0, #368]
+    ret
+
 // mast_keep_lock(): a tape is there. The lock that costs nothing when nobody has it is taken for good.
 .globl _mast_keep_lock
 _mast_keep_lock:

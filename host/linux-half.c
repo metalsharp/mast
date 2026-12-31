@@ -13,7 +13,7 @@
 #include <unistd.h>
 #include "../linux/windows/half.h"
 
-extern void mast_runtime_lock(void), mast_runtime_unlock(void);
+extern void mast_runtime_lock(void), mast_runtime_unlock(void), mast_runtime_for_forked(void);
 extern uint64_t mast_linux_collect(uint64_t thread);
 
 static const struct linux_half *half;
@@ -68,6 +68,10 @@ void mast_linux_half_start(void) {
         _exit(126);
     }
     const struct linux_half *it = start(root, collect);
+    struct linux_half *running = (struct linux_half *)it;
+    running->runtime_lock = mast_runtime_lock;
+    running->runtime_unlock = mast_runtime_unlock;
+    running->runtime_for_forked = mast_runtime_for_forked;
     pthread_key_create(&joined, it->leave);
     half = it;
 }

@@ -81,6 +81,14 @@ int main(void) {
     check("an address that isn't there is refused", call(WRITE, 1, 0x700200000000, 10, 0, 0, 0) == -14);
     check("no such file", call(OPEN, (long long)"/nowhere", 0, 0, 0, 0, 0) == -2);
     check("no fork", call(FORK, 0, 0, 0, 0, 0, 0) == -38);
+    // A new process of its own, which is a fork: the child has a pid that is not the parent's.
+    long long kid = call(56, 0x1200011, 0, 0, 0, 0, 0);
+    if (kid == 0) {
+        long long own = call(GETPID, 0, 0, 0, 0, 0, 0);
+        call(WRITE, 1, (long long)"fork child\n", 11, 0, 0, 0);
+        call(231, own > 0 ? 0 : 1, 0, 0, 0, 0, 0);
+    }
+    check("a fork", kid > 0);
     check("Windows' own calls are Windows'", GetTickCount64() > 0 && CloseHandle(CreateEventA(NULL, 0, 0, NULL)));
 
     // The program's own file, by its Linux path.

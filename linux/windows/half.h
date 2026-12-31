@@ -23,6 +23,10 @@ struct linux_half {
     void (*share)(const char *folder, const char *file);
     // A line of the Linux half's /proc/<pid>/maps for an image of the Windows half's (mm.c of LKD).
     void (*show)(uint64_t start, uint64_t end, const char *path);
+    // The Windows half's lock of the runtime, for fork: it stands while the Mac copies the process, and in the child it is as new.
+    void (*runtime_lock)(void);
+    void (*runtime_unlock)(void);
+    void (*runtime_for_forked)(void);
 };
 // `collect` drops translations, with all threads of both halves standing.
 typedef const struct linux_half *(*linux_half_begin)(const char *root, void (*collect)(void));
