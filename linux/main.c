@@ -444,6 +444,8 @@ static void *watch(void *of) {
     return NULL;
 }
 static void watch_first(void) {
+    // A Windows program's Linux half is not Linux's: its processes end as Windows' do, and a launcher that ends (Easy Anti-Cheat's) leaves its game running.
+    if (getenv("MAST_LINUX_HALF")) return;
     const char *first = getenv("MAST_LINUX_FIRST");
     if (!first || atoi(first) == getpid()) return;
     pthread_attr_t how;
