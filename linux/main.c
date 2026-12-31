@@ -8,6 +8,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
 #include <spawn.h>
@@ -454,7 +455,8 @@ static void watch_first(void) {
 
 // The translator's locks are held while the Mac makes the copy, after LKD took its own: only the thread that asks goes on in it.
 #ifdef MAST_LINUX_HALF
-static const struct linux_half *fork_half;
+static const struct linux_half *fork_half, *half_ops;
+static uint64_t *half_cpu;     // the calling thread's records, for the exec of the preloader
 #endif
 static void fork_before(void) {
 #ifdef MAST_LINUX_HALF
@@ -502,6 +504,22 @@ static int start_again(char **arguments) {
     return posix_spawn(NULL, path, NULL, &how, arguments, environ);
 }
 
+#ifdef MAST_LINUX_HALF
+// A Linux program of the half ran the Wine-style preloader: the Windows half starts again as the program that the preloader was
+// given, in this same process, while LKD's handoff carries the Linux process across the host's exec, see linux/README.md.
+static int exec_image(lkd_task *task, const lkd_exec_image *image) {
+    int file = lkd_reexec_export(task, image);
+    if (file < 0) return file;
+    // The launcher's own descriptors stay open: the exit code's pipe, and those of the events and the embed, whose numbers it named.
+    fcntl(3, F_SETFD, 0);
+    const char *named[2] = {"MAST_EVENTS", "MAST_EMBED"};
+    for (int i = 0; i < 2; i++) { const char *v = getenv(named[i]); if (v && atoi(v) > 3) fcntl(atoi(v), F_SETFD, 0); }
+    // [the preloader, wine64, PROGRAM, its arguments...]: the preloader is the half's own program, and what it starts is a Windows program.
+    if (image->argc < 3 || !half_ops || !half_ops->renew || !half_cpu) return -LX_ENOEXEC;
+    half_ops->renew(half_cpu, image->argv[2], image->argv + 3, image->argc - 3);
+    return -LX_ENOEXEC;
+}
+#else
 // The new program gets a new process of the Mac's, which finds in a file that it inherits who it is.
 static int exec_image(lkd_task *task, const lkd_exec_image *image) {
     int file = lkd_reexec_export(task, image);
@@ -510,6 +528,7 @@ static int exec_image(lkd_task *task, const lkd_exec_image *image) {
     start_again((char *[]){NULL, "--again", NULL});
     return -LX_ENOEXEC;
 }
+#endif
 
 static int about_cpu(uint32_t leaf, uint32_t part, int cpu, struct lkd_cpuid_regs *out) {
     uint32_t r[4];
@@ -579,7 +598,12 @@ int main(int argc, char **argv) {
         start_again(argv);
     }
     static char *given[1040];
+#ifdef MAST_LINUX_HALF
+    // The host image was started again for another program, at a Linux program's exec of the preloader.
+    int count = 0, i = 1, again = lkd_reexec_pending();
+#else
     int count = 0, i = 1, again = argc > 1 && !strcmp(argv[1], "--again");
+#endif
     const char *folder = NULL;
     if (!again) {
         unsetenv("MAST_LINUX_SHARED");
@@ -729,7 +753,13 @@ static void half_leave(void *joined) {
 static int half_refuses(const uint64_t *r) {
     uint64_t flags = 0;
     switch (r[RAX]) {
-    case 57: case 58: case 59: case 60: case 322: return 1;     // fork, vfork, execve, exit, execveat
+    case 57: case 58: case 60: case 322: return 1;     // fork, vfork, exit, execveat
+    case 59: {     // execve: the half's own program only, the Wine-style preloader, which starts a Windows program in this process
+        static const char tail[] = "/wine64-preloader";
+        char path[512];
+        int64_t n = lkd_user_strn(r[RDI], path, sizeof path);
+        return !(n >= (int64_t)(sizeof tail - 1) && !strcmp(path + n - (int64_t)(sizeof tail - 1), tail));
+    }
     case 56: flags = r[RDI]; return (flags & LX_CLONE_VM) != 0;     // clone: a new process of its own (a fork), not a thread
     case 435: if (lkd_user_read(r[RDI], &flags, sizeof flags)) return 0; break;
     default: return 0;
@@ -754,7 +784,9 @@ static int half_calls(uint64_t *cpu) {
     int64_t result = 0;
     lkd_disp how;
     t->call = request.nr;
+    half_cpu = cpu;
     while ((how = lkd_syscall(t->task, &request, &result)) == LKD_RESTART) request.nr = (uint64_t)result;
+    half_cpu = NULL;
     t->call = ~0ull;
     if (how == LKD_EXIT_THREAD || how == LKD_EXIT_GROUP) thread_end(t);
     if (how != LKD_CONTEXT_REPLACED) WORD(t, RAX) = (uint64_t)result;
@@ -834,6 +866,7 @@ const struct linux_half *linux_half(char **arguments, void (*collect)(void)) {
     half.pages = (uint64_t *)pages_state()[CPU_PAGES / 8];
     pages_windows_begin();
     fork_half = &half;
+    half_ops = &half;
     return &half;
 }
 #endif

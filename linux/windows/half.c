@@ -34,6 +34,6 @@ __attribute__((visibility("default"))) const struct linux_half *mast_linux_half(
     arguments[n++] = "--folder"; arguments[n++] = "/";
     // For tests: the starter shows what is in its process.
     if (getenv("MAST_LINUX_HALF_TELLS")) { arguments[n++] = "--set"; arguments[n++] = "MAST_LINUX_HALF_TELLS=1"; }
-    arguments[n++] = "/run/mast/lib/mast-win-starter";
+    arguments[n++] = "/run/mast/lib/wine/bin/wine64-preloader";
     return linux_half(arguments, collect);
 }

@@ -38,7 +38,7 @@ that runs already. Steam itself and other games stay as they are.
 ## How Windows code uses Linux's
 
 - **System calls.** A `syscall` in `ntdll.dll` or `win32u.dll` is Windows'. Any other in a 64-bit program is Linux's, and LKD answers it. Its
-  pointers may lead to memory of either half. `fork`, `execve` and `exit` are refused, as they would take the Windows half along.
+  pointers may lead to memory of either half. `exit` is refused. `fork` makes a new Mac process, and that one has a Linux half too.
 - **Libraries.** `/proc/self/maps` shows where the C library is. A program can find `dlopen` there and call it, with Linux's rules for
   arguments. Both halves have one table of pages, so each runs and reads the other's memory by the rights that it has.
 - **Threads.** Each thread of a 64-bit Windows program has one of Linux's for its own, made by the C library: FS leads to what that keeps for
@@ -46,6 +46,19 @@ that runs already. Steam itself and other games stay as they are.
 - **Files.** `wine_get_unix_file_name` in `kernel32.dll` gives the Linux path of a Windows one, which is the Mac's own. The Linux half then has
   the folder of that drive at the same path, and no other. The program frees the text with `HeapFree`.
 - **Memory by its address.** Every program can have memory from `0x700000000000` to `0x701000000000` if it asks for it there.
+
+## The game that Easy Anti-Cheat starts
+
+Easy Anti-Cheat's launcher, told that it is on Wine, loads its Linux module, forks a child and traces it with `ptrace`. The child
+writes its in-game client, a shared library, into a memfd, and then runs the Wine loader: `execve` of
+`/run/mast/lib/wine/bin/wine64-preloader` with the game's Windows path and its arguments after it. The half's own program has that
+path, so `/proc/self/exe` names a Wine process's loader.
+
+An `execve` of that program does not load it in place. The Mac's process starts again as `mast-host` for the Windows program that the
+arguments name (here `RocketLeague.exe`), in the same process with the same pid, and LKD's handoff file (`lkd_reexec_export` in
+`src/lkd`) carries the Linux process across: its pid, descriptors, signal state, cwd and the `ptrace` link to its tracer. The Linux
+half then loads the preloader as the exec'd image and reports the exec to the tracer, which goes on to inject its client into that
+same process. The Windows half of that process is the game. See `exec_image` and `renew` in `linux/main.c` and `runtime/src/launch.rt`.
 
 ## What the program is told
 
@@ -75,11 +88,12 @@ MAST_LINUX_HALF=FOLDER python3 tools/dev test narrow cxx processes system socket
 
 ## What isn't there
 
-- **`/proc/self/maps` has only what is Linux's**, and not the program and its DLLs.
 - **Linux code can't call Windows functions** on a thread that it made itself.
-- **Signals don't reach** the threads of the Windows half, and an exception of Windows' doesn't unwind through Linux code.
+- **An exception of Windows'** doesn't unwind through Linux code.
 - **32-bit programs** have the Linux process beside them, and can't use it.
-- **No Linux module of an anti-cheat has run yet.** Whether one takes Mast at all is for its makers to say.
+- **Anti-cheat sessions are not verified.** Easy Anti-Cheat's Linux module has loaded its client into Rocket League's process and the
+  game has run; whether a game's online session begins is for its makers to say.
+- **Only the preloader's `execve`** starts another Windows program; `execveat` and any other program are refused.
 
 ---
 

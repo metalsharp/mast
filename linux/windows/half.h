@@ -27,6 +27,9 @@ struct linux_half {
     void (*runtime_lock)(void);
     void (*runtime_unlock)(void);
     void (*runtime_for_forked)(void);
+    // The Linux half's process ran the Wine-style preloader: the Windows half starts again as the program it was given. `cpu` is
+    // the calling thread's records, `program` its Windows path and `arguments` its own, as C texts. When it works it doesn't come back.
+    void (*renew)(uint64_t *cpu, const char *program, char **arguments, int count);
 };
 // `collect` drops translations, with all threads of both halves standing.
 typedef const struct linux_half *(*linux_half_begin)(const char *root, void (*collect)(void));

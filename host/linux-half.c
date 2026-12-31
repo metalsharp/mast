@@ -15,6 +15,7 @@
 
 extern void mast_runtime_lock(void), mast_runtime_unlock(void), mast_runtime_for_forked(void);
 extern uint64_t mast_linux_collect(uint64_t thread);
+extern uint64_t mast_linux_renew(uint64_t thread, uint64_t program, uint64_t arguments, uint64_t count);
 
 static const struct linux_half *half;
 static uint64_t first;          // the records of the first thread
@@ -49,6 +50,10 @@ uint64_t mast_linux_share(uint64_t folder, uint64_t file) { if (half) half->shar
 uint64_t mast_linux_show(uint64_t start, uint64_t end, uint64_t path, uint64_t name) { if (half && path && name) half->show(start, end, (const char *)path); return 0; }
 uint64_t mast_linux_pause(uint64_t on) { if (half) half->pause((int)on); return 0; }
 
+static void renew_half(uint64_t *cpu, const char *program, char **arguments, int count) {
+    mast_linux_renew((uint64_t)cpu, (uint64_t)program, (uint64_t)arguments, (uint64_t)count);
+}
+
 // Before the runtime takes the program's memory.
 void mast_linux_half_start(void) {
     const char *root = getenv("MAST_LINUX_HALF");
@@ -73,6 +78,7 @@ void mast_linux_half_start(void) {
     running->runtime_lock = mast_runtime_lock;
     running->runtime_unlock = mast_runtime_unlock;
     running->runtime_for_forked = mast_runtime_for_forked;
+    running->renew = renew_half;
     pthread_key_create(&joined, it->leave);
     half = it;
 }

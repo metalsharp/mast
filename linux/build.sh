@@ -28,6 +28,11 @@ if [ -n "${HALF:-}" ]; then
     -Wl,-exported_symbol,_mast_linux_half -install_name @rpath/libmast-linux.dylib -Wl,-rpath,@loader_path -o "$out/libmast-linux.dylib"
   command -v zig > /dev/null || { echo "zig is needed for linux/windows/starter.c" >&2; exit 1; }
   zig cc -target x86_64-linux-gnu.2.36 -O2 -g0 -Wall -Werror -fPIE -pie linux/windows/starter.c -o "$out/lib/mast-win-starter"
+  # The half's program is named as a Wine process's loader is, as a program that looks asks /proc/self/exe: EAC's launcher starts the
+  # game again through it (see linux/main.c, exec_image). wine64 beside it is what its arguments name.
+  mkdir -p "$out/lib/wine/bin"
+  cp "$out/lib/mast-win-starter" "$out/lib/wine/bin/wine64-preloader"
+  cp "$out/lib/mast-win-starter" "$out/lib/wine/bin/wine64"
 fi
 # Controllers come from the same code as for Windows programs. SDL's headers are third_party's, see third_party/build.sh.
 third=${MAST_THIRD_PARTY:-build/third_party}
