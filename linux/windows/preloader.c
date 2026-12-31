@@ -69,8 +69,15 @@ static void load(const char *path, uint64_t at, struct image *out, char *interp,
         uint64_t off = ph[i].p_offset & ~0xfffull, va = ph[i].p_vaddr & ~0xfffull;
         uint64_t filesz = ph[i].p_offset - off + ph[i].p_filesz;
         uint64_t mapsz = (ph[i].p_offset - off + ph[i].p_memsz + 0xfff) & ~0xfffull;
-        if (mmap(base + va, mapsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off) == MAP_FAILED) die("a program's part won't map");
-        if (filesz < mapsz) memset(base + va + filesz, 0, mapsz - filesz);
+        // The pages that have something of the file come from it; the rest, past its end as well, are zeros.
+        uint64_t filemap = (filesz + 0xfff) & ~0xfffull;
+        if (filemap > mapsz) filemap = mapsz;
+        if (ph[i].p_filesz && mmap(base + va, filemap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off) == MAP_FAILED)
+            die("a program's part won't map");
+        if (!ph[i].p_filesz) filemap = 0;
+        if (filemap < mapsz && mmap(base + va + filemap, mapsz - filemap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) == MAP_FAILED)
+            die("a program's part won't map");
+        if (ph[i].p_filesz && filesz < filemap) memset(base + va + filesz, 0, filemap - filesz);
         int prot = (ph[i].p_flags & PF_R ? PROT_READ : 0) | (ph[i].p_flags & PF_W ? PROT_WRITE : 0) | (ph[i].p_flags & PF_X ? PROT_EXEC : 0);
         mprotect(base + va, mapsz, prot);
     }
