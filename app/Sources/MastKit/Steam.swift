@@ -182,6 +182,44 @@ public struct Steam: Sendable {
         return rest.reduce(base) { $0.appending(path: $1) }
     }
 
+    /// The path that a program in a container sees for a folder of the Mac's: `C:` for the container's own, and the letter of a folder
+    /// that the container was granted, as Steam's library is. Nil if the container has no grant for it.
+    public static func windowsPath(_ url: URL, container: URL, drives: [Character: Drive]? = nil) -> String? {
+        let drives = drives ?? Self.drives(ofContainer: container)
+        let path = Files.real(url).path, root = Files.real(container).path
+        func back(_ text: Substring) -> String { String(text).replacingOccurrences(of: "/", with: "\\") }
+        if path == root || path.hasPrefix(root + "/") { return "C:" + back(path.dropFirst(root.count)) }
+        for (letter, drive) in drives.sorted(by: { $0.key < $1.key }) {
+            let base = Files.real(drive.folder).path
+            guard path == base || path.hasPrefix(base + "/") else { continue }
+            let rest = back(path.dropFirst(base.count))
+            // Under its own name on the drive, as F:\SteamLibrary.
+            return drive.named ? "\(letter):\\\(URL(filePath: base).lastPathComponent)\(rest)" : "\(letter):\(rest)"
+        }
+        return nil
+    }
+
+    /// Gives a container a drive for a folder of the Mac's, as a person's choice in a file panel does, and says the letter. One that the
+    /// container has for that folder keeps it. Nil if every letter is taken or the folder's name can't be on a drive.
+    public static func grant(_ folder: URL, to container: URL) -> Character? {
+        let folder = Files.real(folder), drives = Self.drives(ofContainer: container)
+        let named = folder.deletingLastPathComponent().path != "/Volumes" && SteamLibraries.isWindowsName(folder.lastPathComponent)
+        if let had = drives.sorted(by: { $0.key < $1.key }).first(where: { $0.value.named == named && Files.real($0.value.folder).path == folder.path }) {
+            return had.key
+        }
+        guard LineFile.canHold(folder.path), !folder.path.contains("\t"), let letter = "FGHIJKLMNOPQRSTUVWXY".first(where: { drives[$0] == nil }) else { return nil }
+        let grants = container.appending(path: ".mast.grants")
+        if (Files.data(grants, limit: 1 << 20) ?? Data()).split(separator: 10).contains(where: { $0.first.map { Character(UnicodeScalar($0)).uppercased() } == String(letter) }) { return nil }
+        var text = (Files.data(grants, limit: 1 << 20).map { String(decoding: $0, as: UTF8.self) } ?? "")
+        if let last = text.last, last != "\n" { text += "\n" }
+        text += "\(letter)\t\(named ? "\t" : "")\(folder.path)\n"
+        do {
+            try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+            try Files.write(Data(text.utf8), to: grants)
+        } catch { return nil }
+        return letter
+    }
+
     func library(at folder: URL, always: Bool) -> SteamLibrary? {
         let steamapps = folder.appending(path: "steamapps")
         let names = Files.names(in: steamapps)

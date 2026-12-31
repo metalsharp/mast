@@ -106,6 +106,9 @@ bash third_party/bundle.sh "$third" "$version"
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist resources/features resources/games.conf LICENSE "$version/Resources/"
+# The Steam bridge, a Windows program that the app runs beside Steam and around a game for Linux, see docs/steam-bridge.md.
+sh tools/steambridge/build.sh build/host
+cp build/host/steambridge.exe "$version/Resources/"
 [ -z "${MAST_VERSION:-}" ] || plutil -replace CFBundleShortVersionString -string "$MAST_VERSION" "$version/Resources/Info.plist"
 bash third_party/licences.sh "$version/Resources/Licenses"
 python3 tools/hive.py resources/registry.txt build/resources/system.hive

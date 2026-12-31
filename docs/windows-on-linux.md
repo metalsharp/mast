@@ -10,13 +10,15 @@ A Windows program runs on `mast-host` as always, with all that Mast has for it: 
 processes that it starts. In the same process and the same addresses there is also a Linux process, with the Linux system's own loader
 and C library in it. Nothing of Wine runs, and there is no code of Wine's in it.
 
-In the app, the switch **Linux mode** on a game's page does the same for a game that has no Linux version of its own, also if a Steam starts it
-that runs already. Steam itself and other games stay as they are.
+In the app, the switch **Linux mode** on a game's page does the same for a game that has no Linux version of its own. A game of
+Steam's then starts directly, in its own container, and reaches Steam through [the Steam bridge](steam-bridge.md). Steam itself and
+other games stay as they are.
 
 `FOLDER` has the files of a Linux system. Without `--root` it is `~/Library/Application Support/Mast/Linux`. `--sandbox` and
 `--no-network` are refused, as for Linux programs.
 
-**This is a base, and no game with anti-cheat has been tried with it.** See "What isn't there".
+**This is a base.** Rocket League starts through Easy Anti-Cheat's Linux module, which loads its client into the game; whether a
+game's online session begins is for its makers to say. See "What isn't there".
 
 ## How it works
 

@@ -21,7 +21,7 @@ public enum LinuxPrograms {
 
     /// A pipe whose first megabytes go to a file. A process of its own reads it, as the program may outlive the app: one that is never
     /// silent fills no disk that way, and one whose reader is gone would end.
-    static func keep(_ file: URL, most: Int = 4 << 20) throws -> Pipe {
+    public static func keep(_ file: URL, most: Int = 4 << 20) throws -> Pipe {
         try Files.write(Data(), to: file)
         let pipe = Pipe(), reader = Process()
         reader.executableURL = URL(filePath: "/bin/sh")

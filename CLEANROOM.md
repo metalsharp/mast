@@ -67,6 +67,10 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
   Later that day the owner agreed to `wine_get_unix_file_name` in their `kernel32.dll`, which Easy Anti-Cheat's launcher has the name of: its
   name, its DLL, that it takes a Windows path and gives a Linux one in a block of the process's heap. The language model that wrote it knew
   these before. The code is Mast's own.
+- The Steam bridge, `tools/steambridge/steambridge.c`, is the owner's own work from his MetalSharp-Wine repository's
+  `tools/steambridge`, under the same licence. The owner asked on 30 December 2026 that Mast's app use the same bridge for a game of
+  Steam's that has the Linux switch on: the game starts directly and reaches Steam, in another container, over `127.0.0.1`. It is not
+  from Wine, Proton, CrossOver or ReactOS; its wording is Mast's, and its path for the program is the container's own.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 
