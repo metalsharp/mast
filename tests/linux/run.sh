@@ -16,6 +16,8 @@ rm -rf "$out" && mkdir -p "$out/said"
 apart=$(mktemp -d /private/tmp/mast-linux.XXXXXX)
 trap 'rm -rf "$apart"' EXIT
 export mast out limit here cases
+# For the Windows programs: containers of the test's own, and the starter of the Linux half shows what is in its process.
+export MAST_CONTAINERS="$out/containers" MAST_LINUX_HALF_TELLS=1
 # Windows, sound and graphics work as ever, but nobody sees or hears them.
 export MAST_LINUX_HIDDEN=1
 
@@ -76,9 +78,10 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
     echo "pads|40||./pad pads.txt"
     echo "udev|40||./pad udev.txt udev"
     echo "uname|20|x86_64 GNU/Linux|uname -a"
+    # A Windows program with a Linux process beside it, see docs/windows-on-linux.md.
     echo "win hello|40|hello from a Windows program|./hello.exe"
-    echo "win maps|40|mast-win-starter|./hello.exe"
-    echo "win runtime|40||./hello.exe"
+    echo "win half|40|libc.so.6|./hello.exe"
+    echo "win code|40||./hello.exe"
     echo "wine|40||./wine"
     echo "shell|40|100000 100000|sh ./shell.sh"
     for name in click gl vulkan cube gears sound d3d9 d3d11 d3d12 sdl; do echo "$name|40||sh ./desktop.sh $name"; done

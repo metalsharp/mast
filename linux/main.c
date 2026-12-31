@@ -5,6 +5,7 @@
 //
 // Runs an x86-64 Linux program. Each of its processes is one of the Mac's, and each of its threads too. The program sees
 // FOLDER as its root, and PATH there is the Mac's FOLDER.
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -18,7 +19,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "linux.h"
-#include "win.h"
 #include "calls.h"
 #include "task.h"
 #include "mm.h"
@@ -68,9 +68,6 @@ static struct thread *thread_new(void) {
         if (t == MAP_FAILED) return NULL;
     }
     memset(t, 0, sizeof *t);
-    t->cpu = mmap(NULL, CPU_WORDS * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (t->cpu == MAP_FAILED) { fprintf(stderr, "mast-linux: no memory for a thread\n"); _exit(1); }
-    memset(t->cpu, 0, CPU_WORDS * 8);
     registers_reset(t);
     return t;
 }
@@ -259,17 +256,22 @@ static void graphics_load(void) {
     pthread_mutex_unlock(&one);
 }
 
+#ifdef MAST_LINUX_HALF
+// The Linux half of a Windows program's process, see linux/windows/half.c: its starter says with this call that the Linux system's
+// loader and C library are there. The thread stays in the call as long as the process lives, and runs no translated code meanwhile.
+#define HALF_READY 0x4D200000u
+static dispatch_semaphore_t half_ready;
+static _Noreturn void half_stays(void) {
+    dispatch_semaphore_signal(half_ready);
+    for (;;) pause();
+}
+#endif
+
 static void system_call(struct thread *t) {
     uint64_t *r = t->cpu;
-    if (r[RAX] == MAST_WIN_BEGIN) {
-        // A Windows program's first half, linux/windows/starter.c, hands this thread to the Windows program's entry.
-        int r0 = win_load(t, r[RDI]);
-        if (!r0) return;
-        r[RAX] = (uint64_t)(int64_t)r0;
-        return;
-    }
-    // The top bit set is Mast's API, answered by Mast's runtime; ordinary numbers are Linux's, answered by LKD.
-    if (win_call(t)) return;
+#ifdef MAST_LINUX_HALF
+    if (r[RAX] == HALF_READY) half_stays();
+#endif
     if (r[RAX] >= FIRST_CALL && r[RAX] < FIRST_CALL + 0x100000) {
         if (!graphics) graphics_load();
         graphics->call(r, (uint32_t)r[RAX]);
@@ -503,14 +505,18 @@ static int also_given(char **given, int count, const char *one) {
     return count + 1;
 }
 
+#ifdef MAST_LINUX_HALF
+static int linux_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     // Once: where the Mac gives no such pages, LKD does with larger ones.
     if (getpagesize() != 4096 && !getenv("MAST_LINUX_UNORDERED") && !getenv("MAST_LINUX_PAGES")) {
         setenv("MAST_LINUX_PAGES", "1", 1);
         start_again(argv);
     }
-    static char *given[1040], *win_args[3];
-    int count = 0, i = 1, again = argc > 1 && !strcmp(argv[1], "--again"), windows = 0, libraries = 0;
+    static char *given[1040];
+    int count = 0, i = 1, again = argc > 1 && !strcmp(argv[1], "--again");
     const char *folder = NULL;
     if (!again) {
         unsetenv("MAST_LINUX_SHARED");
@@ -518,7 +524,6 @@ int main(int argc, char **argv) {
         unsetenv("MAST_LINUX_READ_ONLY");
         for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
             if (!strcmp(argv[i], "--read-only")) setenv("MAST_LINUX_READ_ONLY", "1", 1);
-            else if (!strcmp(argv[i], "--win")) windows = 1;
             else if (i + 1 >= argc) break;
             else if (!strcmp(argv[i], "--root")) setenv("MAST_LINUX_ROOT", argv[++i], 1);
             else if (!strcmp(argv[i], "--share")) add("MAST_LINUX_SHARED", argv[++i]);
@@ -527,12 +532,16 @@ int main(int argc, char **argv) {
             else break;
         }
         if (i >= argc || !strncmp(argv[i], "--", 2))
-            linux_end(2, "usage: mast-linux [--root FOLDER [--read-only]] [--share PATH[=FOLDER]]... [--folder PATH] [--set NAME=VALUE]... [--win] PROGRAM [ARGUMENT]...");
+            linux_end(2, "usage: mast-linux [--root FOLDER [--read-only]] [--share PATH[=FOLDER]]... [--folder PATH] [--set NAME=VALUE]... PROGRAM [ARGUMENT]...");
         char first[16];
         snprintf(first, sizeof first, "%d", getpid());
         setenv("MAST_LINUX_FIRST", first, 1);
         unsetenv("MAST_LINUX_DESKTOP");
-        libraries = session_libraries(share);
+#ifdef MAST_LINUX_HALF
+        int libraries = 1;      // half.c shares them, and there is no desktop: the windows are the Windows half's
+#else
+        int libraries = session_libraries(share);
+#endif
         if (!getenv("MAST_LINUX_NO_DESKTOP") && session_begin(share)) {
             count = also_given(given, count, "DISPLAY=:0");
             count = also_given(given, count, "PULSE_SERVER=unix:/run/mast/sound/native");
@@ -559,13 +568,6 @@ int main(int argc, char **argv) {
             given[k] = all;
             if (k == count) count++;
         }
-        if (windows) {
-            // A Windows program starts with the Linux half, linux/windows/starter.c, which gives it this process and memory.
-            if (!libraries) linux_end(126, "--win needs the Linux engine's libraries");
-            win_args[0] = (char *)"mast-win-starter";
-            win_args[1] = argv[i];
-            win_args[2] = NULL;
-        }
     }
     need_order();
     signal(SIGPIPE, SIG_IGN);
@@ -575,7 +577,11 @@ int main(int argc, char **argv) {
     pages_begin();
     const char *root = getenv("MAST_LINUX_ROOT");
     lkd_config config = {.size = sizeof config, .guest_root = root ? root : "/", .hostname = "mast", .guest_window_bytes = WINDOW_SIZE,
-                         .guest_window_base = WINDOW_LOW, .guest_window_direct = 1, .guest_window_low = 1ull << 32};
+                         .guest_window_base = WINDOW_LOW, .guest_window_direct = 1,
+#ifndef MAST_LINUX_HALF
+                         .guest_window_low = 1ull << 32,      // the Windows half has these itself
+#endif
+                         };
     lkd_init_config(&config);
     int r = lkd_init(&ops);
     if (r < 0) linux_end(126, "LKD can't start (%d)", r);
@@ -613,14 +619,33 @@ int main(int argc, char **argv) {
     // LKD keeps `cwd` of the specification for nobody.
     if (folder && (r = lkd_fsctx_restore(t->task, folder, "/", 022)) < 0) linux_end(126, "%s is no folder that the program sees", folder);
     if ((r = lkd_fs_install_stdio(t->task)) < 0) linux_end(126, "no standard input and output (%d)", r);
-    const char *load_path = windows ? "/run/mast/lib/mast-win-starter" : argv[i];
-    char **load_args = windows ? win_args : &argv[i];
     lkd_exec_image image;
-    r = lkd_exec_prepare(t->task, load_path, load_args, given, &image);
-    if (r) linux_end(r == -LX_ENOENT ? 127 : 126, "%s: %s", windows ? argv[i] : load_path, r == -LX_ENOENT ? "there is no such program" : r == -LX_ENOEXEC ? "that is no program for x86-64 Linux" : "it can't be started");
+    r = lkd_exec_prepare(t->task, argv[i], &argv[i], given, &image);
+    if (r) linux_end(r == -LX_ENOENT ? 127 : 126, "%s: %s", argv[i], r == -LX_ENOENT ? "there is no such program" : r == -LX_ENOEXEC ? "that is no program for x86-64 Linux" : "it can't be started");
     strlcpy(program, image.guest_path, sizeof program);
     r = load_program(t, image.guest_path, image.original_path ? image.original_path : image.guest_path, image.argv, image.envp);
     if (r) linux_end(126, "%s can't be loaded (%d)", image.guest_path, r);
     lkd_exec_image_free(&image);
     loop(t);
 }
+
+#ifdef MAST_LINUX_HALF
+static void *half_main(void *of) {
+    char **arguments = of;
+    int count = 0;
+    while (arguments[count]) count++;
+    linux_main(count, arguments);
+    return NULL;
+}
+void linux_half(char **arguments) {
+    half_ready = dispatch_semaphore_create(0);
+    pthread_attr_t how;
+    pthread_t id;
+    pthread_attr_init(&how);
+    pthread_attr_setstacksize(&how, 0x2000000);
+    pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&id, &how, half_main, arguments)) linux_end(126, "the Linux half has no thread");
+    pthread_attr_destroy(&how);
+    dispatch_semaphore_wait(half_ready, DISPATCH_TIME_FOREVER);
+}
+#endif

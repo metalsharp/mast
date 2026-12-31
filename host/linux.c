@@ -25,7 +25,7 @@ static int is_elf(const char *path) {
     close(file);
     return is;
 }
-// A program of Windows', which the Linux engine runs on Mast's own runtime, see docs/windows-on-linux.md.
+// A program of Windows'.
 static int is_pe(const char *path) {
     char begin[2];
     int file = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK), is = 0;
@@ -52,6 +52,22 @@ static int64_t refused(const char *program, const char *why, int code) {
     return code;
 }
 
+// A program of Windows' runs on mast-host as always, which has a Linux process beside it, see host/linux-half.c. -1: go on with that.
+static int64_t beside(const char *program, const char *root) {
+    char usual[PATH_MAX], real[PATH_MAX], loader[PATH_MAX + 32];
+    const char *home = getenv("HOME");
+    if (!root) {
+        snprintf(usual, sizeof usual, "%s/Library/Application Support/Mast/Linux", home ? home : "");
+        root = usual;
+    }
+    if (!realpath(root, real)) return refused(root, strerror(errno), 127);
+    struct stat s;
+    snprintf(loader, sizeof loader, "%s/lib64/ld-linux-x86-64.so.2", real);
+    if (lstat(loader, &s)) return refused(program, "there is no Linux system for its Linux half: mast run -linux --root FOLDER", 126);
+    setenv("MAST_LINUX_HALF", real, 1);
+    return -1;
+}
+
 // `arguments` begins with the program. `linux_root` is what --root says, or NULL; `variables` are those of --env, and `flags` the
 // options of `mast run` as mast_options has them, with 0x100 for one that Windows programs alone have and 0x200 for
 // -linux. -1: that isn't asked for, and the program isn't one for Linux.
@@ -64,7 +80,7 @@ int64_t mast_linux_run(const char *framework, const char *const *arguments, cons
         if (linux_root) return refused(program, "--root is for Linux programs: mast run -linux --root FOLDER", 64);
         return is_elf(program) ? refused(program, "that is a Linux program: mast run -linux starts it", 126) : -1;
     }
-    if (flags & 0x106) return refused(program, "a Linux program can't have --sandbox, --no-network or --container yet, nor trace, record or debug", 126);
+    if (flags & 0x106 && !(is_pe(program) && !(flags & 6))) return refused(program, "a Linux program can't have --sandbox, --no-network or --container yet, nor trace, record or debug", 126);
     const char *file = NULL, *share = NULL;
     if (linux_root) {
         if (!realpath(linux_root, real_root)) return refused(linux_root, strerror(errno), 127);
@@ -76,11 +92,10 @@ int64_t mast_linux_run(const char *framework, const char *const *arguments, cons
         else if (*program == '/' && in_root(real_root, program)) file = program;
     }
     // A file of the Mac's: the program sees the folder that has it, in its place.
-    int windows = 0;
     if (!file) {
         if (!realpath(program, real)) return refused(program, "there is no such program", 127);
-        windows = is_pe(real);
-        if (!windows && !is_elf(real)) return refused(program, "that is no program for Linux", 126);
+        if (is_pe(real)) return beside(program, linux_root);
+        if (!is_elf(real)) return refused(program, "that is no program for Linux", 126);
         file = real;
         if (linux_root) {
             snprintf(name, sizeof name, "%s", real);
@@ -123,7 +138,6 @@ int64_t mast_linux_run(const char *framework, const char *const *arguments, cons
     for (size_t i = 0; i < set; i++)
         if (!is_named(variables, usual[i])) { a[n++] = "--set"; a[n++] = usual[i]; }
     for (size_t i = 0; i < given; i++) { a[n++] = "--set"; a[n++] = variables[i]; }
-    if (windows) a[n++] = "--win";
     a[n++] = file;
     for (size_t i = 1; i < many; i++) a[n++] = arguments[i];
     if (flags & 1) setenv("LKD_TRACE", "1", 1);

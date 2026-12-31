@@ -1,24 +1,23 @@
 // Copyright 2026 MetalSharp
 // SPDX-License-Identifier: AGPL-3.0-only
-//
-// A Linux program that is to be a Windows program's first half, for the first milestone: mast-linux starts it as it starts
-// any Linux program, so the Linux system's ld.so and glibc are loaded and mapped for real, as Easy Anti-Cheat's Linux
-// probe expects. One call of mast-linux's own then maps the Windows program into the same process and memory and the
-// thread goes on at its entry point.
-#include <errno.h>
+
+// linux/windows/starter.c: the program of the Linux half of a Windows program's process, see half.c. The Linux system's own loader
+// starts it, so its C library is there and mapped as in any Linux program. It says so with a call that no Linux has, which
+// doesn't come back.
 #include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#define MAST_WIN_BEGIN 0x4D200000L
-
-int main(int argc, char **argv) {
-    if (argc < 2) return 64;
-    long r = syscall(MAST_WIN_BEGIN, argv[1]);
-    if (r < 0) {
-        fprintf(stderr, "mast-win-starter: the Windows program didn't start (%s)\n", strerror(errno));
-        return 126;
+int main(void) {
+    if (getenv("MAST_LINUX_HALF_TELLS")) {
+        char line[512];
+        FILE *maps = fopen("/proc/self/maps", "r");
+        while (maps && fgets(line, sizeof line, maps)) fputs(line, stdout);
+        if (maps) fclose(maps);
+        fflush(stdout);
     }
-    return (int)r;
+    syscall(0x4D200000L);
+    fputs("mast-win-starter: only Mast starts this, for a Windows program\n", stderr);
+    return 126;
 }

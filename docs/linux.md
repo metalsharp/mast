@@ -11,7 +11,8 @@ Vulkan.** This is early: no native Linux game was tried yet. It is off unless yo
 mast run -linux ./program arguments
 ```
 
-Without `-linux`, Mast runs Windows programs only, and says so if it is given a Linux one.
+Without `-linux`, Mast runs Windows programs only, and says so if it is given a Linux one. With `-linux`, a Windows program runs as always and has
+a Linux process beside it, see [Windows programs with a Linux half](windows-on-linux.md).
 
 A program that was linked with all it needs runs by itself. Most need the files of a Linux system, such as Debian's. Name the folder that has
 them:

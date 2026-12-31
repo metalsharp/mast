@@ -2,10 +2,8 @@
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
 """win.py FILE: writes hello.exe, a Windows console program for tests/linux. It imports three functions of Mast's stub
-KERNEL32.dll and calls them as Windows does: GetStdHandle and WriteFile for the line it prints, ExitProcess to end. Then
-it checks numbers of Mast's API and of the first milestone's own (see linux/windows/win.c): MulDiv, lstrlenW,
-GetCurrentProcessId, the host's memory, GetTickCount64, and prints the task's Linux maps. Exit code 0 means all of it
-held."""
+KERNEL32.dll and calls them as Windows does: GetStdHandle and WriteFile for the line it prints, ExitProcess to end. In
+between it calls MulDiv, lstrlenW, GetCurrentProcessId and GetTickCount64 by Mast's own numbers. Exit code 0 means all of it held."""
 import struct
 import sys
 
@@ -41,8 +39,6 @@ def code(patches):
     b += b"\x48\xC7\x44\x24\x20\x00\x00\x00\x00"       # mov qword ptr [rsp + 0x20], 0
     call_iat("iat WriteFile")
     b += b"\x48\x83\xC4\x28"                           # add rsp, 0x28
-    # The milestone's own number 0x4D300002: the task's Linux maps, as LKD sees them.
-    b += b"\xB8" + struct.pack("<I", 0x4D300002) + b"\x0F\x05"
     # MulDiv(7, 9, 2), API number 0x80000000 | 985. As Mast's stubs do, the first argument is in R10 (syscall overwrites RCX).
     b += b"\x49\xC7\xC2" + struct.pack("<I", 7)        # mov r10, 7
     b += b"\x48\xC7\xC2" + struct.pack("<I", 9)        # mov rdx, 9
@@ -59,13 +55,6 @@ def code(patches):
     b += b"\xB8" + struct.pack("<I", 0x80000000 | 373) + b"\x0F\x05"
     b += b"\x48\x85\xC0"                               # test rax, rax
     b += b"\x0F\x94\xC0"                               # sete al
-    b += b"\x0F\xB6\xC0"                               # movzx eax, al
-    b += b"\x01\xC7"                                   # add edi, eax
-    # The host's memory: the milestone's number 0x4D300003 maps a page at its place, writes and reads it, protects and
-    # gives it back (linux/windows/win.c's memory_test); 0 means all held.
-    b += b"\xB8" + struct.pack("<I", 0x4D300003) + b"\x0F\x05"
-    b += b"\x48\x85\xC0"                               # test rax, rax
-    b += b"\x0F\x95\xC0"                               # setne al
     b += b"\x0F\xB6\xC0"                               # movzx eax, al
     b += b"\x01\xC7"                                   # add edi, eax
     # GetTickCount64(), API number 0x80000000 | 692: asks the host (tape_clock), which answers with the Mac's clock.

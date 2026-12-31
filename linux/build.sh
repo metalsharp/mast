@@ -9,37 +9,25 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cpu=${CPU:-build} out=build/linux
-RT=${RUNTIME_OBJ:-build/runtime.o}; TH=${THUNKS_OBJ:-build/host/thunks.o}
-[ -f "$RT" ] && [ -f "$TH" ] || { RT=; TH=; }
-# The runtime's mprotect and mincore are the process's, which is LKD's; LKD's own code calls the Mac's mprotect.
-mkdir -p "$out"
-if [ -n "$RT" ]; then
-  objcopy=$(command -v llvm-objcopy || xcrun -f llvm-objcopy 2>/dev/null || true)
-  if [ -z "$objcopy" ]; then for c in /opt/homebrew/opt/llvm*/bin/llvm-objcopy; do [ -x "$c" ] && objcopy=$c && break; done; fi
-  [ -n "$objcopy" ] || { echo "llvm-objcopy is needed to link the runtime into mast-linux" >&2; exit 1; }
-  cp "$RT" "$out/runtime-win.o"
-  "$objcopy" --redefine-sym _mprotect=_mast_win_mprotect --redefine-sym _mincore=_mast_win_mincore --redefine-sym _os_unfair_lock_unlock=_mast_win_unlock "$out/runtime-win.o"
-  RT=$out/runtime-win.o
-fi
 [ -d src/lkd ] || { echo "src/lkd isn't there: tools/engines.sh fetch lkd" >&2; exit 1; }
+mkdir -p "$out"
 cmake -S src/lkd/lkd -B "$out/lkd" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 > "$out/lkd.log"
 cmake --build "$out/lkd" --target lkd -- -j "${JOBS:-4}" >> "$out/lkd.log" || { tail -20 "$out/lkd.log" >&2; exit 1; }
-clang -target arm64-apple-macos27.0 -I. -x assembler-with-cpp -c linux/windows/invoke.s -o "$out/win-invoke.o"
-# The host functions of runtime/imports that linux/windows/host.c hasn't written yet: weak stubs that name themselves.
-python3 linux/windows/stubs.py . "$out/host-unwritten.c"
-# The tables of text pages (host/text.o): what mast_table_pages and the others of it give the runtime.
-TX="$cpu/host/text.o"; [ -f "$TX" ] || TX=
 clang -target arm64-apple-macos27.0 -std=gnu17 -O2 -g -Wall -Werror -Wno-unused-parameter -Isrc/lkd/lkd/include -Isrc/lkd/lkd/src/include -Isrc/lkd/lkd/src/mm \
-  linux/*.c linux/windows/win.c linux/windows/host.c "$out/host-unwritten.c" cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" "$out/win-invoke.o" $TX -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 \
-  ${RT:+$RT $TH -Wl,-undefined,dynamic_lookup} -o "$out/mast-linux"
+  linux/*.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 -o "$out/mast-linux"
 clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror -Wno-unused-parameter -fvisibility=hidden -dynamiclib linux/graphics/*.c linux/graphics/frames.m \
   -framework CoreVideo -framework Foundation -framework IOSurface -framework Metal -framework QuartzCore -framework CoreGraphics -install_name @rpath/libmast-graphics.dylib \
   -o "$out/libmast-graphics.dylib"
 python3 linux/graphics/library.py "$out/lib"
 python3 linux/wine/library.py "$out/lib"
-# The Linux half of a Windows program on the Linux engine: a program of the Linux system's glibc, see linux/windows/starter.c.
-if command -v zig > /dev/null 2>&1; then
-  zig cc -target x86_64-linux-gnu.2.36 -O2 -g0 -w linux/windows/starter.c -o "$out/lib/mast-win-starter"
+# The Linux half of a Windows program's process, see linux/windows/half.c, for the libmast.dylib that HALF names, whose translator it
+# uses. Its starter is a program for the Linux system's glibc, and can lie anywhere: Windows programs have the low addresses.
+if [ -n "${HALF:-}" ]; then
+  clang -target arm64-apple-macos27.0 -std=gnu17 -O2 -g -Wall -Werror -Wno-unused-parameter -fvisibility=hidden -DMAST_LINUX_HALF -dynamiclib \
+    -Isrc/lkd/lkd/include -Isrc/lkd/lkd/src/include -Isrc/lkd/lkd/src/mm linux/*.c linux/windows/half.c "$HALF" -Wl,-force_load,"$out/lkd/lib/liblkd.a" \
+    -Wl,-exported_symbol,_mast_linux_half -install_name @rpath/libmast-linux.dylib -Wl,-rpath,@loader_path -o "$out/libmast-linux.dylib"
+  command -v zig > /dev/null || { echo "zig is needed for linux/windows/starter.c" >&2; exit 1; }
+  zig cc -target x86_64-linux-gnu.2.36 -O2 -g0 -Wall -Werror -fPIE -pie linux/windows/starter.c -o "$out/lib/mast-win-starter"
 fi
 # Controllers come from the same code as for Windows programs. SDL's headers are third_party's, see third_party/build.sh.
 third=${MAST_THIRD_PARTY:-build/third_party}

@@ -31,8 +31,9 @@ d3d*)
   ./d3d ${1#d3d} & p=$!
   ./screen wait 1 sleep 100 || exit 1
   at=$(./screen list); x=${at%%,*}; y=${at#*,}; y=${y%% *}
-  # The first picture comes when the engine has begun.
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  # The first picture comes when the engine has begun, which can take some seconds.
+  i=0
+  while [ $((i += 1)) -le 40 ]; do
     color=$(./screen color $((x + 160)) $((y + 120)))
     [ "$color" = 3366cc ] && break
     ./screen sleep 200
