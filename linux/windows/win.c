@@ -5,6 +5,8 @@
 // Windows program's PE into the task's own Linux memory, as the ELF loader does for Linux programs, so LKD knows its maps
 // and /proc/self/maps shows them beside glibc's. Its calls of Mast's API are answered by a handful of numbers here until
 // the runtime's own dispatcher takes their place; everything else the program asks, such as Linux's exit, is LKD's.
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +28,12 @@ extern struct win_export mast_exports[] __attribute__((weak_import));
 extern const uint64_t mast_export_limit __attribute__((weak_import));
 // linux/windows/invoke.s: calls a function through its thunk, from this loop rather than mast-host's.
 extern uint64_t win_invoke(uint64_t thread, uint64_t thunk, uint64_t function) __attribute__((weak_import));
+// Mast's runtime start (runtime/src/start.rt), which loads the program and its DLLs itself and runs it, and its answer to a stop.
+extern uint64_t mast_start(uint64_t count, uint64_t arguments, uint64_t environment) __attribute__((weak_import));
+extern uint64_t mast_stopped(uint64_t thread, uint64_t stop) __attribute__((weak_import));
+extern char **environ;
+
+static int win_runtime(struct thread *t, const char *program);
 
 // Where the runtime's records of the process and its scratch space are, in the thread record at runtime/src/state.rt's offsets.
 static uint8_t process_space[0x4000] __attribute__((aligned(16)));
@@ -95,6 +103,12 @@ int win_load(struct thread *t, uint64_t path_at) {
         if (!path[n]) break;
     }
     path[n] = 0;
+    // A Windows program on the Linux engine starts through Mast's own runtime, as on the Mac; MAST_WIN_PROTOTYPE is the
+    // first milestone's loader below, kept for finding a fault in it.
+    if (!getenv("MAST_WIN_PROTOTYPE")) {
+        int r0 = win_runtime(t, path);
+        if (r0 || getenv("MAST_WIN_RUNTIME")) return r0;
+    }
     int64_t page = call(t, LKD_NR_mmap, 0, PAGE, LX_PROT_READ | LX_PROT_WRITE, anon_any, ~0ull, 0);
     if (failed(page)) return (int)page;
     int64_t file = call(t, LKD_NR_openat, (uint64_t)-100, path_at, 0, 0, 0, 0);
@@ -172,6 +186,82 @@ static int map_dump(struct thread *t) {
     return 0;
 }
 
+// host::run_guest(record): runs the guest on this Linux thread from the thread record's registers until the function that it
+// enters returns (MastCallbackReturn, number 0x80000000, with what it gives in R10). Mast's dispatcher's, for the Linux engine:
+// each call of the API is win_invoke, each other number is LKD's, and a stop that isn't one is the runtime's own.
+uint64_t mast_run_guest(uint64_t record) {
+    if (getenv("MAST_WIN_DEBUG")) { fprintf(stderr, "run_guest %llx\n", (unsigned long long)record); fflush(stderr); }
+    struct thread *t = linux_self();
+    if (!t) return 0;
+    uint64_t *outer = t->cpu;
+    t->cpu = (uint64_t *)(uintptr_t)record;
+    for (;;) {
+        uint64_t stop = x86_run(t->cpu, 0);
+        if (stop == STOP_SYSCALL) {
+            uint64_t *r = t->cpu;
+            uint32_t number = (uint32_t)r[RAX];
+            if (number == 0x80000000u) {                 // MastCallbackReturn: the call is over, and its answer is in R10
+                r[RAX] = r[10];
+                break;
+            }
+            if ((number & 0x80000000u) || (number >= MAST_WIN_TEST && number < MAST_WIN_TEST + 0x1000)) {
+                if (win_call(t)) continue;
+            }
+            lkd_sysreq request = {number, {r[RDI], r[RSI], r[RDX], r[10], r[8], r[9]}};
+            t->call = request.nr;
+            int64_t result = 0;
+            switch (lkd_syscall(t->task, &request, &result)) {
+            case LKD_RETURN: r[RAX] = (uint64_t)result; break;
+            case LKD_CONTEXT_REPLACED: break;
+            case LKD_RESTART: WORD(t, CPU_RIP) -= 2; r[RAX] = (uint64_t)result; break;
+            case LKD_EXIT_THREAD:
+            case LKD_EXIT_GROUP:
+                // The program asked Linux to end it. Mast's runtime would wind down a Windows program that returns;
+                // this is Linux's own way out, and the process ends with its status as on Linux.
+                fflush(NULL);
+                _exit((int)(r[RDI] & 0xFF));
+            }
+            continue;
+        }
+        if (!mast_stopped) break;
+        mast_stopped(record, stop);
+    }
+    t->cpu = outer;
+    return 1;
+}
+uint64_t mast_resume_guest(uint64_t record) { return mast_run_guest(record); }
+
+// Starts a Windows program through Mast's own runtime, as mast-host does: the arguments are mast-host's (container, Mast's
+// resources, the program, the folder to work in, where to report the exit code or "-", then the program's own).
+static int win_runtime(struct thread *t, const char *program) {
+    (void)t;
+    if (!mast_start) return -LX_ENOSYS;
+    const char *given = getenv("MAST_WIN_RESOURCES");
+    char resources[PATH_MAX], exe[PATH_MAX], real[PATH_MAX];
+    if (given && *given) snprintf(resources, sizeof resources, "%s", given);
+    else {
+        uint32_t size = sizeof exe;
+        if (_NSGetExecutablePath(exe, &size) || !realpath(exe, real)) return -LX_ENOENT;
+        char *at = strstr(real, "/Helpers/mast-linux.app/");
+        if (!at) return -LX_ENOENT;
+        *at = 0;
+        snprintf(resources, sizeof resources, "%s/Resources", real);
+    }
+    const char *c = getenv("MAST_WIN_CONTAINER");
+    char made[] = "/tmp/mast-linux-win.XXXXXX";
+    if (c && *c) snprintf(made, sizeof made, "%s", c);
+    else if (!mkdtemp(made)) return -LX_ENOENT;
+    // The runtime's cache of translated code is the Mac's, with its key in the Mac's keychain: the Linux engine has none,
+    // so the runtime interprets the program's code.
+    setenv("MAST_INTERPRET", "1", 1);
+    char *arguments[] = {(char *)"mast-win", made, resources, (char *)(uintptr_t)program, made, (char *)"-", NULL};
+    if (getenv("MAST_WIN_DEBUG")) { fprintf(stderr, "win_runtime: container=%s resources=%s program=%s\n", made, resources, program); fflush(stderr); }
+    uint64_t code = mast_start(6, (uint64_t)(uintptr_t)arguments, (uint64_t)(uintptr_t)environ);
+    if (getenv("MAST_WIN_DEBUG")) { fprintf(stderr, "win_runtime: mast_start returned %llx\n", (unsigned long long)code); fflush(stderr); }
+    fprintf(stderr, "mast-linux: Mast's runtime couldn't start the program (0x%llx)\n", (unsigned long long)code);
+    return -(int)code;
+}
+
 // The milestone's test of the host's memory: the places are LKD's, and a page mapped there can be written, made read-only
 // by mast_win_mprotect and given back by tape_munmap. 0 if all of it held.
 static int memory_test(void) {
@@ -217,6 +307,6 @@ int win_call(struct thread *t) {
         r[RAX] = 0xC0000004u;          // STATUS_INVALID_SYSTEM_SERVICE: no such function
         return 1;
     }
-    r[RAX] = win_invoke((uint64_t)(uintptr_t)t, mast_exports[index].thunk, mast_exports[index].function);
+    r[RAX] = win_invoke((uint64_t)(uintptr_t)t->cpu, mast_exports[index].thunk, mast_exports[index].function);
     return 1;
 }

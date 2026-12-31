@@ -18,15 +18,19 @@ if [ -n "$RT" ]; then
   if [ -z "$objcopy" ]; then for c in /opt/homebrew/opt/llvm*/bin/llvm-objcopy; do [ -x "$c" ] && objcopy=$c && break; done; fi
   [ -n "$objcopy" ] || { echo "llvm-objcopy is needed to link the runtime into mast-linux" >&2; exit 1; }
   cp "$RT" "$out/runtime-win.o"
-  "$objcopy" --redefine-sym _mprotect=_mast_win_mprotect --redefine-sym _mincore=_mast_win_mincore "$out/runtime-win.o"
+  "$objcopy" --redefine-sym _mprotect=_mast_win_mprotect --redefine-sym _mincore=_mast_win_mincore --redefine-sym _os_unfair_lock_unlock=_mast_win_unlock "$out/runtime-win.o"
   RT=$out/runtime-win.o
 fi
 [ -d src/lkd ] || { echo "src/lkd isn't there: tools/engines.sh fetch lkd" >&2; exit 1; }
 cmake -S src/lkd/lkd -B "$out/lkd" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 > "$out/lkd.log"
 cmake --build "$out/lkd" --target lkd -- -j "${JOBS:-4}" >> "$out/lkd.log" || { tail -20 "$out/lkd.log" >&2; exit 1; }
 clang -target arm64-apple-macos27.0 -I. -x assembler-with-cpp -c linux/windows/invoke.s -o "$out/win-invoke.o"
+# The host functions of runtime/imports that linux/windows/host.c hasn't written yet: weak stubs that name themselves.
+python3 linux/windows/stubs.py . "$out/host-unwritten.c"
+# The tables of text pages (host/text.o): what mast_table_pages and the others of it give the runtime.
+TX="$cpu/host/text.o"; [ -f "$TX" ] || TX=
 clang -target arm64-apple-macos27.0 -std=gnu17 -O2 -g -Wall -Werror -Wno-unused-parameter -Isrc/lkd/lkd/include -Isrc/lkd/lkd/src/include -Isrc/lkd/lkd/src/mm \
-  linux/*.c linux/windows/win.c linux/windows/host.c cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" "$out/win-invoke.o" -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 \
+  linux/*.c linux/windows/win.c linux/windows/host.c "$out/host-unwritten.c" cpu/host.s "$cpu/cpu.o" "$cpu/tables.s" "$out/win-invoke.o" $TX -Wl,-force_load,"$out/lkd/lib/liblkd.a" -Wl,-stack_size,0x2000000 \
   ${RT:+$RT $TH -Wl,-undefined,dynamic_lookup} -o "$out/mast-linux"
 clang -target arm64-apple-macos27.0 -std=gnu17 -fobjc-arc -O2 -g -Wall -Werror -Wno-unused-parameter -fvisibility=hidden -dynamiclib linux/graphics/*.c linux/graphics/frames.m \
   -framework CoreVideo -framework Foundation -framework IOSurface -framework Metal -framework QuartzCore -framework CoreGraphics -install_name @rpath/libmast-graphics.dylib \

@@ -95,7 +95,7 @@ static void reset_float(struct thread *t) {
 }
 
 void registers_reset(struct thread *t) {
-    memset(t->cpu, 0, sizeof t->cpu);
+    memset(t->cpu, 0, CPU_WORDS * 8);
     WORD(t, CPU_FLAGS) = FLAGS_ALWAYS;
     WORD(t, CPU_PAGES) = pages_state()[CPU_PAGES / 8];
     WORD(t, CPU_OPCODES) = (uint64_t)x86_opcodes;

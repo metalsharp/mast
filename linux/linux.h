@@ -21,7 +21,9 @@
 #define STACK_TOP (WINDOW_LOW + WINDOW_SIZE - 0x20000)
 
 struct thread {
-    _Alignas(16) uint64_t cpu[CPU_WORDS];
+    // The 0x2000-byte CPU state, which is also a Mast thread record: the Mac's memory for a Linux program, or a
+    // Windows thread's record in the guest's when Mast's runtime runs the program.
+    _Alignas(16) uint64_t *cpu;
     lkd_task *task;
     pthread_t host;
     // The number of the system call that the thread is in, for debuggers and frames of signals, or -1.

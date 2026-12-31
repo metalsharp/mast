@@ -68,6 +68,9 @@ static struct thread *thread_new(void) {
         if (t == MAP_FAILED) return NULL;
     }
     memset(t, 0, sizeof *t);
+    t->cpu = mmap(NULL, CPU_WORDS * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (t->cpu == MAP_FAILED) { fprintf(stderr, "mast-linux: no memory for a thread\n"); _exit(1); }
+    memset(t->cpu, 0, CPU_WORDS * 8);
     registers_reset(t);
     return t;
 }
