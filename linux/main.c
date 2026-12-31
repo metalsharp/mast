@@ -764,6 +764,12 @@ static void half_pause(int on) {
     pthread_mutex_unlock(&lock);
 }
 
+// The Windows half's images, which the Linux half's maps lacks: it has no VMA for them.
+static void half_show(uint64_t start, uint64_t end, const char *path) {
+    struct thread *t = self;
+    if (t && t->task) lkd_mm_show(t->task->mm, start, end, LX_PROT_READ | LX_PROT_EXEC, path);
+}
+
 // Called with the runtime's lock, so by one thread at a time.
 static void half_share(const char *folder, const char *file) {
     static char *had[64];
@@ -789,7 +795,7 @@ static void half_share(const char *folder, const char *file) {
 }
 
 const struct linux_half *linux_half(char **arguments, void (*collect)(void)) {
-    static struct linux_half half = {NULL, half_join, half_leave, half_calls, half_reached, half_pause, half_share};
+    static struct linux_half half = {NULL, half_join, half_leave, half_calls, half_reached, half_pause, half_share, half_show};
     half_collect = collect;
     half_wanted = dispatch_semaphore_create(0);
     half_given = dispatch_semaphore_create(0);
