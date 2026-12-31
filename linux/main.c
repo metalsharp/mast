@@ -149,6 +149,8 @@ static void collect(struct thread *t) {
 #endif
 
 static const struct linux_graphics *graphics;
+static char program[4096];
+
 static _Noreturn void thread_end(struct thread *t) {
     int status = 0;
     lkd_task *task = t->task;
@@ -256,7 +258,6 @@ static void go(void) {
     t->call = call;
 }
 static uint64_t *own_registers(void) { return self ? self->cpu : NULL; }
-static char program[4096];
 static const char *own_program(void) { return program; }
 static void graphics_load(void) {
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
@@ -505,9 +506,23 @@ static int start_again(char **arguments) {
 }
 
 #ifdef MAST_LINUX_HALF
+// The preloader the half's own program is, as Wine names its loader: a path that ends with "wine64-preloader".
+static int names_preloader(const lkd_exec_image *image) {
+    const char *path = image->original_path ? image->original_path : image->guest_path;
+    size_t n = strlen(path), m = strlen("wine64-preloader");
+    return n >= m && !strcmp(path + n - m, "wine64-preloader");
+}
+
+// A program of the half runs another: the new program takes its place here, as any execve does.
 // A Linux program of the half ran the Wine-style preloader: the Windows half starts again as the program that the preloader was
 // given, in this same process, while LKD's handoff carries the Linux process across the host's exec, see linux/README.md.
 static int exec_image(lkd_task *task, const lkd_exec_image *image) {
+    if (image->argc < 3 || !names_preloader(image)) {
+        // [the program, its arguments...] that is not the preloader (an anti-cheat's helper through a shell, say): the same as on Linux.
+        struct thread *t = lkd_task_engine_data(task);
+        if (!t) return -LX_ENOEXEC;
+        return load_program(t, image->guest_path, image->original_path ? image->original_path : image->guest_path, image->argv, image->envp);
+    }
     int file = lkd_reexec_export(task, image);
     if (file < 0) return file;
     // The launcher's own descriptors stay open: the exit code's pipe, and those of the events and the embed, whose numbers it named.
@@ -515,7 +530,7 @@ static int exec_image(lkd_task *task, const lkd_exec_image *image) {
     const char *named[2] = {"MAST_EVENTS", "MAST_EMBED"};
     for (int i = 0; i < 2; i++) { const char *v = getenv(named[i]); if (v && atoi(v) > 3) fcntl(atoi(v), F_SETFD, 0); }
     // [the preloader, wine64, PROGRAM, its arguments...]: the preloader is the half's own program, and what it starts is a Windows program.
-    if (image->argc < 3 || !half_ops || !half_ops->renew || !half_cpu) return -LX_ENOEXEC;
+    if (!half_ops || !half_ops->renew || !half_cpu) return -LX_ENOEXEC;
     half_ops->renew(half_cpu, image->argv[2], image->argv + 3, image->argc - 3);
     return -LX_ENOEXEC;
 }
