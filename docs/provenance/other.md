@@ -154,6 +154,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `__vcrt_LoadLibraryExW` | vcruntime140.dll | implemented | `runtime/src/crt_more.rt` | no page of its own | – | Waits | Waits |
 | `__vswprintf_l` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/oldcrt.rt` | no page of its own | – | Waits | Waits |
 | `__wgetmainargs` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | partial | `runtime/src/crt.rt` | no page of its own | – | Waits | Waits |
+| `__wine_get_unix_env` | ntdll.dll | implemented | `runtime/src/linux.rt` | no page of its own | – | Waits | Waits |
+| `__wine_set_unix_env` | ntdll.dll | implemented | `runtime/src/linux.rt` | no page of its own | – | Waits | Waits |
 | `__WSAFDIsSet` | ws2_32.dll | conformant | `runtime/src/winsock.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-__wsafdisset) | 2 fields | Waits | Waits |
 | `_abs64` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_text.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/abs-labs-llabs-abs64) | – | Waits | Waits |
 | `_access` | ucrtbase.dll, msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll | implemented | `runtime/src/crt_io.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/access-waccess) | 1 fields | Waits | Waits |

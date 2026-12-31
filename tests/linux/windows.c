@@ -83,6 +83,23 @@ int main(int argc, char **argv) {
         check("system", system && !strcmp(system, "Linux"));
         check("release", release && !strcmp(release, "6.12.0-lkd"));
     }
+    long(__stdcall *set_unix_env)(const char *, const char *) = (void *)GetProcAddress(nt, "__wine_set_unix_env");
+    check("the Unix environment setter is there with the Linux half, and only then", !!set_unix_env == on);
+    if (set_unix_env) check("setting, and removing, a variable of the Unix environment",
+        set_unix_env("MAST_TEST_UNIX_ENV", "1") == 0 && set_unix_env("MAST_TEST_UNIX_ENV", NULL) == 0 && set_unix_env(NULL, NULL) != 0);
+    long(__stdcall *get_unix_env)(const char *, char *, unsigned int) = (void *)GetProcAddress(nt, "__wine_get_unix_env");
+    check("the Unix environment getter is there with the Linux half, and only then", !!get_unix_env == on);
+    if (set_unix_env && get_unix_env) {
+        char got[8];
+        memset(got, 0, sizeof got);
+        int set = set_unix_env("MAST_TEST_UNIX_ENV", "xyz");
+        int read = get_unix_env("MAST_TEST_UNIX_ENV", got, sizeof got);
+        int small = get_unix_env("MAST_TEST_UNIX_ENV", got, 2);
+        int gone = get_unix_env("MAST_TEST_UNIX_NEVER", got, sizeof got);
+        int unset = set_unix_env("MAST_TEST_UNIX_ENV", NULL);
+        check("reading back a variable of the Unix environment, and what isn't there", !set && !read && !strcmp(got, "xyz")
+            && (unsigned)small == 0xC0000023u && (unsigned)gone == 0xC0000100u && !unset);
+    }
     check("the others of ntdll.dll are there", GetProcAddress(nt, "NtClose") && GetProcAddress(nt, "ZwClose") && GetProcAddress(nt, "RtlGetVersion"));
 
     HMODULE base = GetModuleHandleA("kernel32.dll");

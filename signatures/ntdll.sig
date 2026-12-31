@@ -619,6 +619,8 @@ module linux
 wine_get_version guest implemented -
 wine_get_build_id guest implemented -
 wine_get_host_version guest implemented -
-linux wine_get_version wine_get_build_id wine_get_host_version
+__wine_get_unix_env status(str,ptr,u32) implemented -
+__wine_set_unix_env status(str,ptr) implemented -
+linux wine_get_version wine_get_build_id wine_get_host_version __wine_get_unix_env __wine_set_unix_env
 # At the end, as it takes the rows above it.
 alias Zw Nt

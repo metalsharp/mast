@@ -49,6 +49,22 @@ uint64_t mast_linux_pid(void) { return (uint64_t)getpid(); }
 uint64_t mast_linux_share(uint64_t folder, uint64_t file) { if (half) half->share((const char *)folder, (const char *)file); return 0; }
 uint64_t mast_linux_show(uint64_t start, uint64_t end, uint64_t path, uint64_t name) { if (half && path && name) half->show(start, end, (const char *)path); return 0; }
 uint64_t mast_linux_pause(uint64_t on) { if (half) half->pause((int)on); return 0; }
+// __wine_set_unix_env: a variable of the process's Unix environment, set or (with no value) removed. The environment is the one
+// the host and later processes of the Linux half see, including the one EAC's bootstrapper hands the game on to.
+uint64_t mast_linux_env(uint64_t name, uint64_t value) {
+    if (!name || !*(const char *)name) return 0;
+    if (value && *(const char *)value) setenv((const char *)name, (const char *)value, 1);
+    else unsetenv((const char *)name);
+    return 0;
+}
+// __wine_get_unix_env: that variable's value, at a block of the host's that stands until the next call, or 0 when it isn't set.
+static char *env_value;
+uint64_t mast_linux_env_get(uint64_t name) {
+    const char *v = name && *(const char *)name ? getenv((const char *)name) : NULL;
+    free(env_value);
+    env_value = v ? strdup(v) : NULL;
+    return (uint64_t)env_value;
+}
 
 static void renew_half(uint64_t *cpu, const char *program, char **arguments, int count) {
     mast_linux_renew((uint64_t)cpu, (uint64_t)program, (uint64_t)arguments, (uint64_t)count);
