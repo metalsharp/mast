@@ -62,7 +62,8 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
 - The names Wine's Linux-side libraries export and the variables Wine sets for programs, as facts of what a program asks: `wine_get_version`,
   `wine_get_build_id` and `wine_get_host_version`, and `WINEPREFIX`, `WINELOADER`, `WINESERVER` and `WINEARCH`. The owner asked on
   30 December 2026 that Mast's Linux engine answer as Wine, since programs such as Easy Anti-Cheat ask before they take their Linux path.
-  Mast is not Wine, no Wine code is used, and what follows these names is Mast's own.
+  Mast is not Wine, no Wine code is used, and what follows these names is Mast's own. On the same day the owner asked that Windows programs
+  which run with the Linux switch on get the same answer: their `ntdll.dll` exports the three functions, and no other program's does.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

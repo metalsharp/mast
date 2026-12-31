@@ -37,6 +37,7 @@ A line that starts with `#` is a comment. The others:
 | `NAME = DLL.FUNCTION [@N]` | A forwarder, and its ordinal. In ntdll.dll and msvcrt.dll, which have none on Windows, the function gets a stub of its own instead |
 | `same DLL [NAME …]` | This DLL exports the same functions as another, all of them or those named |
 | `ordinals NAME@N …` | The ordinals that Windows gives functions which came with `same` |
+| `linux NAME …` | Functions of the rows before it that only a program with a [Linux half](../docs/windows-on-linux.md) sees. They are in a DLL of their own |
 | `alias NEW OLD` | Each function with a service number whose name starts with `OLD` is also exported with `NEW` in its place, as `Zw` for `Nt` |
 | `data NAME SIZE` | A variable of that many bytes |
 

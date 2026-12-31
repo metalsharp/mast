@@ -61,7 +61,7 @@ def rows():
                 alias.append((dll, words[1], words[2]))
             elif words[0] == 'same':
                 same.append((dll, words[1], words[2:]))
-            elif words[0] == 'without':
+            elif words[0] in ('without', 'linux'):
                 without.setdefault(dll, set()).update(words[1:])
             elif words[0] in ('module', 'ordinals', 'only32'):
                 pass

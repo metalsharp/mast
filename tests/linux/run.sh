@@ -40,7 +40,11 @@ compile() { # LKD's: NAME, without a C library or with glibc
 }
 export -f compile
 cp "$here/shell.sh" "$here/desktop.sh" "$out/"
-python3 "$here/win.py" "$out/hello.exe"
+# One in a library, as a game that a running Steam starts, whose switch is in the choices, see app/CORE.md.
+mkdir -p "$out/library/Game" "$out/library/Other"
+make x86_64-w64-mingw32-gcc -O1 -Wall -static "$here/windows.c" -o "$out/windows.exe"
+make i686-w64-mingw32-gcc -O1 -Wall -static "$here/windows.c" -o "$out/windows32.exe"
+cp "$out/windows.exe" "$out/library/Game/game.exe" && cp "$out/windows.exe" "$out/library/Other/other.exe"
 [ -z "${MAST_LINUX_SDL:-}" ] || cp "$MAST_LINUX_SDL" "$out/libSDL3.so.0"
 # w39 goes to 32-bit code, which Mast has only in Windows programs. w25 are about LKD's own runner.
 all=$(ls "$cases"/elf-x86_64/src/w*.c | grep -v w39_)
@@ -79,9 +83,10 @@ long() { if [ -n "${LONG:-}" ]; then echo "$1"; else echo "$2"; fi; }
     echo "udev|40||./pad udev.txt udev"
     echo "uname|20|x86_64 GNU/Linux|uname -a"
     # A Windows program with a Linux process beside it, see docs/windows-on-linux.md.
-    echo "win hello|40|hello from a Windows program|./hello.exe"
-    echo "win half|40|libc.so.6|./hello.exe"
-    echo "win code|40||./hello.exe"
+    echo "win half|40|libc.so.6|./windows.exe on"
+    echo "win|40||./windows.exe on"
+    echo "win32|40||./windows32.exe on"
+    echo 'win child|40||./windows.exe start on D:\\windows.exe'
     echo "wine|40||./wine"
     echo "shell|40|100000 100000|sh ./shell.sh"
     for name in click gl vulkan cube gears sound d3d9 d3d11 d3d12 sdl; do echo "$name|40||sh ./desktop.sh $name"; done
@@ -94,6 +99,22 @@ if [ -n "${MAST_LINUX_SYSTEM:-}" ]; then
   "$limit" 40 "$(dirname "$mast")/mast-linux.app/Contents/MacOS/mast-linux" --root "$MAST_LINUX_SYSTEM" --share /mast/case="$apart/case" /mast/case/w30_scmdev /mast case \
     > "$out/said/w30_scmdev" 2>&1 && echo "passed: w30_scmdev" || echo "FAILED: w30_scmdev: $(grep -m2 FAIL "$out/said/w30_scmdev")"
 fi | tee -a "$out/result"
+
+# Windows programs without the switch, and the switch of one game: what a launcher starts has it, and the launcher and other games don't.
+windows() { # NAME ARGUMENTS...
+  local name=$1; shift
+  if (cd "$out" && "$limit" 40 "$mast" run "$@") > "$out/said/$name" 2>&1; then echo "passed: $name"; else echo "FAILED: $name: $(grep -m2 FAIL "$out/said/$name" || tail -1 "$out/said/$name")"; fi | tee -a "$out/result"
+}
+windows "win off" ./windows.exe off
+windows "win32 off" ./windows32.exe off
+if [ -n "${MAST_LINUX_SYSTEM:-}" ]; then
+  printf 'choices 1\nlibrary %s\n\ngame %s/Game\nlinux %s\n' "$(realpath "$out/library")" "$(realpath "$out/library")" "$MAST_LINUX_SYSTEM" > "$out/choices.conf"
+  export MAST_CHOICES="$out/choices.conf"
+  windows "switch, the game" ./windows.exe start on 'D:\library\Game\game.exe'
+  windows "switch, another game" ./windows.exe start off 'D:\library\Other\other.exe'
+  windows "switch, the launcher" ./windows.exe off
+  unset MAST_CHOICES
+fi
 
 # What the command says itself.
 says() { # TEXT CODE ARGUMENTS...

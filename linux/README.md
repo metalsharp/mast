@@ -63,7 +63,8 @@ So Mast answers yes, and only answers: a program gets the variables Wine sets (`
 to something in `/run/mast/lib/wine`), a small Wine-shaped folder with a prefix, and `libwine.so.1` preloaded. That library exports
 `wine_get_version` (12.0), `wine_get_build_id` and `wine_get_host_version` (the host from `uname`), and is also there as `ntdll.so`, Wine's
 own name for it. Every call the program makes after that answer is served by Mast's own code. `linux/wine/library.py` writes all of it, as
-`linux/graphics/library.py` writes the graphics libraries. Programs of Mast's Windows runtime are not told any of this.
+`linux/graphics/library.py` writes the graphics libraries. Windows programs are told only if they have a Linux half, see
+[docs/windows-on-linux.md](../docs/windows-on-linux.md).
 
 ## For tests
 
@@ -75,7 +76,7 @@ own name for it. Every call the program makes after that answer is served by Mas
 ```sh
 tools/engines.sh fetch lkd      # once
 tools/dev build quick           # has mast-linux.app if src/lkd is there
-tools/dev test linux            # 33 cases, or 60 with MAST_LINUX_SYSTEM=FOLDER, the files of a Linux system
+tools/dev test linux            # 35 cases, or 70 with MAST_LINUX_SYSTEM=FOLDER, the files of a Linux system
 ```
 
 LKD changes are committed on the branch `mast` in `src/lkd`, and `tools/engines.sh save lkd` records them.

@@ -613,5 +613,12 @@ TpAllocWait status(ptr,ptr,ptr,ptr) implemented -
 TpAllocIoCompletion status(ptr,handle,ptr,ptr,ptr) implemented -
 TpSimpleTryPost status(ptr,ptr,ptr) implemented -
 TpSetPoolMinThreads status(ptr,u32) implemented -
+# What the ntdll.dll of a program with a Linux half has beside the others, see docs/windows-on-linux.md: how programs ask whether they are
+# on Wine. Any other program's has none of it. Mast is not Wine: the names are facts of what programs ask for, see CLEANROOM.md.
+module linux
+wine_get_version guest implemented -
+wine_get_build_id guest implemented -
+wine_get_host_version guest implemented -
+linux wine_get_version wine_get_build_id wine_get_host_version
 # At the end, as it takes the rows above it.
 alias Zw Nt

@@ -63,6 +63,8 @@ class Library:
         self.ordinals = {}
         # Whether only 32-bit programs have the DLL.
         self.only32 = False
+        # What only a program with a Linux half sees, see `with_linux`.
+        self.linux = {}
 
 
 def page(header, name):
@@ -117,6 +119,10 @@ def read():
                     if name not in library.exports:
                         wrong('no function ' + name)
                     library.ordinals[name] = int(ordinal)
+            elif words[0] == 'linux':
+                # Those of its functions that only a program with a Linux half sees.
+                for name in words[1:]:
+                    library.linux[name] = library.exports.pop(name)
             elif words[0] == 'without':
                 # What `same` brought that this one doesn't have.
                 for name in words[1:]:
@@ -388,6 +394,13 @@ def message_table(library):
     return head + body
 
 
+def with_linux(library):
+    """The library as a program with a Linux half sees it, see docs/windows-on-linux.md."""
+    to = copy.copy(library)
+    to.exports, to.linux = {**library.exports, **library.linux}, {}
+    return to
+
+
 def rooted(library, libraries, seen):
     """The library with a stub of its own in the place of each forwarder. Windows has these functions in ntdll.dll and msvcrt.dll
     themselves, and some programs read the table of exports on their own and call what stands there. `seen` gives a library as
@@ -556,7 +569,7 @@ def narrowed(library, code):
     if library.name == 'ntdll.dll':
         # The runtime's own, and what x86 code alone needs.
         for name in code:
-            if name not in to.exports and not name.endswith('@quick'):
+            if name not in to.exports and name not in library.linux and not name.endswith('@quick'):
                 to.exports[name] = Function(name, 'narrow', 'void', [])
                 to.exports[name].guest, to.exports[name].id = True, 0
     to.ordinals = {n: o for n, o in {**library.ordinals, **library.narrow_ordinals}.items() if n in to.exports}
@@ -733,6 +746,10 @@ def header(libraries):
     return ''.join(out)
 
 
+# What a program with a Linux half has in the place of others, see `linux_view` in runtime/src/path.rt. No program can say a name that begins so.
+LINUX = 'resources/system/.mast.linux'
+
+
 def write(path, content):
     """Leaves a file alone that has this already, so that what depends on it isn't made again."""
     content = content if isinstance(content, bytes) else content.encode()
@@ -801,6 +818,8 @@ def build(clang):
                 sys.exit('%s: no %s for %s' % (library.name, row, name))
     for place, library in enumerate(libraries.values()):
         write(os.path.join(BUILD, 'resources/system/Windows/SysWOW64', library.name), image(library, code32, place, thin, libraries=libraries))
+        if library.linux:
+            write(os.path.join(BUILD, LINUX, 'SysWOW64', library.name), image(with_linux(library), code32, place, thin, libraries=libraries))
     # An ARM64 program's System32 has these in the place of the others, see runtime/src/path.rt.
     code_arm = guest_code(clang, 'guest-arm', 'aarch64')
     for library in libraries.values():
@@ -814,6 +833,8 @@ def build(clang):
         # explorer.exe is the one that is beside System32.
         folder = 'resources/system/Windows' if library.name == 'explorer.exe' else 'resources/system/Windows/System32'
         write(os.path.join(BUILD, folder, library.name), image(library, code, libraries=libraries))
+        if library.linux:
+            write(os.path.join(BUILD, LINUX, 'System32', library.name), image(with_linux(library), code, libraries=libraries))
         names = ''.join('%s%s\n' % (n, ' DATA' if n in library.data else '') for n in list(library.exports) + list(library.data))
         write(os.path.join(BUILD, 'imports', library.name.rsplit('.', 1)[0] + '.def'), 'LIBRARY "%s"\nEXPORTS\n%s' % (library.name, names))
     write(os.path.join(BUILD, 'thunks.s'), assembly(functions) + thin.assembly(functions, owned))
@@ -880,7 +901,7 @@ def provenance():
     _, functions = read()
     dlls = {}
     for library in read()[0].values():
-        for name, row in library.exports.items():
+        for name, row in with_linux(library).exports.items():
             if not isinstance(row, str):
                 dlls.setdefault(row.id, []).append(library.name)
     fields = {}

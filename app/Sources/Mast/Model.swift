@@ -234,9 +234,10 @@ final class Model {
             try file.save(settings)
             if trouble == L("trouble.save") { trouble = nil }
         } catch { trouble = L("trouble.save") }
+        // The choices are for the framework in use.
+        if old.framework != settings.framework { findFramework() }
         writeChoices()
         if old.libraries != settings.libraries { look() }
-        if old.framework != settings.framework { findFramework() }
         if old.appearance != settings.appearance { applyAppearance() }
     }
 
@@ -245,7 +246,7 @@ final class Model {
         if settings.more.log == true || settings.games.values.contains(where: { $0.more.log == true }) {
             try? FileManager.default.createDirectory(at: places.logs, withIntermediateDirectories: true)
         }
-        do { try Choices.write(settings, to: places); try GameFolders.write(settings.own, to: places) } catch { trouble = L("trouble.save") }
+        do { try Choices.write(settings, to: places, runsLinux: framework?.runsLinux == true); try GameFolders.write(settings.own, to: places) } catch { trouble = L("trouble.save") }
     }
 
     func applyAppearance() {

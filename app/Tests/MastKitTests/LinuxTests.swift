@@ -87,4 +87,21 @@ import Testing
         try file.save(settings)
         #expect(file.load() == settings)
     }
+
+    /// A game with only a version for Windows gets its Linux half by the choices, as Steam starts it. Others have none of it.
+    @Test func theSwitchReachesTheCore() throws {
+        let stand = try Stand()
+        var settings = Preferences(), on = GameChoice(folder: "/lib/On"), off = GameChoice(folder: "/lib/Off")
+        on.linux = true
+        off.metalHUD = true
+        settings.games = ["1": on, "2": off]
+        func words(_ runsLinux: Bool) throws -> [LineFile.Line] {
+            try Choices.write(settings, to: stand.places, runsLinux: runsLinux)
+            return try #require(LineFile(contentsOf: stand.places.choices)).lines.filter { ["game", "linux"].contains($0.word) }
+        }
+        #expect(try words(true).allSatisfy { $0.word == "game" })      // no Linux system yet
+        try Files.write(Data([1]), to: stand.places.linux.appending(path: "usr/lib/x86_64-linux-gnu/libc.so.6"))
+        #expect(try words(false).allSatisfy { $0.word == "game" })
+        #expect(try words(true) == [.init("game"), .init("game", "/lib/On"), .init("linux", stand.places.linux.path), .init("game", "/lib/Off")])
+    }
 }

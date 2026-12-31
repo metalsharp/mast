@@ -1,0 +1,91 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// tests/linux/windows.c: a Windows program with a Linux half, and one without, see docs/windows-on-linux.md.
+//   windows.exe on             it is told that it is on Wine, by ntdll.dll in its memory and by the file
+//   windows.exe off            it is told nothing of it, and finds nothing of it
+//   windows.exe start WORD PROGRAM   starts PROGRAM with WORD, as a launcher does, and ends as that does
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+static int bad;
+static void check(const char *what, int good) { if (!good) { printf("FAIL: %s\n", what); bad = 1; } }
+
+static char *file(const char *path, DWORD *size) {
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    *size = GetFileSize(f, NULL);
+    char *at = malloc(*size);
+    if (!ReadFile(f, at, *size, size, NULL)) *size = 0;
+    CloseHandle(f);
+    return at;
+}
+static int contains(const char *at, DWORD size, const char *text) {
+    DWORD n = (DWORD)strlen(text);
+    for (DWORD i = 0; i + n <= size; i++) if (!memcmp(at + i, text, n)) return 1;
+    return 0;
+}
+// Whether a folder shows something of Mast's own.
+static int shows(const char *pattern) {
+    WIN32_FIND_DATAA d;
+    HANDLE f = FindFirstFileA(pattern, &d);
+    int found = 0;
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do { if (strstr(d.cFileName, "mast") || strstr(d.cFileName, "inux")) { printf("%s\n", d.cFileName); found = 1; } } while (FindNextFileA(f, &d));
+    FindClose(f);
+    return found;
+}
+
+static int start(const char *word, const char *program) {
+    char line[1000];
+    STARTUPINFOA s = {.cb = sizeof s};
+    PROCESS_INFORMATION p;
+    DWORD code = 99;
+    snprintf(line, sizeof line, "\"%s\" %s", program, word);
+    if (!CreateProcessA(program, line, NULL, NULL, TRUE, 0, NULL, NULL, &s, &p)) { printf("FAIL: %s can't be started: %lu\n", program, GetLastError()); return 98; }
+    WaitForSingleObject(p.hProcess, INFINITE);
+    GetExitCodeProcess(p.hProcess, &code);
+    return (int)code;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 4 && !strcmp(argv[1], "start")) return start(argv[2], argv[3]);
+    int on = argc == 2 && !strcmp(argv[1], "on");
+    if (!on && (argc != 2 || strcmp(argv[1], "off"))) return 2;
+    printf("hello from a Windows program of %d bits\n", (int)sizeof(void *) * 8);
+
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    const char *(__cdecl *version)(void) = (void *)GetProcAddress(nt, "wine_get_version");
+    const char *(__cdecl *build)(void) = (void *)GetProcAddress(nt, "wine_get_build_id");
+    void(__cdecl *host)(const char **, const char **) = (void *)GetProcAddress(nt, "wine_get_host_version");
+    check("the functions are there with the Linux half, and only then", !!version == on && !!build == on && !!host == on);
+    if (version && build && host) {
+        const char *system = NULL, *release = NULL;
+        host(&system, &release);
+        host(NULL, NULL);
+        check("version", !strcmp(version(), "12.0"));
+        check("build", !strcmp(build(), "wine-12.0"));
+        check("system", system && !strcmp(system, "Linux"));
+        check("release", release && !strcmp(release, "6.12.0-lkd"));
+    }
+    check("the others of ntdll.dll are there", GetProcAddress(nt, "NtClose") && GetProcAddress(nt, "ZwClose") && GetProcAddress(nt, "RtlGetVersion"));
+
+    // Some compare the file with what is in memory.
+    char path[MAX_PATH];
+    DWORD size = 0;
+    GetModuleFileNameA(nt, path, sizeof path);
+    char *disk = file(path, &size);
+    check("ntdll.dll can be read", disk && size > 0x1000);
+    if (disk && size > 0x1000) {
+        IMAGE_NT_HEADERS *a = (void *)(disk + ((IMAGE_DOS_HEADER *)disk)->e_lfanew), *b = (void *)((char *)nt + ((IMAGE_DOS_HEADER *)nt)->e_lfanew);
+        check("the file says it as the memory does", contains(disk, size, "wine_get_") == on);
+        check("the file is the one that is loaded", a->OptionalHeader.CheckSum == b->OptionalHeader.CheckSum);
+    }
+    check("nothing in C:\\ or C:\\Windows shows how", !shows("C:\\*") && !shows("C:\\Windows\\*"));
+    check("nor can it be opened", GetFileAttributesA("C:\\.mast.linux") == INVALID_FILE_ATTRIBUTES && GetFileAttributesA("C:\\.mast.linux\\System32\\ntdll.dll") == INVALID_FILE_ATTRIBUTES);
+    if (!bad) printf("ok\n");
+    return bad;
+}

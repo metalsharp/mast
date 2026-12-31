@@ -14,7 +14,7 @@
 // Before the runtime takes the program's memory.
 void mast_linux_half_start(void) {
     const char *root = getenv("MAST_LINUX_HALF");
-    if (!root || !*root) return;
+    if (!root || *root != '/') return;
     // One that only translates a program for later runs nothing of it, see `translating` in runtime/src/translations.rt.
     const char *translates = getenv("MAST_TRANSLATE");
     if (translates && !strcmp(translates, "1")) return;

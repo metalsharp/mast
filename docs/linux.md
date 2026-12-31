@@ -76,7 +76,8 @@ they choose how to work: Easy Anti-Cheat, for one, asks before it downloads the 
 does not. So the Linux engine answers yes: a program gets Wine's variables (`WINEPREFIX`, `WINELOADER`, `WINESERVER`, `WINEARCH`),
 Wine's version functions (`wine_get_version`, `wine_get_build_id`, `wine_get_host_version`), and a library named `libwine.so.1` in
 `/proc/self/maps`. That answer is all Mast gives; every call the program then makes is answered by Mast's own code. `uname` still
-says `lkd`. Windows programs run by Mast's Windows runtime are not told any of this.
+says `lkd`. A Windows program is told so only if it runs with `-linux` or the app's Linux mode, see
+[Windows programs with a Linux half](windows-on-linux.md). Without them it is told nothing of this.
 
 Known differences from Linux:
 

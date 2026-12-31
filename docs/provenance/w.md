@@ -132,6 +132,9 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `WindowsSubstringWithSpecifiedLength` | combase.dll | implemented | `runtime/src/winrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowssubstringwithspecifiedlength) | – | Waits | Waits |
 | `WindowsTrimStringEnd` | combase.dll | implemented | `runtime/src/winrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowstrimstringend) | – | Waits | Waits |
 | `WindowsTrimStringStart` | combase.dll | implemented | `runtime/src/winrt.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winstring/nf-winstring-windowstrimstringstart) | – | Waits | Waits |
+| `wine_get_build_id` | ntdll.dll | implemented | x86 code | guest code, see `signatures/guest.s` | – | Waits | Waits |
+| `wine_get_host_version` | ntdll.dll | implemented | x86 code | guest code, see `signatures/guest.s` | – | Waits | Waits |
+| `wine_get_version` | ntdll.dll | implemented | x86 code | guest code, see `signatures/guest.s` | – | Waits | Waits |
 | `WinExec` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_process.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-winexec) | – | Waits | Waits |
 | `WinHelpA` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-winhelpa) | – | Waits | Waits |
 | `WinHelpW` | user32.dll | implemented | `runtime/src/user_more.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-winhelpw) | – | Waits | Waits |

@@ -8,7 +8,8 @@ public enum Choices {
     public static let hud = "MTL_HUD_ENABLED"
     public static let rayTracing = "MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING"
 
-    public static func file(for settings: Preferences, logs: URL) -> LineFile {
+    /// `linux` is the folder of a Linux system, for the games whose Linux mode is on but which have only a version for Windows.
+    public static func file(for settings: Preferences, logs: URL, linux: URL? = nil) -> LineFile {
         var lines = [LineFile.Line("choices", "1")]
         if !settings.makesApps { lines.append(.init("apps", "off")) }
         for library in settings.knownLibraries where canName(library) { lines.append(.init("library", library + "/steamapps/common")) }
@@ -41,6 +42,7 @@ public enum Choices {
             for (name, order) in choice.overrides.sorted(by: { $0.key < $1.key }) { lines.append(.init("override", "\(name)=\(order.rawValue)")) }
             if let arguments = choice.arguments { lines.append(.init("arguments", arguments)) }
             if let start = choice.start { lines.append(.init("start", start)) }
+            if choice.linux == true, let linux, canName(linux.path) { lines.append(.init("linux", linux.path)) }
         }
         if let next = settings.next {
             lines.append(.init("next", String(next.number)))
@@ -68,8 +70,9 @@ public enum Choices {
     static func canName(_ path: String) -> Bool { path.hasPrefix("/") && path != "/" && LineFile.canHold(path) }
 
     /// Writes the file if it says something else by now.
-    public static func write(_ settings: Preferences, to places: Places) throws {
-        try Files.write(Data(file(for: settings, logs: places.logs).text.utf8), to: places.choices)
+    /// `runsLinux` is whether the framework in use has the Linux engine.
+    public static func write(_ settings: Preferences, to places: Places, runsLinux: Bool = false) throws {
+        try Files.write(Data(file(for: settings, logs: places.logs, linux: runsLinux ? places.linuxSystem : nil).text.utf8), to: places.choices)
     }
 
     /// The same choice as an environment, for a program that the app itself starts: the next game's, that of the game whose folder it is
