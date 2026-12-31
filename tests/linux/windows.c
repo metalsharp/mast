@@ -85,6 +85,27 @@ int main(int argc, char **argv) {
     }
     check("the others of ntdll.dll are there", GetProcAddress(nt, "NtClose") && GetProcAddress(nt, "ZwClose") && GetProcAddress(nt, "RtlGetVersion"));
 
+    HMODULE base = GetModuleHandleA("kernel32.dll");
+    char *(__cdecl *linux_path)(const WCHAR *) = (void *)GetProcAddress(base, "wine_get_unix_file_name");
+    check("and so is the one for paths", !!linux_path == on);
+    if (linux_path) {
+        WCHAR own[MAX_PATH];
+        GetModuleFileNameW(NULL, own, MAX_PATH);
+        char *at = linux_path(own);
+        const char *slash = at ? strrchr(at, '/') : NULL;
+        check("the program's path", at && at[0] == '/' && slash && strstr(slash, ".exe"));
+        check("its block is the heap's", at && HeapFree(GetProcessHeap(), 0, at));
+        at = linux_path(L"C:\\nowhere\\nothing.txt");
+        check("the path of what isn't there", at && strstr(at, "nothing.txt"));
+        HeapFree(GetProcessHeap(), 0, at);
+        check("no path", !linux_path(NULL));
+    }
+    char base_path[MAX_PATH];
+    DWORD base_size = 0;
+    GetModuleFileNameA(base, base_path, sizeof base_path);
+    char *base_file = file(base_path, &base_size);
+    check("kernel32.dll says it as the memory does", base_file && contains(base_file, base_size, "wine_get_") == on);
+
     // Some compare the file with what is in memory.
     char path[MAX_PATH];
     DWORD size = 0;

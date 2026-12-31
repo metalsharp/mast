@@ -64,6 +64,9 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
   30 December 2026 that Mast's Linux engine answer as Wine, since programs such as Easy Anti-Cheat ask before they take their Linux path.
   Mast is not Wine, no Wine code is used, and what follows these names is Mast's own. On the same day the owner asked that Windows programs
   which run with the Linux switch on get the same answer: their `ntdll.dll` exports the three functions, and no other program's does.
+  Later that day the owner agreed to `wine_get_unix_file_name` in their `kernel32.dll`, which Easy Anti-Cheat's launcher has the name of: its
+  name, its DLL, that it takes a Windows path and gives a Linux one in a block of the process's heap. The language model that wrote it knew
+  these before. The code is Mast's own.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

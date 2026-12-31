@@ -43,6 +43,8 @@ that runs already. Steam itself and other games stay as they are.
   arguments. Both halves have one table of pages, so each runs and reads the other's memory by the rights that it has.
 - **Threads.** Each thread of a 64-bit Windows program has one of Linux's for its own, made by the C library: FS leads to what that keeps for
   it, and GS to the TEB. Threads that Linux code makes are Linux's only, and can't call Windows functions.
+- **Files.** `wine_get_unix_file_name` in `kernel32.dll` gives the Linux path of a Windows one, which is the Mac's own. The Linux half then has
+  the folder of that drive at the same path, and no other. The program frees the text with `HeapFree`.
 - **Memory by its address.** Every program can have memory from `0x700000000000` to `0x701000000000` if it asks for it there.
 
 ## What the program is told
@@ -54,8 +56,8 @@ The answer is in `ntdll.dll`, where programs look: `wine_get_version` gives `12.
 `wine_get_host_version` gives `Linux` and `6.12.0-lkd`. These are the same answers that [Linux programs](linux.md) get. 64-bit and 32-bit programs
 have it, ARM64 ones don't.
 
-Such a program has another `ntdll.dll` than others, in memory and as the file in System32. `linux_view` in `runtime/src/path.rt` leads there.
-Without the switch a program has the usual one, which has nothing of this in it. The other lies in the package under a name that no
+Such a program has another `ntdll.dll` and `kernel32.dll` than others, in memory and as the files in System32. `linux_view` in `runtime/src/path.rt` leads there.
+Without the switch a program has the usual ones, which have nothing of this in them. The others lie in the package under a name that no
 program can say or see.
 
 ## Tests

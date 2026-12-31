@@ -47,7 +47,7 @@ NO(mast_folder_find) NO(mast_folder_fits) NO(mast_folders_tell)
 NO(mast_dll_at) NO(mast_lacks_say)
 // host/linux.c: the answer for what is no program for Linux.
 int64_t mast_linux_run(void) { return -1; }
-NO(mast_linux_pages) NO(mast_linux_join) NO(mast_linux_call) NO(mast_linux_reached) NO(mast_linux_pause)
+NO(mast_linux_pages) NO(mast_linux_join) NO(mast_linux_call) NO(mast_linux_reached) NO(mast_linux_pause) NO(mast_linux_share)
 uint64_t mast_network(void *to, uint64_t most, char *domain, uint64_t room) {
     if (room) memset(domain, 0, room);
     return 0;

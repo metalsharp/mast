@@ -83,6 +83,15 @@ int main(void) {
     check("no fork", call(FORK, 0, 0, 0, 0, 0, 0) == -38);
     check("Windows' own calls are Windows'", GetTickCount64() > 0 && CloseHandle(CreateEventA(NULL, 0, 0, NULL)));
 
+    // The program's own file, by its Linux path.
+    char *(*linux_path)(const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
+    WCHAR own[MAX_PATH];
+    GetModuleFileNameW(NULL, own, MAX_PATH);
+    char *path = linux_path ? linux_path(own) : NULL, start[2] = {0, 0};
+    long long file = path ? call(OPEN, (long long)path, 0, 0, 0, 0, 0) : -1;
+    check("the program's file, opened by Linux", file >= 0 && call(READ, file, (long long)start, 2, 0, 0, 0) == 2 && start[0] == 'M' && start[1] == 'Z');
+    if (file >= 0) call(CLOSE, file, 0, 0, 0, 0, 0); else printf("%s: %lld\n", path ? path : "no path", file);
+
     char *of = (char *)call(MMAP, 0, 0x3000, 7, 0x22, -1, 0);
     check("mmap", (long long)of > 0);
     if ((long long)of > 0) {

@@ -19,6 +19,8 @@ struct linux_half {
     int (*reached)(uint64_t at, uint64_t kind);
     // From 1 to 0 no thread of the Linux half's own runs translated code.
     void (*pause)(int on);
+    // The Linux half has this folder of the Mac's at its own path from now on. Of the whole disk it has only the part where `file` is.
+    void (*share)(const char *folder, const char *file);
 };
 // `collect` drops translations, with all threads of both halves standing.
 typedef const struct linux_half *(*linux_half_begin)(const char *root, void (*collect)(void));

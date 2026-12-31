@@ -44,6 +44,7 @@ uint64_t mast_linux_call(uint64_t t) {
     return did;
 }
 uint64_t mast_linux_reached(uint64_t at, uint64_t kind) { return half ? (uint64_t)half->reached(at, kind) : 0; }
+uint64_t mast_linux_share(uint64_t folder, uint64_t file) { if (half) half->share((const char *)folder, (const char *)file); return 0; }
 uint64_t mast_linux_pause(uint64_t on) { if (half) half->pause((int)on); return 0; }
 
 // Before the runtime takes the program's memory.

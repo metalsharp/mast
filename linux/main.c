@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -520,6 +521,8 @@ static void add(const char *name, const char *value) {
     free(all);
 }
 
+// The Mac's folders: a game that Windows' Steam wrote has nothing that says its programs can be run.
+static const struct lkd_bind_hooks macs = {.all_exec = 1};
 static void share_all(void) {
     char *all = getenv("MAST_LINUX_SHARED"), *next;
     if (!all || !(all = strdup(all))) return;
@@ -528,8 +531,6 @@ static void share_all(void) {
         if (folder) *folder++ = 0;
         int r = lkd_vfs_mount_bind(one, folder ? folder : one, 0);
         if (r < 0) linux_end(126, "%s can't be shared (%d)", one, r);
-        // The Mac's folders: a game that Windows' Steam wrote has nothing that says its programs can be run.
-        static const struct lkd_bind_hooks macs = {.all_exec = 1};
         if (!folder) lkd_vfs_bind_hooks(one, &macs);
     }
     free(all);
@@ -759,8 +760,32 @@ static void half_pause(int on) {
     pthread_mutex_unlock(&lock);
 }
 
+// Called with the runtime's lock, so by one thread at a time.
+static void half_share(const char *folder, const char *file) {
+    static char *had[64];
+    char top[PATH_MAX];
+    if (!strcmp(folder, "/")) {
+        // Linux has its own /usr, /tmp and others. These it doesn't have.
+        static const char *const macs_own[] = {"/Users", "/Volumes", "/Applications", "/Library", "/System", "/private"};
+        size_t size = 1 + strcspn(file + 1, "/"), i = 0;
+        while (i < 6 && (strlen(macs_own[i]) != size || strncmp(file, macs_own[i], size))) i++;
+        if (i == 6) return;
+        folder = macs_own[i];
+    }
+    if (strlcpy(top, folder, sizeof top) >= sizeof top) return;
+    for (int i = 0; i < 64; i++) {
+        if (had[i] && strcmp(had[i], top)) continue;
+        if (had[i]) return;
+        int r = lkd_vfs_mount_bind(top, top, 0);
+        if (r < 0) { fprintf(stderr, "mast: the Linux half can't have the folder %s (%d)\n", top, r); return; }
+        lkd_vfs_bind_hooks(top, &macs);
+        had[i] = strdup(top);
+        return;
+    }
+}
+
 const struct linux_half *linux_half(char **arguments, void (*collect)(void)) {
-    static struct linux_half half = {NULL, half_join, half_leave, half_calls, half_reached, half_pause};
+    static struct linux_half half = {NULL, half_join, half_leave, half_calls, half_reached, half_pause, half_share};
     half_collect = collect;
     half_wanted = dispatch_semaphore_create(0);
     half_given = dispatch_semaphore_create(0);

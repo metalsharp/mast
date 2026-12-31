@@ -20,3 +20,8 @@ GlobalFix = kernelbase.LocalLock
 GlobalWire = kernelbase.LocalLock
 GlobalUnfix = kernelbase.LocalUnlock
 GlobalUnWire = kernelbase.LocalUnlock
+
+# For a program with a Linux half only, as in ntdll.sig.
+module linux
+wine_get_unix_file_name ptr(wstr) implemented -
+linux wine_get_unix_file_name
