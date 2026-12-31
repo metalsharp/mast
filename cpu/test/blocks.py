@@ -946,6 +946,9 @@ def copies(r, regs=None):
         elif k < 0.95:
             # lea with a base alone, with a displacement or an index.
             code += rex(wide, a, b) + [0x8D] + ([0x44 | (a & 7) << 3, 0x24, r.choice([0, 9])] if b & 7 == 4 else [0x40 | (a & 7) << 3 | b & 7, r.choice([0, 0, 9])])
+        elif k < 0.965 and a < 8 and [x for x in some if x < 3]:
+            # From ah, ch or dh: no REX, so registers 4 to 6 are bits 8 to 15 of the first ones, whose copy may still wait.
+            code += [0x0F, r.choice([0xB6, 0xBE])] + direct(a, 4 + r.choice([x for x in some if x < 3]))
         elif k < 0.98:
             code += rex(wide, a, b, True) + [0x0F, r.choice([0xB6, 0xB7, 0xBE, 0xBF])] + direct(a, b if not NARROW else b & 3)
         elif k < 0.99:
