@@ -8,6 +8,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 to=$1 given=${MAST_LICENCES:-$PWD/build/licences}
+if [ -d src/lkd ]; then
+  (cd src/lkd && find LICENSE NOTICE lkd -name NOTICE -o -name LICENSE) | while IFS= read -r file; do
+    mkdir -p "$to/lkd/$(dirname "$file")" && cp "src/lkd/$file" "$to/lkd/$file"
+  done
+fi
 if [ ! -d src/wine-mono ] || [ ! -e src/mast-rattle/LICENSE ]; then
   [ -d "$given" ] || { echo "third_party/licences.sh: error: neither src/wine-mono and src/mast-rattle are there nor $given" >&2; exit 1; }
   mkdir -p "$to" && cp -R "$given/." "$to/"

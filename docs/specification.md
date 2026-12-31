@@ -192,6 +192,7 @@ One Windows process is one Mac process. The loader puts the program into it.
 | --- | --- | --- |
 | Below 4 GB | 32-bit programs, and the page with Windows' clocks at `0x7FFE0000` | Its memory |
 | Above | Images, heaps, stacks and mappings of 64-bit programs | Its memory |
+| `0x700000000000` to `0x701000000000` | Only what it asks for by its address, if the Mac has nothing there | Its memory |
 | `0x7FF000000000` to `0x7FF7FE000000` | Its DLLs, from the top down | Its memory |
 | The last 32 GB | The translator's table of pages | Reserved, without access |
 | Elsewhere | Mast, the Mac's libraries, translated code | Reserved, without access |

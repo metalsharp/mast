@@ -56,6 +56,8 @@ public struct Places: Sendable, Equatable {
     public var translations: URL { caches.appending(path: "Translations") }
     /// Pictures of games from Steam, which can be loaded again, and those that the person chose, which can't.
     public var pictures: URL { caches.appending(path: "App/Pictures") }
+    /// What Linux programs have as their disk.
+    public var linux: URL { support.appending(path: "Linux") }
     public var ownPictures: URL { support.appending(path: "App/Pictures") }
     public var engines: URL { support.appending(path: "Engines") }
     /// Games that were taken over from another app and belong to no launcher in Mast.

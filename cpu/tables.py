@@ -27,7 +27,7 @@ CONDITIONS = "overflow notOverflow below notBelow equal notEqual belowOrEqual ab
 
 OPS = """INVALID UNSUPPORTED ALU TEST UNARY MULDIV IMUL MOV EXTEND CWD BSWAP LEA CMOV SETCC XCHG XADD CMPXCHG
 CMPXCHG_PAIR PUSH POP ENTER LEAVE PUSHF POPF SHIFT DOUBLE_SHIFT BIT SCAN POPCNT CRC32 JCC JRCXZ LOOP JMP CALL RET
-FLAG STRING NOP CLFLUSH CPUID RDTSC SYSCALL INT3 INT INT1 PRIVILEGED XLAT SEG_STORE SEG_LOAD NARROW SYSTEM_STORE
+FLAG STRING NOP CLFLUSH CPUID RDTSC RDPID SYSCALL INT3 INT INT1 PRIVILEGED XLAT SEG_STORE SEG_LOAD NARROW SYSTEM_STORE
 COUNT_ZEROS MOVBE ANDN LOWEST_BIT ZERO_HIGH BIT_FIELD SHIFT_PLAIN MULX DEPOSIT GATHER_BITS XGETBV
 FXSAVE FXRSTOR XSAVE XRSTOR
 LDMXCSR STMXCSR X87 EMMS
@@ -165,6 +165,8 @@ PLAIN = """
 2 1 - m F1 MOVBE x=1 b=2 size=w
 1 0 2 r 01 XGETBV
 1 0 7 r 01 RDTSC sub=1
+1 2 7 r C7 RDPID
+1 4 7 r C7 RDPID
 1 0 4 m AE XSAVE size=w
 1 0 5 m AE XRSTOR size=w
 2 1 - - DB AES sub=4
@@ -226,7 +228,7 @@ PLAIN = """
 # The moves of control and debug registers are there because the probe asks with registers 8 to 15, of which there is only CR8.
 
 # What NARROW does, which only 32-bit programs have. CALL_FAR and the ones after it exist in 64-bit code too, where
-# the interpreter lacks them.
+# the interpreter has only IRET.
 NARROW = """DAA DAS AAA AAS AAM AAD SALC PUSHA POPA ARPL BOUND INTO PUSH_SEG POP_SEG LOAD_FAR CALL_FAR JMP_FAR RET_FAR
 IRET""".split()
 SEGMENTS = "es cs ss ds fs gs".split()
@@ -466,6 +468,8 @@ def operation(text, map, opcode):
     if family == "far":
         if name in ("int", "int1", "int3", "syscall"):
             return dict(op=name.upper())
+        if name == "iret":
+            return dict(op="NARROW", sub=NARROW.index("IRET"), size=size)
         return dict(op="UNSUPPORTED", sub=2)
     if family == "string":
         sub = ["movs", "stos", "lods", "cmps", "scas"].index(first(r"StringOp\.(\w+)", text))

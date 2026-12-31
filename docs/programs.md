@@ -32,4 +32,4 @@ More, in the Full Mast Specification: [32-bit programs](specification.md#8-32-bi
 
 ---
 
-← [Installers and launchers](installers.md) · [Docs](../README.md#docs) · Next: [The translator](translator.md) →
+← [Installers and launchers](installers.md) · [Docs](../README.md#docs) · Next: [Linux programs](linux.md) →

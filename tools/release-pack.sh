@@ -67,7 +67,7 @@ for arch in "$@"; do
     cp -Rc build/mast.framework build/Mast.app "$to/"
     # The package without the core can be made again from these, by `tools/dev build host`.
     mkdir -p "$to/tree/build" "$to/third_party" "$to/engines"
-    git archive HEAD runtime signatures api-layer tools cpu host include assets bridges readers resources third_party third_party_licensing.md LICENSE | tar -x -C "$to/tree"
+    git archive HEAD runtime signatures api-layer tools cpu host linux include assets bridges readers resources third_party third_party_licensing.md LICENSE | tar -x -C "$to/tree"
     for file in runtime.o cpu.o tables.s text.s thunks.s; do cp -c "build/tree/build/$file" "$to/tree/build/"; cp -c "build/tree/build/$file" "$to/"; done
     ln -s ../../src "$to/tree/src"
     cp -Rc build/tree/build/resources "$to/tree/build/"

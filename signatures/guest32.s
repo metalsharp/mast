@@ -2465,3 +2465,38 @@ NdrProxyForwardingFunction\number:
 .irp number, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
     PROXY_EXPORTS \number
 .endr
+
+// As in guest.s: what a program with a Linux half is told. The call goes over the text, whose address it leaves.
+.globl wine_get_version
+.p2align 4
+wine_get_version:
+    call 1f
+    .asciz "12.0"
+1:  pop eax
+    ret
+
+.globl wine_get_build_id
+.p2align 4
+wine_get_build_id:
+    call 1f
+    .asciz "wine-12.0"
+1:  pop eax
+    ret
+
+.globl wine_get_host_version
+.p2align 4
+wine_get_host_version:
+    call 1f
+    .asciz "Linux"
+    .asciz "6.12.0-lkd"
+1:  pop eax
+    mov ecx, [esp + 4]
+    test ecx, ecx
+    jz 2f
+    mov [ecx], eax
+2:  add eax, 6
+    mov ecx, [esp + 8]
+    test ecx, ecx
+    jz 3f
+    mov [ecx], eax
+3:  ret

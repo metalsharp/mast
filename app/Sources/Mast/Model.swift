@@ -234,9 +234,10 @@ final class Model {
             try file.save(settings)
             if trouble == L("trouble.save") { trouble = nil }
         } catch { trouble = L("trouble.save") }
+        // The choices are for the framework in use.
+        if old.framework != settings.framework { findFramework() }
         writeChoices()
         if old.libraries != settings.libraries { look() }
-        if old.framework != settings.framework { findFramework() }
         if old.appearance != settings.appearance { applyAppearance() }
     }
 
@@ -245,7 +246,7 @@ final class Model {
         if settings.more.log == true || settings.games.values.contains(where: { $0.more.log == true }) {
             try? FileManager.default.createDirectory(at: places.logs, withIntermediateDirectories: true)
         }
-        do { try Choices.write(settings, to: places); try GameFolders.write(settings.own, to: places) } catch { trouble = L("trouble.save") }
+        do { try Choices.write(settings, to: places, runsLinux: framework?.runsLinux == true); try GameFolders.write(settings.own, to: places) } catch { trouble = L("trouble.save") }
     }
 
     func applyAppearance() {
@@ -397,6 +398,8 @@ final class Model {
         }
         do {
             try process.run()
+            // The log of a Linux program ends when nobody has its pipe any more.
+            if let said = process.standardOutput as? FileHandle, said !== FileHandle.nullDevice { try? said.close() }
             trouble = nil
             runs.append(run)
             // The core says for itself when it has used it.

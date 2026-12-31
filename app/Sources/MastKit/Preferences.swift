@@ -67,6 +67,8 @@ public struct GameChoice: Sendable, Equatable, Codable {
     public var start: String?
     /// Whether Mast's own rule for the game counts, see docs/games.md.
     public var rules: Bool?
+    /// Whether the game's Linux version runs, and not the one for Windows.
+    public var linux: Bool?
     /// Where the game was last. Its drive may be away while the choices are written.
     public var folder: String?
 
@@ -79,7 +81,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
         self.folder = folder
     }
 
-    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty && overrides.isEmpty && arguments == nil && start == nil && rules == nil }
+    public var isEmpty: Bool { engine == nil && metalHUD == nil && rayTracing == nil && more.isEmpty && overrides.isEmpty && arguments == nil && start == nil && rules == nil && linux == nil }
 
     /// Arguments as they can be kept, or nil if there are none or too many.
     public static func arguments(_ text: String) -> String? {
@@ -99,6 +101,7 @@ public struct GameChoice: Sendable, Equatable, Codable {
         arguments = (try? c.decodeIfPresent(String.self, forKey: .arguments)).flatMap(Self.arguments)
         start = (try? c.decodeIfPresent(String.self, forKey: .start)).flatMap { GameFiles.canStart($0) ? $0 : nil }
         rules = try? c.decodeIfPresent(Bool.self, forKey: .rules)
+        linux = try? c.decodeIfPresent(Bool.self, forKey: .linux)
         folder = try? c.decodeIfPresent(String.self, forKey: .folder)
     }
 }

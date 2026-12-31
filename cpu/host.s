@@ -705,6 +705,23 @@ _x86_host_unlock:
     add x0, x0, _x86_translator_lock@PAGEOFF
     b _pthread_mutex_unlock
 
+// x86_host_forked(): in the copy that fork made of a process, whose other threads are gone: nobody has the locks, and
+// nobody waits for them.
+.globl _x86_host_forked
+_x86_host_forked:
+    adrp x9, _x86_translator_lock@PAGE
+    add x9, x9, _x86_translator_lock@PAGEOFF
+    movz w10, #0xABA7
+    movk w10, #0x32AA, lsl #16
+    mov w11, #2
+1:  stp x10, xzr, [x9], #16
+    stp xzr, xzr, [x9], #16
+    stp xzr, xzr, [x9], #16
+    stp xzr, xzr, [x9], #16
+    subs w11, w11, #1
+    b.ne 1b
+    ret
+
 .globl _x86_host_plain
 _x86_host_plain:
     adrp x0, _x86_plains@PAGE

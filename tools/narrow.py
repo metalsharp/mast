@@ -300,7 +300,7 @@ class Narrow:
                 continue
             if words[0] == 'cdecl':
                 for name in line.split()[1:]:
-                    row = library.exports.get(name)
+                    row = library.exports.get(name) or library.linux.get(name)
                     if row is None or isinstance(row, str):
                         self.stop('narrow', number, 'no function ' + name)
                     row.narrow_flags |= CDECL

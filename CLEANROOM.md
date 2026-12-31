@@ -59,6 +59,27 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
 - The identifiers of the interfaces for spatial sound (`ISpatialAudioClient` and those that it leads to, in `bridges/audio/wasapi.hpp`) and
   the type library's of UI Automation: numbers that programs ask for, which Microsoft's pages don't print. The language model that wrote them
   knew them before. The interfaces' methods are from Microsoft's pages.
+- The names Wine's Linux-side libraries export and the variables Wine sets for programs, as facts of what a program asks: `wine_get_version`,
+  `wine_get_build_id` and `wine_get_host_version`, and `WINEPREFIX`, `WINELOADER`, `WINESERVER` and `WINEARCH`. The owner asked on
+  30 December 2026 that Mast's Linux engine answer as Wine, since programs such as Easy Anti-Cheat ask before they take their Linux path.
+  Mast is not Wine, no Wine code is used, and what follows these names is Mast's own. On the same day the owner asked that Windows programs
+  which run with the Linux switch on get the same answer: their `ntdll.dll` exports the three functions, and no other program's does.
+  Later that day the owner agreed to `wine_get_unix_file_name` in their `kernel32.dll`, which Easy Anti-Cheat's launcher has the name of: its
+  name, its DLL, that it takes a Windows path and gives a Linux one in a block of the process's heap. The language model that wrote it knew
+  these before. The code is Mast's own.
+- `ntdll.dll`'s `__wine_set_unix_env` and `__wine_get_unix_env`, which set a variable of the Unix environment from two ANSI strings (a
+  null value removes it) and copy one into a block of the process's (with its size; variable not found and buffer too small are
+  errors):
+  the owner agreed on 31 December 2026 that his MetalSharp-Wine repository's patches that port Valve's Wine
+  (`patches/wine/0142-proton-s-easyanticheat-and-battleye-support` and `0159-ntdll-proton-s-exports-for-the-anti-cheat-runtimes`)
+  may be read as reference for Rocket League's in-game EOS anti-cheat link. From them come this name and the fact that the
+  Easy Anti-Cheat EOS bootstrapper's environment is synced into the Unix one with it (and the names `__wine_unix_call` and
+  `wine_nt_to_unix_file_name` of the anti-cheat runtimes' bridges, which Mast does not need). No Wine source was read; the code is
+  Mast's own. A program without the Linux half has none of it.
+- The Steam bridge, `tools/steambridge/steambridge.c`, is the owner's own work from his MetalSharp-Wine repository's
+  `tools/steambridge`, under the same licence. The owner asked on 30 December 2026 that Mast's app use the same bridge for a game of
+  Steam's that has the Linux switch on: the game starts directly and reaches Steam, in another container, over `127.0.0.1`. It is not
+  from Wine, Proton, CrossOver or ReactOS; its wording is Mast's, and its path for the program is the container's own.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

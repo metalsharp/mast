@@ -2870,3 +2870,35 @@ NdrProxyForwardingFunction\number:
 .irp number, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
     PROXY_EXPORTS \number
 .endr
+
+// How a program with a Linux half learns that it is to take itself for one on Wine, see docs/windows-on-linux.md. The answers are those
+// that linux/wine/library.py gives Linux programs. They are texts behind the code, as these functions have no data of their own.
+.globl wine_get_version
+.p2align 4
+wine_get_version:
+    lea rax, [rip + 1f]
+    ret
+1:  .asciz "12.0"
+
+.globl wine_get_build_id
+.p2align 4
+wine_get_build_id:
+    lea rax, [rip + 1f]
+    ret
+1:  .asciz "wine-12.0"
+
+// The names of the system and of its release go to the two arguments, where they aren't 0.
+.globl wine_get_host_version
+.p2align 4
+wine_get_host_version:
+    test rcx, rcx
+    jz 1f
+    lea rax, [rip + 3f]
+    mov [rcx], rax
+1:  test rdx, rdx
+    jz 2f
+    lea rax, [rip + 4f]
+    mov [rdx], rax
+2:  ret
+3:  .asciz "Linux"
+4:  .asciz "6.12.0-lkd"

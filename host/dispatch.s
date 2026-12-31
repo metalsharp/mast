@@ -157,6 +157,10 @@ Lnative:
 
 Lservice:
     tbnz w22, #30, Lnative
+    ldr x9, [x19, #THREAD_PROCESS]
+    ldr x9, [x9, #PROCESS_LINUX]
+    cbnz x9, Llinux
+Lwindows:
     adrp x9, _mast_service_limit@PAGE
     ldr x9, [x9, _mast_service_limit@PAGEOFF]
     cmp x22, x9
@@ -170,6 +174,13 @@ Lunknown:
     bl _mast_unknown
     str x0, [x19, #RAX]
     b _mast_returned
+
+// The program has a Linux half: a `syscall` of its own is Linux's.
+Llinux:
+    mov x0, x19
+    bl _mast_linux_service
+    cbnz x0, _mast_returned
+    b Lwindows
 
 Ltrace:
     // MAST_TRACE_LATER: not before someone asks for it, see `mast_ui_main`.

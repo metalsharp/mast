@@ -64,6 +64,7 @@ bridges D3DMetal
 | `bridges` | As `MAST_BRIDGES` has it. `user/ID` is an engine of the person's own |
 | `set` | `NAME=value`, a variable of the host's process, not of the guest's |
 | `unset` | `NAME`, a variable that all games have and this one hasn't |
+| `linux` | The folder with the files of a Linux system. The program and what it starts have a [Linux half](../docs/windows-on-linux.md), and are told that they are on Wine. `default`: none |
 | `variable` and [eleven more](#what-a-game-is-told-and-how-it-is-shown) | What the program is told, and how it is shown |
 | `rules` | `off`: [Mast's own rule](../docs/games.md#rules-for-single-games) for the game is left out. `on` in a game's section, when it is off for all |
 | `next` | A number. What follows is for [one game alone](#the-next-game). It comes last |
@@ -313,10 +314,12 @@ rules 1
 runtimes 1
 watch 1
 folders 1
+linux 1
 ```
 
 `choices 1` stands for all of [Choices](#choices), `next` and `unset` included. Nothing has read the file before these were added, so the
-version stayed. `options 1` stands for the twelve words that tell a game something or show it differently. `rules 1` stands for `Resources/games.conf` and the words `rules` and `apps`. `runtimes 1` stands for `bridge yes` in an `engine.conf`, and `watch 1` for `logs`, `trace` and `detail` in `next`.
+version stayed. `options 1` stands for the twelve words that tell a game something or show it differently. `rules 1` stands for `Resources/games.conf` and the words `rules` and `apps`. `runtimes 1` stands for `bridge yes` in an `engine.conf`, `watch 1`
+for `logs`, `trace` and `detail` in `next`, and `linux 1` for the word `linux`.
 
 A framework without the file does none of it. The app looks here and shows "kept, and not used yet" beside what the framework
 in use can't do. The line is added in the same change that makes it true.

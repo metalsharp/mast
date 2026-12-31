@@ -1,0 +1,114 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What the DLLs of a program with a Linux half have beside the others, see docs/windows-on-linux.md. The functions that say what the
+//! program is on are x86 code, in signatures/guest.s.
+
+use crate::effects::*;
+use crate::heap;
+use crate::own::Wide;
+use crate::k_base::fail;
+use crate::own::{Buffer, copy, size_of_text};
+use crate::path;
+use crate::state::*;
+
+// The Linux path of a file or folder of the program's in `b`, from its Windows path. `false` if no drive leads to it.
+pub fn linux_path<S: Sys>(s: &S, wide: Wide, b: &mut Buffer<S>) -> bool {
+    let Ok(spot) = path::resolve(s, wide) else { return false; };
+    if spot.drive <= path::DISK_DEVICE { return false; }
+    let (root, below) = match crate::file::find(s, spot.drive, spot.path) {
+        Ok(f) => (f.root, f.path),
+        Err(_) => (path::root(s, spot.drive), spot.path),
+    };
+    if root == 0 { return false; }
+    let Ok(folder) = s.path_of(root) else { return false; };
+    // A drive may be the whole disk, whose path ends with a slash already.
+    if peek8(folder + 1) != 0 { b.bytes(folder, size_of_text(folder)); }
+    if peek16(below) != 46 { b.byte(47); b.bytes(below, size_of_text(below)); } else if peek8(folder + 1) == 0 { b.byte(47); }
+    true
+}
+/// A Windows image of the process is in the Linux half's /proc/<pid>/maps, as Wine shows a program's images there: its address and its
+/// path on the Mac. Programs look there for the path of their process.
+pub fn show_module<S: Sys>(s: &S, module: u64) {
+    if s.p(LINUX_HALF) == 0 || s.narrow() { return; }
+    let mut b = Buffer::new(s);
+    if !linux_path(s, crate::module::full_path(module), &mut b) { return; }
+    let size = b.size;
+    let text = b.ended();
+    let base = peek(module + crate::module::BASE);
+    s.linux_show(base, base + peek(module + crate::module::SIZE), text, size);
+    // Those of the start wait for `map_started`, as no thread runs the program's code before.
+    if s.p(CALL_RETURN) != 0 { map_module(s, base, text, size); }
+}
+/// Wine's process maps an image from its file with the C library's mmap, on the thread that loads it: whoever watches mmap there
+/// (Easy Anti-Cheat's module) sees it so, on a thread with its TEB. The Linux half's function does that, see linux/windows/starter.c.
+fn map_module<S: Sys>(s: &S, base: u64, text: u64, size: u64) {
+    let mapper = s.linux_mapper();
+    if mapper == 0 { return; }
+    let path = heap::allocate(s, s.p(HEAP), size + 1, false);
+    if path == 0 { return; }
+    copy(path, text, size + 1);
+    let _ = s.call(mapper, &[path, base]);
+    heap::free(s, s.p(HEAP), path);
+}
+/// The images that the process started with, once its threads can call: before any of them runs, as Wine's are mapped.
+pub fn map_started<S: Sys>(s: &S) {
+    if s.p(LINUX_HALF) == 0 || s.narrow() { return; }
+    for i in 0..s.p(MODULE_COUNT) {
+        let module = crate::module::nth(s, i);
+        let mut b = Buffer::new(s);
+        if !linux_path(s, crate::module::full_path(module), &mut b) { continue; }
+        let size = b.size;
+        let text = b.ended();
+        map_module(s, peek(module + crate::module::BASE), text, size);
+    }
+}
+const ERROR_NO_PATH: u64 = 3;
+const ERROR_NO_MEMORY: u64 = 8;
+const ERROR_BAD_PARAMETER: u64 = 87;
+
+/// wine_get_unix_file_name: the Linux path of a file or folder of the program's, whether or not it is there, in a block of the process's
+/// heap that the program frees. The Linux half has the Mac's folders at their own paths, and gets the one of the file's drive here.
+pub fn wine_get_unix_file_name<S: Sys>(s: &S, name: u64) -> Answer {
+    if name == 0 { return fail(s, ERROR_BAD_PARAMETER); }
+    let Ok(spot) = path::resolve(s, s.wide(name)?) else { return fail(s, ERROR_NO_PATH); };
+    if spot.drive <= path::DISK_DEVICE { return fail(s, ERROR_NO_PATH); }
+    let (root, below) = match crate::file::find(s, spot.drive, spot.path) {
+        Ok(f) => (f.root, f.path),
+        Err(_) => (path::root(s, spot.drive), spot.path),
+    };
+    if root == 0 { return fail(s, ERROR_NO_PATH); }
+    let Ok(folder) = s.path_of(root) else { return fail(s, ERROR_NO_PATH); };
+    let mut b = Buffer::new(s);
+    if !linux_path(s, s.wide(name)?, &mut b) { return fail(s, ERROR_NO_PATH); }
+    let size = b.size;
+    let text = b.ended();
+    s.linux_share(folder, text);
+    let at = heap::allocate(s, s.p(HEAP), size + 1, false);
+    if at == 0 { return fail(s, ERROR_NO_MEMORY); }
+    copy(at, text, size + 1);
+    Ok(at)
+}
+
+/// __wine_set_unix_env: sets (or, with no value, removes) a variable of the Unix environment, from two ANSI strings of the process's
+/// memory. The Linux half's programs and the programs it hands on see it, as a program on Wine's Unix side would. Easy Anti-Cheat's
+/// EOS bootstrapper asks ntdll for this by the name, and copies its environment into the Unix one with it.
+pub fn __wine_set_unix_env<S: Sys>(s: &S, name: u64, value: u64) -> Answer {
+    if name < 0x10000 || s.length(name, 1).is_err() { return Ok(0xC000000D); }
+    if value >= 0x10000 && s.length(value, 1).is_err() { return Ok(0xC000000D); }
+    s.linux_env(name, if value < 0x10000 { 0 } else { value });
+    Ok(0)
+}
+
+/// __wine_get_unix_env: copies a variable of the Unix environment into a block of the process's memory, as a program on Wine's Unix
+/// side would read it. STATUS_VARIABLE_NOT_FOUND when it isn't set, STATUS_BUFFER_TOO_SMALL when the block can't hold it.
+pub fn __wine_get_unix_env<S: Sys>(s: &S, name: u64, value: u64, size: u64) -> Answer {
+    if name < 0x10000 || s.length(name, 1).is_err() { return Ok(0xC000000D); }
+    let at = s.linux_env_get(name);
+    if at == 0 { return Ok(0xC0000100); }
+    let n = size_of_text(at) + 1;
+    if n > size as u64 { return Ok(0xC0000023); }
+    if value < 0x10000 { return Ok(0xC000000D); }
+    copy(value, at, n);
+    Ok(0)
+}

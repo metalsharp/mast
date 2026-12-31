@@ -1077,6 +1077,66 @@ pub fn replay(s: &Mac, traced: u64) -> Result<u64, u64> {
     spawn(s, root, 0, a.at, e.at, 0, 0, 0)
 }
 
+/// The Linux half's process ran the Wine-style preloader, an `execve` of the half's own program: the Windows half starts again in
+/// this same process as the program that the preloader was given, and LKD's handoff carries the Linux process across the host's exec
+/// (`lkd_reexec_export`). `thread` is the calling thread's records, `program` the program's Windows path and `arguments` its own, as C
+/// texts; `count` how many. When it works this doesn't come back: the image has taken the process's place. Else the error number.
+pub fn renew(thread: u64, program: u64, arguments: u64, count: u64) -> u64 {
+    let s = Mac { thread: thread };
+    let (wide, _) = text::widen(&s, text::UTF8, program, host::strlen(program));
+    let mut b = Buffer::new(&s);
+    if !crate::linux::linux_path(&s, wide, &mut b) { return 1; }
+    let host = b.ended();
+    let given = s.p(HOST_ARGUMENTS);
+    if given == 0 { return 2; }
+    // The same container, resources and work folder as this program's, and the same pipe for the exit code.
+    let mut a = Buffer::new(&s);
+    a.u64(words(&s, b"mast-host"));
+    a.u64(peek(given + 8));
+    a.u64(peek(given + 16));
+    a.u64(host);
+    a.u64(peek(given + 32));
+    a.u64(peek(given + 40));
+    for i in 0..count { a.u64(peek(arguments + 8 * i)); }
+    a.u64(0);
+    let own = match s.own_path() { Ok(p) => p, Err(e) => return e };
+    let (attributes, actions) = (scratch(&s, 8), scratch(&s, 8));
+    host::posix_spawnattr_init(attributes);
+    host::posix_spawn_file_actions_init(actions);
+    // The new image takes this process's place: SETEXEC. Signals are as at a start, and the pages are 4 KB.
+    host::posix_spawnattr_setflags(attributes, 0x4C);       // SETEXEC | SETSIGDEF | SETSIGMASK
+    let (all, none) = (scratch(&s, 4), scratch(&s, 4));
+    poke32(all, 0xFFFFFFFF);
+    poke32(none, 0);
+    host::posix_spawnattr_setsigdefault(attributes, all);
+    host::posix_spawnattr_setsigmask(attributes, none);
+    host::posix_spawnattr_set_4k_page_size_np(attributes);
+    // The same environment, but for those that a process that another started has: the new image starts as a program does, and it
+    // would wait for the record of a start that isn't it.
+    let mut e = Buffer::new(&s);
+    let mut p = peek(host::_NSGetEnviron());
+    while p != 0 && peek(p) != 0 {
+        let at = peek(p);
+        if !starts(at, b"MAST_CHILD=") && !starts(at, b"MAST_SET_") && !starts(at, b"MAST_EVENTS=") && !starts(at, b"MAST_JOBS=") { e.u64(at); }
+        p += 8;
+    }
+    // The jobs of the program whose place this one takes: the next is in them, as a child of CreateProcess is in its starter's.
+    let jobs = crate::peers::own_jobs(&s);
+    if jobs != 0 && peek(jobs) != 0 {
+        let mut line = Buffer::new(&s);
+        line.text(b"MAST_JOBS=");
+        let mut i = 0u64;
+        while i < crate::peers::JOBS_MOST && peek(jobs + 8 * i) != 0 {
+            if i != 0 { line.byte(59); }
+            line.hex(peek(jobs + 8 * i), 16, false);
+            i += 1;
+        }
+        e.u64(line.ended());
+    }
+    e.u64(0);
+    let id = scratch(&s, 4);
+    host::posix_spawn(id, own, actions, attributes, a.at, e.at) & 0xFFFFFFFF
+}
 /// mast-host started with nothing but `-probe` says what it got, see `start::probe`.
 fn probe(s: &Mac) -> Result<u64, u64> {
     let root = installation(s)?;

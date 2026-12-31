@@ -48,12 +48,12 @@ The functions by their first letter. `Other` has the names that begin with a sig
 | [**T**](docs/provenance/t.md) | 147 | 0 | 94 | 33 | 20 | 15 |
 | [**U**](docs/provenance/u.md) | 130 | 0 | 92 | 19 | 19 | 2 |
 | [**V**](docs/provenance/v.md) | 409 | 0 | 370 | 37 | 2 | 6 |
-| [**W**](docs/provenance/w.md) | 488 | 7 | 220 | 58 | 203 | 29 |
+| [**W**](docs/provenance/w.md) | 492 | 7 | 224 | 58 | 203 | 29 |
 | [**X**](docs/provenance/x.md) | 1 | 0 | 0 | 1 | 0 | 0 |
 | [**Y**](docs/provenance/y.md) | 1 | 0 | 1 | 0 | 0 | 0 |
 | [**Z**](docs/provenance/z.md) | 1 | 0 | 1 | 0 | 0 | 0 |
-| [**Other**](docs/provenance/other.md) | 879 | 1 | 521 | 356 | 1 | 103 |
-| **All** | **12,200** | **14** | **7,801** | **2,163** | **2,222** | **580** |
+| [**Other**](docs/provenance/other.md) | 881 | 1 | 523 | 356 | 1 | 103 |
+| **All** | **12,206** | **14** | **7,807** | **2,163** | **2,222** | **580** |
 
 <!-- rows end -->
 
@@ -78,6 +78,11 @@ the C standard defines; the thunk checks errno and the rounding mode as Microsof
   [list of roots](https://knowledge.digicert.com/general-information/digicert-trusted-root-authority-certificates), checked against
   the fingerprints there. Mast trusts those two for signed programs and time stamps only.
 - `RtlInitUnicodeString` in `api-layer/m0` is a demonstration. No program gets it.
+- `__wine_set_unix_env` and `__wine_get_unix_env` in `ntdll.dll` (only a program with a Linux half has them): interoperability
+  facts of what Easy Anti-Cheat's EOS bootstrapper asks for — their names and arguments (two ANSI strings: a variable of the Unix
+  environment and its value, a null value removing it; a variable's name, a block and its size for the getter, which answers
+  variable-not-found and buffer-too-small). It is from MetalSharp-Wine's `patches/wine/0142` and `0159`, which port Valve's Wine, read with the
+  owner's OK of 31 December 2026 (`CLEANROOM.md`). The implementation in `runtime/src/linux.rt` and `host/linux-half.c` is Mast's own.
 
 ### Orders, ordinals and layouts
 

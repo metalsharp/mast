@@ -28,9 +28,9 @@ public enum Hosts {
         }
     }
 
-    /// The windows of Windows programs that are on the screen, by their numbers. What is in them isn't asked for, so macOS asks nobody.
+    /// The windows of Windows and Linux programs that are on the screen, by their numbers. What is in them isn't asked for, so macOS asks nobody.
     public static func windows() -> Set<Int> {
-        let ids = Set(Processes.all().filter { path(of: $0)?.contains("/Helpers/mast-host") == true })
+        let ids = Set(Processes.all().filter { id in path(of: id).map { $0.contains("/Helpers/mast-host") || $0.contains("/Helpers/mast-desktop") } ?? false })
         guard !ids.isEmpty, let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] else { return [] }
         return Set(all.compactMap { window in
             guard let owner = window[kCGWindowOwnerPID] as? pid_t, ids.contains(owner), let number = window[kCGWindowNumber] as? Int,

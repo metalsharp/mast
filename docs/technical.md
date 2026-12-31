@@ -21,7 +21,7 @@ build/mast.framework/Helpers/mast run program.exe arguments   # or: inspect, che
 
 | Command | What it does |
 | --- | --- |
-| `mast run` | Runs a program and gives its exit code. `--in`, `--container`, `--env` and `--trace` go before the program |
+| `mast run` | Runs a program and gives its exit code. `--in`, `--container`, `--env` and `--trace` go before the program. With `-linux` it is a [Linux program](linux.md) |
 | `mast inspect` | Says what a program is, without running it |
 | `mast check` | Lists each Windows function that a program imports and how much of it Mast has. It ends with 0, 1 or 2 |
 | `mast trace` | Runs a program, and each of its processes writes its calls to Windows into a file |
@@ -115,6 +115,7 @@ src/mast-rattle/arm64-model/litmus.sh               # and how its threads see ea
 | `runtime/` | The loader, the NT layer and the Windows API of Tiers 0 and 1, in Rattle, and its tests under fake effects |
 | `cpu/` | The interpreter of x86-64 code and the translator to arm64, in Rattle, the decode tables from Rattle's x86 model, the tests, and the simulation theorem in Lean (`cpu/proof`) |
 | `host/` | Assembly: mast-host's entry, the guest's threads, the thunks' frame; the C and Objective-C that faces the Mac; and how the framework is put together |
+| `linux/` | What [runs Linux programs](../linux/README.md): between LKD, which answers Linux's system calls, and the translator |
 | `bridges/` | Native libraries that implement DLLs on the Mac's own frameworks: audio, input, network, drawing, media, services |
 | `ios/` | What the core needs for iPhone and iPad: memory, translated code, the start and end of programs, several of them in the one process iOS gives, bridges, windows, input, sound, the internet and videos, and how Mullion is built for iOS, and an app: see [Mast on iPhone and iPad](ios.md). The Mac's build uses none of it |
 | `third_party/` | The libraries, fonts and Mono that come along: their pinned sources, builds and licences, see [third_party_licensing.md](../third_party_licensing.md) |
@@ -126,7 +127,7 @@ src/mast-rattle/arm64-model/litmus.sh               # and how its threads see ea
 | `app/` | [Mast's app](../app/README.md), in SwiftUI |
 | `readers/` | What is written in [Blood](blood.md) |
 | `src/mast-rattle/` | Mast's fork of Rattle: the arm64 compiler backend and the arm64 processor model. A submodule, the repository `mast-rattle`, under Apache-2.0 |
-| `src/` | Also the graphics engines, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
+| `src/` | Also the graphics engines, LKD, Mono and the libraries, which `tools/engines.sh fetch` and `third_party/fetch.sh` bring from their own repositories |
 | `tools/` | `dev`, the [command for builds and tests](agents.md), `release-pack.sh` and the others for [a release](releasing.md), scripts to set up, and `drawings.py`, which draws the pictures of these pages |
 | `.github/` | The release workflow, the forms for issues, and who reviews |
 | `docs/` | These pages, and the [Full Mast Specification](specification.md) |

@@ -16,10 +16,12 @@ struct Run: Identifiable, Equatable {
     static func == (a: Run, b: Run) -> Bool { a.id == b.id }
 }
 
-/// A game that waits for Steam. `since` is nil if Steam ran before, as then an earlier sign-in counts too.
+/// A game that waits for Steam. `since` is nil if Steam ran before, as then an earlier sign-in counts too. `bridge`: it starts
+/// through the Steam bridge, as a game with the Linux switch on does.
 struct Waiting: Equatable {
     let game: Game
     let since: Date?
+    var bridge = false
 }
 
 /// A yes or no that another thread asks for.
@@ -44,6 +46,22 @@ extension Model {
     func play(_ game: Game) {
         guard let framework else { return }
         trouble = nil
+        guard choice(game).linux == true, framework.runsLinux else { return playForWindows(game) }
+        let choice = choice(game), places = places
+        begins(game.name, game: game.id, phase: .window)
+        Task {
+            // One that has no Linux version of its own starts with a Linux process beside it: Steam's games by the bridge.
+            guard let start = (try? await Command.aside { Start(linux: game, choice: choice) }) ?? nil else {
+                if game.isSteams { return startInSteam(game, bridge: true) }
+                starting = nil
+                return playForWindows(game)
+            }
+            playForLinux(game, start, framework, places)
+        }
+    }
+
+    private func playForWindows(_ game: Game) {
+        guard let framework else { return }
         guard game.isSteams else {
             let choice = choice(game), launchers = launchers
             begins(game.name, game: game.id, phase: .window)
@@ -58,6 +76,21 @@ extension Model {
         startInSteam(game)
     }
 
+    /// The game's Linux version, by itself: Steam and other launchers have no part in it.
+    private func playForLinux(_ game: Game, _ start: Start, _ framework: Framework, _ places: Places) {
+        let process = framework.linuxProcess(for: start, places: places)
+        run(process, name: game.name) {
+            // Its reason is worth more than the number.
+            let said = self.trouble
+            guard process.terminationStatus != 0, said != nil else { return }
+            Task {
+                // What it said last may still be on its way.
+                try? await Task.sleep(for: .milliseconds(400))
+                if self.trouble == said, let said, let words = LinuxPrograms.lastWords(places.linuxLog(of: start)) { self.fail(said + "\n" + words) }
+            }
+        }
+    }
+
     /// By way of the program's own entry for headsets, as SteamVR's library does it.
     func playInVR(_ game: Game) {
         guard let framework, let steam = launcher(.steam) else { return }
@@ -65,7 +98,7 @@ extension Model {
         run(framework.process(for: Start(steam, arguments: ["steam://launch/\(game.app)/VR"]), settings: settings, places: places), name: game.name, launcher: .steam)
     }
 
-    private func startInSteam(_ game: Game) {
+    private func startInSteam(_ game: Game, bridge: Bool = false) {
         guard let framework else { return }
         guard let steam = launcher(.steam) else { return explain(game, L("play.nosteam"), .launcher(.steam)) }
         guard let library = libraries?.first(where: { $0.games.contains(game) }) else { return }
@@ -73,9 +106,9 @@ extension Model {
         Task {
             let state = SteamState(steam)
             let (runs, signedIn) = (try? await Command.aside { (state.runs(), state.isSignedIn()) }) ?? (false, false)
-            if runs, signedIn { return tellSteam(steam, game) }
+            if runs, signedIn { return bridge ? launchInBridge(steam, game) : tellSteam(steam, game) }
             // A game that starts together with Steam doesn't find it. So Steam comes first, and the game when somebody is signed in.
-            waiting = Waiting(game: game, since: runs ? nil : Date())
+            waiting = Waiting(game: game, since: runs ? nil : Date(), bridge: bridge)
             begins(game.name, game: game.id, phase: .signIn)
             let watcher = FolderWatcher(pause: 1) { Task { @MainActor in self.checkSignIn(ended: false) } }
             // The folder too, as the core puts a new file in the old one's place at times.
@@ -98,6 +131,30 @@ extension Model {
         run(framework.process(for: Start(steam, arguments: arguments), settings: settings, places: places), name: game.name, launcher: .steam)
     }
 
+    /// A game that the Linux switch starts although its folder has only Windows files: it starts directly, with a Linux process
+    /// beside it, and reaches Steam, which runs in Steam's container, through the bridge, see docs/steam-bridge.md.
+    private func launchInBridge(_ steam: Launcher.Installed, _ game: Game) {
+        guard let framework, let library = libraries?.first(where: { $0.games.contains(game) }) else { return }
+        let choice = choice(game), places = places, bridge = SteamBridge(framework)
+        begins(game.name, game: game.id, phase: .steam)
+        Task {
+            guard let starts = (try? await Command.aside { bridge.starts(steam: steam, game: game, library: library, choice: choice, places: places) }) ?? nil else {
+                return explain(game, L("play.noprogram", game.name))
+            }
+            let log = places.logs.appending(path: "steambridge.log")
+            let said = (try? LinuxPrograms.keep(log))?.fileHandleForWriting ?? FileHandle.nullDevice
+            // The host beside Steam first: the fake looks for it for a while, and ends the game when it is gone.
+            let host = framework.process(for: starts.host, settings: settings, places: places)
+            (host.standardOutput, host.standardError) = (said, said)
+            do { try host.run() } catch { return fail(L("run.failed", game.name), .framework) }
+            let process = framework.process(for: starts.fake, settings: settings, places: places)
+            (process.standardOutput, process.standardError) = (said, said)
+            run(process, name: game.name, game: game) {
+                if host.isRunning { host.terminate() }
+            }
+        }
+    }
+
     private func checkSignIn(ended: Bool) {
         guard let waiting, let steam = launcher(.steam) else { return }
         let state = SteamState(steam)
@@ -108,7 +165,7 @@ extension Model {
             guard self.waiting == waiting else { return }
             if signedIn, runs {
                 stopWaiting()
-                tellSteam(steam, waiting.game)
+                if waiting.bridge { launchInBridge(steam, waiting.game) } else { tellSteam(steam, waiting.game) }
             } else if !runs {
                 stopWaiting()
                 trouble = L("play.ended", waiting.game.name)
@@ -187,8 +244,11 @@ extension Model {
 
     func addGame() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = ["exe"].compactMap { UTType(filenameExtension: $0) }
+        // Linux programs have no ending by which the Mac knows them.
+        let linux = framework?.runsLinux == true
+        if !linux { panel.allowedContentTypes = ["exe"].compactMap { UTType(filenameExtension: $0) } }
         guard panel.runModal() == .OK, let program = panel.url.map(Files.real) else { return }
+        if linux, program.pathExtension.lowercased() != "exe" { return addLinux(program) }
         let folder = program.deletingLastPathComponent()
         // It is in a folder that is one game already.
         if let around = settings.folderGame(around: program) {
@@ -204,6 +264,16 @@ extension Model {
         Task {
             if (try? await Command.aside { framework.fit(folder) }) == .yes { look(into: folder, adding: [program.lastPathComponent]) } else { add(new) }
         }
+    }
+    private func addLinux(_ program: URL) {
+        guard LinuxPrograms.isOne(program) else { return fail(L("linux.not", program.lastPathComponent)) }
+        let folder = program.deletingLastPathComponent().path, name = program.lastPathComponent
+        if let there = settings.own.first(where: { $0.folder == folder && $0.program == name }) { game = there.id; return }
+        let new = OwnGame(name: name, folder: folder, program: name)
+        var choice = GameChoice(folder: folder)
+        choice.linux = true
+        settings.games[new.id] = choice
+        add(new)
     }
     private func add(_ new: OwnGame) {
         settings.own.append(new)

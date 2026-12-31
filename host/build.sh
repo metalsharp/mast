@@ -63,6 +63,8 @@ compile -Wall -Werror -O2 -I . -c host/events.c -o build/host/events.o
 compile -Wall -Werror -O2 -I . -c host/logs.c -o build/host/logs.o
 compile -Wall -Werror -O2 -c host/leftovers.c -o build/host/leftovers.o
 compile -Wall -Werror -O2 -c host/home.c -o build/host/home.o
+compile -Wall -Werror -O2 -c host/linux.c -o build/host/linux.o
+compile -Wall -Werror -O2 -c host/linux-half.c -o build/host/linux-half.o
 compile -Wall -Werror -O2 -I . -c host/arm.c -o build/host/arm-signals.o
 compile -Wall -Werror -O2 -I . -c host/ec.c -o build/host/ec-signals.o
 compile -Wall -Werror -O2 -I . -c host/bridge.c -o build/host/bridge.o
@@ -76,6 +78,8 @@ compile -fno-objc-arc -fobjc-exceptions -Wall -Werror -Wno-deprecated-declaratio
 # All code of Mast's own is in this library. Only what include/mast.h has and the two programs need can be seen.
 sed -nE 's/^[a-z].*[ *](mast_[a-z_]+)\(.*/_\1/p' include/mast.h | sort -u > build/host/visible
 printf '_mast_host_main\n_mast_command\n' >> build/host/visible
+# And what libmast-linux.dylib uses of the translator, see linux/windows/half.c.
+printf '_x86_%s\n' collect forget forms host_forked host_lock host_unlock opcodes plain processors rights run wants_collect >> build/host/visible
 compile -dynamiclib -o "$version/Libraries/libmast.dylib" build/host/*.o build/runtime.o build/cpu.o build/readers/libreaders.a \
   -install_name @rpath/libmast.dylib -Wl,-exported_symbols_list,build/host/visible -Wl,-dead_strip \
   -framework Security -framework CoreFoundation -framework CoreGraphics -framework AppKit -framework QuartzCore \
@@ -102,6 +106,9 @@ bash third_party/bundle.sh "$third" "$version"
 
 cp include/mast.h include/mbi.h include/mbi.hpp "$version/Headers/"
 cp resources/Info.plist resources/features resources/games.conf LICENSE "$version/Resources/"
+# The Steam bridge, a Windows program that the app runs beside Steam and around a game for Linux, see docs/steam-bridge.md.
+sh tools/steambridge/build.sh build/host
+cp build/host/steambridge.exe "$version/Resources/"
 [ -z "${MAST_VERSION:-}" ] || plutil -replace CFBundleShortVersionString -string "$MAST_VERSION" "$version/Resources/Info.plist"
 bash third_party/licences.sh "$version/Resources/Licenses"
 python3 tools/hive.py resources/registry.txt build/resources/system.hive
@@ -168,6 +175,12 @@ for one in mast-host mast-host-game; do
   plutil -replace CFBundleIdentifier -string "${identifier#*.}.own" "$own/Contents/Info.plist"
   sign --entitlements "$work/entitlements.plist" "$own"
 done
+# What runs Linux programs, from src/lkd.
+if [ -d src/lkd/lkd ]; then
+  CPU=build HALF="$version/Libraries/libmast.dylib" bash linux/build.sh "$version/Helpers" > /dev/null
+  cp build/linux/libmast-linux.dylib "$version/Libraries/libmast-linux.dylib"
+  sign "$version/Libraries/libmast-linux.dylib"
+else echo "host/build.sh: src/lkd isn't there, so this package runs no Linux programs: tools/engines.sh fetch lkd" >&2; fi
 sign --identifier framework.mast.command "$version/Helpers/mast"
 sign --identifier framework.mast.stub "$version/Helpers/mast-stub"
 sign "$framework"

@@ -693,7 +693,7 @@ static int guests(uint64_t at) {
 #if defined(__x86_64__)
         || (at >= 0x7000000000 && at < 0x10000000000) || (at >= 0x7FF600000000 && at < 0x7FF700000000);    // tools/intel.py
 #else
-        || (at >= 0x8000000000 && at < 0x10000000000) || (at >= 0x7FF000000000 && at < 0x7FF7FE000000);
+        || (at >= 0x8000000000 && at < 0x10000000000) || (at >= 0x7FF000000000 && at < 0x7FF7FE000000) || (at >= 0x700000000000 && at < 0x701000000000);
 #endif
 #endif
 }
@@ -2010,6 +2010,7 @@ static uint64_t attach(void) {
 #if !defined(__x86_64__) && !defined(MAST_IOS)    // host/intel/signals.c has the handlers there, and iOS's native code never jumps to the guest's
 // Native code jumped to an address of the guest's, whose pages the Mac can't run: it goes on in mast_guest_entry. Any
 // other fault ends the process as it would without this.
+static struct sigaction before_segv, before_bus;
 static void on_fault(int number, siginfo_t *info, void *context) {
     ucontext_t *u = context;
     if (x86_fault(context) || (bridge_arm ? mast_arm_signal(number, info, context) : mast_ec_signal(number, info, context))) return;
@@ -2045,6 +2046,9 @@ static void on_fault(int number, siginfo_t *info, void *context) {
     char line[256];
     Dl_info at = {0};
     dladdr((void *)pc, &at);
+    // The Linux half's own, whose system calls find out so that an address isn't there.
+    const struct sigaction *before = number == SIGBUS ? &before_bus : &before_segv;
+    if (before->sa_flags & SA_SIGINFO && at.dli_fname && strstr(at.dli_fname, "/libmast-linux.dylib")) { before->sa_sigaction(number, info, context); return; }
     int n = snprintf(line, sizeof line, "mast: native code used memory that isn't there: address 0x%llx, at %s+0x%llx of %s\n",
                      (uint64_t)info->si_addr, at.dli_sname ? at.dli_sname : "?", at.dli_saddr ? pc - (uint64_t)at.dli_saddr : pc,
                      at.dli_fname ? at.dli_fname : "no image");
@@ -2465,8 +2469,8 @@ static void start(void) {
     struct sigaction act = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK };
     // A signal that wants the thread to stop waits until this is over, or it would find Mast's own code where the program's was.
     sigfillset(&act.sa_mask);
-    sigaction(SIGSEGV, &act, NULL);
-    sigaction(SIGBUS, &act, NULL);
+    sigaction(SIGSEGV, &act, &before_segv);
+    sigaction(SIGBUS, &act, &before_bus);
 #endif
     services = (mbi_host){
         MBI_ABI_VERSION, sizeof(mbi_host), host_read, host_write, host_map, host_expose, host_conceal, host_allocate, host_release,
