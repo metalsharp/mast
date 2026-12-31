@@ -628,6 +628,10 @@ int main(int argc, char **argv) {
                          .guest_window_low = 1ull << 32,      // the Windows half has these itself
 #endif
                          };
+#ifdef MAST_LINUX_HALF
+    // Linux's first process is pid 1. A program of the Windows half's looks for its parent there.
+    config.first_pid = 1;
+#endif
     lkd_init_config(&config);
     int r = lkd_init(&ops);
     if (r < 0) linux_end(126, "LKD can't start (%d)", r);
