@@ -394,6 +394,11 @@ static mbi_status window_info(mbi_hwnd window, mbi_window *out) {
         on = known_display[slot - 1];
         if (s & 1) { full = (s & 2) != 0; hidden = (s & 4) != 0; scale = (s >> 8) / 256.0; }
     }
+    // A window with no client area has one pixel of it for the bridges. DXGI takes a swap chain's size from the window when the program gives
+    // none, and the engines refuse a size of 0: the Epic Games Launcher makes its notification windows at 0 x 1 with swap chains of no size, and
+    // restarted without end when they were refused.
+    if (n[WINDOW_WIDTH] <= 0) n[WINDOW_WIDTH] = 1;
+    if (n[WINDOW_HEIGHT] <= 0) n[WINDOW_HEIGHT] = 1;
     mbi_window w = { out->size, (int32_t)n[WINDOW_WIDTH], (int32_t)n[WINDOW_HEIGHT], (int32_t)n[WINDOW_SCREEN_X], (int32_t)n[WINDOW_SCREEN_Y],
         n[WINDOW_VISIBLE] != 0, n[WINDOW_ACTIVE] != 0, full, hidden, n[WINDOW_TOP] != 0, scale,
         (int32_t)n[WINDOW_OUTER_X], (int32_t)n[WINDOW_OUTER_Y], (int32_t)n[WINDOW_OUTER_WIDTH], (int32_t)n[WINDOW_OUTER_HEIGHT], on };

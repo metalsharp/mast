@@ -30,4 +30,11 @@ for engine in Mullion:9 DXVK,MetalVulkan:66 D3DMetal:111; do
     else echo "calls, ${engine%%,*} $cpu: as wanted"; fi
   done
 done
+# Swap chains of no size for windows with no client area, see empty.c.
+x86_64-w64-mingw32-gcc -O1 -Wall tests/graphics/empty.c -o "$out/empty.exe" -ld3d11 -ldxgi -ldxguid || exit 1
+for engine in Mullion DXVK,MetalVulkan; do
+  [ -d "$framework/Bridges/${engine%%,*}" ] || continue
+  said=$(MAST_BRIDGES=$engine perl -e 'alarm shift; exec @ARGV' 120 "$mast" run "$out/empty.exe" 2>/dev/null | tr -d '\r')
+  if [[ $said == *"empty: "*" checks, 0 failed"* ]]; then echo "empty, ${engine%%,*}: as wanted"; else printf 'empty, %s: FAILED\n%s\n' "${engine%%,*}" "$said"; bad=1; fi
+done
 [ $bad = 0 ] && echo "calls: passed" || { echo "calls: failed"; exit 1; }
