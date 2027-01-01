@@ -58,6 +58,12 @@ echo "uppers.exe: $(tail -1 "$out/uppers.txt" | tr -d '\r')"
 # A thread that waited while the table of addresses grew looks its jumps up as fast as a new one.
 x86_64-w64-mingw32-gcc -O2 -Wall -static "$here/resized.c" -o "$out/resized.exe"
 "$mast" run "$out/resized.exe"
+# MXCSR's flags around calls of the C runtime's math, which run on the Mac's library: the same as the interpreter's.
+x86_64-w64-mingw32-gcc -O1 -Wall -static "$here/raised.c" -o "$out/raised.exe"
+"$mast" run "$out/raised.exe" > "$out/raised.txt"
+MAST_INTERPRET=1 "$mast" run "$out/raised.exe" > "$out/raised-interpreted.txt"
+cmp "$out/raised.txt" "$out/raised-interpreted.txt"
+tr -d '\r' < "$out/raised.txt"
 
 # Addresses that no program can have, also with the table of pages elsewhere than at the end of the process's addresses.
 x86_64-w64-mingw32-gcc -O1 -Wall -Wno-format -static "$here/addresses.c" -o "$out/addresses.exe"

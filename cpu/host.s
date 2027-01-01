@@ -324,9 +324,18 @@ _x86_host_address_bits:
 // takes RIP from x9 and uses x14 to x16.
 .macro FILL
     // What the host's arithmetic raises from here is folded into MXCSR as the code leaves. Writing FPSR is slow,
-    // and it is mostly clear already.
+    // and it is mostly clear already. When what it has is in MXCSR already, as inexact is once the Mac's math library
+    // raised it, folding it again changes nothing, and it stays. The same mapping as SPILL's.
     mrs x9, fpsr
     cbz x9, 1f
+    and x10, x9, #1
+    ubfx x12, x9, #1, #4
+    orr x10, x10, x12, lsl #2
+    ubfx x12, x9, #7, #1
+    orr x10, x10, x12, lsl #1
+    ldr x12, [x28, #0xA0]
+    bics xzr, x10, x12
+    b.eq 1f
     msr fpsr, xzr
 1:  FILL_REST
 .endm
