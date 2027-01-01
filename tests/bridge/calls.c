@@ -334,6 +334,14 @@ int main(int count, char **given) {
     Arrived();
     for (int i = 0; i < 100; i++) { sound->v->SetMultithreadProtected(sound, i); set(c, 0, 0); }
     few(Arrived(), "calls with some of the sound's in between");
+    // Nor has Direct3D 12.
+    List *twelve = TheList();
+    float port[6] = { 1, 2, 3, 4, 0, 1 };
+    wake(0);
+    Arrived();
+    for (int i = 0; i < 100; i++) { twelve->v->RSSetViewports(twelve, 1, port); set(c, 0, 0); }
+    few(Arrived(), "calls with some of Direct3D 12's in between");
+    twelve->v->Listed(twelve);
     // A method of the program's own in the vtable sees every call.
     DWORD was;
     for (int round = 0; round < 2; round++) {

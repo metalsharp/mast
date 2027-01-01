@@ -167,6 +167,9 @@ uint8_t calls_kind(const char *module, const char *name) {
     if (begins(module, "ID3D11") || begins(module, "ID3D10Multithread")) return begins(name, "Get") || begins(name, "SetPrivateData") || !strcmp(name, "Enter") || !strcmp(name, "Leave") ? CALL_KEEPS : CALL_FORGETS;
     if (begins(module, "IDXGI")) return begins(name, "Get") ? CALL_KEEPS : CALL_DROPS;
     if (begins(module, "ID3DUserDefinedAnnotation") || begins(module, "ID3D10Blob") || begins(module, "ID3DBlob")) return CALL_KEEPS;
+    // Direct3D 12 has no Direct3D 11 context to change: what it does reaches one only through ID3D11On12Device, which is Direct3D 11's, or
+    // through a call of the program's, which is seen by itself. Each of its calls made the record of a program that has both forget all.
+    if (begins(module, "ID3D12")) return CALL_KEEPS;
     return CALL_FORGETS;
 }
 
