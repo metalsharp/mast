@@ -48,6 +48,14 @@ expect "a shop that a game started" 77 'D:\Program Files\Shop\shop.exe' "shop.ex
 printf 'choices 1\nlibrary %s\n\ngame\nset MULLION_CONFIG=c.d=2\narguments -all\n\ngame %s/Ring\narguments -mine\nvariable SteamDeck=9\n' "$common" "$common" > "$MAST_CHOICES"
 expect "a person's own come first" 77 "$start\\Ring\\Game\\protected.exe" "ring.exe|-own -rule 1 -mine|9"
 has "a person's own" "set MULLION_CONFIG=a.b=1;c.d=2"
+# The same with a '/' after the game's folder, as a person may write it by hand (issue 181).
+printf 'choices 1\nlibrary %s\n\ngame %s/Ring/\narguments -mine\nvariable SteamDeck=9\n' "$common" "$common" > "$MAST_CHOICES"
+expect "a folder with a '/' at its end" 77 "$start\\Ring\\Game\\protected.exe" "ring.exe|-own -rule 1 -mine|9"
+# A game of another launcher's by its folder alone, without a library, as Battle.net's are (issue 181).
+printf 'choices 1\n\ngame %s/Program Files/Shop/\nvariable SteamDeck=8\nset MTL_HUD_ENABLED=1\n' "$out" > "$MAST_CHOICES"
+expect "a game by its folder alone, without a library" 0 'D:\Program Files\Shop\shop.exe' "shop.exe|-own|8"
+has "a game by its folder alone" "set MTL_HUD_ENABLED=1"
+printf 'choices 1\nlibrary %s\n\ngame\nset MULLION_CONFIG=c.d=2\narguments -all\n\ngame %s/Ring\narguments -mine\nvariable SteamDeck=9\n' "$common" "$common" > "$MAST_CHOICES"
 printf 'start Game/other.exe\n' >> "$MAST_CHOICES"
 expect "a person's program" 77 "$start\\Ring\\Game\\protected.exe" "other.exe|-own -rule 1 -mine|9"
 printf 'choices 1\nlibrary %s\n\ngame\n\ngame %s/Ring\nrules off\n' "$common" "$common" > "$MAST_CHOICES"

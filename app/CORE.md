@@ -70,9 +70,9 @@ bridges D3DMetal
 
 **Which section counts.** From the weakest to the strongest: the one without a folder, then, line by line over it, the one whose
 folder is the longest that the program's path begins with, and then `next`. In short: the next game, then the game, then all games. A folder matches up to a `/`: `common/Game` isn't `common/Game 2`. Both paths are compared
-after `realpath`, as a library can be reached by a link.
+after `realpath`, as a library can be reached by a link. A `/` at the end of a folder changes nothing.
 
-**What is a game.** A program below a `library` or below the folder of a `game`. Also one that `mast_launch` itself starts and
+**What is a game.** A program below a `library` or below the folder of a `game`. So a section without a folder is for no program of another launcher's, such as Battle.net's games, until a `library` or a `game` line names its folder: the app's *Add a game folder* writes that line. Also one that `mast_launch` itself starts and
 that `image::is_game` calls one. Steam, its pages and the redistributables are none of these and keep the default engine, so that a
 choice can't break the launcher: programs in `/Steamworks Shared/`, `/_CommonRedist/` and `/_Redist/` are never games, also in a library.
 

@@ -134,7 +134,7 @@ bridges DXVK
 set MTL_HUD_ENABLED=1
 ```
 
-`game` has the game's folder on the Mac, without quotes, and the lines below it are for that game. `game` alone is for all games. The file is read as each
+`game` has the game's folder on the Mac, without quotes, and the lines below it are for that game. `game` alone is for all games, and a game is a program in a Steam library or below a folder that a `game` or `library` line names. So for a game of Battle.net's, EA's or Ubisoft's, `game` alone does nothing until its folder is named: write `game` with the folder, or add it with *Add a game folder* in the app. The file is read as each
 game starts, so a running Steam needs no new start. `last-game.conf` beside it says which engine a game asked for and got.
 
 | `bridges` | Draws |
