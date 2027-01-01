@@ -58,6 +58,6 @@ private:
     uint16_t now[2] = {};
     uint64_t time();
     void begin();
-    void run();
+    static void tick(void *self);
     bool turn();
 };

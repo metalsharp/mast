@@ -6,8 +6,7 @@
 // slow and for the light one if it is quick, and one that is slower than a motor's own turning is followed up and down.
 #include <algorithm>
 #include <cmath>
-#include <pthread.h>
-#include <thread>
+#include <dispatch/dispatch.h>
 #include "force.hpp"
 
 namespace {
@@ -339,17 +338,30 @@ bool Forces::turn() {
     if (to[0] != now[0] || to[1] != now[1]) { now[0] = to[0]; now[1] = to[1]; source->rumble(to[0], to[1]); }
     return any;
 }
+// The motors are set every 8 ms by a timer that the Mac keeps to its time. A thread that sleeps 8 ms wakes up to 100 ms later in a
+// process that the Mac runs in the background, as one started by another program's tool can be: an envelope came as a few late steps.
 void Forces::begin() {
     turn();
     if (running) return;
     running = true;
-    std::thread([self = shared_from_this()] { self->run(); }).detach();
+    static dispatch_queue_t queue = dispatch_queue_create_with_target("mast.forces", DISPATCH_QUEUE_SERIAL, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, queue);
+    dispatch_set_context(timer, new std::pair(shared_from_this(), timer));
+    dispatch_source_set_event_handler_f(timer, tick);
+    dispatch_source_set_cancel_handler_f(timer, [](void *c) {
+        auto *keep = static_cast<std::pair<std::shared_ptr<Forces>, dispatch_source_t> *>(c);
+        dispatch_release(keep->second);
+        delete keep;
+    });
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), 8 * NSEC_PER_MSEC, 0);
+    dispatch_resume(timer);
 }
-void Forces::run() {
-    pthread_setname_np("mast.forces");
-    for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
-        std::lock_guard g(lock);
-        if (!turn()) { running = false; return; }
-    }
+/// tick: sets the motors, and stops the timer when no effect plays.
+void Forces::tick(void *c) {
+    auto *keep = static_cast<std::pair<std::shared_ptr<Forces>, dispatch_source_t> *>(c);
+    Forces &f = *keep->first;
+    std::lock_guard g(f.lock);
+    if (!f.running || f.turn()) return;
+    f.running = false;
+    dispatch_source_cancel(keep->second);
 }
