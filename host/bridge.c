@@ -2781,6 +2781,12 @@ static int image_file(const char *dll, uint64_t asker, int *own) {
         const char *folder = getenv("TMPDIR");
         snprintf(path, sizeof path, "%s/mast-bridge-XXXXXX", folder ? folder : "/tmp");
         file = mkstemp(path);
+        // In the sandbox TMPDIR may be one that the process was given and can't write: the temporary folder that the Mac gives it is its own.
+        char own[1024];
+        if (file < 0 && confstr(_CS_DARWIN_USER_TEMP_DIR, own, sizeof own)) {
+            snprintf(path, sizeof path, "%s/mast-bridge-XXXXXX", own);
+            file = mkstemp(path);
+        }
         if (file >= 0) {
             unlink(path);
             if (write(file, bytes, size) != (ssize_t)size) { close(file); file = -1; }

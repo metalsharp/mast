@@ -39,7 +39,11 @@ static void look(void) {
 
 #ifndef MAST_IOS
 // Puts this thread of a game at a place among the Mac's priorities. It has no class of work from then on, and can't get one again.
-static void place(thread_port_t self, int at) {
+// The kernel takes the place of a thread that it shares time between only as a hint, which it doesn't follow for a process that the
+// Mac didn't open as an app: that of one that it doesn't is kept, so `fixed` is for THREAD_PRIORITY_TIME_CRITICAL alone.
+static void place(thread_port_t self, int at, int fixed) {
+    thread_extended_policy_data_t shared = { !fixed };
+    thread_policy_set(self, THREAD_EXTENDED_POLICY, (thread_policy_t)&shared, THREAD_EXTENDED_POLICY_COUNT);
     // The kernel counts from the process's own priority, which isn't the same for all.
     struct proc_taskinfo task;
     int from = proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &task, sizeof task) == sizeof task ? task.pti_priority : 31;
@@ -74,13 +78,14 @@ void mast_thread_level(uint64_t given) {
 #ifndef MAST_IOS
     // The highest class is 37 in a process that the Mac didn't open as an app, where a game's usual threads are too. So the one that the
     // others wait for, THREAD_PRIORITY_TIME_CRITICAL, gets a place above it instead, for which the Mac takes the fastest processors
-    // that it has, whatever those are. It is below 47, where the app that someone uses is, and sinks like any other while it works.
+    // that it has, whatever those are. It is below 47, where the app that someone uses is, and stays there while it works, as on Windows,
+    // where nothing of a usual process comes before it.
     // Those above the usual alone stay with the usual: a game may have more of them than the Mac has such processors, and nothing else
     // would run. Those below come a little after the usual, but not in the class for that, where they hardly run while others work.
     if (game && !low) {
         if (level >= 15 || placed) {
             placed = 1;
-            place(self, level >= 15 ? 45 : level >= 0 ? 37 : level == -1 ? 34 : level > -15 ? 32 : 4);
+            place(self, level >= 15 ? 45 : level >= 0 ? 37 : level == -1 ? 34 : level > -15 ? 32 : 4, level >= 15);
             return;
         }
         if (level < 0 && level > -15 && !pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, level == -1 ? -10 : -15)) return;
