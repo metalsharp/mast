@@ -57,6 +57,11 @@ printf 'choices 1\n\ngame\nrules off\n' > "$MAST_CHOICES"
 expect "turned off for all" 0 "$start\\Other\\alone.exe" "alone.exe|-own|none"
 MAST_CHOICES=none expect "no choices, as in tests" 77 "$start\\Ring\\Game\\protected.exe" "protected.exe|-own|none"
 
+# A rule that ships: Super Meat Boy by Steam's number gets DXVK, and Steam's overlay is left out (issue 182).
+printf 'choices 1\n' > "$MAST_CHOICES"
+MAST_RULES=$PWD/resources/games.conf expect "a shipped rule" 40800 "$start\\Other\\plain.exe" "plain.exe|-own|none"
+has "a shipped rule" "rule Super Meat Boy"; has "a shipped rule" "asked DXVK,MetalVulkan"
+
 # The rules that ship: each has a name and a way to find its game, and only words that the core knows.
 awk 'function end() { if (name != "" && !how) { print "no steam or program: " name; bad = 1 } }
   NR == 1 { if ($0 != "games 1") bad = 1; next } /^#/ || $0 == "" { next }
