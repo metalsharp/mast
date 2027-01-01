@@ -153,6 +153,9 @@ static void loads(void) {
     CHECK(data && *(WORD *)((ULONG_PTR)data & ~(ULONG_PTR)3) == IMAGE_DOS_SIGNATURE && !GetModuleHandleA("inner.dll") && FreeLibrary(data));
     CHECK(how == ANOTHER || (mapped == 3 && unmapped == 3));
     CHECK(open_handles == 0);
+    // An image whose imports aren't loaded nor its code run: a module of the process's all the same, which its name finds.
+    HMODULE bare = LoadLibraryExA("inner.dll", NULL, DONT_RESOLVE_DLL_REFERENCES);
+    CHECK(bare && GetModuleHandleA("inner.dll") == bare && !GetModuleHandleA("second.dll") && FreeLibrary(bare) && !GetModuleHandleA("inner.dll"));
     CHECK(!LoadLibraryA("no_such.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
 }
 static void as_it_is(void) { answers(); loads(); }

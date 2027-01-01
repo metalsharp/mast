@@ -97,9 +97,9 @@ flags: 19 checks, 0 failed
 $without
 folders: 11 checks, 0 failed
 proxy: 4 checks, 0 failed" "$(for part in forwarded failing beside flags folders; do start dlls.exe $part patched; done; MAST_GAME_OVERRIDE=version.dll=n,b start dlls.exe proxy patched)"
-  said "DLLs that only the program has" "as-it-is: 23 checks, 0 failed
-moved: 23 checks, 0 failed
-another: 17 checks, 0 failed" "$(for part in as-it-is moved another; do start inside.exe $part | grep -v 'goes$'; done)"
+  said "DLLs that only the program has" "as-it-is: 26 checks, 0 failed
+moved: 26 checks, 0 failed
+another: 18 checks, 0 failed" "$(for part in as-it-is moved another; do start inside.exe $part | grep -v 'goes$'; done)"
   said "one that loads more while it is asked" "again: 12 checks, 0 failed" "$(start inside.exe again | grep -v 'goes$')"
   said "functions that only pass it on, and one that refuses" "  base goes
   base goes
