@@ -9,7 +9,8 @@
 //! of the guest has changed. The new upper half is stored after that.
 //!
 //! In 64-bit code v16 to v23 keep upper halves that the block has seen, as `T::uppers` says. The state has them too, but for
-//! those of `T::dirty`: a new upper half is stored when an instruction comes that may leave the block, see `quiet` and `keep`,
+//! those of `T::dirty`: a new upper half is stored by each stub that may leave the block, and when an instruction comes that
+//! may leave it otherwise, see `quiet` and `keep`,
 //! and never if another has taken its place by then. In 32-bit code those registers are x87's and MMX's, and each instruction loads what it needs. `T::cleared` has a
 //! bit for each upper half that is known to be 0, so that the many instructions of 128 bits or one lane, which make it 0,
 //! store that once a block.
@@ -29,13 +30,21 @@ const WRITE: u64 = 2;
 
 fn place_of(g: u64) -> u64 { UPPERS.wrapping_add(g << 4) }
 
-/// A register for an upper half, which this instruction hasn't used.
+/// A register for an upper half, which this instruction hasn't used: one that has none if there is one, as one that a
+/// register had before it got another is, and else the next in turn, whose upper half is stored if it has to be.
 fn free(t: &mut T) -> u64 {
     if t.low { return HALF; }
-    loop {
+    let mut i = 0u64;
+    let mut empty = 8u64;
+    while i < 8 {
+        let j = (t.turn + 1 + i) & 7;
+        if (t.busy >> (j as u32)) & 1 == 0 && t.uppers[j as usize] >= NONE { empty = j; break; }
+        i = i.wrapping_add(1);
+    }
+    if empty < 8 { t.turn = empty; } else { loop {
         t.turn = t.turn.wrapping_add(1) & 7;
         if (t.busy >> (t.turn as u32)) & 1 == 0 { break; }
-    }
+    } }
     t.busy |= 1 << (t.turn as u32);
     keep_one(t, t.turn);
     t.uppers[t.turn as usize] = NONE;
@@ -48,21 +57,54 @@ fn keep_one(t: &mut T, i: u64) {
     t.put(fp_memory(4, false, 16 + i, STATE, place_of(g)));
     t.dirty &= !(1 << (g as u32));
 }
-/// All of them. Before whatever may leave the block, or looks at the state.
+/// Which of v16 to v23 have upper halves that the state hasn't got: a bit for each in the low 8 bits, and the guest's register
+/// of each in 4 bits from bit 8 on. A stub keeps them, see `keep_those`.
+pub fn unkept(t: &T) -> u64 {
+    if t.dirty == 0 { return 0; }
+    let mut those = 0u64;
+    let mut i = 0u64;
+    while i < 8 {
+        let g = t.uppers[i as usize];
+        if g < NONE && (t.dirty >> (g as u32)) & 1 != 0 { those |= (1 << (i as u32)) | (g << ((8 + 4 * i) as u32)); }
+        i = i.wrapping_add(1);
+    }
+    those
+}
+/// The stores of what `unkept` gave, as a stub begins: whatever way it goes on, the state has them.
+pub fn keep_those(t: &mut T, those: u64) {
+    let mut i = 0u64;
+    while i < 8 {
+        if (those >> (i as u32)) & 1 != 0 { t.put(fp_memory(4, false, 16 + i, STATE, place_of((those >> ((8 + 4 * i) as u32)) & 15))); }
+        i = i.wrapping_add(1);
+    }
+}
+/// All of them. Before whatever may leave the block but by a stub, or looks at the state.
 pub fn keep(t: &mut T) {
     let mut i = 0u64;
     while t.dirty != 0 && i < 8 { keep_one(t, i); i = i.wrapping_add(1); }
 }
-/// Whether the instruction can't leave the block, and finds upper halves by `upper` alone. `translate::block` sees to it
-/// that one with a stub isn't taken for that.
+/// Whether the instruction may run with upper halves that only v16 to v23 have: it finds them by `upper` alone, and
+/// whatever of it may leave the block does so by a stub, which stores them first, see `unkept`. So a loop's loads and
+/// stores, its arithmetic and the scalar instructions that count its turns leave them in those registers, and only what
+/// leaves the block otherwise, or looks at the state, stores them before it.
 pub fn quiet(insn: &Insn) -> bool {
     if insn.op == ops::CLEAR_UPPER { return true; }
-    if insn.vex != 2 || !insn.direct { return false; }
+    if insn.lock { return false; }
+    if insn.vex == 0 {
+        // Scalar instructions, and SSE's, which leave the upper halves as they are.
+        return match insn.op {
+            ops::MOV | ops::ALU | ops::TEST | ops::UNARY | ops::LEA | ops::EXTEND | ops::SHIFT | ops::CMOV | ops::SETCC | ops::IMUL => !insn.mmx,
+            ops::PACKED | ops::FARITH | ops::FCMP | ops::VMOV | ops::VSTORE | ops::SCALAR_LOAD | ops::SCALAR_STORE | ops::SCALAR_MERGE | ops::MOVQ
+                | ops::UNPCK | ops::PSHUF | ops::SHUFP | ops::PSHUFB => !insn.mmx,
+            _ => false,
+        };
+    }
     match insn.op {
         ops::PACKED | ops::PAIRWISE | ops::PMADDWD | ops::PMADDUBSW | ops::PSADBW | ops::SHIFT_BYTES | ops::PACK | ops::UNPCK | ops::PSHUFB | ops::PALIGNR
             | ops::PSHUF | ops::SHUFP | ops::BLEND | ops::BLENDV | ops::BROADCAST | ops::PERMUTE_LANES | ops::PERMUTE_WORDS | ops::PERMUTE_QUADS
-            | ops::PERMUTE_HALVES | ops::SHIFT_EACH | ops::VMOV => true,
-        ops::VSHIFT => insn.x != 0,
+            | ops::PERMUTE_HALVES | ops::SHIFT_EACH | ops::VMOV | ops::VSTORE | ops::FARITH | ops::FUSED | ops::FCMP | ops::FSQRT
+            | ops::INSERT_HALF | ops::EXTRACT_HALF | ops::SCALAR_LOAD | ops::SCALAR_STORE | ops::SCALAR_MERGE => true,
+        ops::VSHIFT => insn.x != 0 || insn.vex == 2,
         _ => false,
     }
 }

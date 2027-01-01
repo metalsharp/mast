@@ -6,7 +6,7 @@
 # jumps skip ahead within a run, and some instructions are ones that the translator leaves to the interpreter. With
 # `each`, every line has one instruction and its name, COUNT for each form that FORMS and WHOLE have, and now and then
 # others after it that show what it did. `frames` instead of it, for 32-bit code, makes functions' prologues, accesses at
-# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps, `copies` calculations with many copies and shifts, `within` calls of small functions, `loads` runs of vector reads near the ends of pages, `kept` loads of what was just stored. With NARROW set in the environment the code is 32-bit code.
+# small offsets from registers that move, and epilogues, near the ends of pages. `compared` makes compares with their jumps, `copies` calculations with many copies and shifts, `within` calls of small functions, `loads` runs of vector reads near the ends of pages, `halves` instructions of 256 bits between scalar ones, `kept` loads of what was just stored. With NARROW set in the environment the code is 32-bit code.
 import os
 import random
 import sys
@@ -894,6 +894,34 @@ def loads(r, regs=None):
     return code
 
 
+def halves(r, regs=None):
+    """Instructions of 256 bits, from registers and from memory near the ends of the data's pages, between the scalar ones that
+    count a loop's turns and SSE's that leave upper halves as they are. The translator keeps new upper halves in registers
+    across all of them, so the one that faults, and the block's end, have to find them stored."""
+    if regs is not None:
+        regs[6] = r.choice([DATA - 0x1000, DATA, DATA + 0x1000]) + r.randrange(-0x60, 0x20) & ~(3 if r.random() < 0.8 else 0)
+    near = lambda: r.choice([0, 32, -32, 64, -64, 16, r.randrange(-100, 100)]) & 0xFF
+
+    def vex(opcode, d, v, memory, s=0, map_=1, prefix=0, long=1, wide=0):
+        modrm = [0x46 | (d & 7) << 3, near()] if memory else [0xC0 | (d & 7) << 3 | (s & 7)]
+        return [0xC4, 0xE0 | map_, wide << 7 | (~v & 15) << 3 | long << 2 | prefix, opcode] + modrm
+    code = []
+    for _ in range(r.randrange(3, 28)):
+        d, v, s, m = r.randrange(8), r.randrange(8), r.randrange(8), r.random() < 0.45
+        code += r.choice([
+            lambda: vex(0x10, d, 0, m, s), lambda: vex(0x10, d, 0, True), lambda: vex(0x11, d, 0, True),
+            lambda: vex(0x58, d, v, m, s), lambda: vex(0x59, d, v, m, s), lambda: vex(0x57, d, v, m, s), lambda: vex(0x5C, d, v, m, s, prefix=1),
+            lambda: vex(0xB8, d, v, m, s, map_=2, prefix=1), lambda: vex(0xB8, d, v, m, s, map_=2, prefix=1, wide=1),
+            lambda: vex(0xFE, d, v, m, s, prefix=1), lambda: vex(0xEF, d, v, m, s, prefix=1), lambda: vex(0x18, d, 0, True, map_=2, prefix=1),
+            lambda: vex(0x58, d, v, m, s, long=0), lambda: vex(0x28, d, 0, False, s),
+            lambda: [0x0F, 0x58, 0xC0 | d << 3 | s], lambda: [0x0F, 0x10, 0x46 | d << 3, near()],
+            lambda: rex(True, 0, 6) + [0x83, 0xC6, r.choice([32, 0xE0, 16])], lambda: [0x83, 0xC0 | r.choice([0, 1, 2]), 1],
+            lambda: rex(True, 0, 0) + [0x39, 0xC8], lambda: rex(True, 0, 0) + [0x8D, 0x40 | 1 << 3, 8],
+            lambda: [0xC5, 0xF8, 0x77] if r.random() < 0.2 else [0x90],
+        ])()
+    return code
+
+
 CONSTANTS = [0, 1, 2, 4, 5, 7, 8, 0x10, 0x18, 0x7F, 0x80, 0xFF, 0x100, 0xFFF, 0x1000, 0x1001, 0x7000, 0xFFFF, 0x10000, 0xFFF000, 0x1000000, 0x55555555, 0x0F0F0F0F, 0x3C3C3C3C,
              0x00FF00FF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFF0, 0xFFFFFFE8, 0xFFFFF000, 0xFFFFE000, 0xFFFFEFFF, 0xFF000000, 0x80000001, 0xFFFF0001]
 
@@ -1125,10 +1153,10 @@ def main():
     WHOLE.update({n: lambda r, regs, n=n: mmx(r, n) for n in list(MMX) + list(MMX_SHIFTS) + MMX_OTHERS})
     WHOLE.update({"vex%d.%d.%02x%s.%s" % (it[0], it[1], it[5], "" if it[6] is None else "/%d" % it[6], it[2]): lambda r, regs, it=it: vex(r, it) for it in VEX})
     WHOLE.update({"beside%x.%s" % (it[0] or 0, bytes(it[1]).hex()): lambda r, regs, it=it: beside(r, it) for it in BESIDE})
-    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies, "within": within, "kept": kept, "loads": lambda r, regs: loads(r, regs)})
+    WHOLE.update({"compared": lambda r, regs: compared(r, regs) + compared(r) + compared(r), "copies": copies, "within": within, "kept": kept, "loads": lambda r, regs: loads(r, regs), "halves": lambda r, regs: halves(r, regs)})
     count, seed = int(sys.argv[1]), int(sys.argv[2])
     r = random.Random(seed)
-    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared", "copies", "within", "kept", "loads") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
+    each = [None] * count if len(sys.argv) < 4 else [[sys.argv[3]]] * count if sys.argv[3] in ("frames", "compared", "copies", "within", "kept", "loads", "halves") else [f for f in FORMS + [[n] for n in WHOLE] for _ in range(count)]
     if sys.argv[3:] == ["shuffles"]:
         for code in shuffles():
             print("".join("%02x" % b for b in code + [0xCC]), " ".join("%x" % v for v in [0, 0, 0, DATA, DATA + 0xF00] + [0] * 11), "202")
@@ -1142,7 +1170,7 @@ def main():
         elif name[0] == "frames":
             code, sites = frames(r, regs)
             code, name = code + [0xCC], None
-        elif name[0] in ("compared", "copies", "within", "kept", "loads") and sys.argv[3] == name[0]:
+        elif name[0] in ("compared", "copies", "within", "kept", "loads", "halves") and sys.argv[3] == name[0]:
             code, sites, name = WHOLE[name[0]](r, regs) + [0xCC], [], None
         else:
             code, sites = (WHOLE[name[0]](r, regs) if name[0] in WHOLE else form(r, *name[1:])) + [0xCC], []

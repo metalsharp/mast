@@ -160,7 +160,9 @@ const ROOM: u64 = 384;
 const LONG: u64 = 0x3000;
 
 /// A translation underway. Stubs are branches to the exits, put after the block: `sites` has the address of each
-/// branch that goes to one, and `rips` where the guest is then.
+/// branch that goes to one, and `rips` where the guest is then. A copy of it is what it was before an instruction, for
+/// `block_of` to translate that again.
+#[derive(Clone, Copy)]
 pub struct T {
     pub c: Code,
     /// Where the block's code begins.
@@ -284,6 +286,8 @@ pub struct T {
     early: bool,
     /// What the stubs owe, see `pay_there`: how, whether of a borrow, how wide, and which registers, and a constant.
     owes: [u64; MOST_STUBS as usize],
+    /// What `wide::unkept` gave for each stub, whose way stores those upper halves first.
+    keeps: [u64; MOST_STUBS as usize],
     values: [u64; MOST_STUBS as usize],
     /// Whether the host's arithmetic can be x86's, see `host::alternate`.
     pub alternate: bool,
@@ -489,7 +493,7 @@ fn insn_at(at: u64) -> &'static Insn { unsafe { &*(at as usize as *const Insn) }
 impl T {
     pub fn new(at: u64, end: u64, exits: u64) -> T {
         T { c: Code { at: at, end: end }, first: at, exits: exits, sites: [0u64; 160], rips: [0u64; 160], kinds: [0u64; 160], stacks: [0u64; 160], lasts: [0u64; 160], stubs: 0, targets: [0u64; 12], target_count: 0, fail: false, ended: 0,
-            fixed: false, image: 0, places: 0, relocations: [0u64; 64], relocation_count: 0, mxcsr_plain: false, low: false, above: 0, bits: 47, stack: float_stack::nothing(), wide: false, mmx: 0, flags_dead: false, parity: true, carry: true, fused: false, condition: 0, borrowed: false, returns: false, inner: 0, inner_end: 0, inner_bytes: [0u64; 4], unlocked: false, image_end: 0, memo: 0, held: [0u64; 32], lazy: false, cpu: 0, next: 0, left: 0, hold: 0, single: 0, turned: false, early: false, owes: [0u64; MOST_STUBS as usize], values: [0u64; MOST_STUBS as usize], late: false, owed: 0, owed_a: 0, owed_b: 0, owed_value: 0, owed_wide: false,
+            fixed: false, image: 0, places: 0, relocations: [0u64; 64], relocation_count: 0, mxcsr_plain: false, low: false, above: 0, bits: 47, stack: float_stack::nothing(), wide: false, mmx: 0, flags_dead: false, parity: true, carry: true, fused: false, condition: 0, borrowed: false, returns: false, inner: 0, inner_end: 0, inner_bytes: [0u64; 4], unlocked: false, image_end: 0, memo: 0, held: [0u64; 32], lazy: false, cpu: 0, next: 0, left: 0, hold: 0, single: 0, turned: false, early: false, owes: [0u64; MOST_STUBS as usize], keeps: [0u64; MOST_STUBS as usize], values: [0u64; MOST_STUBS as usize], late: false, owed: 0, owed_a: 0, owed_b: 0, owed_value: 0, owed_wide: false,
             read_from: [0u64; 21], read_to: [0u64; 21], write_from: [0u64; 21], write_to: [0u64; 21], lasts_of: [0u64; 21], at_place: NOWHERE, at_offset: 0, forked: false, steady: false, kept: [0u64; 4], kept_at: [0u64; 4], kept_next: 0, split: false, at_held: 0, at_key: 0,
             pairs: [0u64; 4], pair: 0, wants: [0u64; 160], backs: [0u64; 160], reached: [UNREACHED; 48], surveyed: 0, number: 0,
             alternate: crate::host::alternate() != 0, ends: crate::host::ends() != 0, uppers: [wide::NONE; 8], cleared: 0, dirty: 0, turn: 0, busy: 0 }
@@ -948,6 +952,7 @@ impl T {
         self.wants[self.stubs as usize] = 0;
         self.backs[self.stubs as usize] = 0;
         self.owes[self.stubs as usize] = 0;
+        self.keeps[self.stubs as usize] = wide::unkept(self);
         self.stubs = self.stubs.wrapping_add(1);
         // It doesn't come back here, but for a check's, which leaves all as it was: what is known stays.
         let (forked, split, held) = (self.forked, self.split, self.at_held);
@@ -1058,7 +1063,7 @@ impl T {
     fn short_stub(&mut self, i: u64, home: u64) -> bool {
         let n = i as usize;
         let want = self.wants[n];
-        if want == 0 || home == 0 || self.kinds[n] != EXIT_INTERPRET || self.owes[n] != 0 || self.stacks[n] != 0 || self.lasts[n] != 0 { return false; }
+        if want == 0 || home == 0 || self.kinds[n] != EXIT_INTERPRET || self.owes[n] != 0 || self.stacks[n] != 0 || self.lasts[n] != 0 || self.keeps[n] != 0 { return false; }
         let moves = want & 0xFFF != T2;
         let returns = self.c.here().wrapping_add(if moves { 8 } else { 4 });
         let (after, back) = (self.rips[n].wrapping_sub(self.rips[0]), returns.wrapping_sub(home) >> 2);
@@ -1087,10 +1092,11 @@ impl T {
             let again = i != 0 && !taken && self.rips[i as usize] == self.rips[j as usize] && self.kinds[i as usize] == self.kinds[j as usize]
                 && self.stacks[i as usize] == self.stacks[j as usize] && self.lasts[i as usize] == self.lasts[j as usize]
                 && self.wants[i as usize] == self.wants[j as usize] && self.backs[i as usize] == self.backs[j as usize]
+                && self.keeps[i as usize] == self.keeps[j as usize]
                 && (self.kinds[i as usize] != ODD || self.values[i as usize] == self.values[j as usize]);
             let owes = self.owes[i as usize];
             if taken && owes == 0 { self.c.put(self.c.here().wrapping_add(4).wrapping_sub(site)); }
-            if !again { here = self.c.here(); }
+            if !again { here = self.c.here(); wide::keep_those(self, self.keeps[i as usize]); }
             if owes != 0 {
                 // Flags that this way may see. The jump always comes by here, which the word before the exit says.
                 self.owed = owes & 3;
@@ -3885,17 +3891,16 @@ fn block_of(cpu: Cpu, t: &mut T, rip: u64, most: u64) -> u64 {
         t.left = most.wrapping_sub(count);
         let mut mark = t.c.here();
         t.at_place = NOWHERE;
-        let (uppers, cleared, dirty, turn) = (t.uppers, t.cleared, t.dirty, t.turn);
         t.steady = insn.op == ops::MOV || insn.op == ops::ALU || insn.op == ops::UNARY || insn.op == ops::LEA || insn.op == ops::PUSH || insn.op == ops::POP
             || insn.op == ops::LEAVE;
+        // Upper halves that only v16 to v23 have, which its stubs store: if the interpreter is to do the instruction after all, all of
+        // the translation is put back as it was, what it checked, what it knows of MXCSR and the flags, and the state gets them.
+        let dirty = t.dirty;
+        let before = if dirty != 0 { Some(*t) } else { None };
         let mut good = instruction(t, &insn);
-        if dirty != 0 && (!good || t.stubs != stubs) {
-            // It may leave the block after all, so the state has to have the upper halves before it.
+        if dirty != 0 && !good {
+            if let Some(was) = before { *t = was; }
             t.back(mark, stubs);
-            t.uppers = uppers;
-            t.cleared = cleared;
-            t.dirty = dirty;
-            t.turn = turn;
             wide::keep(t);
             mark = t.c.here();
             t.at_place = NOWHERE;
