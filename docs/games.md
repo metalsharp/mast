@@ -2,8 +2,9 @@
 
 # Games and programs that were tried
 
-**What was started with Mast, and how far it came.** As of 29 December 2026, on one Mac: an M6 with 16 GB and macOS 27.4. Most of the games
-were started through Steam, and the owner of the project tested each to work, but for Portal with RTX.
+**What was started with Mast, and how far it came.** As of 1 January 2027, on one Mac: an M6 with 16 GB and macOS 27.4. Most of the games
+were started through Steam, and the owner of the project tested each to work, but for Portal with RTX. Those that say "players reported"
+were confirmed by people who play them, on their own Macs.
 
 > [!IMPORTANT]
 > **Mast is in early development. Expect bugs, crashes and games that don't run yet.** Another Mac or a later version of a
@@ -11,7 +12,7 @@ were started through Steam, and the owner of the project tested each to work, bu
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/games-state-dark.svg">
-  <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far 29 games came. Tested, and they work: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM (2016), Dead Cells, Combat Master, Overwatch 2, DREDGE, Goat Simulator, Rain World, Nidhogg 2, CONTROL Resonant, BeamNG.drive, PEAK, Ori and the Blind Forest, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste, DOOM Eternal, GTA V Enhanced, God of War Ragnarök, Marvel Rivals, Diablo II: Resurrected, ULTRAKILL, Transformers: Fall of Cybertron, Hogwarts Legacy. Doesn't start yet: Portal with RTX.">
+  <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far 35 games came. Tested, and they work: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM (2016), Dead Cells, Combat Master, Overwatch 2, DREDGE, Goat Simulator, Rain World, Nidhogg 2, CONTROL Resonant, BeamNG.drive, PEAK, Ori and the Blind Forest, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste, DOOM Eternal, GTA V Enhanced, God of War Ragnarök, Marvel Rivals, Diablo II: Resurrected, ULTRAKILL, Transformers: Fall of Cybertron, Hogwarts Legacy, Age of Empires IV, Diablo IV, FINAL FANTASY VII REMAKE, NieR:Automata, Hearts of Iron IV, Red Dead Redemption 2. Doesn't start yet: Portal with RTX.">
 </picture>
 
 | Sign | Means |
@@ -53,6 +54,12 @@ were started through Steam, and the owner of the project tested each to work, bu
 | Hogwarts Legacy | Direct3D 12 | ● | Played. A person also started it from Epic Games | Much slower on Mullion than on D3DMetal: a person with an M2 Max saw 7 frames a second against 43 |
 | Portal with RTX | Vulkan by RTX Remix, 32-bit | ○ | Stops at its start | The one game here that isn't proven yet. Needs ray tracing in Vulkan |
 | God of War Ragnarök | Direct3D 12 | ● | Played, with DLSS, at about 48 frames a second | |
+| Red Dead Redemption 2 | Vulkan or Direct3D 12 | ● | Played, started from Steam through the Rockstar Games Launcher, which signs in first | |
+| Age of Empires IV | Direct3D 12 | ● | Played, as players reported | |
+| Diablo IV | Direct3D 12 | ● | Played through Battle.net, as players reported: on an M4 Max, 24 minutes without a crash, about 28–30 frames a second on D3DMetal and 10–20 on Mullion | Mullion stalls for seconds after portals |
+| FINAL FANTASY VII REMAKE INTERGRADE | Direct3D 12 | ● | Played, as players reported | |
+| NieR:Automata | Direct3D 11 | ● | Played, as players reported | |
+| Hearts of Iron IV | Direct3D | ● | Played, as players reported | |
 
 Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that kind.
 
@@ -61,9 +68,9 @@ Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that ki
 | Launcher | | What was seen |
 | --- | :-: | --- |
 | Steam | ● | Installs, updates, signs in, shows the library, starts games |
-| Rockstar Games | ● | Signs in and starts GTA V Enhanced |
+| Rockstar Games | ● | Signs in and starts GTA V Enhanced and Red Dead Redemption 2 |
 | Epic Games | ● | Signs in, stays signed in, and starts Hogwarts Legacy, as a person reported |
-| Battle.net | ● | Signs in, stays signed in, installs and starts Diablo II: Resurrected |
+| Battle.net | ● | Signs in, stays signed in, installs and starts Diablo II: Resurrected, and starts Diablo IV, as players reported |
 | Ubisoft Connect | ◐ | Installs, and shows its login. Nobody has signed in |
 
 ## Programs
