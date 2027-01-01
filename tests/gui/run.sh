@@ -136,11 +136,11 @@ keys_want="08:0E=8|2E:E053|0D:1C=13|09:0F=9|09:0F=9|1B:01=27|25:E04B|27:E04D|26:
 keys_want="$keys_want|70:3B|71:3C|72:3D|73:3E|74:3F|75:40|76:41|77:42|78:43|79:44|7A:57|7B:58"
 keys_want="$keys_want|60:52=48|61:4F=49|62:50=50|63:51=51|64:4B=52|65:4C=53|66:4D=54|67:47=55|68:48=56|69:49=57|6E:53=46|6A:37=42|6B:4E=43|6D:4A=45|6F:E035=47|0D:E01C=13|90:45"
 { echo "window Keys"; echo "wait 300"
-  for k in backspace delete enter tab shift+tab escape left right up down home end pageup pagedown help f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 kp0 kp1 kp2 kp3 kp4 kp5 kp6 kp7 kp8 kp9 kp. 'kp*' kp+ kp- kp/ kpenter clear 1 a z; do echo "key mac+$k"; done; } > "$out/keys.script"
+  for k in backspace delete enter tab shift+tab escape left right up down home end pageup pagedown help f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 kp0 kp1 kp2 kp3 kp4 kp5 kp6 kp7 kp8 kp9 kp. 'kp*' kp+ kp- kp/ kpenter clear 1 a; do echo "key mac+$k"; done; echo "compose ni'hao 你好"; echo "key mac+z"; } > "$out/keys.script"
 for c in x86_64 i686; do
   $c-w64-mingw32-gcc -O1 -Wall "$here/keys.c" -o "$out/program/keys-$c.exe"
   got=$(MAST_INPUT_SCRIPT="$PWD/$out/keys.script" MAST_CONTAINERS="$PWD/$out/containers" timeout 60 "$mast" run "$out/program/keys-$c.exe" 2> /dev/null | tr -d '\r')
-  [ "$got" = "|$keys_want|31:02=49|41:1E=975A:2C=122" ] || { echo "FAIL: the Mac's keys, $c: $got"; code=$((code + 1)); }
+  [ "$got" = "|$keys_want|31:02=49|41:1E=97|4F6000E7:00=63|597D00E7:00=635A:2C=122" ] || { echo "FAIL: the Mac's keys, $c: $got"; code=$((code + 1)); }
 done
 # What a person does to a window beside typing: each step waits for the program's word on the one before it.
 for c in x86_64 i686; do

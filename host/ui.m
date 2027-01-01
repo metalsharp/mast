@@ -611,7 +611,22 @@ static void hold_pointer(void) {
     }
     confined = in;
 }
-@interface MastWindowView : NSView { @public int slot; NSEventModifierFlags last; } @end
+@interface MastWindowView : NSView <NSTextInputClient> { @public int slot; NSEventModifierFlags last; NSMutableAttributedString *marked; BOOL composed; NSEvent *pressed; } @end
+// The Mac's input methods, as Pinyin, Kotoeri or Rime: one of them is chosen in the menu bar, not a keyboard layout alone. What they make
+// goes to the program as characters, see insertText, and the keys that made it not as keys, as with Windows' own input methods. Not for
+// a game that fills the screen or reads the keyboard itself, where each key is what it is.
+static BOOL composing(NSEvent *e) {
+    if (plays(e) || ([e modifierFlags] & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) return NO;
+    TISInputSourceRef now = TISCopyCurrentKeyboardInputSource();
+    if (!now) return NO;
+    CFStringRef type = TISGetInputSourceProperty(now, kTISPropertyInputSourceType);
+    BOOL method = type && (CFEqual(type, kTISTypeKeyboardInputMode) || CFEqual(type, kTISTypeKeyboardInputMethodModeEnabled)
+        || CFEqual(type, kTISTypeKeyboardInputMethodWithoutModes));
+    CFRelease(now);
+    return method;
+}
+// The keys that an input method took, whose letting go the program doesn't hear either.
+static uint8_t composed_keys[128];
 // Another program has the keyboard now, or this one again (`front`). The Mac doesn't tell a program behind others when a key is let go: all that
 // are down count as let go, for the runtime, for the engines, and for what flagsChanged compares with. On the main thread, which
 // doesn't hold the runtime's lock here: to_runtime takes it for the event and waits for nothing with it.
@@ -717,6 +732,17 @@ static void keys_elsewhere(BOOL front, uint64_t caps) {
 }
 - (void)key:(NSEvent *)e down:(BOOL)down {
     if (not_the_script(down)) return;
+    unsigned code = [e keyCode];
+    if (!down && code < 128 && composed_keys[code]) { composed_keys[code] = 0; return; }
+    // While the input method has text that isn't typed yet, each key is its own; otherwise one that it doesn't take, as an arrow, is the
+    // program's as usual.
+    if (down && ([marked length] || composing(e))) {
+        composed = NO;
+        pressed = [marked length] ? nil : e;
+        [self interpretKeyEvents:@[e]];
+        pressed = nil;
+        if (composed) { if (code < 128) composed_keys[code] = 1; return; }
+    }
     if (shortcut(e, down, ^(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
         mast_input_key(a & 0xFFFF, a >> 16 & 0x1FF, b != 0, b == 2);
         to_runtime(EV_KEY, slots[slot].id, a, b, c, d);
@@ -729,6 +755,40 @@ static void keys_elsewhere(BOOL front, uint64_t caps) {
 }
 - (void)keyDown:(NSEvent *)e { [self key:e down:YES]; }
 - (void)keyUp:(NSEvent *)e { [self key:e down:NO]; }
+// NSTextInputClient, for the input methods. The text goes to the program a character at a time as VK_PACKET, as SendInput's
+// KEYEVENTF_UNICODE does, and TranslateMessage makes WM_CHAR of each. The text being composed isn't the program's: the Mac shows it
+// in the input method's own window.
+- (void)insertText:(id)text replacementRange:(NSRange)range {
+    NSString *t = [text isKindOfClass:[NSAttributedString class]] ? [text string] : text;
+    // The key's own character, with nothing composed before, as a method in its Latin mode types: the program's, as a key.
+    if (pressed && [t isEqualToString:[pressed characters]]) return;
+    [marked release]; marked = nil;
+    composed = YES;
+    for (NSUInteger i = 0; i < [t length]; i++) {
+        uint64_t unit = [t characterAtIndex:i];
+        to_runtime(EV_KEY, slots[slot].id, 0xE7, 1, unit, 0);
+        to_runtime(EV_KEY, slots[slot].id, 0xE7, 0, unit, 0);
+    }
+}
+- (void)setMarkedText:(id)text selectedRange:(NSRange)selected replacementRange:(NSRange)range {
+    [marked release];
+    marked = [text isKindOfClass:[NSAttributedString class]] ? [text mutableCopy] : [[NSMutableAttributedString alloc] initWithString:text];
+    composed = YES;
+}
+- (void)unmarkText { [marked release]; marked = nil; }
+- (BOOL)hasMarkedText { return [marked length] != 0; }
+- (NSRange)markedRange { return [marked length] ? NSMakeRange(0, [marked length]) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)selectedRange { return NSMakeRange([marked length], 0); }
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actual { return nil; }
+- (NSUInteger)characterIndexForPoint:(NSPoint)point { return NSNotFound; }
+// Where the input method's window goes: the window's bottom left, as Mast doesn't know where the program's caret is.
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actual {
+    NSRect r = NSMakeRect(0, [self bounds].size.height - 20, 1, 20);
+    return [[self window] convertRectToScreen:[self convertRect:r toView:nil]];
+}
+// A key that the input method gives back, as Return or an arrow with nothing composed: the program's, as a key.
+- (void)doCommandBySelector:(SEL)selector { composed = NO; }
 - (void)flagsChanged:(NSEvent *)e {
     NSEventModifierFlags f = [e modifierFlags], changed = f ^ last;
     last = f;
@@ -1731,6 +1791,24 @@ static void *run_script(void *arg) {
                 script_press(vk, scan, c == '\n' ? 13 : c, shift ? 1 : 0);
             }
         } else if (!strcmp(line, "key")) ok = script_named_key(rest);
+        // What an input method does, as the Mac's Pinyin: it shows `marked` as it is composed, and then types `typed` (UTF-8).
+        else if (!strcmp(line, "compose")) {
+            char *typed = strchr(rest, ' ');
+            ok = typed && script_slot >= 0;
+            if (ok) {
+                *typed++ = 0;
+                NSString *m = [NSString stringWithUTF8String:rest], *t = [NSString stringWithUTF8String:typed];
+                int slot = script_slot;
+                on_main(^{
+                    script_own = YES;
+                    MastWindowView *v = (MastWindowView *)slots[slot].view;
+                    [v setMarkedText:m selectedRange:NSMakeRange([m length], 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+                    [v insertText:t replacementRange:NSMakeRange(NSNotFound, 0)];
+                    script_own = NO;
+                });
+                usleep(100000);
+            }
+        }
         else if (!strcmp(line, "hold")) { script_holds = YES; ok = script_named_key(rest); script_holds = NO; }
         else if (!strcmp(line, "power")) { uint64_t what = strtoull(rest, NULL, 0); on_main(^{ to_runtime(EV_POWER, 0, what, 0, 0, 0); if (what == 0x12) to_runtime(EV_POWER, 0, 7, 0, 0, 0); }); }
         else if (!strcmp(line, "out") || !strcmp(line, "size")) {
