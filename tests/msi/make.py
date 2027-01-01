@@ -216,17 +216,20 @@ def package(folder, name, number, version, dlls, more_actions=(), more_steps=(),
         open(os.path.join(folder, name + '.cab'), 'wb').write(cab)
     if dialogs:
         c = [('Dialog_', s(72, KEY)), ('Control', s(50, KEY)), ('Type', s(20)), ('X', I2), ('Y', I2), ('Width', I2), ('Height', I2), ('Attributes', I4 | NULL), ('Property', s(50, NULL)), ('Text', s(0, NULL)), ('Control_Next', s(50, NULL)), ('Help', s(50, NULL))]
-        tables['InstallUISequence'] = sequence([['CostInitialize', None, 800], ['FileCost', None, 900], ['CostFinalize', None, 1000], ['First', 'NOT Installed', 1100], ['Progress', None, 1200], ['ExecuteAction', None, 1300], ['Last', None, -1], ['Stopped', None, -2], ['Stopped', None, -3]][:-1])
+        tables['InstallUISequence'] = sequence([['CostInitialize', None, 800], ['FileCost', None, 900], ['CostFinalize', None, 1000], ['Prepare', None, 1050], ['First', 'NOT Installed', 1100], ['Progress', None, 1200], ['ExecuteAction', None, 1300], ['Last', None, -1], ['Stopped', None, -2], ['Stopped', None, -3]][:-1])
         tables['Dialog'] = ([('Dialog', s(72, KEY)), ('HCentering', I2), ('VCentering', I2), ('Width', I2), ('Height', I2), ('Attributes', I4 | NULL), ('Title', s(128, NULL)), ('Control_First', s(50)), ('Control_Default', s(50, NULL)), ('Control_Cancel', s(50, NULL))], [
             ['First', 50, 50, 260, 150, 3, '[ProductName] first', 'Name', 'Next', 'Cancel'], ['Second', 50, 50, 260, 150, 3, '[ProductName] second', 'Install', 'Install', 'Cancel'],
             ['Progress', 50, 50, 260, 100, 1, '[ProductName] progress', 'Cancel', 'Cancel', 'Cancel'], ['Last', 50, 50, 260, 100, 3, '[ProductName] last', 'Finish', 'Finish', 'Finish'],
-            ['Stopped', 50, 50, 260, 100, 3, '[ProductName] stopped', 'Finish', 'Finish', 'Finish'], ['Sure', 50, 50, 200, 80, 3, '[ProductName] sure', 'No', 'No', 'No']])
+            ['Stopped', 50, 50, 260, 100, 3, '[ProductName] stopped', 'Finish', 'Finish', 'Finish'], ['Sure', 50, 50, 200, 80, 3, '[ProductName] sure', 'No', 'No', 'No'],
+            # Modeless, as WiX's PrepareDlg: First, which hasn't KeepModeless, destroys it.
+            ['Prepare', 50, 50, 260, 100, 1, '[ProductName] prepare', 'Wait', None, None]])
         def buttons(d, names): return [[d, n, 'PushButton', 10 + 62 * i, 125 if d in ('First', 'Second') else 60, 56, 17, 3, None, '&' + n, names[(i + 1) % len(names)], None] for i, n in enumerate(names)]
         tables['Control'] = (c, [['First', 'Label', 'Text', 10, 10, 200, 12, 3, None, '{\\Big}What shall it say?', None, None], ['First', 'Name', 'Edit', 10, 30, 200, 16, 3, 'GREETING', '{40}', 'More', None],
             ['First', 'More', 'CheckBox', 10, 52, 200, 14, 3, 'WITHEXTRA', 'With the &extra', 'Choice', None], ['First', 'Choice', 'RadioButtonGroup', 10, 70, 200, 40, 3, 'CHOICE', None, 'Next', None]]
             + buttons('First', ['Next', 'Cancel'])[:1] + [['First', 'Cancel', 'PushButton', 72, 125, 56, 17, 3, None, '&Cancel', 'Name', None]]
             + [['Second', 'Label', 'Text', 10, 10, 240, 40, 3, None, 'It says [GREETING] and [CHOICE].', None, None], ['Second', 'Tree', 'SelectionTree', 10, 50, 240, 60, 3, 'PICKED', None, 'Install', None]]
             + buttons('Second', ['Install', 'Back', 'Cancel']) + [['Progress', 'Label', 'Text', 10, 10, 240, 12, 3, None, None, None, None], ['Progress', 'Bar', 'ProgressBar', 10, 30, 240, 12, 1, None, None, None, None]]
+            + [['Prepare', 'Wait', 'Text', 10, 10, 240, 12, 3, None, 'Please wait', None, None]]
             + buttons('Progress', ['Cancel']) + buttons('Last', ['Finish']) + buttons('Stopped', ['Finish']) + buttons('Sure', ['Yes', 'No']))
         tables['RadioButton'] = ([('Property', s(72, KEY)), ('Order', I2 | KEY), ('Value', s(64)), ('X', I2), ('Y', I2), ('Width', I2), ('Height', I2), ('Text', s(64, NULL)), ('Help', s(50, NULL))],
             [['CHOICE', 1, 'a', 0, 0, 200, 14, 'The &first', None], ['CHOICE', 2, 'b', 0, 16, 200, 14, 'The &second', None]])

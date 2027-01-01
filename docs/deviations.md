@@ -68,6 +68,7 @@ Most have one of three reasons:
 
 | What | What the page says | What Mast does | Why |
 | --- | --- | --- | --- |
+| `SetNamedSecurityInfo` and `SetSecurityInfo` with a DACL whose header is all zeros | `pDacl` is a DACL, which `IsValidAcl` checks by its revision and size | It counts as an empty DACL | WiX's Burn passes one, with `UNPROTECTED_DACL_SECURITY_INFORMATION`, to have a file it caches inherit its folder's permissions, and installs on Windows (the Paradox Launcher's installer) |
 | Assemblies side by side | A DLL is taken from `WinSxS` only if a manifest names its assembly | It is also taken, of the newest version, without a manifest: the Visual C++ runtimes of 2005 and 2008 before Mast's own, anything else once nothing else has the name. `FindActCtxSectionString` says the same | A game finds the C++ library that its redistributable installed |
 | A bare copy of a Visual C++ runtime of 2005 or 2008 beside a program | It ends the program with "R6034": only an installed one, or one with its manifest beside it, runs | Mast installs the copy in the container's `WinSxS` and takes it from there | Games bring them so, and count on a setup that ran before |
 | The `WNet` functions | Network connections | No network and no connections | The Mac mounts shares itself |

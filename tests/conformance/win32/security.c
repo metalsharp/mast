@@ -56,6 +56,10 @@ static void descriptors(void) {
     u8 system[16]; n = sizeof system; CreateWellKnownSid(22, 0, system, &n);
     FOR(SetNamedSecurityInfoA); CASE("SYSTEM as the owner, by a user"); IS("result", SetNamedSecurityInfoA("C:\\Windows\\Temp", 1, 1, system, 0, 0, 0), 1307);
     CASE("an owner without OWNER_SECURITY_INFORMATION"); IS("result", SetNamedSecurityInfoA("C:\\Windows\\Temp", 1, 0, system, 0, 0, 0), 0);
+    // A DACL of zeros, to inherit the folder's ACEs, as WiX's Burn sets on the files that it caches; and one that isn't valid.
+    u8 zeros[8] = {0}, broken[8] = {2, 0, 4, 0, 1, 0, 0, 0};
+    CASE("UNPROTECTED_DACL_SECURITY_INFORMATION with a DACL of zeros"); IS("result", SetNamedSecurityInfoA("C:\\Windows\\Temp", 1, 0x20000004, 0, 0, zeros, 0), 0);
+    CASE("a DACL whose size is too small"); IS("result", SetNamedSecurityInfoA("C:\\Windows\\Temp", 1, 4, 0, 0, broken, 0), 1336);
 }
 
 static void tokens(void) {

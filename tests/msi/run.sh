@@ -84,4 +84,6 @@ code=0
 MAST_INPUT_SCRIPT="$out/keys.txt" timeout 60 "$mast" run "$out/windows.msi" '/l*v' 'C:\log.txt' > "$out/windows.out" 2>&1 || code=$?
 box=$(echo "$out"/windows/*/)
 if [ $code = 0 ] && [ -e "$box/Program Files/Small Product/extra.txt" ] && LC_ALL=C tr -d '\0' < "$box/.mast.registry" | LC_ALL=C grep -a "Typed text" > /dev/null; then echo "dialogs: ok"; else bad dialogs "exit code $code"; fi
+# The modeless dialog before First went when First came.
+if grep -q '"Small Product prepare"' "$out/windows.out"; then bad "a modeless dialog" "it stayed under the next one"; else echo "modeless dialogs: ok"; fi
 [ "$failed" = 0 ] && echo "msi: passed" || { echo "msi: $failed failed"; exit 1; }
