@@ -173,7 +173,9 @@ const SR_PROTECTION: u64 = 192;
 const SR_DISCOVER: u64 = 200;
 /// Where bind put it, a sockaddr of the host's, or zeros.
 const SR_BOUND_AT: u64 = 208; // 32 bytes
-const SR_SIZE: u64 = 240;
+/// The polls of handles of \Device\Afd that wait for this socket, see `afd_poll`.
+const SR_POLLS: u64 = 240;
+const SR_SIZE: u64 = 248;
 
 // SR_FLAGS.
 const NONBLOCKING: u64 = 1;
@@ -187,6 +189,8 @@ const SHUT_RECEIVE: u64 = 128;
 const EXCLUSIVE: u64 = 256;
 /// The last connect failed, and nothing has told the program yet.
 const UNTOLD: u64 = 0x200;
+/// A handle of \Device\Afd: no socket, but what polls them, see `afd_poll`.
+const AFD: u64 = 0x400;
 /// connect began without waiting, and FD_CONNECT told of its end.
 const CONNECT_ASKED: u64 = 0x1000;
 const CONNECT_TOLD: u64 = 0x2000;
@@ -435,6 +439,7 @@ pub fn closed<S: Sys>(s: &S, o: u64) {
 fn end<S: Sys>(s: &S, o: u64) {
     let r = record(o);
     cancel_all(s, o, 0);
+    end_polls(s, o);
     unwatch(s, o);
     if peek(r + SR_EVENT) != 0 { object::release(s, peek(r + SR_EVENT)); poke(r + SR_EVENT, 0); }
     poke(r + SR_SELECTED, 0);
@@ -447,6 +452,8 @@ const CLOSE_KEY: u64 = 14 << 56;
 /// the thread that receives or accepts this way. The last of them ends the socket before this returns, so that its port is free: the
 /// Mac's close of a descriptor that another thread polls may never return.
 pub fn handle_closed<S: Sys>(s: &S, o: u64) {
+    // Windows cancels what a handle of \Device\Afd asked for when it closes.
+    if is_afd(o) { cancel_polls(s, o, 0); return; }
     let r = record(o);
     if r == 0 || peek(o + COUNT) != peek(r + SR_WAITING) { return; }
     set_flag(o, GONE);
@@ -626,6 +633,10 @@ const K_CONNECT: u64 = 4;
 const K_ACCEPT_DATA: u64 = 5;
 /// WSARecvMsg.
 const K_RECEIVE_MESSAGE: u64 = 6;
+/// IOCTL_AFD_POLL, in the queue of the socket that it polls: its Q_FILE is the handle of \Device\Afd's object, which it holds a
+/// reference to, Q_OTHER the socket, Q_FLAGS the events that it waits for, Q_BUFFER the IO_STATUS_BLOCK, Q_ADDRESS the
+/// AFD_POLL_INFO that gets the answer, Q_ADDRESS_SIZE the event, Q_SIZES the socket's handle and Q_COUNT the size of a handle.
+const K_POLL: u64 = 7;
 
 /// A record for `child::watch` of this kind is the waiter.
 pub const SOCKET_WAITER: u64 = 2;
@@ -714,6 +725,7 @@ fn finish_queued<S: Sys>(s: &S, _o: u64, q: u64, status: u64, count: u64, flags:
 fn cancel_all<S: Sys>(s: &S, o: u64, overlapped: u64) -> bool {
     let r = record(o);
     if r == 0 { return false; }
+    if is_afd(o) { return cancel_polls(s, o, overlapped); }
     let mut any = false;
     for queue in [SR_READS, SR_WRITES].iter() {
         let mut at = r + *queue;
@@ -759,6 +771,13 @@ fn wanted(o: u64) -> u64 {
     let mut events = 0u64;
     if peek(r + SR_READS) != 0 { events |= POLLIN; }
     if peek(r + SR_WRITES) != 0 { events |= POLLOUT; }
+    let mut p = peek(r + SR_POLLS);
+    while p != 0 {
+        let m = peek(p + Q_FLAGS);
+        if m & (AFD_RECEIVE | AFD_EXPEDITED | AFD_ACCEPT | AFD_DISCONNECT | AFD_ABORT) != 0 { events |= POLLIN; }
+        if m & (AFD_SEND | AFD_CONNECT_FAIL) != 0 { events |= POLLOUT; }
+        p = peek(p + Q_NEXT);
+    }
     let state = state_of(o);
     let selected = peek(r + SR_SELECTED) & (state >> ENABLED_SHIFT);
     // What is always so must not be waited for, or the waiter never sleeps: with something unread the descriptor stays
@@ -842,6 +861,7 @@ pub fn waiter(r: u64) -> u64 {
                 let r = record(o);
                 poke(r + SR_WATCHED, peek(r + SR_WATCHED) & !(if read { POLLIN } else { POLLOUT }));
                 if read { serve_reads(&s, o); } else { serve_writes(&s, o); }
+                serve_polls(&s, o);
                 if record(o) != 0 {
                     check_events(&s, o);
                     let _ = watch(&s, o);
@@ -947,6 +967,145 @@ fn total(buffers: u64, count: u64) -> u64 {
     let mut i = 0u64;
     while i < count { n += peek32(buffers + 16 * i); i += 1; }
     n
+}
+
+// Handles of \Device\Afd, which poll sockets: wepoll's and libuv's way to epoll on Windows, and so libzmq's and Node's. Microsoft
+// doesn't document IOCTL_AFD_POLL. Its code, AFD_POLL_INFO and the events' bits are as the open source of wepoll and libuv has them
+// and as the programs were seen to call it, which the owner allowed on 31 December 2026 (CLEANROOM.md). A poll asks for the events
+// of one socket and ends, through the handle's port, when one of them holds: at once if one does already.
+
+pub const IOCTL_AFD_POLL: u64 = 0x12024;
+const AFD_RECEIVE: u64 = 1;
+const AFD_EXPEDITED: u64 = 2;
+const AFD_SEND: u64 = 4;
+const AFD_DISCONNECT: u64 = 8;
+const AFD_ABORT: u64 = 0x10;
+const AFD_LOCAL_CLOSE: u64 = 0x20;
+const AFD_ACCEPT: u64 = 0x80;
+const AFD_CONNECT_FAIL: u64 = 0x100;
+
+/// NtCreateFile of \Device\Afd, or a name below it: a handle that polls sockets.
+pub fn open_afd<S: Sys>(s: &S) -> Result<u64, u64> {
+    let o = socket_object(s, 0xFFFFFFFFFFFFFFFF, 0, 0, 0, AFD);
+    match object::open(s, o) { Ok(h) => Ok(h), Err(_) => { object::release(s, o); Err(INSUFFICIENT_RESOURCES) } }
+}
+pub fn is_afd(o: u64) -> bool { is_socket(o) && record(o) != 0 && state_of(o) & AFD != 0 }
+
+/// The AFD_POLL_ events that hold for a socket now.
+fn afd_events<S: Sys>(s: &S, o: u64) -> u64 {
+    let r = record(o);
+    if r == 0 || fd(o) == 0xFFFFFFFFFFFFFFFF || state_of(o) & GONE != 0 { return AFD_LOCAL_CLOSE; }
+    if settle_connect(s, o) { return 0; }
+    let state = state_of(o);
+    let stream = peek(r + SR_TYPE) == 1;
+    if state & FAILED != 0 && state & CONNECTED == 0 { return AFD_CONNECT_FAIL; }
+    let ready = wait_for(s, fd(o), POLLIN | POLLOUT | POLLPRI, 0).unwrap_or(0);
+    if state & LISTENING != 0 { return if ready & POLLIN != 0 { AFD_ACCEPT } else { 0 }; }
+    // A stream that neither connected nor listens has nothing to tell.
+    if stream && state & CONNECTED == 0 { return 0; }
+    let mut e = 0u64;
+    if ready & POLLIN != 0 { if waiting_bytes(s, o) > 0 || !stream { e |= AFD_RECEIVE; } else { e |= AFD_DISCONNECT; } }
+    if ready & POLLERR != 0 { e |= AFD_ABORT; } else if ready & POLLHUP != 0 { e |= AFD_DISCONNECT; }
+    if urgent(ready) { e |= AFD_EXPEDITED; }
+    if ready & POLLOUT != 0 { e |= AFD_SEND; }
+    e
+}
+
+/// Writes a poll's answer to its AFD_POLL_INFO: one handle with its events, or none. How many bytes that is.
+fn afd_answer<S: Sys>(s: &S, at: u64, word: u64, h: u64, events: u64) -> Result<u64, Fault> {
+    if events == 0 { s.w32(at + 8, 0)?; return Ok(16); }
+    s.w32(at + 8, 1)?;
+    if word == 4 { s.w32(at + 16, h)?; } else { s.w64(at + 16, h)?; }
+    s.w32(at + 16 + word, events)?;
+    s.w32(at + 20 + word, 0)?;
+    Ok(16 + word + 8)
+}
+
+/// IOCTL_AFD_POLL on the handle of \Device\Afd whose object is `afd`: AFD_POLL_INFO is a LARGE_INTEGER timeout, the count of
+/// handles and whether it is exclusive, and for each handle the socket, its events and a status. Partial: one socket a poll, which
+/// is what wepoll and libuv ask, and a timeout other than 0 waits as long as it takes.
+pub fn afd_poll<S: Sys>(s: &S, afd: u64, event: u64, context: u64, io: u64, input: u64, input_size: u64, output: u64, output_size: u64) -> Answer {
+    let word = s.word(input);
+    if input_size < 24 + word || output_size < 24 + word { return crate::nt::io_done(s, afd, event, 0, context, io, INVALID_PARAMETER, 0); }
+    let timeout = s.r64(input)?;
+    if s.r32(input + 8)? != 1 { return crate::nt::io_done(s, afd, event, 0, context, io, INVALID_PARAMETER, 0); }
+    let h = if word == 4 { s.r32(input + 16)? } else { s.r64(input + 16)? };
+    let mask = s.r32(input + 16 + word)?;
+    let o = match socket_of(s, h) { Ok(o) => o, Err(_) => return crate::nt::io_done(s, afd, event, 0, context, io, INVALID_HANDLE, 0) };
+    if is_afd(o) { return crate::nt::io_done(s, afd, event, 0, context, io, INVALID_HANDLE, 0); }
+    let now = afd_events(s, o) & mask;
+    if now != 0 || timeout == 0 {
+        let n = afd_answer(s, output, word, h, now)?;
+        return crate::nt::io_done(s, afd, event, 0, context, io, SUCCESS, n);
+    }
+    let q = new_request(s, afd, K_POLL, context, 0);
+    poke(q + Q_OTHER, o);
+    poke(q + Q_FLAGS, mask);
+    poke(q + Q_BUFFER, io);
+    poke(q + Q_ADDRESS, output);
+    poke(q + Q_ADDRESS_SIZE, event);
+    poke(q + Q_SIZES, h);
+    poke(q + Q_COUNT, word);
+    let mut at = record(o) + SR_POLLS;
+    while peek(at) != 0 { at = peek(at) + Q_NEXT; }
+    poke(at, q);
+    if !watch(s, o) { poke(at, 0); give_back(q); return crate::nt::io_done(s, afd, event, 0, context, io, INSUFFICIENT_RESOURCES, 0); }
+    poke(afd + COUNT, peek(afd + COUNT) + 1);
+    crate::layout::set_result(s, io, PENDING, 0)?;
+    object::file_busy(afd);
+    Ok(PENDING)
+}
+
+/// A poll that waited ends: its answer, the IO_STATUS_BLOCK, the event and the packet of the port with its context.
+fn finish_poll<S: Sys>(s: &S, q: u64, status: u64, events: u64) {
+    let afd = peek(q + Q_FILE);
+    let n = if status == SUCCESS { afd_answer(s, peek(q + Q_ADDRESS), peek(q + Q_COUNT), peek(q + Q_SIZES), events).unwrap_or(0) } else { 0 };
+    let _ = crate::nt::io_ended(s, afd, peek(q + Q_ADDRESS_SIZE), 0, peek(q + Q_THREAD), peek(q + Q_OVERLAPPED), peek(q + Q_BUFFER), status, n);
+    object::release(s, afd);
+    give_back(q);
+}
+
+/// The polls of a socket whose events hold now end.
+fn serve_polls<S: Sys>(s: &S, o: u64) {
+    if record(o) == 0 || peek(record(o) + SR_POLLS) == 0 { return; }
+    let now = afd_events(s, o);
+    let mut at = record(o) + SR_POLLS;
+    while peek(at) != 0 {
+        let q = peek(at);
+        let got = now & peek(q + Q_FLAGS);
+        if got != 0 { poke(at, peek(q + Q_NEXT)); finish_poll(s, q, SUCCESS, got); } else { at = q + Q_NEXT; }
+    }
+}
+
+/// The socket closes: its polls end with AFD_POLL_LOCAL_CLOSE, or as cancelled if they didn't ask for it.
+fn end_polls<S: Sys>(s: &S, o: u64) {
+    let r = record(o);
+    while peek(r + SR_POLLS) != 0 {
+        let q = peek(r + SR_POLLS);
+        poke(r + SR_POLLS, peek(q + Q_NEXT));
+        if peek(q + Q_FLAGS) & AFD_LOCAL_CLOSE != 0 { finish_poll(s, q, SUCCESS, AFD_LOCAL_CLOSE); } else { finish_poll(s, q, CANCELLED, 0); }
+    }
+}
+
+/// NtCancelIoFileEx, CancelIoEx and the close of a handle of \Device\Afd: its polls with this IO_STATUS_BLOCK, or all, end as
+/// cancelled. Whether any did. A poll's socket is on the waiter's list while it waits.
+fn cancel_polls<S: Sys>(s: &S, afd: u64, io: u64) -> bool {
+    let mut any = false;
+    let mut o = s.p(SOCKET_LIST);
+    while o != 0 {
+        let r = record(o);
+        let mut at = r + SR_POLLS;
+        while peek(at) != 0 {
+            let q = peek(at);
+            if peek(q + Q_FILE) == afd && (io == 0 || peek(q + Q_BUFFER) == io) {
+                poke(at, peek(q + Q_NEXT));
+                finish_poll(s, q, CANCELLED, 0);
+                any = true;
+            } else { at = q + Q_NEXT; }
+        }
+        o = peek(r + SR_NEXT);
+    }
+    any
 }
 
 // WSAEventSelect's records.

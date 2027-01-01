@@ -13,7 +13,9 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <windows.h>
+#include <winternl.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1203,6 +1205,81 @@ static void buffers(void) {
     closesocket(a);
 }
 
+// Windows' AFD driver polls sockets as wepoll and libuv ask it (libzmq's poller, Node's): a handle of \\Device\\Afd, IOCTL_AFD_POLL on it
+// with one socket and the events wanted, and the answer through the handle's completion port. Its layout is as their open source has it.
+typedef struct { HANDLE handle; ULONG events; NTSTATUS status; } afd_handle_info;
+typedef struct { LARGE_INTEGER timeout; ULONG count; ULONG exclusive; afd_handle_info handles[1]; } afd_poll_info;
+enum { AFD_RECEIVE = 1, AFD_SEND = 4, AFD_DISCONNECT = 8, AFD_LOCAL_CLOSE = 0x20, AFD_ACCEPT = 0x80 };
+typedef NTSTATUS (NTAPI *create_file_t)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+typedef NTSTATUS (NTAPI *control_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, ULONG, void *, ULONG, void *, ULONG);
+typedef NTSTATUS (NTAPI *cancel_t)(HANDLE, IO_STATUS_BLOCK *, IO_STATUS_BLOCK *);
+static control_t afd_control;
+static NTSTATUS afd_ask(HANDLE afd, SOCKET socket, ULONG events, IO_STATUS_BLOCK *io, afd_poll_info *info) {
+    memset(info, 0, sizeof *info);
+    info->timeout.QuadPart = INT64_MAX;
+    info->count = 1;
+    info->handles[0].handle = (HANDLE)socket;
+    info->handles[0].events = events;
+    io->Status = STATUS_PENDING;
+    return afd_control(afd, NULL, NULL, io, io, 0x12024, info, sizeof *info, info, sizeof *info);
+}
+// The next packet of the port within `ms`: the IO_STATUS_BLOCK that it names, or NULL.
+static IO_STATUS_BLOCK *afd_packet(HANDLE port, DWORD ms) {
+    DWORD n; ULONG_PTR key; OVERLAPPED *o = NULL;
+    if (!GetQueuedCompletionStatus(port, &n, &key, &o, ms) && o == NULL) return NULL;
+    return (IO_STATUS_BLOCK *)o;
+}
+static void afd(void) {
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    create_file_t create = (create_file_t)(void *)GetProcAddress(nt, "NtCreateFile");
+    cancel_t cancel = (cancel_t)(void *)GetProcAddress(nt, "NtCancelIoFileEx");
+    afd_control = (control_t)(void *)GetProcAddress(nt, "NtDeviceIoControlFile");
+    CHECK(create && cancel && afd_control);
+    UNICODE_STRING name = { 32, 34, L"\\Device\\Afd\\Mast" };
+    OBJECT_ATTRIBUTES attributes = { .Length = sizeof attributes, .ObjectName = &name };
+    IO_STATUS_BLOCK opened, io, gone;
+    HANDLE h = NULL;
+    CHECK(create(&h, SYNCHRONIZE, &attributes, &opened, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, 0, NULL, 0) == 0 && h);
+    HANDLE port = CreateIoCompletionPort(h, NULL, 0, 0);
+    CHECK(port && SetFileCompletionNotificationModes(h, FILE_SKIP_SET_EVENT_ON_HANDLE));
+    SOCKET c, s;
+    CHECK(pair(AF_INET, &c, &s));
+    afd_poll_info info;
+    // Nothing to read yet: it waits, and ends when something comes.
+    CHECK(afd_ask(h, s, AFD_RECEIVE | AFD_LOCAL_CLOSE, &io, &info) == STATUS_PENDING && io.Status == STATUS_PENDING);
+    CHECK(afd_packet(port, 100) == NULL);
+    CHECK(send(c, "x", 1, 0) == 1);
+    CHECK(afd_packet(port, 5000) == &io && io.Status == 0 && info.count == 1 && info.handles[0].handle == (HANDLE)s && (info.handles[0].events & AFD_RECEIVE));
+    char b[4];
+    CHECK(recv(s, b, sizeof b, 0) == 1);
+    // What holds already ends at once, and the port hears of it too.
+    CHECK(afd_ask(h, c, AFD_SEND, &io, &info) == 0 && io.Status == 0 && info.count == 1 && info.handles[0].events == AFD_SEND);
+    CHECK(afd_packet(port, 5000) == &io);
+    // Cancelled by its IO_STATUS_BLOCK.
+    CHECK(afd_ask(h, s, AFD_ACCEPT, &io, &info) == STATUS_PENDING);
+    CHECK(cancel(h, &io, &gone) == 0);
+    CHECK(afd_packet(port, 5000) == &io && io.Status == (NTSTATUS)0xC0000120);
+    // The other end shuts: a disconnect.
+    CHECK(afd_ask(h, s, AFD_DISCONNECT | AFD_LOCAL_CLOSE, &io, &info) == STATUS_PENDING);
+    CHECK(!shutdown(c, SD_SEND));
+    CHECK(afd_packet(port, 5000) == &io && io.Status == 0 && info.count == 1 && (info.handles[0].events & AFD_DISCONNECT));
+    // The socket that it waits for closes.
+    CHECK(afd_ask(h, s, AFD_RECEIVE | AFD_LOCAL_CLOSE, &io, &info) == 0 || io.Status == STATUS_PENDING);
+    if (io.Status == 0) CHECK(afd_packet(port, 5000) == &io);
+    CHECK(afd_ask(h, c, AFD_RECEIVE | AFD_LOCAL_CLOSE, &io, &info) == STATUS_PENDING);
+    closesocket(c);
+    CHECK(afd_packet(port, 5000) == &io && io.Status == 0 && info.count == 1 && info.handles[0].events == AFD_LOCAL_CLOSE);
+    closesocket(s);
+    // The handle of \\Device\\Afd closes: what it waits for is cancelled.
+    CHECK(pair(AF_INET, &c, &s));
+    CHECK(afd_ask(h, s, AFD_RECEIVE, &io, &info) == STATUS_PENDING);
+    CloseHandle(h);
+    CHECK(afd_packet(port, 5000) == &io && io.Status == (NTSTATUS)0xC0000120);
+    closesocket(c);
+    closesocket(s);
+    CloseHandle(port);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 2 && !strcmp(argv[1], "child")) return child(argv);
@@ -1217,7 +1294,7 @@ int main(int argc, char **argv) {
     struct { const char *name; void (*run)(void); } checks[] = {
         {"streams", streams}, {"ipv6", ipv6}, {"nonblocking", nonblocking}, {"datagrams", datagrams}, {"closing", closing},
         {"sharing", sharing}, {"options", options}, {"overlapped", overlapped_port}, {"routines", routines_and_events},
-        {"extensions", extensions}, {"messages", messages}, {"files", files}, {"names", names}, {"lookups", lookups}, {"children", children}, {"woken", woken}, {"again", again}, {"buffers", buffers}, {"news", news}, {"adapters", adapters},
+        {"extensions", extensions}, {"messages", messages}, {"files", files}, {"names", names}, {"lookups", lookups}, {"children", children}, {"woken", woken}, {"again", again}, {"buffers", buffers}, {"afd", afd}, {"news", news}, {"adapters", adapters},
     };
     for (unsigned i = 0; i < sizeof checks / sizeof *checks; i++) {
         if (argc > 1 ? strcmp(argv[1], checks[i].name) : checks[i].run == news || checks[i].run == adapters) continue;

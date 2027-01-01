@@ -59,6 +59,10 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
 - The identifiers of the interfaces for spatial sound (`ISpatialAudioClient` and those that it leads to, in `bridges/audio/wasapi.hpp`) and
   the type library's of UI Automation: numbers that programs ask for, which Microsoft's pages don't print. The language model that wrote them
   knew them before. The interfaces' methods are from Microsoft's pages.
+- The poll of sockets through Windows' AFD driver, which Microsoft doesn't document: `\Device\Afd`, the code of IOCTL_AFD_POLL,
+  the layout of AFD_POLL_INFO and the bits of its events, as the open source of wepoll (BSD) and libuv (MIT) has them and as programs
+  that use them were seen to call it (the Glyph launcher's libzmq). wepoll and libuv are neither Wine nor ReactOS, though their
+  definitions may first have been worked out from ReactOS's. The owner allowed it on 31 December 2026 (`winsock::afd_poll`).
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 
