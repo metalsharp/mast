@@ -854,8 +854,9 @@ _x86_host_fill:
     FILL
     ret
 
-// x86_code_epoch(): how many times the code cache was collected, COLLECTIONS in the translator's record (see
-// `src/jit.rt`). Translated code that called the runtime is still there when this is what it was before the call.
+// x86_code_epoch(): CODE_EPOCH in the translator's record (see `src/jit.rt`), which changes with each collection and
+// each growth of the table of addresses. When it is what it was before a call to the runtime, the translated code is still
+// there and the thread's lookup mask is still right.
 .globl _x86_code_epoch
 _x86_code_epoch:
     adrp x0, _x86_translator@PAGE
