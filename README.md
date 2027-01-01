@@ -114,6 +114,9 @@ ___
 <a href="https://github.com/selimawn"><img src="https://github.com/selimawn.png?size=128" width="44" height="44" alt="selimawn" title="selimawn"></a>
 <a href="https://github.com/all3n1k"><img src="https://github.com/all3n1k.png?size=128" width="44" height="44" alt="all3n1k" title="all3n1k"></a>
 <a href="https://github.com/mathiash98"><img src="https://github.com/mathiash98.png?size=128" width="44" height="44" alt="mathiash98" title="mathiash98"></a>
+<a href="https://github.com/Sqhh99"><img src="https://github.com/Sqhh99.png?size=128" width="44" height="44" alt="Sqhh99" title="Sqhh99"></a>
+<a href="https://github.com/multision"><img src="https://github.com/multision.png?size=128" width="44" height="44" alt="multision" title="multision"></a>
+<a href="https://github.com/dartersfloss"><img src="https://github.com/dartersfloss.png?size=128" width="44" height="44" alt="dartersfloss" title="dartersfloss"></a>
 
 ___
 
