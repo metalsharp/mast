@@ -73,10 +73,11 @@ the C standard defines; the thunk checks errno and the rounding mode as Microsof
 - The tables of code pages and of character kinds are made by `tools/text-tables.py` from the Unicode Consortium's
   mapping tables and UnicodeData.txt, as Python has them.
 - Five of the root certificates in `host/microsoft-roots.h` are Microsoft's own files from its
-  [PKI repository](https://www.microsoft.com/pkiops/Docs/Repository.htm). The other two, DigiCert Assured ID Root CA and VeriSign
-  Universal Root Certification Authority, are DigiCert's files from its
+  [PKI repository](https://www.microsoft.com/pkiops/Docs/Repository.htm). Three, DigiCert Assured ID Root CA, VeriSign
+  Universal Root Certification Authority and VeriSign Class 3 Public Primary Certification Authority - G5, are DigiCert's files from its
   [list of roots](https://knowledge.digicert.com/general-information/digicert-trusted-root-authority-certificates), checked against
-  the fingerprints there. Mast trusts those two for signed programs and time stamps only.
+  the fingerprints there. Thawte Timestamping CA, which that list no longer has, is the file that Microsoft gives out to Windows for
+  it, named by its SHA-1. Mast trusts these four for signed programs and time stamps only.
 - `RtlInitUnicodeString` in `api-layer/m0` is a demonstration. No program gets it.
 
 ### Orders, ordinals and layouts

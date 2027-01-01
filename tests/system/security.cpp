@@ -687,9 +687,30 @@ static DWORD chain_errors(const unsigned char *der, DWORD n) {
     CertFreeCertificateContext(c);
     return errors;
 }
+// A time stamp of Symantec's, at the time that it was made: its authority goes on to Thawte Timestamping CA, which Windows trusts.
+static DWORD stamp_errors() {
+    PCCERT_CONTEXT c = CertCreateCertificateContext(X509_ASN_ENCODING, stamping_signer, sizeof stamping_signer);
+    HCERTSTORE more = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(more && CertAddEncodedCertificateToStore(more, X509_ASN_ENCODING, stamping_authority, sizeof stamping_authority, CERT_STORE_ADD_ALWAYS, NULL));
+    SYSTEMTIME st = { 2016, 1, 5, 15, 20, 37, 10, 0 };
+    FILETIME when;
+    SystemTimeToFileTime(&st, &when);
+    LPSTR stamping = (LPSTR)szOID_PKIX_KP_TIMESTAMP_SIGNING;
+    CERT_CHAIN_PARA para = { sizeof para };
+    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND; para.RequestedUsage.Usage.cUsageIdentifier = 1; para.RequestedUsage.Usage.rgpszUsageIdentifier = &stamping;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    CHECK(c && CertGetCertificateChain(NULL, c, &when, more, &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, NULL, &chain));
+    DWORD errors = chain ? chain->TrustStatus.dwErrorStatus : ~0u;
+    CHECK(chain && chain->rgpChain[0]->cElement == 3);
+    if (chain) CertFreeCertificateChain(chain);
+    if (more) CertCloseStore(more, 0);
+    CertFreeCertificateContext(c);
+    return errors;
+}
 static void signers() {
     IS(chain_errors(signing_authority, sizeof signing_authority), 0);
     IS(chain_errors(its_root, sizeof its_root), CERT_TRUST_IS_UNTRUSTED_ROOT);
+    IS(stamp_errors(), 0);
 }
 
 // Chains of the certificates that security.sh made: `errors` is what is wrong with one of a file, `policy` what the policy for a server says of
