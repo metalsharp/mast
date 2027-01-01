@@ -1186,6 +1186,7 @@ fn send_now<S: Sys>(s: &S, o: u64, buffers: u64, count: u64, flags: u64, to: u64
     let (host_to, host_size) = if to != 0 && !stream { to_host(s, to, to_size)? } else { (0, 0) };
     let whole = total(buffers, count);
     let mut sent = 0u64;
+    let mut grown = false;
     loop {
         match send_some(s, o, buffers, count, sent, flags, (host_to, host_size), control) {
             Ok(n) => {
@@ -1198,6 +1199,17 @@ fn send_now<S: Sys>(s: &S, o: u64, buffers: u64, count: u64, flags: u64, to: u64
                 // FD_WRITE is told again once it can send.
                 rearm(s, o, FD_WRITE);
                 if sent != 0 && state_of(o) & NONBLOCKING != 0 { return Ok(sent); }
+                // Winsock copies all of a send that starts while the socket is within its SO_SNDBUF quota, however large, and the
+                // send is done then: Microsoft's page "Design issues - Sending small data segments over TCP with Winsock". The
+                // host's buffer took a part, so the socket was within it: it grows by the rest, once, and the send goes on. A
+                // program may read what it sends itself only after the send (libzmq's pair of sockets sends 1 MB so).
+                if stream && sent != 0 && !grown {
+                    grown = true;
+                    if let Ok(size) = get_int(s, fd(o), SOL_SOCKET, 0x1001) {
+                        let want = size + (whole - sent);
+                        if set_int(s, fd(o), SOL_SOCKET, 0x1001, if want > 0x4000000 { 0x4000000 } else { want }).is_ok() { continue; }
+                    }
+                }
                 hold(s, o, POLLOUT, false)?;
             }
             Err(e) => return if sent != 0 { Ok(sent) } else { Err(wsa_error(e)) },

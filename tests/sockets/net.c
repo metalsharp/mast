@@ -61,6 +61,42 @@ static int quiet_for(DWORD ms) {
     GetProcessTimes(GetCurrentProcess(), &a, &b, &k[1], &u[1]);
     return (k[1].dwLowDateTime - k[0].dwLowDateTime) + (u[1].dwLowDateTime - u[0].dwLowDateTime) < ms * 10000 / 5;
 }
+// One thread sends 1 MB to the other end of its own pair, and reads it only then, as libzmq's pair of sockets does. Winsock
+// copies all of a send that starts within the socket's SO_SNDBUF quota. If the send never comes back, this says so and ends.
+static volatile LONG whole_sent;
+static DWORD WINAPI whole_watch(void *unused) {
+    Sleep(10000);
+    if (!whole_sent) { printf("  failed: a blocking send of 1 MB that nothing read yet never came back\n"); ExitProcess(1); }
+    return 0;
+}
+static void whole_send(void) {
+    // The pair as libzmq 4.3 makes it: a listener that may reuse its address, a writer without Nagle, and the accepted reader.
+    SOCKET l = WSASocketA(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    BOOL on = TRUE;
+    CHECK(l != INVALID_SOCKET && !setsockopt(l, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof on));
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int an = sizeof a;
+    CHECK(!bind(l, (struct sockaddr *)&a, an) && !getsockname(l, (struct sockaddr *)&a, &an) && !listen(l, 1));
+    SOCKET c = WSASocketA(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    CHECK(c != INVALID_SOCKET && !connect(c, (struct sockaddr *)&a, an));
+    CHECK(!setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (char *)&on, sizeof on));
+    SOCKET s = accept(l, NULL, NULL);
+    CHECK(s != INVALID_SOCKET);
+    closesocket(l);
+    int size = 1 << 20, got = 0, n;
+    char *b = calloc(1, size);
+    for (int i = 0; i < size; i++) b[i] = (char)(i * 7);
+    CloseHandle(CreateThread(NULL, 0, whole_watch, NULL, 0, NULL));
+    n = send(c, b, size, 0);
+    whole_sent = 1;
+    CHECK(n == size);
+    char *r = calloc(1, size);
+    while (got < size && (n = recv(s, r + got, size - got, 0)) > 0) got += n;
+    CHECK(got == size && !memcmp(b, r, size));
+    free(b); free(r);
+    closesocket(c);
+    closesocket(s);
+}
 static void streams(void) {
     SOCKET c, s;
     CHECK(pair(AF_INET, &c, &s));
@@ -92,6 +128,7 @@ static void streams(void) {
     c = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(connect(c, (struct sockaddr *)&a, n) == SOCKET_ERROR && WSAGetLastError() == WSAECONNREFUSED);
     closesocket(c);
+    whole_send();
 }
 
 static void ipv6(void) {
