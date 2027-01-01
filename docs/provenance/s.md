@@ -151,6 +151,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `SetAclInformation` | advapi32.dll | implemented | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-setaclinformation) | – | Waits | Waits |
 | `SetActivePwrScheme` | powrprof.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-setactivepwrscheme) | – | Waits | Waits |
 | `SetActiveWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setactivewindow) | – | Waits | Waits |
+| `SetAdapterIpAddress` | iphlpapi.dll | stub | `runtime/src/net_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setadapteripaddress) | – | Waits | Waits |
 | `SetAddrInfoExA` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-setaddrinfoexa) | – | Waits | Waits |
 | `SetAddrInfoExW` | ws2_32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-setaddrinfoexw) | – | Waits | Waits |
 | `SetArcDirection` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setarcdirection) | – | Waits | Waits |

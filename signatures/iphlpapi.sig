@@ -206,3 +206,7 @@ Icmp6ParseReplies u32(ptr,u32) stub 0 -
 module net_rest netioapi
 ConvertCompartmentGuidToId u32(ptr,ptr) stub 1168 -
 ConvertCompartmentIdToGuid u32(u32,ptr) stub 1168 -
+# Windows' iphlpapi.dll exports SetAdapterIpAddress without a page that documents it. Metal Gear Online 2's system.dll looks for it
+# with GetProcAddress before it lists the adapters, and stops with its error 5-1520-0400 when it isn't there; it wasn't seen to call it.
+# The five arguments are as it is commonly declared. It sets nothing: ERROR_NOT_SUPPORTED.
+SetAdapterIpAddress u32(str,i32,u32,u32,u32) stub 0x32 -
