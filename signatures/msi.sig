@@ -136,6 +136,10 @@ MsiLocateComponentW u32(wstr,ptr,ptr) @90 implemented
 MsiLocateComponentA u32(str,ptr,ptr) @89 implemented
 MsiProvideComponentW u32(ptr,wstr,wstr,u32,ptr,ptr) @107 partial
 MsiProvideComponentA u32(ptr,str,str,u32,ptr,ptr) @104 partial
+MsiInstallMissingComponentW u32(wstr,wstr,i32) @84 partial
+MsiInstallMissingComponentA u32(str,str,i32) @83 partial
+MsiInstallMissingFileW u32(wstr,wstr) @86 partial
+MsiInstallMissingFileA u32(str,str) @85 partial
 MsiProvideQualifiedComponentW u32(wstr,wstr,u32,ptr,ptr) @109 partial
 MsiProvideQualifiedComponentA u32(str,str,u32,ptr,ptr) @108 partial
 MsiEnumComponentQualifiersW u32(wstr,u32,ptr,ptr,ptr,ptr) @39 partial

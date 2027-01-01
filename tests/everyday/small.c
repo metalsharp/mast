@@ -64,6 +64,59 @@ static void snmp(void) {
     ((void (*)(int, const char *, ...))f(d, "SnmpUtilDbgPrint"))(1, "%d %d", 1, 2);
 }
 
+// What Adobe AIR's runtime (Brawlhalla) imports: msi.dll's number 84, urlmon.dll's CopyStgMedium and mscms.dll.
+typedef struct { IUnknownVtbl *v; LONG refs; } Counted;
+static HRESULT WINAPI counted_query(IUnknown *u, REFIID r, void **o) { (void)u; (void)r; *o = 0; return E_NOINTERFACE; }
+static ULONG WINAPI counted_add(IUnknown *u) { return ++((Counted *)u)->refs; }
+static ULONG WINAPI counted_release(IUnknown *u) { return --((Counted *)u)->refs; }
+static IUnknownVtbl counted_table = {counted_query, counted_add, counted_release};
+typedef struct { DWORD type; void *data; DWORD size; } Profile;
+static void air(void) {
+    const WCHAR *product = L"{00000000-0000-0000-0000-000000000001}";
+    UINT (WINAPI *missing)(LPCWSTR, LPCWSTR, int) = f("msi.dll", (const char *)84);
+    CHECK(missing == f("msi.dll", "MsiInstallMissingComponentW") && f("msi.dll", (const char *)83) == f("msi.dll", "MsiInstallMissingComponentA"));
+    CHECK(missing(product, L"{00000000-0000-0000-0000-000000000002}", 3) == 1605);
+    CHECK(CALL("msi.dll", UINT, MsiInstallMissingFileW, (LPCWSTR, LPCWSTR), product, L"a.dll") == 1605 && f("msi.dll", (const char *)86) == f("msi.dll", "MsiInstallMissingFileW"));
+
+    HRESULT (WINAPI *copy)(const STGMEDIUM *, STGMEDIUM *) = f("urlmon.dll", "CopyStgMedium");
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 5);
+    memcpy(GlobalLock(g), "abcd", 5);
+    GlobalUnlock(g);
+    Counted owner = {&counted_table, 1};
+    STGMEDIUM a = {0}, b = {0};
+    a.tymed = TYMED_HGLOBAL; a.hGlobal = g; a.pUnkForRelease = (IUnknown *)&owner;
+    CHECK(copy(&a, &b) == S_OK && b.tymed == TYMED_HGLOBAL && b.hGlobal && b.hGlobal != g && b.pUnkForRelease == (IUnknown *)&owner && owner.refs == 2);
+    CHECK(GlobalSize(b.hGlobal) >= 5 && !strcmp(GlobalLock(b.hGlobal), "abcd"));
+    GlobalUnlock(b.hGlobal);
+    GlobalFree(b.hGlobal); b.hGlobal = 0;
+    ReleaseStgMedium(&b);
+    CHECK(owner.refs == 1);
+    a.tymed = TYMED_FILE; a.lpszFileName = (LPOLESTR)L"C:\\a.txt"; a.pUnkForRelease = 0;
+    CHECK(copy(&a, &b) == S_OK && b.tymed == TYMED_FILE && b.lpszFileName != a.lpszFileName && !lstrcmpW(b.lpszFileName, L"C:\\a.txt") && !b.pUnkForRelease);
+    CoTaskMemFree(b.lpszFileName);
+    a.tymed = TYMED_ISTREAM; a.pstm = (IStream *)&owner;
+    CHECK(copy(&a, &b) == S_OK && b.pstm == (IStream *)&owner && owner.refs == 2);
+    CHECK(copy(0, &b) == E_POINTER && copy(&a, 0) == E_POINTER);
+
+    const char *d = "mscms.dll";
+    Profile srgb = {1, L"sRGB Color Space Profile.icm", sizeof L"sRGB Color Space Profile.icm"};
+    HANDLE p = CALL(d, HANDLE, OpenColorProfileW, (Profile *, DWORD, DWORD, DWORD), &srgb, 1, 1, 3);
+    CHECK(p && ERR(87, CALL(d, HANDLE, OpenColorProfileW, (Profile *, DWORD, DWORD, DWORD), 0, 1, 1, 3)));
+    LOGCOLORSPACEW space = {0x50534F43, 0x400, sizeof space, LCS_sRGB, LCS_GM_IMAGES};
+    HANDLE t = CALL(d, HANDLE, CreateColorTransformW, (LOGCOLORSPACEW *, HANDLE, HANDLE, DWORD), &space, p, 0, 0);
+    CHECK(t && ERR(87, CALL(d, HANDLE, CreateColorTransformW, (LOGCOLORSPACEW *, HANDLE, HANDLE, DWORD), &space, 0, 0, 0)));
+    BOOL (WINAPI *translate)(HANDLE, void *, DWORD, DWORD, DWORD, DWORD, void *, DWORD, DWORD, void *, LPARAM) = f(d, "TranslateBitmapBits");
+    BYTE quads[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, out[16] = {0};
+    // BM_xRGBQUADS 8 to BM_BGRTRIPLETS 4: two pixels of the first row of two, each row padded to 8 bytes.
+    CHECK(translate(t, quads, 8, 2, 2, 8, out, 4, 8, 0, 0) && !memcmp(out, "\3\2\1\7\6\5\0\0\13\12\11\17\16\15", 14));
+    memset(out, 0, sizeof out);
+    // To BM_xBGRQUADS 0x10 with a stride of its own, and the fourth byte kept.
+    CHECK(translate(t, quads, 8, 1, 2, 8, out, 0x10, 4, 0, 0) && !memcmp(out, "\3\2\1\4\13\12\11\14", 8));
+    CHECK(ERR(87, translate(t, quads, 0x201, 1, 1, 0, out, 8, 0, 0, 0)) && ERR(6, translate(p, quads, 8, 1, 1, 0, out, 8, 0, 0, 0)));
+    CHECK(CALL(d, BOOL, DeleteColorTransform, (HANDLE), t) && CALL(d, BOOL, CloseColorProfile, (HANDLE), p));
+    CHECK(ERR(6, CALL(d, BOOL, CloseColorProfile, (HANDLE), p)));
+}
+
 int main(void) {
     DWORD n, m; HANDLE h; HRESULT e; WCHAR w[300]; void *p;
     // Drivers: the file first, then that there is no such device. A 32-bit program can't install one on a 64-bit Windows.
@@ -133,6 +186,7 @@ int main(void) {
     CHECK(CALL("davclnt.dll", DWORD, NPGetCaps, (DWORD), 2) == 0x2E0000);
     CHECK(CALL("ksuser.dll", DWORD, KsCreatePin, (HANDLE, void *, DWORD, HANDLE *), BAD, w, 0, &h) == 6);
     snmp();
+    air();
 
     // What other DLLs have too.
     h = CALL("icmp.dll", HANDLE, IcmpCreateFile, (void));

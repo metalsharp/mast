@@ -128,6 +128,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `TransactNamedPipe` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/named_pipe.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-transactnamedpipe) | – | Waits | Waits |
 | `TranslateAcceleratorA` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translateacceleratora) | – | Waits | Waits |
 | `TranslateAcceleratorW` | user32.dll | implemented | `runtime/src/menu.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translateacceleratorw) | – | Waits | Waits |
+| `TranslateBitmapBits` | mscms.dll | partial | `runtime/src/mscms.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icm/nf-icm-translatebitmapbits) | – | Waits | Waits |
 | `TranslateCharsetInfo` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-translatecharsetinfo) | – | Waits | Waits |
 | `TranslateInfString` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-translateinfstring) | – | Waits | Waits |
 | `TranslateInfStringEx` | advpack.dll | implemented | `runtime/src/advpack.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/advpub/nf-advpub-translateinfstringex) | – | Waits | Waits |

@@ -2075,6 +2075,10 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `MsiGetTargetPathW` | msi.dll | implemented | `runtime/src/msi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msiquery/nf-msiquery-msigettargetpathw) | – | Waits | Waits |
 | `MsiGetUserInfoA` | msi.dll | implemented | `runtime/src/msi_product.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msigetuserinfoa) | – | Waits | Waits |
 | `MsiGetUserInfoW` | msi.dll | implemented | `runtime/src/msi_product.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msigetuserinfow) | – | Waits | Waits |
+| `MsiInstallMissingComponentA` | msi.dll | partial | `runtime/src/msi_product.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msiinstallmissingcomponenta) | – | Waits | Waits |
+| `MsiInstallMissingComponentW` | msi.dll | partial | `runtime/src/msi_product.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msiinstallmissingcomponentw) | – | Waits | Waits |
+| `MsiInstallMissingFileA` | msi.dll | partial | `runtime/src/msi_product.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msiinstallmissingfilea) | – | Waits | Waits |
+| `MsiInstallMissingFileW` | msi.dll | partial | `runtime/src/msi_product.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msiinstallmissingfilew) | – | Waits | Waits |
 | `MsiInstallProductA` | msi.dll | implemented | `runtime/src/msi_main.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msiinstallproducta) | – | Waits | Waits |
 | `MsiInstallProductW` | msi.dll | implemented | `runtime/src/msi_main.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msiinstallproductw) | – | Waits | Waits |
 | `MsiIsProductElevatedA` | msi.dll | implemented | `runtime/src/msi_product.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/msi/nf-msi-msiisproductelevateda) | – | Waits | Waits |

@@ -213,6 +213,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `DeleteAtom` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_atoms.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deleteatom) | – | Waits | Waits |
 | `DeleteBoundaryDescriptor` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/k_spaces.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/namespaceapi/nf-namespaceapi-deleteboundarydescriptor) | – | Waits | Waits |
 | `DeleteColorSpace` | gdi32.dll | stub | `runtime/src/gdi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-deletecolorspace) | – | Waits | Waits |
+| `DeleteColorTransform` | mscms.dll | implemented | `runtime/src/mscms.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icm/nf-icm-deletecolortransform) | – | Waits | Waits |
 | `DeleteDC` | gdi32.dll | implemented | `runtime/src/gdi.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-deletedc) | – | Waits | Waits |
 | `DeleteEnhMetaFile` | gdi32.dll | implemented | `runtime/src/metafile.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-deleteenhmetafile) | – | Waits | Waits |
 | `DeleteFiber` | kernelbase.dll, kernel32.dll | implemented | `runtime/src/fiber.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-deletefiber) | – | Waits | Waits |

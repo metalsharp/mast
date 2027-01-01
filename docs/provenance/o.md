@@ -164,6 +164,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `OpenBackupEventLogA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-openbackupeventloga) | – | Waits | Waits |
 | `OpenBackupEventLogW` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-openbackupeventlogw) | – | Waits | Waits |
 | `OpenClipboard` | user32.dll | implemented | `runtime/src/clipboard.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-openclipboard) | – | Waits | Waits |
+| `OpenColorProfileA` | mscms.dll | partial | `runtime/src/mscms.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icm/nf-icm-opencolorprofilea) | – | Waits | Waits |
+| `OpenColorProfileW` | mscms.dll | partial | `runtime/src/mscms.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/icm/nf-icm-opencolorprofilew) | – | Waits | Waits |
 | `OpenDesktopA` | user32.dll | implemented | `runtime/src/desktops.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-opendesktopa) | – | Waits | Waits |
 | `OpenDesktopW` | user32.dll | implemented | `runtime/src/desktops.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-opendesktopw) | – | Waits | Waits |
 | `OpenEncryptedFileRawA` | advapi32.dll | stub | `runtime/src/advapi_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-openencryptedfilerawa) | – | Waits | Waits |

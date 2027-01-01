@@ -1,0 +1,121 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! mscms.dll: the color management of the Windows Color System. Every profile is taken for sRGB, the Mac's own colors are
+//! matched to its screen by macOS when a window is drawn, so a transform changes no color: it moves a bitmap's pixels from one
+//! layout to another. Adobe AIR's runtime (Brawlhalla) imports it and ends without it.
+//!
+//! From Microsoft's pages of the functions, of PROFILE and of BMFORMAT. Partial: a profile's bytes aren't read, so one that
+//! isn't sRGB is treated as if it were; TranslateBitmapBits knows the layouts of 8 bits per channel of RGB (triplets and quads,
+//! in both orders) and not the others; the callback of its progress isn't called.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::state::*;
+
+const ERROR_INVALID_PARAMETER: u64 = 87;
+const ERROR_INVALID_HANDLE: u64 = 6;
+/// The first eight bytes of what a handle points to, which says what it is.
+const PROFILE: u64 = 0x666F725074736D4D;
+const TRANSFORM: u64 = 0x6D72665874736D4D;
+
+fn make<S: Sys>(s: &S, kind: u64) -> Answer {
+    let h = crate::shellapi::guest_alloc(s, 16);
+    if h == 0 { return fail(s, 8); }
+    s.w64(h, kind)?;
+    Ok(h)
+}
+fn is<S: Sys>(s: &S, h: u64, kind: u64) -> bool {
+    h != 0 && (h & 7) == 0 && match s.r64(h) { Ok(v) => v == kind, Err(_) => false }
+}
+fn end<S: Sys>(s: &S, h: u64, kind: u64) -> Answer {
+    if !is(s, h, kind) { return fail(s, ERROR_INVALID_HANDLE); }
+    s.w64(h, 0)?;
+    crate::shellapi::guest_free(s, h);
+    Ok(1)
+}
+
+/// OpenColorProfile: PROFILE has dwType 0 and pProfileData after it (8, or 4 in a 32-bit program). The profile isn't read.
+fn open<S: Sys>(s: &S, profile: u64) -> Answer {
+    if profile == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    if s.rp(s.part(profile, 8, 4))? == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    make(s, PROFILE)
+}
+pub fn OpenColorProfileW<S: Sys>(s: &S, profile: u64, _access: u64, _share: u64, _creation: u64) -> Answer { open(s, profile) }
+pub fn OpenColorProfileA<S: Sys>(s: &S, profile: u64, _access: u64, _share: u64, _creation: u64) -> Answer { open(s, profile) }
+pub fn CloseColorProfile<S: Sys>(s: &S, h: u64) -> Answer { end(s, h, PROFILE) }
+/// IsColorProfileValid: each profile is, as each is sRGB here.
+pub fn IsColorProfileValid<S: Sys>(s: &S, h: u64, valid: u64) -> Answer {
+    if !is(s, h, PROFILE) { return fail(s, ERROR_INVALID_HANDLE); }
+    if valid == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    s.w32(valid, 1)?;
+    Ok(1)
+}
+
+/// CreateColorTransform: the target profile may be NULL, the destination's must be one.
+fn transform<S: Sys>(s: &S, space: u64, to: u64, target: u64) -> Answer {
+    if space == 0 || !is(s, to, PROFILE) || (target != 0 && !is(s, target, PROFILE)) { return fail(s, ERROR_INVALID_PARAMETER); }
+    make(s, TRANSFORM)
+}
+pub fn CreateColorTransformW<S: Sys>(s: &S, space: u64, to: u64, target: u64, _flags: u64) -> Answer { transform(s, space, to, target) }
+pub fn CreateColorTransformA<S: Sys>(s: &S, space: u64, to: u64, target: u64, _flags: u64) -> Answer { transform(s, space, to, target) }
+/// CreateMultiProfileTransform: an array of profile handles, each of which has to be one.
+pub fn CreateMultiProfileTransform<S: Sys>(s: &S, profiles: u64, count: u64, _intents: u64, _intent_count: u64, _flags: u64, _cmm: u64) -> Answer {
+    let n = count & 0xFFFFFFFF;
+    if profiles == 0 || n == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let size = s.word(profiles);
+    let mut i = 0u64;
+    while i < n {
+        if !is(s, s.rp(profiles + size * i)?, PROFILE) { return fail(s, ERROR_INVALID_PARAMETER); }
+        i += 1;
+    }
+    make(s, TRANSFORM)
+}
+pub fn DeleteColorTransform<S: Sys>(s: &S, h: u64) -> Answer { end(s, h, TRANSFORM) }
+
+/// Bytes per pixel of a BMFORMAT and where its red, green and blue bytes are, or None. BM_RGBTRIPLETS 2 and BM_xRGBQUADS 8
+/// are laid out as RGBTRIPLE and RGBQUAD are, blue first; BM_BGRTRIPLETS 4 and BM_xBGRQUADS 0x10 have red first.
+fn layout(format: u64) -> Option<(u64, u64, u64)> {
+    match format & 0xFFFFFFFF {
+        2 => Some((3, 2, 0)),
+        4 => Some((3, 0, 2)),
+        8 => Some((4, 2, 0)),
+        0x10 => Some((4, 0, 2)),
+        _ => None,
+    }
+}
+/// A row's bytes: as given, or padded to whole DWORDs when 0.
+fn stride(given: u64, width: u64, size: u64) -> u64 {
+    let g = given & 0xFFFFFFFF;
+    if g != 0 { g } else { (width * size + 3) & !3 }
+}
+
+/// TranslateBitmapBits: the same colors in the output's layout. A quad's fourth byte, which the page says is ignored, is kept
+/// from an input of quads and 0 otherwise.
+pub fn TranslateBitmapBits<S: Sys>(s: &S, h: u64, from: u64, in_format: u64, width: u64, height: u64, in_stride: u64, to: u64, out_format: u64, out_stride: u64, _progress: u64, _data: u64) -> Answer {
+    if !is(s, h, TRANSFORM) { return fail(s, ERROR_INVALID_HANDLE); }
+    let Some((a, ar, ab)) = layout(in_format) else { return fail(s, ERROR_INVALID_PARAMETER); };
+    let Some((b, br, bb)) = layout(out_format) else { return fail(s, ERROR_INVALID_PARAMETER); };
+    if from == 0 || to == 0 { return fail(s, ERROR_INVALID_PARAMETER); }
+    let (w, rows) = (width & 0xFFFFFFFF, height & 0xFFFFFFFF);
+    if w == 0 || rows == 0 { return Ok(1); }
+    let (sa, sb) = (stride(in_stride, w, a), stride(out_stride, w, b));
+    let mut y = 0u64;
+    while y < rows {
+        let p = s.span(from + y * sa, w * a, READ)?;
+        let q = s.span(to + y * sb, w * b, WRITE)?;
+        let mut x = 0u64;
+        while x < w {
+            let (i, o) = (p + x * a, q + x * b);
+            let (r, g, bl) = (peek8(i + ar), peek8(i + 1), peek8(i + ab));
+            let extra = if a == 4 { peek8(i + 3) } else { 0 };
+            poke8(o + br, r);
+            poke8(o + 1, g);
+            poke8(o + bb, bl);
+            if b == 4 { poke8(o + 3, extra); }
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(1)
+}

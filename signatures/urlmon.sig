@@ -6,6 +6,9 @@ ObtainUserAgentString i32(u32,ptr,ptr) implemented https://learn.microsoft.com/e
 CoInternetSetFeatureEnabled i32(u32,u32,bool) implemented https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms537168(v=vs.85)
 CoInternetCreateSecurityManager i32(ptr,ptr,u32) stub 0x80004001 - https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms537133(v=vs.85)
 
+module dragdrop
+CopyStgMedium i32(ptr,ptr) implemented https://learn.microsoft.com/en-us/windows/win32/api/objidl/ns-objidl-ustgmedium-r1
+
 module urls
 URLDownloadToFileW i32(ptr,wstr,wstr,u32,ptr) implemented https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)
 URLDownloadToFileA i32(ptr,str,str,u32,ptr) implemented https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/ms775123(v=vs.85)
