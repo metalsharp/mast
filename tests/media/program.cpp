@@ -41,6 +41,13 @@ static void pictures_of(const wchar_t *name, REFGUID native) {
     DWORD stream, flags; LONGLONG at; IMFSample *s = NULL;
     // All of them, as NV12: which picture each is and its time.
     IS(set(r, VIDEO, MFVideoFormat_WMV3), MF_E_INVALIDMEDIATYPE); OK(set(r, VIDEO, MFVideoFormat_NV12)); OK(r->GetCurrentMediaType(VIDEO, &t)); OK(MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h)); CHECK(w == 320 && h == 240); UINT32 stride = 0; OK(t->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)); t->Release();
+    // The track's decoder puts out the reader's type, and has the settings that Unity reads and writes before it plays a video.
+    IMFTransform *d = NULL; IMFAttributes *set_of = NULL; OK(r->GetServiceForStream(VIDEO, GUID_NULL, IID_IMFTransform, (void **)&d));
+    OK(d->GetOutputCurrentType(0, &t)); OK(t->GetGUID(MF_MT_SUBTYPE, &g)); CHECK(g == MFVideoFormat_NV12); OK(MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h)); CHECK(w == 320 && h == 240); t->Release();
+    OK(d->GetInputCurrentType(0, &t)); OK(t->GetGUID(MF_MT_SUBTYPE, &g)); CHECK(g == native); t->Release();
+    OK(d->GetAttributes(&set_of)); UINT32 least = 0; OK(set_of->GetUINT32(MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, &least)); CHECK(least > 0); set_of->Release();
+    OK(d->GetOutputStreamAttributes(0, &set_of)); OK(set_of->SetUINT32(MF_SA_D3D11_BINDFLAGS, 8)); set_of->Release(); d->Release();
+    IS(r->GetServiceForStream(9, GUID_NULL, IID_IMFTransform, (void **)&d), MF_E_INVALIDSTREAMNUMBER); CHECK(!d);
     int n = 0;
     for (;; n++) {
         OK(r->ReadSample(VIDEO, 0, &stream, &flags, &at, &s)); if (flags & MF_SOURCE_READERF_ENDOFSTREAM) { CHECK(!s); break; }

@@ -59,6 +59,43 @@ private:
     }
 };
 
+// The decoder of a track, as GetServiceForStream gives it: what it puts out is the reader's current type for that track.
+// It decodes nothing of its own; the reader does that.
+class TrackDecoder final : public Object<IMFTransform> {
+    Ref<IMFSourceReader> reader;
+    DWORD stream;
+    Ref<IMFAttributes> store = new_attributes(), stream_store = new_attributes();
+public:
+    TrackDecoder(IMFSourceReader *r, DWORD s) : reader(Ref<IMFSourceReader>::share(r)), stream(s) {
+        store->SetUINT32(MF_SA_D3D11_AWARE, 1);
+        // The pool a program makes for the pictures: the reader keeps a picture or two of its own while the program has others.
+        store->SetUINT32(MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, 4);
+    }
+    HRESULT GetStreamLimits(Out<DWORD> a, Out<DWORD> b, Out<DWORD> c, Out<DWORD> d) override { if (!a || !b || !c || !d) return E_POINTER; *a = *b = *c = *d = 1; return S_OK; }
+    HRESULT GetStreamCount(Out<DWORD> a, Out<DWORD> b) override { if (!a || !b) return E_POINTER; *a = *b = 1; return S_OK; }
+    HRESULT GetStreamIDs(DWORD, mbi::out<DWORD, mbi::times(1)>, DWORD, mbi::out<DWORD, mbi::times(3)>) override { return E_NOTIMPL; }
+    HRESULT GetInputStreamInfo(DWORD id, mbi::out<uint32_t, mbi::fixed(6)>) override { return id ? MF_E_INVALIDSTREAMNUMBER : E_NOTIMPL; }
+    HRESULT GetOutputStreamInfo(DWORD id, mbi::out<uint32_t, mbi::fixed(3)>) override { return id ? MF_E_INVALIDSTREAMNUMBER : E_NOTIMPL; }
+    HRESULT GetAttributes(IMFAttributes **to) override { return lend(to, store); }
+    HRESULT GetInputStreamAttributes(DWORD id, IMFAttributes **) override { return id ? MF_E_INVALIDSTREAMNUMBER : E_NOTIMPL; }
+    HRESULT GetOutputStreamAttributes(DWORD id, IMFAttributes **to) override { return id ? MF_E_INVALIDSTREAMNUMBER : lend(to, stream_store); }
+    HRESULT DeleteInputStream(DWORD) override { return E_NOTIMPL; }
+    HRESULT AddInputStreams(DWORD, const DWORD *) override { return E_NOTIMPL; }
+    HRESULT GetInputAvailableType(DWORD id, DWORD n, IMFMediaType **to) override { return id ? MF_E_INVALIDSTREAMNUMBER : n ? MF_E_NO_MORE_TYPES : reader->GetNativeMediaType(stream, 0, to); }
+    HRESULT GetOutputAvailableType(DWORD id, DWORD n, IMFMediaType **to) override { return id ? MF_E_INVALIDSTREAMNUMBER : n ? MF_E_NO_MORE_TYPES : reader->GetCurrentMediaType(stream, to); }
+    HRESULT SetInputType(DWORD, IMFMediaType *, DWORD) override { return E_NOTIMPL; }
+    HRESULT SetOutputType(DWORD, IMFMediaType *, DWORD) override { return E_NOTIMPL; }
+    HRESULT GetInputCurrentType(DWORD id, IMFMediaType **to) override { return id ? MF_E_INVALIDSTREAMNUMBER : reader->GetNativeMediaType(stream, 0, to); }
+    HRESULT GetOutputCurrentType(DWORD id, IMFMediaType **to) override { return id ? MF_E_INVALIDSTREAMNUMBER : reader->GetCurrentMediaType(stream, to); }
+    HRESULT GetInputStatus(DWORD, Out<DWORD>) override { return E_NOTIMPL; }
+    HRESULT GetOutputStatus(Out<DWORD>) override { return E_NOTIMPL; }
+    HRESULT SetOutputBounds(int64_t, int64_t) override { return E_NOTIMPL; }
+    HRESULT ProcessEvent(DWORD, IMFMediaEvent *) override { return E_NOTIMPL; }
+    HRESULT ProcessMessage(DWORD, uintptr_t) override { return E_NOTIMPL; }
+    HRESULT ProcessInput(DWORD, IMFSample *, DWORD) override { return E_NOTIMPL; }
+    HRESULT ProcessOutput(DWORD, DWORD, mbi::io<TransformOutput, mbi::times(2)>, Out<DWORD>) override { return E_NOTIMPL; }
+};
+
 class Reader final : public Object<IMFSourceReaderEx> {
     std::shared_ptr<Feed> feed;
     Ref<IMFMediaSource> source;                 // shut down with the reader
@@ -285,7 +322,14 @@ public:
     HRESULT GetServiceForStream(DWORD stream, const GUID &service, const GUID &iid, mbi::any out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (stream != THE_SOURCE) return find(stream) < 0 ? MF_E_INVALIDSTREAMNUMBER : MF_E_UNSUPPORTED_SERVICE;
+        if (stream != THE_SOURCE) {
+            int i = find(stream);
+            if (i < 0) return MF_E_INVALIDSTREAMNUMBER;
+            // Nothing but the track's decoder answers for a track, and only for a track the reader decodes.
+            if (!(service == GUID_NULL) || !lanes[static_cast<size_t>(i)]->decode) return MF_E_UNSUPPORTED_SERVICE;
+            Ref<IMFTransform> decoder(new TrackDecoder(this, static_cast<DWORD>(i)));
+            return decoder->QueryInterface(iid, out);
+        }
         if (!source) return MF_E_UNSUPPORTED_SERVICE;
         if (service == GUID_NULL) return source->QueryInterface(iid, out);
         auto s = query<IMFGetService>(source);

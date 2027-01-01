@@ -1519,7 +1519,8 @@ runtime, with its attributes, types, samples and queues, and hands what plays fi
 What is there:
 
 - **Source reader** from a URL, a byte stream or a source, synchronous and with a callback: the file's own types, and PCM, float,
-  NV12, YUY2, RGB32 and ARGB32, with seeking, duration, the choice of streams and flush.
+  NV12, YUY2, RGB32 and ARGB32, with seeking, duration, the choice of streams and flush. A stream's decoder, as `GetServiceForStream`
+  gives it, tells its types and settings only; the reader decodes.
 - **Around it**: files and streams as byte streams, the source resolver, work queues and timers, the arithmetic of picture formats,
   and transforms that programs find by `MFTEnumEx`, `MFTEnum2` or by class: decoders of H.264, HEVC, AAC, MP3 and others, the color converter
   and the resampler. `MFCreateVideoSampleAllocatorEx` gives pools of samples, in system memory or as Direct3D 11 textures.
