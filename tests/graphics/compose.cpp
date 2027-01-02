@@ -218,6 +218,8 @@ int main(int argc, char **) {
     IDXGISwapChain1 *blue = chain(100, 100, 0, 0, 1, 1);
     Animation *slide; const Box left = { 0, 0, 50, 100 };
     NEED(d->NewAnimation(&slide));
+    LARGE_INTEGER begin; begin.QuadPart = 0x123456789LL;
+    IS(slide->SetAbsoluteBeginTime(begin), S_OK);
     IS(slide->AddCubic(0, 300, -280, 0, 0), S_OK); IS(slide->End(1, 20), S_OK);
     IS(v[4]->Content(blue), S_OK); IS(v[4]->AnimateX(slide), S_OK); IS(v[4]->Y(160), S_OK); IS(v[4]->ClipBy(left), S_OK);
     IS(root->Add(v[4], FALSE, NULL), S_OK);

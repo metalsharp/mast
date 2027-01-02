@@ -33,6 +33,8 @@ mkdir -p "$out/check"
 x86_64-w64-mingw32-gcc -shared "$here/check/helper.c" -o "$out/check/helper.dll"
 x86_64-w64-mingw32-gcc "$here/check/blocked.c" -L"$out/check" -lhelper -luser32 -o "$out/check/blocked.exe"
 mast=$framework/Helpers/mast
+# Not with what is installed in the containers of whoever runs this.
+export MAST_CONTAINERS="$PWD/$out/containers"
 code=0; "$mast" check "$out/check/blocked.exe" > "$out/check/report.txt" || code=$?
 grep -q "^absent      user32.dll UserHandleGrantAccess  in blocked.exe$" "$out/check/report.txt"
 grep -q "kernel32.dll GetTickCount64  in helper.dll$" "$out/check/report.txt"
@@ -59,7 +61,6 @@ grep -q "^absent      msvcp140.dll other  in narrow.exe$" "$out/check/narrow.txt
 [ "$(grep -c "^absent" "$out/check/narrow.txt")" = 1 ] && grep -q "Visual C++ Redistributable" "$out/check/narrow.txt"
 [ "$code" = 2 ] || { echo "mast check: narrow.exe: exit $code, not 2"; exit 1; }
 # What runs it in Terminal says which one it is and what has it, and asks nothing.
-export MAST_CONTAINERS="$PWD/$out/containers"
 code=0; "$mast" run "$out/check/narrow.exe" 2> "$out/check/run.txt" < /dev/null || code=$?
 [ "$code" = 53 ] && grep -q "msvcp140.dll is missing, which comes with Microsoft Visual C++ 2015-2022 (x86)" "$out/check/run.txt" || { echo "mast run: exit $code: $(cat "$out/check/run.txt")"; exit 1; }
 # Installed for every program, or in its own container, it is there.
