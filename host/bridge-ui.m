@@ -13,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include "host/bridge.h"
+#include "host/compose.h"
 #include "host/remote.h"
 #include "host/web.h"
 #include "include/mbi.h"
@@ -40,6 +41,10 @@ typedef struct Layer {
     uint64_t placed;                // the slot that it was put into
     BOOL gone;
     Listener *listeners;
+    NSView *composed[2];            // what DirectComposition shows in it, below and above its children, see `compose`
+    void *told[2];                  // and the list that this was made from
+    size_t told_size[2];
+    uint64_t shown_in;              // of a composition surface: the window that it is in, or 0
     struct Layer *next;
 } Layer;
 static Layer *layers;
@@ -47,6 +52,9 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_queue_t events;     // where the bridges' callbacks run, one at a time
 static char on_events;              // a key that this queue alone has
 
+// A composition surface has a number that no window has: theirs are even.
+#define SURFACE 0xDC000001u
+static BOOL is_surface(uint64_t h) { return ((uint32_t)h & 0xFF000001u) == SURFACE; }
 static Layer *layer_of(uint64_t hwnd) { for (Layer *l = layers; l; l = l->next) if (l->hwnd == (uint32_t)hwnd && !l->gone) return l; return NULL; }
 
 // In the order of host/ui.m's own work, which makes the windows.
@@ -68,6 +76,14 @@ static void on_main_and_wait(void (^work)(void)) {
 // Which view shows a layer is kept with the layer. The layer's delegate doesn't say it: AppKit leaves that of a layer that a
 // view was given empty.
 static char shown_by;
+// Above those, the layers of a tree of DirectComposition's visuals.
+@interface MastComposedView : NSView @end
+@implementation MastComposedView
+- (NSView *)hitTest:(NSPoint)at { return nil; }
+- (BOOL)acceptsFirstResponder { return NO; }
+@end
+static NSView *first_composed(NSView *in) { for (NSView *v in [in subviews]) if ([v isKindOfClass:[MastComposedView class]]) return v; return nil; }
+static void add_below_composed(NSView *to, NSView *host) { NSView *above = first_composed(to); if (above) [to addSubview:host positioned:NSWindowBelow relativeTo:above]; else [to addSubview:host]; }
 static MastLayerView *host_of(CAMetalLayer *layer) { return layer ? objc_getAssociatedObject(layer, &shown_by) : nil; }
 static void set_host(CAMetalLayer *layer, MastLayerView *host) { objc_setAssociatedObject(layer, &shown_by, host, OBJC_ASSOCIATION_ASSIGN); }
 @implementation MastLayerView
@@ -102,9 +118,9 @@ static void put(CAMetalLayer *layer, uint64_t slot, int64_t x, int64_t y, int64_
         [host setLayer:layer];
         [host setWantsLayer:YES];
         set_host(layer, host);
-        [view addSubview:host];
+        add_below_composed(view, host);
         [host release];
-    } else if ([host superview] != view) { [host retain]; [host removeFromSuperview]; [view addSubview:host]; [host release]; }
+    } else if ([host superview] != view) { [host retain]; [host removeFromSuperview]; add_below_composed(view, host); [host release]; }
     // What is seen in one that stays is as it was, in size too: with the screen the program gave back a mode that may have been larger than its window.
     if (!there || !mast_ui_stays(slot)) {
         fit(host, view, slot, x, y, w, h, visible);
@@ -149,6 +165,25 @@ static void place_view(NSView *page, const int64_t *n) {
     fclose(f);
 }
 
+// Gives the layers of a tree the place of their window's client area, whose pixels they count in.
+static void place_composed(NSView *host, const int64_t *n) {
+    NSView *view = n[WINDOW_FOREIGN] ? nil : mast_ui_view_of(n[WINDOW_SLOT]);
+    if (!view) { [host removeFromSuperview]; return; }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if ([host superview] != view) { [host retain]; [host removeFromSuperview]; [view addSubview:host]; [host release]; }
+    fit(host, view, n[WINDOW_SLOT], n[WINDOW_X], n[WINDOW_Y], n[WINDOW_WIDTH], n[WINDOW_HEIGHT], n[WINDOW_VISIBLE] != 0);
+    [host setAutoresizingMask:NSViewNotSizable];
+    double k, x, y;
+    mast_ui_fit(n[WINDOW_SLOT], &k, &x, &y);
+    CALayer *all = [[[host layer] sublayers] firstObject];
+    [all setAffineTransform:CGAffineTransformIdentity];
+    [all setBounds:CGRectMake(0, 0, n[WINDOW_WIDTH], n[WINDOW_HEIGHT])];
+    [all setPosition:CGPointZero];
+    [all setAffineTransform:CGAffineTransformMakeScale(k, k)];
+    [CATransaction commit];
+}
+
 // The same for a window that may be in one of another process, which shows the layer then.
 static void place_layer(uint64_t hwnd, CAMetalLayer *layer, const int64_t *n, BOOL was_foreign) {
     if (n[WINDOW_FOREIGN]) {
@@ -165,17 +200,18 @@ static void place_layer(uint64_t hwnd, CAMetalLayer *layer, const int64_t *n, BO
 int mast_bridge_draws_in(uint64_t slot) {
     int found = 0;
     pthread_mutex_lock(&lock);
-    for (Layer *l = layers; l && !found; l = l->next) found = l->layer && !l->gone && (uint64_t)l->last[WINDOW_SLOT] == slot;
+    for (Layer *l = layers; l && !found; l = l->next) found = (l->layer || l->composed[0] || l->composed[1]) && !l->gone && !is_surface(l->hwnd) && (uint64_t)l->last[WINDOW_SLOT] == slot;
     pthread_mutex_unlock(&lock);
     return found;
 }
 // host/ui.m, on the main thread: how the pictures lie in a window has changed.
 void mast_bridge_place_layers(uint64_t slot) {
-    struct { CAMetalLayer *layer; NSView *page; int64_t n[WINDOW_NUMBERS]; } found[16];
+    struct { CAMetalLayer *layer; NSView *page, *composed[2]; int64_t n[WINDOW_NUMBERS]; } found[16];
     int count = 0;
     pthread_mutex_lock(&lock);
-    for (Layer *l = layers; l && count < 16; l = l->next) if ((l->layer || l->view) && !l->gone && (uint64_t)l->last[WINDOW_SLOT] == slot) {
+    for (Layer *l = layers; l && count < 16; l = l->next) if ((l->layer || l->view || l->composed[0] || l->composed[1]) && !l->gone && !is_surface(l->hwnd) && (uint64_t)l->last[WINDOW_SLOT] == slot) {
         found[count].layer = [l->layer retain];
+        for (int i = 0; i < 2; i++) found[count].composed[i] = [l->composed[i] retain];
         found[count].page = [l->view retain];
         memcpy(found[count++].n, l->last, sizeof l->last);
     }
@@ -183,6 +219,7 @@ void mast_bridge_place_layers(uint64_t slot) {
     for (int i = 0; i < count; i++) {
         int64_t *n = found[i].n;
         if (found[i].page) { place_view(found[i].page, n); [found[i].page release]; }
+        for (int j = 0; j < 2; j++) if (found[i].composed[j]) { place_composed(found[i].composed[j], n); [found[i].composed[j] release]; }
         if (host_of(found[i].layer)) put(found[i].layer, slot, n[WINDOW_X], n[WINDOW_Y], n[WINDOW_WIDTH], n[WINDOW_HEIGHT], n[WINDOW_VISIBLE] != 0);
         [found[i].layer release];
     }
@@ -213,6 +250,14 @@ uint64_t mast_bridge_window_event(uint64_t thread, uint64_t hwnd, uint64_t event
         l->layer = nil;
         l->view = nil;
         if (page) on_main(^{ take_view(page); [page release]; });
+        for (int i = 0; i < 2; i++) {
+            NSView *c = l->composed[i];
+            l->composed[i] = nil;
+            free(l->told[i]);
+            l->told[i] = NULL;
+            if (c) on_main(^{ [c removeFromSuperview]; [c release]; });
+        }
+        for (Layer *k = layers; k; k = k->next) if (k->shown_in == l->hwnd) k->shown_in = 0;
         pthread_mutex_unlock(&lock);
         BOOL foreign = l->last[WINDOW_FOREIGN] != 0;
         if (layer) on_main(^{ if (foreign) mast_remote_draw(hwnd, (MastLayer *)layer, 0); [host_of(layer) removeFromSuperview]; [layer release]; });
@@ -226,6 +271,12 @@ uint64_t mast_bridge_window_event(uint64_t thread, uint64_t hwnd, uint64_t event
     if (now[WINDOW_ACTIVE] != was[WINDOW_ACTIVE]) tell(l, now[WINDOW_ACTIVE] ? MBI_WINDOW_ACTIVATED : MBI_WINDOW_DEACTIVATED);
     BOOL was_foreign = was[WINDOW_FOREIGN] != 0;
     memcpy(l->last, now, sizeof now);
+    for (int i = 0; i < 2; i++) if (l->composed[i] && (moved || shown)) {
+        struct { int64_t n[WINDOW_NUMBERS]; } to;
+        memcpy(to.n, now, sizeof now);
+        NSView *c = [l->composed[i] retain];
+        on_main(^{ place_composed(c, to.n); [c release]; });
+    }
     if (page && (moved || shown || cut)) {
         struct { int64_t n[WINDOW_NUMBERS]; } to;
         memcpy(to.n, now, sizeof now);
@@ -262,6 +313,7 @@ static Layer *recorded(uint64_t hwnd, const int64_t *numbers) {
 }
 
 static Layer *known(uint64_t hwnd, int64_t *numbers) {
+    if (is_surface(hwnd)) { pthread_mutex_lock(&lock); Layer *l = layer_of(hwnd); if (!l) pthread_mutex_unlock(&lock); return l; }
     if (!mast_bridge_asks(ASK_WINDOW, hwnd, (uint64_t)numbers, 0, 0) || !mast_bridge_asks(ASK_LAYER, hwnd, 0, 0, 0)) return NULL;
     return recorded(hwnd, numbers);
 }
@@ -287,6 +339,19 @@ void mast_bridge_put_view(uint64_t hwnd, NSView *view) {
     if (l) place_view(view, n); else if ([view superview]) take_view(view);
 }
 
+// A layer as the bridges draw in one. In a transaction of the caller's.
+static MastLayer *new_layer(double w, double h) {
+    MastLayer *layer = [[MastLayer alloc] init];
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    [layer setDevice:device];
+    [device release];
+    [layer setOpaque:YES];
+    [layer setContentsGravity:kCAGravityResize];
+    [layer setMagnificationFilter:kCAFilterLinear];
+    [layer setDrawableSize:CGSizeMake(w > 0 ? w : 1, h > 0 ? h : 1)];
+    return layer;
+}
+
 static void *window_layer(mbi_hwnd window) {
     int64_t n[WINDOW_NUMBERS] = {0};
     Layer *l = known(window, n);
@@ -298,14 +363,7 @@ static void *window_layer(mbi_hwnd window) {
         // ever commits, and the window server would never hear of the layer's pictures.
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        layer = [[MastLayer alloc] init];
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        [layer setDevice:device];
-        [device release];
-        [layer setOpaque:YES];
-        [layer setContentsGravity:kCAGravityResize];
-        [layer setMagnificationFilter:kCAFilterLinear];
-        [layer setDrawableSize:CGSizeMake(n[WINDOW_WIDTH] > 0 ? n[WINDOW_WIDTH] : 1, n[WINDOW_HEIGHT] > 0 ? n[WINDOW_HEIGHT] : 1)];
+        layer = new_layer(n[WINDOW_WIDTH], n[WINDOW_HEIGHT]);
         l->layer = layer;
         [CATransaction commit];
         [CATransaction flush];
@@ -317,6 +375,155 @@ static void *window_layer(mbi_hwnd window) {
     return layer;
 }
 
+static mbi_hwnd composition_surface(uint32_t width, uint32_t height) {
+    static uint32_t count;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    MastLayer *layer = new_layer(width, height);
+    [layer setAnchorPoint:CGPointZero];
+    [layer setBounds:CGRectMake(0, 0, width, height)];
+    [CATransaction commit];
+    [CATransaction flush];
+    const int64_t none[WINDOW_NUMBERS] = {0};
+    pthread_mutex_lock(&lock);
+    uint32_t h;
+    do h = SURFACE | (++count & 0x7FFFFF) << 1; while (layer_of(h));
+    pthread_mutex_unlock(&lock);
+    Layer *l = recorded(h, none);
+    l->layer = layer;
+    pthread_mutex_unlock(&lock);
+    return h;
+}
+static void composition_surface_end(mbi_hwnd surface) {
+    pthread_mutex_lock(&lock);
+    Layer *l = is_surface(surface) ? layer_of(surface) : NULL;
+    CAMetalLayer *layer = nil;
+    if (l) {
+        for (Layer **at = &layers; *at; at = &(*at)->next) if (*at == l) { *at = l->next; break; }
+        layer = l->layer;
+        for (Listener *k = l->listeners; k;) { Listener *next = k->next; free(k); k = next; }
+        free(l);
+    }
+    pthread_mutex_unlock(&lock);
+    // The visual keeps the last picture for as long as it is shown.
+    if (layer) on_main(^{ [layer release]; });
+}
+
+// What dcomp.dll's Commit gives for a window, on the program's thread: see host/compose.h. Nothing is done if it is as it was.
+static CALayer *new_part(void) { CALayer *l = [CALayer layer]; [l setAnchorPoint:CGPointZero]; return l; }
+typedef struct { MastPart *parts; uint32_t count; CAMetalLayer **layers; } Tree;
+static void build(CALayer *all, const Tree *t) {
+    CALayer **made = calloc(t->count + 1, sizeof *made);
+    uint32_t visuals = 0;
+    for (uint32_t i = 0; i < t->count; i++) {
+        const MastPart *v = &t->parts[i];
+        if (v->kind != PART_VISUAL) continue;
+        // A point of the visual's is moved by its offset first, and then transformed.
+        CGAffineTransform m = CGAffineTransformMakeTranslation(v->f[0], v->f[1]);
+        CGRect clip = CGRectNull;
+        CALayer *l = new_part();
+        uint32_t j = i + 1;
+        for (; j < t->count && t->parts[j].kind != PART_VISUAL; j++) {
+            const float *f = t->parts[j].f;
+            CGAffineTransform with = CGAffineTransformIdentity;
+            switch (t->parts[j].kind) {
+            case PART_MATRIX: with = CGAffineTransformMake(f[0], f[1], f[2], f[3], f[4], f[5]); break;
+            case PART_MOVE: with = CGAffineTransformMakeTranslation(f[0], f[1]); break;
+            case PART_SCALE: with = CGAffineTransformMake(f[0], 0, 0, f[1], f[2] - f[2] * f[0], f[3] - f[3] * f[1]); break;
+            case PART_TURN: {
+                double a = f[0] * M_PI / 180, c = cos(a), s = sin(a);
+                with = CGAffineTransformMake(c, s, -s, c, f[1] - f[1] * c + f[2] * s, f[2] - f[1] * s - f[2] * c);
+                break;
+            }
+            case PART_SKEW: {
+                double x = tan(f[0] * M_PI / 180), y = tan(f[1] * M_PI / 180);
+                with = CGAffineTransformMake(1, y, x, 1, -x * f[3], -y * f[2]);
+                break;
+            }
+            case PART_CLIP: clip = CGRectMake(f[0], f[1], MAX(0, f[2] - f[0]), MAX(0, f[3] - f[1])); [l setCornerRadius:MAX(0, f[4])]; break;
+            }
+            m = CGAffineTransformConcat(m, with);
+        }
+        BOOL cut = !CGRectIsNull(clip);
+        if (cut) { [l setBounds:clip]; [l setMasksToBounds:YES]; }
+        [l setPosition:CGPointApplyAffineTransform(cut ? clip.origin : CGPointZero, m)];
+        m.tx = m.ty = 0;
+        [l setAffineTransform:m];
+        [l setOpacity:v->f[2]];
+        [l setHidden:(v->flags & VISUAL_HIDDEN) || (cut && CGRectIsEmpty(clip))];
+        if (t->layers[i]) {
+            [t->layers[i] setMagnificationFilter:v->flags & VISUAL_NEAREST ? kCAFilterNearest : kCAFilterLinear];
+            [t->layers[i] setPosition:CGPointZero];
+            [l addSublayer:t->layers[i]];
+        }
+        [(v->parent && v->parent <= visuals ? made[v->parent - 1] : all) addSublayer:l];
+        made[visuals++] = l;
+    }
+    free(made);
+}
+uint64_t mast_bridge_compose(uint64_t hwnd, uint64_t above, uint64_t parts, uint64_t count, const int64_t *numbers) {
+    size_t size = count * sizeof(MastPart);
+    above = above != 0;
+    if (count > 65536) return 0;
+    Layer *l = recorded(hwnd, numbers);
+    if (l->told_size[above] == size && (l->told[above] || !size) && !memcmp(l->told[above], (void *)parts, size)) { pthread_mutex_unlock(&lock); return 1; }
+    Tree *t = calloc(1, sizeof *t);
+    t->parts = malloc(size + 1);
+    memcpy(t->parts, (void *)parts, size);
+    t->count = (uint32_t)count;
+    t->layers = calloc(count + 1, sizeof *t->layers);
+    free(l->told[above]);
+    l->told[above] = malloc(size + 1);
+    memcpy(l->told[above], (void *)parts, size);
+    l->told_size[above] = size;
+    // Which surfaces are in this window now, in either of its trees.
+    for (Layer *k = layers; k; k = k->next) if (k->shown_in == l->hwnd) k->shown_in = 0;
+    for (int side = 0; side < 2; side++) for (size_t i = 0; l->told[side] && i < l->told_size[side] / sizeof(MastPart); i++) {
+        const MastPart *p = (MastPart *)l->told[side] + i;
+        Layer *k = p->kind == PART_VISUAL && p->surface ? layer_of(p->surface) : NULL;
+        if (!k) continue;
+        k->shown_in = l->hwnd;
+        if ((uint64_t)side == above) t->layers[i] = [k->layer retain];
+    }
+    NSView *host = l->composed[above];
+    BOOL new = !host && count;
+    struct { int64_t n[WINDOW_NUMBERS]; } at;
+    memcpy(at.n, l->last, sizeof at.n);
+    if (new) {
+        // Made here so that the next list finds it. AppKit's thread does all with it.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        host = l->composed[above] = [MastComposedView alloc];
+        [CATransaction commit];
+    }
+    [host retain];
+    pthread_mutex_unlock(&lock);
+    on_main(^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (new) {
+            [host initWithFrame:NSZeroRect];
+            CALayer *root = [CALayer layer], *all = new_part();
+            [root setMasksToBounds:YES];
+            [all setGeometryFlipped:YES];
+            [root addSublayer:all];
+            [host setLayer:root];
+            [host setWantsLayer:YES];
+            place_composed(host, at.n);
+        }
+        if (host) {
+            CALayer *all = [[[host layer] sublayers] firstObject];
+            for (CALayer *old in [[[all sublayers] copy] autorelease]) [old removeFromSuperlayer];
+            build(all, t);
+        }
+        [CATransaction commit];
+        for (uint32_t i = 0; i < t->count; i++) [t->layers[i] release];
+        free(t->layers); free(t->parts); free(t);
+        [host release];
+    });
+    return 1;
+}
+
 static mbi_status layer_configure(mbi_hwnd window, const mbi_layer_config *config) {
     pthread_mutex_lock(&lock);
     Layer *l = layer_of(window);
@@ -326,7 +533,10 @@ static mbi_status layer_configure(mbi_hwnd window, const mbi_layer_config *confi
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (config->pixel_format) [layer setPixelFormat:(MTLPixelFormat)config->pixel_format];
-    if (config->drawable_width && config->drawable_height) [layer setDrawableSize:CGSizeMake(config->drawable_width, config->drawable_height)];
+    if (config->drawable_width && config->drawable_height) {
+        [layer setDrawableSize:CGSizeMake(config->drawable_width, config->drawable_height)];
+        if (is_surface(window)) [layer setBounds:CGRectMake(0, 0, config->drawable_width, config->drawable_height)];
+    }
     [layer setDisplaySyncEnabled:!config->tearing];
     if (config->drawable_count == 2 || config->drawable_count == 3) [layer setMaximumDrawableCount:config->drawable_count];
     [layer setOpaque:config->opaque != 0];
@@ -371,6 +581,22 @@ static void window_events_end(mbi_hwnd window, mbi_window_callback callback, voi
 
 static mbi_status window_info(mbi_hwnd window, mbi_window *out) {
     int64_t n[WINDOW_NUMBERS] = {0};
+    if (is_surface(window)) {
+        pthread_mutex_lock(&lock);
+        Layer *l = layer_of(window);
+        uint64_t in = l ? l->shown_in : 0;
+        CGSize size = l ? [l->layer drawableSize] : CGSizeZero;
+        pthread_mutex_unlock(&lock);
+        if (!l) return MBI_NOT_FOUND;
+        // One that is in no window yet may be at the next Commit, with the frame that it has then.
+        mbi_window w = { .size = sizeof w, .visible = 1, .backing_scale = 2 };
+        if (in) window_info(in, &w);
+        w.width = (int32_t)size.width;
+        w.height = (int32_t)size.height;
+        w.size = out->size;
+        memcpy(out, &w, out->size < sizeof w ? out->size : sizeof w);
+        return MBI_OK;
+    }
     if (!mast_bridge_asks(ASK_WINDOW, window, (uint64_t)n, 0, 0)) return MBI_NOT_FOUND;
     __block BOOL full = NO, hidden = NO;
     __block double scale = 2;
@@ -662,6 +888,8 @@ void mast_bridge_ui(mbi_host *host) {
     host->window_events_end = window_events_end;
     host->window_full_screen = window_full_screen;
     host->window_resize = window_resize;
+    host->composition_surface = composition_surface;
+    host->composition_surface_end = composition_surface_end;
     host->wait_for_refresh = wait_for_refresh;
     host->display_info = display_info;
     host->display_mode = display_mode;

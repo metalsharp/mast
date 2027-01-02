@@ -33,7 +33,9 @@ static void libraries(void) {
     BOOL is = 7; WCHAR name[4] = L"abc";
     CHECK(managed && managed(&is, 4, name) == S_OK && !is && !name[0]);
     HRESULT (WINAPI *composition)(void *, const GUID *, void **) = (void *)find("dcomp.dll", "DCompositionCreateDevice"); void *none = NULL;
-    CHECK(composition && composition(NULL, &mine, &none) == E_NOTIMPL);
+    // There is a device where the engine can show its pictures, see tests/graphics/compose.cpp, but not with this identifier.
+    HRESULT made = composition ? composition(NULL, &mine, &none) : S_OK;
+    CHECK((made == E_NOTIMPL || made == E_NOINTERFACE) && !none);
     CHECK(find("api-ms-win-downlevel-shell32-l1-1-0.dll", "CommandLineToArgvW") == find("shell32.dll", "CommandLineToArgvW"));
     CHECK(find("winusb.dll", "WinUsb_ReadIsochPipeAsap"));
     HMODULE m = LoadLibraryA("mmdevapi.dll");

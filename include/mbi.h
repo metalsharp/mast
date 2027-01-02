@@ -421,6 +421,12 @@ typedef struct mbi_host {
     // NULL outside of one. In a 64-bit process that is `at` itself.
     void *(*structures_from_program)(const char *name, mbi_addr at, uint32_t count);
     mbi_status (*structures_to_program)(const char *name, const void *from, mbi_addr to, uint32_t count);
+
+    // A layer for frames that DirectComposition puts into a window: a number that window_info, window_layer, layer_configure and
+    // window_events take as they take a window. It has the size that layer_configure last gave. 0 if there is none. The program's dcomp.dll
+    // finds it as private data of the swap chain, 8 bytes under {7B1F3A52-4D1E-4C0B-9A61-4D6173744443}.
+    mbi_hwnd (*composition_surface)(uint32_t width, uint32_t height);
+    void (*composition_surface_end)(mbi_hwnd surface);
 } mbi_host;
 
 // What the bridge provides.

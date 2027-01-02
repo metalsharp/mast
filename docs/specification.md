@@ -1291,6 +1291,7 @@ A program doesn't start when a DLL among its imports is missing, even if it woul
 | `fltlib.dll`, `virtdisk.dll`, `wofutil.dll`, `ksuser.dll`, `newdev.dll` | Say that there is no such filter, disk, overlay or device. No driver of Windows runs in Mast. `FilterGetDosName` finds a volume's letter |
 | `rtutils.dll`, `davclnt.dll`, `dhcpcsvc6.dll` | Tracing that is off, a WebDAV client without connections, and DHCP options that the Mac doesn't tell (`everyday.rt`) |
 | `atl.dll` | ActiveX controls in a program's windows (`atl.rt`): the window class `AtlAxWin`, `AtlAxCreateControl` and the rest of them, with a host that has the interfaces of a container and the ambient properties; connection points, interfaces for other threads, sizes in 1/100 mm. What only ATL's headers describe isn't there, above all `AtlModuleInit` and its like, so a component that was built against `atl.dll` doesn't run |
+| `dcomp.dll` | DirectComposition's first version (`dcomp.rt`), where Mullion draws: [below](#directcomposition) |
 | `mlang.dll` | Code pages, the names of languages, conversions with a state, the fonts and scripts of a text, breaks of lines, and guesses at a text's code page (`mlang.rt`). Of the Asian code pages it converts 932, 936, 949 and 950 and describes the others |
 | `mlang.dll` | Code pages, the names of languages, conversions with a state, the fonts and scripts of a text, breaks of lines, and guesses at a text's code page (`mlang.rt`). The Asian code pages are described and not converted |
 | `mscms.dll` | The color management of the Windows Color System (`mscms.rt`): profiles and transforms, each profile taken for sRGB, and bitmaps of 8 bits per channel of RGB moved between layouts. Adobe AIR's runtime needs it |
@@ -1475,6 +1476,23 @@ All of them show an NVIDIA GeForce RTX 4080 with driver 999.99, and DLSS Super R
 in Mullion, D3DMetal and DXVK's bridge, and Vulkan in MetalVulkan. Test programs of our own prove it, which compare the enlarged
 picture with the true one. Subnautica 2 runs with it, and with frame generation on Mullion and MetalVulkan. Ray reconstruction isn't tested.
 Deadlock uses NVIDIA's Reflex but doesn't offer DLSS yet.
+
+#### DirectComposition
+
+A program can show a swap chain without giving it a window: `CreateSwapChainForComposition` makes it, and `dcomp.dll` puts it into a window as part
+of a tree of visuals. Each such swap chain of Mullion's draws in a layer of its own, which `mbi.h`'s `composition_surface` gives. At `Commit`,
+`runtime/src/dcomp.rt` writes the window's tree as a list (`host/compose.h`), and `host/bridge-ui.m` makes Core Animation's layers of it.
+
+| There is | There isn't |
+| --- | --- |
+| `DCompositionCreateDevice`, targets above and below a window's children, and trees of visuals | `DCompositionCreateDevice2` and `3`: Chromium's programs, Steam and WebView2 among them, ask by those, and draw in their windows when they are refused |
+| Offsets, transforms in two dimensions and groups of them, rectangles as clips, opacity | Anything in three dimensions, and a clip whose corners differ: all have the first one's radius |
+| Swap chains of Direct3D 11 and 12, and surfaces that a program draws in with Direct3D 11 | Virtual surfaces, surfaces of windows and handles, and Direct2D's device contexts from `BeginDraw` |
+| Animations, whose last value is there at once | The movement up to it |
+
+With VKD3D / DXVK / D7VK and D3DMetal, which have no such layers, `DCompositionCreateDevice` gives E_NOTIMPL, and programs that can draw in their
+windows do. The tree that belongs below a window's children is above what GDI draws in them, as they share the window's picture.
+`tests/graphics/compose.sh` looks at the colors of the window, in 64-bit and 32-bit programs.
 
 ### Sound
 

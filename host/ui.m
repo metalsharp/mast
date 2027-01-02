@@ -24,6 +24,7 @@
 #include "host/layout.h"
 #import "host/voice.h"
 #include "host/web.h"
+#include "host/compose.h"
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
@@ -52,7 +53,7 @@ enum {
     UI_PRESENT, UI_CURSOR, UI_SCREEN, UI_ACTIVATE, UI_ALERT, UI_PANEL, UI_CLIP_GET, UI_CLIP_SET, UI_CLIP_COUNT,
     UI_BEEP, UI_SNAPSHOT, UI_WINDOW_ORDER, UI_TICK, UI_CURSOR_IMAGE, UI_ATTENTION, UI_COLOR, UI_FONT, UI_OPEN, UI_TRASH, UI_IDENTITY, UI_BUNDLES, UI_ALPHA,
     UI_DRAG_EFFECT, UI_DRAG_START, UI_CURSOR_PLACE, UI_CURSOR_CLIP, UI_RAW, UI_WINDOW_STYLE, UI_FULL, UI_MODE, UI_AWAKE, UI_LOOK, UI_TRAY,
-    UI_SHAPE = 42, UI_POWER = 60, UI_DOCK, UI_SOON, UI_VOICE, UI_LIMITS, UI_IDLE, UI_COUNTS, UI_WEB
+    UI_SHAPE = 42, UI_POWER = 60, UI_DOCK, UI_SOON, UI_VOICE, UI_LIMITS, UI_IDLE, UI_COUNTS, UI_WEB, UI_COMPOSE
 };
 // The events that go to mast_ui_event.
 enum {
@@ -2800,6 +2801,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     }
     case UI_VOICE: return mast_voice_told(a, b, c, d, e, f);
     case UI_WEB: return mast_web_told(a, b, c, d, e, f);
+    case UI_COMPOSE: return mast_bridge_compose(a, b, c, d, (const int64_t *)e);
     case UI_SOON: {
         // a: the slot. Its window gets EV_SOON a frame from now, whatever its thread does then.
         int i = (int)a - 1;
