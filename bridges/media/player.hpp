@@ -5,8 +5,8 @@
 // there is sound. The media session, the media engine, MFPlay and DirectShow's renderers have their pictures and their
 // sound from here.
 #pragma once
-#include <condition_variable>
 #include <deque>
+#include "../common/exact.hpp"
 #include "kit.hpp"
 
 // Where a track ends.

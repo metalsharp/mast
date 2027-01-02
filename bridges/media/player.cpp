@@ -16,7 +16,7 @@ struct Player::State {
     std::recursive_mutex telling;
     std::shared_ptr<std::function<void(What, HRESULT)>> tell;
     std::mutex lock;                                    // of what is below
-    std::condition_variable changed;
+    Change changed;
     std::deque<std::function<void()>> wishes;
     bool quit = false, awake = false;
     bool going = false, starting = false, over = false;

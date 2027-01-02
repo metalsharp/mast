@@ -104,14 +104,21 @@ def headers(out):
         if first == key:
             return rest.split()
     good = ['stddef.h', 'initguid.h']
-    for name in names:
-        at = os.path.join(out, 'try.cpp')
+    at = os.path.join(out, 'try.cpp')
+
+    def take(some):
+        # Many at once, and half of them where that fails: nearly all can be read.
         with open(at, 'w') as f:
-            f.write(''.join('#include <%s>\n' % h for h in good + [name]))
-        if all(subprocess.run([COMPILERS[b], *FLAGS, '-fsyntax-only', at], capture_output=True).returncode == 0 for b in (32, 64)):
-            good.append(name)
+            f.write(''.join('#include <%s>\n' % h for h in good + some))
+        runs = [subprocess.Popen([COMPILERS[b], *FLAGS, '-fsyntax-only', at], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for b in (32, 64)]
+        if not any([r.wait() for r in runs]):
+            good.extend(some)
+        elif len(some) == 1:
+            print('without <%s>' % some[0])
         else:
-            print('without <%s>' % name)
+            take(some[:len(some) // 2])
+            take(some[len(some) // 2:])
+    take(names)
     with open(kept, 'w') as f:
         f.write(key + '\n' + '\n'.join(good) + '\n')
     return good
@@ -126,7 +133,15 @@ def compiled(out, name, entries, bits):
     kept = os.path.join(out, 'lacking%d.txt' % bits)
     lacking = set(open(kept).read().split('\n')) if os.path.exists(kept) and os.path.getmtime(kept) > os.path.getmtime(os.path.join(out, 'headers.txt')) else set()
     bare = lambda text: re.sub(r'\be\d+\b', '', text)
-    entries = {e: text for e, text in entries.items() if bare(text) not in lacking}
+    # A name that the headers don't have anywhere is left out here. The compiler would look through all of their names for one that is
+    # spelled like it, for each: that took it a quarter of an hour.
+    with open(at, 'w') as f:
+        f.write(head)
+    run = subprocess.run([COMPILERS[bits], *FLAGS, '-E', '-P', '-dD', at], capture_output=True, text=True, errors='replace')
+    if run.returncode:
+        sys.exit('FAIL: the preprocessor: ' + run.stderr[:3000])
+    there = set(re.findall(r'[A-Za-z_]\w*', run.stdout))
+    entries = {e: text for e, text in entries.items() if bare(text) not in lacking and there.issuperset(re.findall(r'[A-Za-z_]\w*', bare(text)))}
     for _ in range(12):
         order = list(entries)
         with open(at, 'w') as f:

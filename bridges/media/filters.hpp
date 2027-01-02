@@ -5,6 +5,7 @@
 // sound that programs' own filters can take; between two of the bridge's own filters the decoded frames go as they are.
 #pragma once
 #include <condition_variable>
+#include "../common/exact.hpp"
 #include <map>
 #include "dshow.hpp"
 #include "media.hpp"
@@ -46,7 +47,7 @@ class Pin;
 struct Core {
     std::recursive_mutex state_lock;                    // of changes of the state
     std::mutex lock;                                    // of what follows
-    std::condition_variable changed;
+    Change changed;
     DWORD state = STOPPED;
     media::Time start = 0;                              // the clock's time of the stream's beginning
     Ref<IReferenceClock> clock;

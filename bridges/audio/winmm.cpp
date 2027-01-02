@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include "../common/exact.hpp"
 #include <list>
 #include <pthread.h>
 #include <thread>
@@ -380,7 +381,8 @@ MMRESULT timeGetDevCaps(UINT *out, UINT n) { if (!out || n < 8) return TIMERR_NO
 struct Timers {
     struct One { uint64_t next, every, proc, user; UINT flags; std::shared_ptr<Waitable> event; };
     std::mutex lock;
-    std::condition_variable changed, over;
+    Change changed;
+    std::condition_variable over;
     std::map<UINT, One> all;
     UINT number = 0, calling = 0, calling_flags = 0;
     std::thread::id me;
@@ -657,7 +659,7 @@ MMRESULT joySetCapture(HWND w, UINT id, UINT period, BOOL changed) {
                 if (up) post(w, 0x3B7 + id, p[3] | up << 8, p[0] | p[1] << 16);
                 last[3] = p[3];
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(period, 10u, 1000u)));
+            nap(std::chrono::milliseconds(std::clamp(period, 10u, 1000u)));
         }
     }).detach();
     return NOERROR;

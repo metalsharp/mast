@@ -3,11 +3,11 @@
 //
 // What mfplat.dll has beside the objects that the runtime makes: async results and queues of work, byte streams, and
 // arithmetic with pictures. The runtime's mfplat.dll forwards these to mfcore.dll, where Windows has them too.
+#include "../common/exact.hpp"
 #include "filters.hpp"
 #include "media.hpp"
 #include <algorithm>
 #include <cmath>
-#include <condition_variable>
 #include <deque>
 #include <fcntl.h>
 #include <map>
@@ -18,7 +18,7 @@
 struct Worker::State {
     using Clock = std::chrono::steady_clock;
     std::mutex lock;
-    std::condition_variable changed;
+    Change changed;
     std::multimap<Clock::time_point, std::function<void()>> waiting;    // those of one time in their order
     bool ending = false;
     int threads = 0, idle = 0, most = 1;
@@ -189,7 +189,7 @@ static HRESULT MFAddPeriodicCallback(void (*callback)(IUnknown *), IUnknown *con
     DWORD k;
     { std::lock_guard hold(waits().lock); k = static_cast<DWORD>(waits().next++); waits().periodic[k] = on; }
     if (key) *key = k;
-    run([=] { while (*on) { callback(held.get()); std::this_thread::sleep_for(std::chrono::milliseconds(PERIOD_MS)); } });
+    run([=] { while (*on) { callback(held.get()); nap(std::chrono::milliseconds(PERIOD_MS)); } });
     return S_OK;
 }
 static HRESULT MFRemovePeriodicCallback(DWORD key) {

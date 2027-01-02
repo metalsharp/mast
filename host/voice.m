@@ -836,8 +836,8 @@ static NSArray *in_menus(void) {
 int mast_voice_write(uint64_t which, const char *path) {
     __block double longest = 0;
     __block int ok = 0;
-    // Asked once, then until what changed is there, as VoiceOver would hear of it.
-    for (int tries = 0; tries < 30; tries++) {
+    // Asked once, then until what changed is there, as VoiceOver would hear of it. By the clock: each sleep may be far longer than asked for.
+    for (double end = now() + 1.5; now() < end;) {
         __block BOOL settled = NO;
         on_main_now(^{
             NSView *v = mast_ui_voice_view(which);

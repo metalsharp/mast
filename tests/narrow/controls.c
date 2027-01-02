@@ -194,7 +194,7 @@ static LRESULT notify(NMHDR *n) {
     }
     if (is(cls, MONTHCAL_CLASSW)) switch (code) {
     case MCN_SELCHANGE: case MCN_SELECT: { NMSELCHANGE *v = (NMSELCHANGE *)n; SAY("  month %d: %d-%d-%d to %d-%d-%d", code, v->stSelStart.wYear, v->stSelStart.wMonth, v->stSelStart.wDay, v->stSelEnd.wYear, v->stSelEnd.wMonth, v->stSelEnd.wDay); return 0; }
-    case MCN_GETDAYSTATE: { NMDAYSTATE *v = (NMDAYSTATE *)n; SAY("  month asks %d from %d-%d", v->cDayState, v->stStart.wYear, v->stStart.wMonth); for (int i = 0; i < v->cDayState; i++) v->prgDayState[i] = 0x10; return 0; }
+    case MCN_GETDAYSTATE: { NMDAYSTATE *v = (NMDAYSTATE *)n; SYSTEMTIME t; GetLocalTime(&t); int off = (v->stStart.wYear - t.wYear) * 12 + v->stStart.wMonth - t.wMonth; if (off >= -1 && off <= 1) SAY("  month asks %d from %d months from now", v->cDayState, off); else SAY("  month asks %d from %d-%d", v->cDayState, v->stStart.wYear, v->stStart.wMonth); for (int i = 0; i < v->cDayState; i++) v->prgDayState[i] = 0x10; return 0; }
     }
     if (is(cls, WC_COMBOBOXEXW)) switch (code) {
     case CBEN_GETDISPINFOW: { NMCOMBOBOXEXW *v = (NMCOMBOBOXEXW *)n; SAY("  combo asks: item %d mask %x data %d", (int)v->ceItem.iItem, v->ceItem.mask, (int)v->ceItem.lParam); if (v->ceItem.mask & CBEIF_TEXT) lstrcpyW(room, L"asked"), v->ceItem.pszText = room; return 0; }
