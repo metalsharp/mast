@@ -8,6 +8,7 @@
 // whole screen, and what is drawn in it where the program's window is goes there with GDI, under what GDI draws later.
 #include <ctime>
 #include <thread>
+#include "../common/exact.hpp"
 #include "objects.hpp"
 
 std::vector<Draw *> draws;
@@ -36,7 +37,7 @@ void sleep_until(uint64_t ns) {
     for (;;) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now >= ns) return;
-        std::this_thread::sleep_for(std::chrono::nanoseconds(ns - now));
+        nap(std::chrono::nanoseconds(ns - now));
     }
 }
 

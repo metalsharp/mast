@@ -21,7 +21,8 @@ for c in x86_64 i686; do
   done
 done
 # A process that was killed while it wrote an image's file: the others see that it is gone, and don't wait for it.
-run "$out/memory-x86_64.exe" 8000 > "$out/holder.txt" & holder=$!
+# Straight to the file: `tr` would keep the word until the process ended, and its files with it.
+perl -e 'alarm 60; exec @ARGV' "$framework/Helpers/mast" run "$out/memory-x86_64.exe" 8000 > "$out/holder.txt" 2>&1 & holder=$!
 for i in $(seq 1 60); do grep -q here "$out/holder.txt" && break; sleep 0.1; done
 is "a file is left half written" "$(python3 -I - "$place" <<'END'
 import os, subprocess, sys

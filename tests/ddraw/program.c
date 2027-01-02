@@ -421,7 +421,7 @@ static void palette(void) {
     OK(IDirectDraw_GetMonitorFrequency(d, &hertz));
     printf("120 pictures in %.2f s at %lu Hz\n", seconds, (unsigned long)hertz);
     IS(hertz, 60);                      // the usual rate of a mode, also on a faster display
-    IS(seconds > 1.8 && seconds < 4, 1);
+    IS(seconds > 1.8 && seconds < 2.6, 1);
     // Red becomes purple. Nothing is drawn or flipped after it.
     PALETTEENTRY purple = { 128, 0, 128 };
     OK(IDirectDrawPalette_SetEntries(pal, 0, 1, 1, &purple));
