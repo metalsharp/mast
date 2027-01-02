@@ -1645,7 +1645,7 @@ the results are the same but for these:
 - An array that is indexed out of its range gives other values. HLSL leaves them undefined.
 
 The code isn't the same as Microsoft's, instruction for instruction, and neither is its length. `tests/shaders/run.sh` also draws:
-27 small programs in every model from 2.0 to 5.0 through Mullion, in both widths, each pixel compared with the same sum in C++; and
+35 small programs in every model from 2.0 to 5.0 through Mullion, in both widths, each pixel compared with the same sum in C++; and
 vertices that go through a geometry shader and through tessellation, and a compute shader.
 
 What it doesn't do, each with an error rather than wrong code:

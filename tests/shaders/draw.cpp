@@ -59,6 +59,16 @@ static const Case cases[] = {
    [](double x, double y) { double r[4] = {x, y, x, y}; for (int i = 0; i < N; i++) { for (int j = 0; j < 4; j++) r[j] = r[j] * r[j] + K[j]; if (r[0] > 3) break; } return four(r[0], r[1], r[2], r[3]); }},
   {"while, and going on", 30, "float s = 0; int i = 0; while (i < 9) { i++; if (i == 4) continue; s += t.x * i; if (s > 5) break; } return float4(s, i, 0, 1);",
    [](double x, double) { double s = 0; int i = 0; while (i < 9) { i++; if (i == 4) continue; s += x * i; if (s > 5) break; } return four(s, i, 0, 1); }},
+  {"a block that may break, and what follows it", 30, "float s = 0; int i = 0; [loop] while (i <= n) { { float2 p = k.xw * (float)i * t.x; if (!all(p < 3)) { break; } s += p.y + 1; } i = i + 1; } return float4(s, i, 0, 1);",
+   [](double x, double) { double s = 0; int i = 0; while (i <= N) { double p = K[0] * i * x, q = K[3] * i * x; if (!(p < 3 && q < 3)) break; s += q + 1; i++; } return four(s, i, 0, 1); }},
+  {"blocks in blocks that may go on", 30, "float s = 0; int i = 0; [loop] while (i < n + 5) { i++; { { if (i * t.x > 2) { s += 10; continue; } s += 1; } s += 100; } s += 1000; } return float4(s, i, 0, 1);",
+   [](double x, double) { double s = 0; int i = 0; while (i < N + 5) { i++; if (i * x > 2) { s += 10; continue; } s += 1101; } return four(s, i, 0, 1); }},
+  {"a loop in a loop that returns", 30, "return float4(sought(t.x * 20), sorted(t.y * 8), 0, 1);",
+   [](double x, double y) { auto sought = [](double e) { double s = 0; for (int i = 0; i < N + 1; i++) for (int j = 0; j < N; j++) { s += i + j; if (s > e) return s * 100 + i; } return s; };
+     auto sorted = [](double e) { double s = 0; for (int i = 0; i < 4; i++) { int w = int(e) + i; if (w == 2) continue; if (w == 5) return s + 50; s += w; s += 100; } return s; }; return four(sought(x * 20), sorted(y * 8), 0, 1); }},
+  {"rounds one after another that return", 30, "return float4(beside(t.x * 6), first(t.y), 0, 1);",
+   [](double x, double y) { auto beside = [](double e) { for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) if (i * 2 + j > e) return i * 10 + j; return 99; };
+     return four(beside(x * 6), y > .5 ? 7 : 2, 0, 1); }},
   {"functions", 20, "return float4(area(t, k.xy), twice(t.y), more(t.x), P.y);",
    [](double x, double y) { return four(fabs(x * K[1] - y * K[0]), 2 * y, x + 1 + 2 * x, 0.75); }},
   {"structures", 20, "S s = made(t); S u = s; u.b[1].x += 1; return float4(s.a, u.b[1]) + s.b[0].xyxy;",
@@ -127,6 +137,10 @@ static const char *before =
   "S made(float2 t) { S s; s.a = t; s.b[0] = t * 2; s.b[1] = t * 3; return s; }\n"
   "float area(float2 a, float2 b) { return abs(a.x * b.y - a.y * b.x); }\n"
   "float twice(float x) { x *= 2; return x; }\n"
+  "#if MODEL >= 30\nfloat beside(float e) { [unroll] for (int i = 0; i < 4; i++) [unroll] for (int j = 0; j < 2; j++) { if (i * 2 + j > e) return i * 10 + j; } return 99; }\n"
+  "float first(float e) { if (e > .5) return 7; for (int i = 0; i < 4; i++) { if (i >= 2) return i; } return 9; }\n#endif\n"
+  "#if MODEL >= 30\nfloat sought(float e) { float s = 0; for (int i = 0; i < n + 1; i++) for (int j = 0; j < n; j++) { s += i + j; if (s > e) return s * 100 + i; } return s; }\n"
+  "float sorted(float e) { float s = 0; for (int i = 0; i < 4; i++) { int w = (int)e + i; switch (w) { case 2: continue; case 5: return s + 50; default: s += w; break; } s += 100; } return s; }\n#endif\n"
   "void both(inout float x, out float y) { x += 1; y = 2 * (x - 1); }\n"
   "float more(float x) { float y; both(x, y); return x + y; }\n";
 

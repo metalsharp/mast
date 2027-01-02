@@ -170,7 +170,23 @@ game**: no setting is needed. These names are taken from the game's folder:
 - An override of a mod's DLL, `n` or `n,b`, still leaves it Mast's own by the path in `C:\Windows\System32`. The DLLs that Windows
   itself is made of, such as `kernelbase` and `ntdll`, take none: no program works without Mast's.
 
-Tests: `tests/launching/run.sh` for the apps, and `tests/processes/mods.sh` for the DLLs, with a stand-in for a mod
+- **ReShade's add-ons** (`.addon32`, `.addon64`) may need a Microsoft package that the game itself doesn't. For a game that the app starts,
+  Mast gets it before the game does, as a program goes on without an add-on that can't load.
+
+### A game that Mast sets up
+
+For Transformers: Fall of Cybertron, Mast's app asks before the game starts whether to set up dgVoodoo, ReShade, AeonSR, RadiantGI,
+LumeniteFX and iMMERSE. It loads them from their makers, each file checked by its size and SHA-256, puts them beside the game, chooses
+Mullion for it and starts it.
+
+- **iMMERSE Pro and Ultimate** are paid, so Mast never loads them. It uses your own copy if the zip is in a folder over the game or in
+  Downloads, and the free part, which has no traced light, otherwise.
+- RadiantGI and LumeniteFX are in ReShade's menu, which the Home key opens, and are off at first.
+- **Nothing is replaced.** If a file of the same name is there and isn't from Mast, the setup stops and says which. What it put there is
+  listed in `mods-installed.json` beside the game: delete those files to undo it.
+- **Don't ask again** counts for that game alone.
+
+Tests: `tests/launching/run.sh` for the apps, and `tests/processes/mods.sh` for the DLLs and add-ons, with a stand-in for a mod
 loader. ReShade's own setup was tried by hand: it finds the game, installs, and its menu opens in the game.
 
 ## For apps that use the framework

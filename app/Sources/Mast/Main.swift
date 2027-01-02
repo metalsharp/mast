@@ -116,6 +116,12 @@ enum Picture {
             model.open(.metalSharp)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { model.takeOver() }
         case _ where name.hasPrefix("play "): if let game = ((model.libraries?.flatMap(\.games) ?? []) + model.others).first(where: { $0.app == name.dropFirst(5) }) { model.play(game) }
+        // What Mast offers to set up for a game: `setup` with the app's name for it, and then `failed` or how far it is.
+        case _ where name.hasPrefix("setup "):
+            let words = name.split(separator: " ").map(String.init)
+            if let game = model.others.first(where: { $0.app == words[1] }) { model.play(game) }
+            if words.last == "failed" { model.settingUp?.stage = .failed(L("setup.taken", "dxgi.dll")) }
+            if let done = Double(words.last ?? "") { model.settingUp?.stage = .works(.download("AeonSR"), done) }
         case "waiting": if let game = model.libraries?.flatMap(\.games).first { model.waiting = Waiting(game: game, since: nil); model.begins(game.name, game: game.id, phase: .signIn) }
         // The page of a game, by Steam's number or the app's name for it.
         case _ where !name.isEmpty: model.game = ((model.libraries?.flatMap(\.games) ?? []) + model.others).first { $0.app == name }?.id

@@ -38,6 +38,16 @@ version of kernel32 read
 drive type 3, the mod was asked 1 times"
   usual=$got
   if [ "$got" = "$want" ]; then echo "mods, $bits bits: a mod's DLLs beside the game are taken, and reach Mast's"; else echo "mods, $bits bits:"; diff <(echo "$want") <(echo "$got"); tail -3 "$out/errors"; bad=1; fi
+  # An add-on of ReShade's needs a package that the game doesn't: it is got before the game starts, by who asked for that alone. No server answers here.
+  a="$out/addon$bits"; mkdir -p "$a"; $machine-w64-mingw32-gcc -O2 -x c - -o "$a/game.exe" <<< 'int main(void) { return 7; }' || exit 1
+  printf 'LIBRARY MSVCP140.dll\nEXPORTS\n_Xtime_get_ticks\n' > "$out/p.def"; $machine-w64-mingw32-dlltool -d "$out/p.def" -l "$out/p.a"
+  $machine-w64-mingw32-gcc -shared -static -x c - -x none "$out/p.a" -o "$a/mod.addon$bits" <<< '__declspec(dllimport) int _Xtime_get_ticks(void); int one(void) { return _Xtime_get_ticks(); }' || exit 1
+  cp "$a/mod.addon$bits" "$a/other.addon$([ $bits = 64 ] && echo 32 || echo 64)"
+  for get in 1 0; do
+    perl -e 'alarm 60; exec @ARGV' env MAST_GET_RUNTIMES=$get MAST_DOWNLOADS=http://127.0.0.1:1 "$mast" run "$a/game.exe" 2> "$out/errors"; code=$?
+    asked=$(grep -c 'downloading Microsoft Visual C++ 2015-2022' "$out/errors")
+    if [ $code = 7 ] && [ "$asked" = $get ]; then echo "mods, $bits bits: what an add-on needs is $([ $get = 1 ] && echo 'asked for' || echo 'left alone'), and the game starts"; else echo "mods, $bits bits: an add-on's package, $get: code $code, asked $asked times"; tail -3 "$out/errors"; bad=1; fi
+  done
   # The orders count for a program that another starts.
   $machine-w64-mingw32-gcc -O2 -static tests/processes/options.c -o "$out/start.exe" || exit 1; out=$(realpath "$out")
   for order in n n,b b b,n; do

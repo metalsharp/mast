@@ -91,6 +91,8 @@ public struct Framework: Sendable, Equatable {
         let process = Process()
         process.executableURL = command
         process.arguments = ["run"] + (container.map { ["--container", $0] } ?? []) + [program.path]
+        // Whoever presses Play wants the program to start: what it needs of Microsoft's and lacks comes by itself, see host/addons.m.
+        let environment = environment.merging(["MAST_GET_RUNTIMES": "1"]) { given, _ in given }
         process.environment = environment
         // A framework that reads the choices finds them itself, also for the games that this program starts, as Steam does.
         if !readsChoices { process.environment = environment.merging(Choices.environment(for: settings, program: program, logs: places.logs)) { _, new in new } }

@@ -50,7 +50,7 @@ were confirmed by people who play them, on their own Macs.
 | Marvel Rivals | Direct3D 12 | ● | Played, through its launcher, its agreement and its login | |
 | Diablo II: Resurrected | Direct3D 12 | ● | Installed and started by Battle.net, and signed in, with the build for arm64 and with the one for Rosetta 2 | |
 | ULTRAKILL | Direct3D 11 | ● | Played | |
-| Transformers: Fall of Cybertron | Direct3D 9, 32-bit | ● | Played, with dgVoodoo and ReShade, on Mullion | |
+| Transformers: Fall of Cybertron | Direct3D 9, 32-bit | ● | Played, with dgVoodoo and ReShade, on Mullion. The app [sets both up](launching.md#a-game-that-mast-sets-up), with AeonSR and iMMERSE: a script went from that into the opening of the first level. RadiantGI and LumeniteFX draw too | With iMMERSE's traced light, edges that move have dark speckles, more with AeonSR on. Not compared with Windows |
 | Hogwarts Legacy | Direct3D 12 | ● | Played. A person also started it from Epic Games | Much slower on Mullion than on D3DMetal: a person with an M2 Max saw 7 frames a second against 43 |
 | Portal with RTX | Vulkan by RTX Remix, 32-bit | ○ | Stops at its start | The one game here that isn't proven yet. Needs ray tracing in Vulkan |
 | God of War Ragnarök | Direct3D 12 | ● | Played, with DLSS, at about 48 frames a second | |
@@ -84,8 +84,8 @@ Kernel anti-cheat can't run, as Mast has no Windows kernel. VAC isn't of that ki
 | Node.js, LuaJIT, PyPy | ● | Eight threads and more under stress, for three rounds |
 | Clang, zstd | ● | The same results as the Mac's own |
 | Setups of Visual C++ 2005 to 2022, DirectX, XNA and PhysX | ● | Run through, silently: [Installers](installers.md#what-games-bring-along) |
-| dgVoodoo 2.87.6 | ◐ | Its control panel works. Transformers: Fall of Cybertron, a 32-bit Direct3D 9 game, ran with its DLL through Direct3D 12 on Mullion, at 60 frames a second |
-| ReShade 6.9.1 | ● | Its setup finds the game, gets its effects and installs, and its menu opens in the game. It also loads in Transformers: Fall of Cybertron |
+| dgVoodoo 2.87.6 and 2.87.8 | ◐ | Its control panel works. Transformers: Fall of Cybertron, a 32-bit Direct3D 9 game, ran with its DLL through Direct3D 12 on Mullion |
+| ReShade 6.9.1 | ● | Its setup finds the game, gets its effects and installs, and its menu opens in the game. It also runs in Transformers: Fall of Cybertron, with add-ons and effects |
 | Godot's editor 4.9.dev, and programs built with Go 1.27 | ● | Start |
 | mGBA, shadPS4, RPCS3 | ◐ | Start. No game has run in them here |
 

@@ -145,6 +145,13 @@ static Mix mix_of(const Blit *bl) {
     return (Mix){ bl->flags, (bl->rop >> 16) & 0xFF, pixel_of(bl->text), pixel_of(bl->background), pixel_of(bl->key), (uint32_t)(bl->blend >> 16) & 0xFF,
         bl->source != 0, (bl->blend >> 24) & 1, (Brush *)bl->brush };
 }
+// A raster operation on all of a pixel's 32 bits, between two bitmaps that have as many (flag 32): a program may keep an alpha there, or
+// something else than a picture, as dgVoodoo does with its code. A paint's fourth byte is 0.
+static uint32_t whole_rop(uint32_t code, uint32_t p, uint32_t s, uint32_t d) {
+    uint32_t v = 0;
+    for (int k = 0; k < 8; k++) if (code >> k & 1) v |= (k & 4 ? p : ~p) & (k & 2 ? s : ~s) & (k & 1 ? d : ~d);
+    return v;
+}
 static inline void mix(const Mix *m, uint32_t *at, int64_t px, int64_t py, uint32_t sp) {
     uint32_t pp = 0, dp = *at;
     if (m->sourced) {
@@ -166,7 +173,7 @@ static inline void mix(const Mix *m, uint32_t *at, int64_t px, int64_t py, uint3
         else if ((m->flags & 2) && !(m->flags & 1)) sp = ((sp & 0xFFFFFF) == m->back) ? 0xFFFFFF : 0;
     }
     if (m->brush) { if (!brush_pixel(m->brush, px, py, &pp)) pp = 0; }
-    uint32_t v = rop3(m->rop, pp, sp, dp);
+    uint32_t v = m->sourced && m->flags & 32 ? whole_rop((uint32_t)m->rop, pp & 0xFFFFFF, sp, dp) : rop3(m->rop, pp, sp, dp);
     if (m->flags & 2) v = v ? 0xFFFFFF : 0;
     *at = v;
 }
@@ -233,6 +240,10 @@ static uint32_t *averaged(Target *s, int64_t left, int64_t top, int64_t sw, int6
     free(sums);
     return out;
 }
+static void row_whole(uint32_t *to, const uint32_t *from, size_t n, uint32_t code, uint32_t paint) {
+    if (code == 0xCC) { memmove(to, from, n * 4); return; }
+    for (size_t i = 0; i < n; i++) to[i] = whole_rop(code, paint, from[i], to[i]);
+}
 static void blit_now(Target *d, Blit *bl) {
     Target *s = (Target *)bl->source;
     int64_t x = bl->x, y = bl->y, w = bl->w, h = bl->h;
@@ -284,6 +295,7 @@ static void blit_now(Target *d, Blit *bl) {
                 if (s && !plain && have != sy) { mast_row_pick(picked, n, pixel_at(s, 0, sy), s->width, places, n); have = sy; }
                 if (rows == 1) mast_row_blend(row + l, n, from, n, how.alpha, (uint32_t)how.per_pixel);
                 else if (rows == 2) mast_row_key(row + l, n, from, n, how.key);
+                else if (s && how.flags & 32) row_whole(row + l, from, n, (uint32_t)how.rop, paint);
                 else mast_row_rop(row + l, n, from, n, (uint32_t)how.rop, paint);
                 continue;
             }

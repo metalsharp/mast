@@ -11,7 +11,8 @@
 //   Microsoft's good signature, so it is no matter of trust which way it came.
 //
 // One whose maker's signature is good works in the container of add-ons for every program, and shows no window if its maker documents how.
-// Any other works in the program's own container, and always shows its windows. Nothing is run here without somebody having asked for it.
+// Any other works in the program's own container, and always shows its windows. Nothing is run here without somebody having asked for it:
+// whoever presses Play in Mast's app has, for the packages with their maker's good signature that the program can't start without.
 //
 // A container's file .mast.addons remembers, with tabs between: `began` and `ended`, the installer's digest, its exit code and its name;
 // and `asked`, which program it was, and what the person said.
@@ -540,10 +541,64 @@ const char *mast_addon_name(const char *dll, uint32_t machine) {
     return name;
 }
 
-// For `mast run`, which asks nothing: what is missing, and what to do about it.
+// Gets what a program can't start without: by the installer beside it, or else by Microsoft's, downloaded. Only those with their maker's good
+// signature, and without their windows. 1 if something came and no package is missing any more.
+static BOOL get_all(const char *program, mast_container *container) {
+    mast_lack **list = NULL;
+    size_t count = 0, came = 0, left = 0;
+    if (mast_lacks(program, container, 0, &list, &count) != MAST_OK) return NO;
+    for (size_t i = 0; i < count; i++) {
+        mast_lack *l = list[i];
+        if (!l->needed || !l->package) continue;
+        int there = 0, code = 0;
+        // One that ran and didn't bring it is no better the second time.
+        if (l->installer && l->verified && l->state != MAST_INSTALL_ENDED) {
+            fprintf(stderr, "mast: installing %s from the program's folder\n", l->package);
+            mast_lack_install(program, container, l, 0, &code, &there);
+        }
+        if (!there && l->download) {
+            fprintf(stderr, "mast: downloading %s from Microsoft\n", l->package);
+            mast_status status = mast_lack_fetch(l, NULL, NULL);
+            if (status == MAST_OK) mast_lack_install(program, container, l, 0, &code, &there);
+            else fprintf(stderr, "mast: it can't be downloaded now (%d)\n", (int)status);
+        }
+        if (there) came++; else left++;
+    }
+    mast_lacks_free(list, count);
+    return came && !left;
+}
+
+static BOOL gets_runtimes(void) { const char *get = getenv("MAST_GET_RUNTIMES"); return get && !strcmp(get, "1"); }
+
+// What ReShade's add-ons beside a program need, `.addon32` and `.addon64`: a program starts without them, so nothing would say that they lack a
+// DLL. With MAST_GET_RUNTIMES=1 it comes before the program starts.
+int64_t mast_lacks_before(const char *program, mast_container *chosen) {
+    if (!gets_runtimes()) return 0;
+    @autoreleasepool {
+        char real[PATH_MAX];
+        if (!realpath(program, real)) return 0;
+        mast_image_info info = {sizeof info};
+        if (mast_inspect(real, &info) != MAST_OK) return 0;
+        NSString *kind = info.machine == 0x14C ? @"addon32" : @"addon64";
+        NSFileManager *files = [NSFileManager defaultManager];
+        NSString *folder = [[files stringWithFileSystemRepresentation:real length:strlen(real)] stringByDeletingLastPathComponent];
+        mast_container *own = NULL;
+        for (NSString *name in [[files contentsOfDirectoryAtPath:folder error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+            if ([[name pathExtension] caseInsensitiveCompare:kind]) continue;
+            if (!chosen && !own) mast_container_for(program, &own);
+            get_all([[folder stringByAppendingPathComponent:name] fileSystemRepresentation], chosen ?: own);
+        }
+        mast_container_free(own);
+    }
+    return 0;
+}
+
+// For `mast run`, which asks nothing: what is missing, and what to do about it. With MAST_GET_RUNTIMES=1, as Mast's app starts it, it gets that
+// by itself, and 1 says that the program may be started again.
 int64_t mast_lacks_say(const char *program, mast_container *chosen) {
     mast_container *own = NULL;
     if (!chosen) mast_container_for(program, &own);
+    if (gets_runtimes() && get_all(program, chosen ?: own)) { mast_container_free(own); return 1; }
     mast_lack **list = NULL;
     size_t count = 0;
     if (mast_lacks(program, chosen ?: own, 0, &list, &count) == MAST_OK) for (size_t i = 0; i < count; i++) {

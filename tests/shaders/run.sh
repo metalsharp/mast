@@ -14,6 +14,8 @@ here=$PWD/tests/shaders base=${MAST_OUT:-$PWD/build/tests/shaders}
 mkdir -p "$base"; out=$(mktemp -d "$base/run.XXXXXX")
 mast=${MAST_FRAMEWORK:-$PWD/build/mast.framework}/Helpers/mast
 export MAST_TRANSLATIONS="$base/translations" MAST_CACHES="$base/caches" MAST_AUDIO=null MAST_FULL_SCREEN=window MAST_PASTEBOARD=mast.test.shaders
+# Mullion draws, also where the Mac has Apple's D3DMetal.
+export MAST_BRIDGES=Mullion
 width() {
   local kind=$1 d=$out/$1 bad=0
   mkdir -p "$d"; python3 "$here/make.py" "$d" || return 1

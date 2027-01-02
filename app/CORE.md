@@ -364,6 +364,10 @@ within 30 seconds is said to have ended right after its start.
 
 The core leaves `start` and `arguments` out for a program that a person names, so for a game that the app starts itself the app puts both in.
 
+**What a program lacks comes by itself.** The app starts it with `MAST_GET_RUNTIMES=1`. If it ends because a DLL of a Microsoft package isn't there,
+`mast run` installs that package from the program's folder or from Microsoft, only with its maker's good signature, and starts the program again,
+at most twice. What ReShade's add-ons beside it need comes before it starts. Without the variable, `mast run` only says what is missing.
+
 ## What an update renews outside the app
 
 `Sources/MastKit/Surroundings.swift` relies on what `host/bundles.m`, `host/launchers.m` and `host/home.c` leave behind:

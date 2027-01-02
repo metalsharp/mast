@@ -87,6 +87,7 @@ struct Root: View {
                 }
             }
             if let request = model.picker { PickerLayer(request: request) }
+            if let work = model.settingUp { SettingUpLayer(work: work).id(work.id).transition(.opacity) }
             if !model.opened || opening != nil {
                 Opening(text: opening, ready: model.isReady) {
                     withAnimation(still ? nil : .easeOut(duration: 0.25)) { model.opened = true }

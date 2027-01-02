@@ -42,8 +42,12 @@ extension Model {
     func canPlay(_ game: Game) -> Bool { framework != nil && game.state != .missing && !isStarting(game) }
 
     func play(_ game: Game) {
-        guard let framework else { return }
+        guard framework != nil else { return }
         trouble = nil
+        if !asksToSetUp(GameSetup(game: game.folder, program: game.program), game: game, go: { [self] in startPlaying(game) }) { startPlaying(game) }
+    }
+    private func startPlaying(_ game: Game) {
+        guard let framework else { return }
         guard game.isSteams else {
             let choice = choice(game), launchers = launchers
             begins(game.name, game: game.id, phase: .window)

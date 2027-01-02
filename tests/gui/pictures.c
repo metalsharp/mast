@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 // tests/gui/pictures.c: a window that gives its picture by UpdateLayeredWindow in WM_PAINT, as installers with a look of their own do,
-// gets WM_PAINT again when it calls InvalidateRect, and nothing but the next picture changes what it shows. The exit code is how many
-// checks failed.
+// gets WM_PAINT again when it calls InvalidateRect, and nothing but the next picture changes what it shows. And all 32 bits of a bitmap's
+// pixels, which may be something else than colors. The exit code is how many checks failed.
 
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
@@ -63,7 +63,32 @@ static BOOL is(DWORD c) {
     return FALSE;
 }
 
+// dgVoodoo keeps code in bitmaps, puts it there with SetDIBits and makes it readable with BitBlt.
+static void whole(void) {
+    for (int down = 0; down < 2; down++) {
+        BITMAPINFO i = {{sizeof i.bmiHeader, 4, down ? -4 : 4, 1, 32}};
+        DWORD *at, *key, given[8];
+        HDC d = CreateCompatibleDC(NULL), k = CreateCompatibleDC(NULL);
+        HBITMAP b = CreateDIBSection(d, &i, DIB_RGB_COLORS, (void **)&at, NULL, 0), c = CreateDIBSection(k, &i, DIB_RGB_COLORS, (void **)&key, NULL, 0);
+        HGDIOBJ was = SelectObject(d, b), had = SelectObject(k, c);
+        for (int n = 0; n < 8; n++) given[n] = 0x81020300u + (DWORD)n;
+        for (int n = 0; n < 16; n++) at[n] = 0xEEEEEEEE, key[n] = 0xFF00FF00u ^ (DWORD)n;
+        // Two lines from line 0 on, which is the lowest: the first of a bitmap that goes up, and the last of one that goes down.
+        SelectObject(d, was);
+        CHECK(SetDIBits(d, b, 0, 2, given, &i, DIB_RGB_COLORS) == 2);
+        SelectObject(d, b), GdiFlush();
+        DWORD *set = at + (down ? 8 : 0), *rest = at + (down ? 0 : 8);
+        CHECK(!memcmp(set, given, sizeof given)), CHECK(rest[0] == 0xEEEEEEEE && rest[7] == 0xEEEEEEEE);
+        // The fourth byte takes part, in each operation.
+        CHECK(BitBlt(d, 0, 0, 4, 4, k, 0, 0, SRCINVERT)), GdiFlush();
+        CHECK(set[1] == (given[1] ^ key[set + 1 - at])), CHECK(rest[2] == (0xEEEEEEEE ^ key[rest + 2 - at]));
+        CHECK(BitBlt(d, 0, 0, 4, 4, k, 0, 0, SRCCOPY)), GdiFlush(), CHECK(!memcmp(at, key, 64));
+        CHECK(BitBlt(d, 0, 0, 4, 4, k, 0, 0, NOTSRCCOPY)), GdiFlush(), CHECK(at[5] == ~key[5]);
+        SelectObject(d, was), SelectObject(k, had), DeleteDC(d), DeleteDC(k), DeleteObject(b), DeleteObject(c);
+    }
+}
 int main(void) {
+    whole();
     WNDCLASSW c = {.lpfnWndProc = proc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"Pictures", .hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH)};
     RECT part = {10, 10, 30, 20}, r;
     RegisterClassW(&c);

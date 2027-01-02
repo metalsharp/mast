@@ -207,9 +207,12 @@ done
 # OLE drag and drop, a drag of the program's own and one from another app, which MAST_DRAG_TEST makes without a
 # mouse; then hooks, monitors, message boxes (answered by MAST_ALERT_LOG), hashes and the rest of M4's imports.
 rm -f "$out/alerts.log" "$out/m4-opened.log"
-for how in own outside; do
+i686-w64-mingw32-gcc -O1 -municode -mwindows "$here/m4.c" -lole32 -luuid -lshell32 -lshlwapi -lbcrypt -lwininet -lsensapi -lgdi32 -o "$out/program/m4-32.exe" || code=$((code + 1))
+# A program of 32 bits has room for less in a message, so the drag from outside is tried with one too.
+for how in own outside 32; do
+    exe=m4; [ $how != 32 ] || exe=m4-32 how=outside
     MAST_DRAG_TEST=$how MAST_ALERT_LOG="$PWD/$out/alerts.log" MAST_OPEN_LOG="$PWD/$out/m4-opened.log" MAST_PASTEBOARD=mast.test.$$ \
-        MAST_CONTAINERS="$PWD/$out/containers" "$mast" run "$out/program/m4.exe" $how || code=$((code + 1))
+        MAST_CONTAINERS="$PWD/$out/containers" "$mast" run "$out/program/$exe.exe" $how || code=$((code + 1))
 done
 # MAST_WINDOWS_EMBED: a program's main window in a view of a Mac program's own, see embed.m.
 mkdir -p "$out/embedded"

@@ -64,6 +64,8 @@ final class Model {
     var trouble: String? { didSet { remedy = nil } }
     var remedy: Remedy?
     var starting: Starting?
+    /// A game that Mast offers to set up, or does.
+    var settingUp: SettingUp?
     /// Steam is being quit for something that can't be done while it runs.
     var quitsSteam = false
     /// The boxes that a person opened, and the launchers whose installers they went to get.
@@ -125,6 +127,7 @@ final class Model {
     @ObservationIgnored let stopsMoving = Flag()
     @ObservationIgnored private var handled = Set<String>()
     @ObservationIgnored var loading: Task<Void, Never>?
+    @ObservationIgnored var settingWork: Task<Void, Never>?
     @ObservationIgnored var ends: ProcessWatcher?
     @ObservationIgnored private var looking = false
     @ObservationIgnored private var lookAgain = false
@@ -364,10 +367,17 @@ final class Model {
         if let folder { panel.directoryURL = folder }
         if let name { panel.message = L("inside.panel", name) }
         guard panel.runModal() == .OK, let framework, let program = panel.url else { return }
+        let start: @MainActor () -> Void = { [self] in
+            begins(program.lastPathComponent, phase: .window)
+            run(framework.process(for: program, settings: settings, places: places, container: container), name: program.lastPathComponent)
+        }
+        if let setup = GameSetup(program: program) {
+            if !asksToSetUp(setup, go: start) { start() }
+            return
+        }
         // The opener has the rules for programs that are opened by themselves. In a chosen container it is that one's.
         if container == nil, Opener.open([program]) { return }
-        begins(program.lastPathComponent, phase: .window)
-        run(framework.process(for: program, settings: settings, places: places, container: container), name: program.lastPathComponent)
+        start()
     }
 
     /// `ended` hears of the end. A launcher's exit code says nothing to a person, but for those of a program that wasn't started.

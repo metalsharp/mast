@@ -613,6 +613,7 @@ static void hold_pointer(void) {
     }
     confined = in;
 }
+static void tell_place(int i);
 @interface MastWindowView : NSView <NSTextInputClient> { @public int slot; NSEventModifierFlags last; NSMutableAttributedString *marked; BOOL composed; NSEvent *pressed; } @end
 // The Mac's input methods, as Pinyin, Kotoeri or Rime: one of them is chosen in the menu bar, not a keyboard layout alone. What they make
 // goes to the program as characters, see insertText, and the keys that made it not as keys, as with Windows' own input methods. Not for
@@ -1160,6 +1161,19 @@ static void lent_until(uint64_t to) {
     if (told && to) keys_elsewhere(YES, ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) != 0);
     if (was && was != to && slot_with(was)) to_runtime(EV_ACTIVATE, was, 0, 0, 0, 0);
 }
+// Windows tells a window that comes under the pointer where that is, with a WM_MOUSEMOVE that nobody's hand made. The Mac tells of moves alone: until
+// the first one a program would think the pointer at 0, 0, and ReShade says that there is no keyboard or mouse.
+static void tell_place(int i) {
+    Slot *s = &slots[i];
+    if (scripted || !s->used || !s->window || !s->view || ![s->window isVisible] || ![s->window isKeyWindow]) return;
+    NSPoint at = held ? NSMakePoint(held_at.x, [[[NSScreen screens] firstObject] frame].size.height - held_at.y) : [NSEvent mouseLocation];
+    NSPoint p = [s->view convertPoint:[s->window convertPointFromScreen:at] fromView:nil];
+    if (!NSPointInRect(p, [s->view bounds])) return;
+    p = in_program(i, p);
+    int64_t x = (int64_t)floor(p.x), y = (int64_t)floor(p.y);
+    uint64_t base = held || s->full_width ? 0 : from_window((int64_t)floor(at.x) - x, (int64_t)floor(screen_height - at.y) - y);
+    to_runtime(EV_MOUSE, s->id, 0, (uint64_t)x, (uint64_t)y, modifiers([NSEvent modifierFlags]) | base);
+}
 @implementation MastDelegate
 // The folder with what this program and those that share its container installed and wrote: their C: drive.
 - (void)showFiles:(id)sender {
@@ -1224,6 +1238,7 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     lay_out(i);
     full_step(i);
     put_asker_first();
+    tell_place(i);
 }
 - (void)windowDidExitFullScreen:(NSNotification *)n {
     int i = slot_of([n object]); if (i < 0) return;
@@ -1266,6 +1281,7 @@ static int slot_of(NSWindow *w) { for (int i = 0; i < SLOTS; i++) if (slots[i].u
     last_key = i;
     in_front_again(i);
     to_runtime(EV_ACTIVATE, slots[i].id, 1, 0, 0, 0);
+    tell_place(i);
 }
 // Spotlight, the Mac's questions and other panels take the keys while the program stays in front. A game that fills the screen doesn't hear of it: it
 // would give the screen back and minimize its window, with nobody having gone anywhere. The keys that are held are let go, unless another window of
