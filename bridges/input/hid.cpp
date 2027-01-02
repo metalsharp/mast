@@ -8,7 +8,7 @@
 //
 // MAST_HID=FILE is a device for tests: its first line has the vendor, the product and the version in hexadecimal and a
 // name, the second the report descriptor, and the third, which may change, its input report. What is sent to it is
-// written to FILE.out.
+// written to FILE.out. A fourth line makes it a wheel, which gives places to effects: the number of the report that it answers with, and how many it has.
 // Core Foundation's own HRESULT and its like stay out: Windows' are here.
 #define __COREFOUNDATION_CFPLUGINCOM__ 1
 #define IUNKNOWN_C_GUTS void *unused
@@ -22,6 +22,7 @@
 #include "hid.hpp"
 #include "sdl.hpp"
 #include "sources.hpp"
+#include "wheel.hpp"
 
 namespace hid {
 namespace {
@@ -93,6 +94,8 @@ public:
         set(c, ticks);
     }
 };
+
+std::shared_ptr<Source> stick_of(const std::shared_ptr<Device> &d) { auto s = std::make_shared<Stick>(*d); s->driver(open_wheel(d)); return returned(s); }
 
 constexpr uint64_t NO_HANDLE = ~0ull;
 constexpr DWORD PENDING = 997, FOREVER = 0xFFFFFFFF;
@@ -362,7 +365,7 @@ void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
     if (!descriptor || CFGetTypeID(descriptor) != CFDataGetTypeID()) return;
     auto d = std::make_shared<Real>(r);
     if (!d->ref) return;
-    d->preparsed = parse(CFDataGetBytePtr(descriptor), static_cast<size_t>(CFDataGetLength(descriptor)));
+    d->preparsed = parse(CFDataGetBytePtr(descriptor), static_cast<size_t>(CFDataGetLength(descriptor)), 0, 0, &d->sizes);
     if (d->preparsed.empty()) return;
     d->vendor = static_cast<WORD>(number(r, CFSTR(kIOHIDVendorIDKey)));
     d->model = static_cast<WORD>(number(r, CFSTR(kIOHIDProductIDKey)));
@@ -375,7 +378,7 @@ void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
     auto *p = d->info();
     for (WORD k = 0; k < p->items; k++) d->ids |= p->item()[k].id != 0;
     if (IOHIDDeviceOpen(d->ref, kIOHIDOptionsTypeNone) != kIOReturnSuccess) { say(MBI_LOG_WARNING, "the Mac doesn't let %s be opened", d->name.c_str()); return; }
-    if (p->page == 1 && (p->usage == 4 || p->usage == 5 || p->usage == 8)) d->source = returned(std::make_shared<Stick>(*d));
+    if (p->page == 1 && (p->usage == 4 || p->usage == 5 || p->usage == 8)) d->source = stick_of(d);
     d->buffer.resize(std::max<size_t>(number(r, CFSTR(kIOHIDMaxInputReportSizeKey)), 1) + 1);
     add(d);
     d->listen(d, [](void *context, IOReturn, void *, IOHIDReportType, uint32_t, uint8_t *data, CFIndex n) {
@@ -435,17 +438,22 @@ void pad(uint32_t i, bool there, const pads::State &s) {
 class Test final : public Device {
 public:
     std::string file, now;
+    unsigned answer = 0, room = 0, given = 0;
     bool send(int type, const uint8_t *r, size_t n) override {
         if (FILE *f = fopen((file + ".out").c_str(), "a")) { fprintf(f, "%d", type); for (size_t i = 0; i < n; i++) fprintf(f, " %02x", r[i]); fputc('\n', f); fclose(f); }
         return true;
     }
-    bool get(int type, uint8_t *r, size_t n) override { for (size_t i = 1; i < n; i++) r[i] = static_cast<uint8_t>(0xA0 + i); return type == FEATURE; }
+    bool get(int type, uint8_t *r, size_t n) override {
+        if (answer && type == FEATURE && r[0] == answer && n > 2) { bool fits = given < room; r[1] = static_cast<uint8_t>(fits ? ++given : 0); r[2] = fits ? 1 : 2; return true; }
+        for (size_t i = 1; i < n; i++) r[i] = static_cast<uint8_t>(0xA0 + i);
+        return type == FEATURE;
+    }
 };
 std::vector<uint8_t> hex(const char *s) { std::vector<uint8_t> v; unsigned b; int n; while (sscanf(s, " %2x%n", &b, &n) == 1) { v.push_back(static_cast<uint8_t>(b)); s += n; } return v; }
 dispatch_source_t poll;
 void test_device(const char *path) {
     static std::shared_ptr<Test> d;
-    char line[3][4096] = {};
+    char line[4][4096] = {};
     FILE *f = fopen(path, "r");
     if (f) { for (auto &l : line) if (!fgets(l, sizeof l, f)) break; fclose(f); }
     if (!line[0][0]) { if (d) remove(std::exchange(d, nullptr)); return; }
@@ -455,12 +463,13 @@ void test_device(const char *path) {
         sscanf(line[0], "%x %x %x %127[^\n]", &v, &m, &r, name);
         d = std::make_shared<Test>();
         d->file = path;
+        sscanf(line[3], "%x %u", &d->answer, &d->room);
         d->vendor = static_cast<WORD>(v); d->model = static_cast<WORD>(m); d->version = static_cast<WORD>(r); d->name = name; d->maker = "Mast"; d->serial = "T1";
         auto bytes = hex(line[1]);
-        d->preparsed = parse(bytes.data(), bytes.size());
+        d->preparsed = parse(bytes.data(), bytes.size(), 0, 0, &d->sizes);
         if (d->preparsed.empty()) { d = nullptr; return; }
         d->path = path_of(*d, "", "test");
-        d->source = returned(std::make_shared<Stick>(*d));
+        d->source = stick_of(d);
         add(d);
     }
     if (line[2][0] && d->now != line[2]) { d->now = line[2]; reported(d, hex(line[2])); }

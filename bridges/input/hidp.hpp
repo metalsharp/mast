@@ -29,7 +29,9 @@ struct Preparsed {
     const Node *node() const { return reinterpret_cast<const Node *>(item() + items); }
 };
 // The block of a descriptor's first top-level collection with the usage (any if 0), or nothing if it has none.
-std::vector<uint8_t> parse(const uint8_t *descriptor, size_t size, WORD page = 0, WORD usage = 0);
+// `sizes` gets the bits of each report, by its kind and number.
+using Sizes = std::map<std::pair<int, int>, uint32_t>;
+std::vector<uint8_t> parse(const uint8_t *descriptor, size_t size, WORD page = 0, WORD usage = 0, Sizes *sizes = nullptr);
 const Preparsed *check(const void *data);
 uint32_t bits(const uint8_t *report, size_t size, uint32_t at, uint32_t count);
 

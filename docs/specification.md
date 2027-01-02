@@ -613,7 +613,7 @@ published behaviour.
 - `_expand` never makes a block smaller, and it isn't settled which of msvcrt's functions call the handler of invalid
   arguments.
 - 1782 functions aren't in mingw-w64's headers, so `tests/narrow/run.sh` can't compare them.
-- Type libraries aren't read in 32-bit programs. Direct input's force feedback there is untested.
+- Type libraries aren't read in 32-bit programs.
 
 How the graphics engines meet a 32-bit program is in [Bridges and engines](#bridges-in-32-bit-programs).
 
@@ -1573,14 +1573,26 @@ with those (`bridges/input/turn.cpp`): a program that begins to look for control
 in the background closes them for its game. All of the user's programs share one file for that, in whatever container they are. The
 `turns` part of `tests/input` has two programs that want one controller; no real one with a cable was tried.
 
-DirectInput's force feedback (`force.cpp`) is on the controllers' two motors: constant forces, ramps, periodic waves and
+DirectInput's force feedback (`force.cpp`) on controllers is on their two motors: constant forces, ramps, periodic waves and
 samples, with envelopes, gains, delays, repeats and trigger buttons. Slow waves go to the heavy motor and quick ones to the light
 one. A motor has no direction and can't resist, so directions don't matter, and springs, dampers, inertia and friction aren't
-among the effects. Action maps (`actions.cpp`) match a genre's semantics to a pad, the keyboard and the mouse. The `forces` and
+among the effects.
+
+Wheels and sticks play the effects themselves if they follow the USB Implementers' Forum's Device Class Definition for Physical Interface
+Devices 1.0 (`wheel.cpp`). Their report descriptor says which effects they have and how each number is given. A device gives every effect a
+place, is told its parameters, and starts and stops it. Mast sends only what changed, and of a level that a game sets in each frame the newest,
+so that a game never waits for the wheel. Buttons that start an effect are watched by Mast. A wheel that wants its memory managed by the
+computer, a program's own samples, and wheels with a maker's own protocol have no forces. The `wheels` part of `tests/input` has such a device
+from a file, and compares each byte that it is sent. No real one was tried.
+
+A mod's DLL that asks for `dinput8_real.dll`, or for another of the [names that mods take](launching.md#reshade-and-other-mod-loaders) with
+`_real` after it, gets Mast's own if there is no such file: the setup of Torqer gives Windows' DLL that name.
+
+Action maps (`actions.cpp`) match a genre's semantics to a pad, the keyboard and the mouse. The `forces` and
 `actions` parts of `tests/input` read what the motors were told from a file.
 
 > [!NOTE]
-> **Not there**: forces on wheels and sticks, which come by HID; effects in files and `ConfigureDevices`' dialog in DirectInput;
+> **Not there**: forces on wheels with a maker's own protocol; effects in files and `ConfigureDevices`' dialog in DirectInput;
 > HidP's scan codes; installing drivers through setupapi.
 
 ### Shaders

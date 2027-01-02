@@ -4,7 +4,7 @@
 // dinput8.dll and dinput.dll, from Microsoft's documentation of DirectInput: the keyboard, the mouse, and controllers by
 // the sources of sources.hpp.
 //
-// Force feedback is in force.cpp, for controllers with motors, and action maps are by actions.cpp.
+// Force feedback is in force.cpp, for controllers with motors and for wheels, and action maps are by actions.cpp.
 //
 // Partial: effects from files and to them, whose format isn't documented, and ConfigureDevices, a dialog to change an
 // action map, which isn't kept from one run to the next either.
@@ -130,7 +130,7 @@ constexpr GUID X_AXIS = axis_guid(0xA36D02E0), Y_AXIS = axis_guid(0xA36D02E1), Z
 constexpr DWORD FF_ACTUATOR = 0x01000000, FF_TRIGGER = 0x02000000;
 DWORD type_of(const Control &c) { return (c.kind == Control::axis ? (c.relative ? RELAXIS : ABSAXIS) : c.kind == Control::pov ? POV : PSHBUTTON) | static_cast<DWORD>(c.instance) << 8; }
 // What takes part in force feedback, as DIDFT_FFACTUATOR and DIDFT_FFEFFECTTRIGGER.
-DWORD force_of(const Source &s, uint32_t i) { return s.takes_force(i) ? FF_ACTUATOR : s.rumbles && s.controls[i].kind == Control::button ? FF_TRIGGER : 0; }
+DWORD force_of(Source &s, uint32_t i) { return s.takes_force(i) ? FF_ACTUATOR : s.has_forces() && s.controls[i].kind == Control::button ? FF_TRIGGER : 0; }
 GUID guid_of(const Source &s, const Control &c) {
     if (c.kind == Control::button) return s.kind == Source::keyboard ? KEY : BUTTON;
     if (c.kind == Control::pov) return POV_HAT;
@@ -160,7 +160,7 @@ template <class T> void text(T *to, size_t room, const std::string &s) {
     if constexpr (sizeof(T) == 1) { size_t n = std::min(room - 1, s.size()); memcpy(to, s.data(), n); to[n] = 0; }
     else { auto w = widen(s); size_t n = std::min(room - 1, w.size()); memcpy(to, w.data(), 2 * n); to[n] = 0; }
 }
-template <class T> bool instance_info(const Source &s, bool old, DIDEVICEINSTANCE<T> *out) {
+template <class T> bool instance_info(Source &s, bool old, DIDEVICEINSTANCE<T> *out) {
     // The structure of version 3 ends before guidFFDriver.
     constexpr DWORD whole = sizeof(DIDEVICEINSTANCE<T>), small = offsetof(DIDEVICEINSTANCE<T>, guidFFDriver);
     if (!out || (out->dwSize != whole && out->dwSize != small)) return false;
@@ -173,7 +173,7 @@ template <class T> bool instance_info(const Source &s, bool old, DIDEVICEINSTANC
     text(out->tszInstanceName, 260, s.name);
     text(out->tszProductName, 260, s.name);
     if (size == whole && s.kind != Source::mouse && s.kind != Source::keyboard) { out->wUsagePage = s.page; out->wUsage = s.usage; }
-    if (size == whole && s.rumbles) out->guidFFDriver = mbi::guid_of("4D617374-666F-7263-8000-000000000001");      // there is one; nothing loads it
+    if (size == whole && s.has_forces()) out->guidFFDriver = mbi::guid_of("4D617374-666F-7263-8000-000000000001");      // there is one; nothing loads it
     return true;
 }
 std::shared_ptr<Source> find(const GUID &g) {
@@ -303,7 +303,7 @@ public:
         now.resize(n);
         moved.resize(n);
         hears = source->listen([this](const std::vector<Source::Change> &c, DWORD t) { changed(c, t); });
-        if (!source->rumbles) return;
+        if (!source->has_forces()) return;
         forces = std::make_shared<Forces>(source);
         forces->control = [this](DWORD what, DWORD how) { return object(what, how); };
         forces->name = [this](uint32_t c, DWORD how) { return how == BY_ID ? type_of(source->controls[c]) | force_of(*source, c) : size && slot_of[c] >= 0 ? slots[static_cast<size_t>(slot_of[c])].offset : offset_of(*source, c); };
@@ -318,7 +318,7 @@ public:
         out->dwFlags = source->there() ? 1 : 0;     // DIDC_ATTACHED
         out->dwDevType = device_type(*source, old);
         for (auto &c : source->controls) (c.kind == Control::axis ? out->dwAxes : c.kind == Control::pov ? out->dwPOVs : out->dwButtons)++;
-        if (forces) { out->dwFlags |= 0x100 | EFFECT_FEATURES; if (n == sizeof *out) { out->dwFFSamplePeriod = out->dwFFMinTimeResolution = 8000; out->dwFFDriverVersion = 1; } }      // DIDC_FORCEFEEDBACK
+        if (forces) { out->dwFlags |= 0x100 | forces->features(); if (n == sizeof *out) { out->dwFFSamplePeriod = out->dwFFMinTimeResolution = 8000; out->dwFFDriverVersion = 1; } }      // DIDC_FORCEFEEDBACK
         return S_OK;
     }
     template <class T> bool object_info(uint32_t i, DIDEVICEOBJECTINSTANCE<T> *out) {
@@ -568,15 +568,16 @@ public:
         if (outer) return CLASS_E_NOAGGREGATION;
         return forces ? forces->create(kind, effect, out) : E_NOTIMPL;
     }
-    template <class T> static bool effect_info(const EffectKind &k, DIEFFECTINFO<T> *out) {
+    template <class T> bool effect_info(const EffectKind &k, DIEFFECTINFO<T> *out) {
         if (!out || out->dwSize != sizeof *out) return false;
-        *out = { sizeof *out, k.id, k.type | EFFECT_FEATURES, 0x3FF, 0x3FF, {} };       // every parameter can be set, and changed as it plays
+        *out = { sizeof *out, k.id, k.type | forces->features(k), 0x3FF, 0x3FF, {} };       // every parameter can be set, and changed as it plays
         text(out->tszName, 260, k.name);
         return true;
     }
     template <class T> HRESULT effects(EnumEffectsCallback<T> callback, void *context, DWORD kind) {
         if (!callback) return E_INVALIDARG;
         for (size_t i = 0; forces && i < effect_kind_count; i++) {
+            if (!forces->plays(effect_kinds[i])) continue;
             DIEFFECTINFO<T> e = {};
             e.dwSize = sizeof e;
             effect_info(effect_kinds[i], &e);
@@ -587,7 +588,7 @@ public:
     HRESULT EnumEffects(EnumEffectsCallback<char> c, void *x, DWORD k) override { return effects<char>(c, x, k); }
     HRESULT EnumEffects(EnumEffectsCallback<WCHAR> c, void *x, DWORD k) override { return effects<WCHAR>(c, x, k); }
     template <class T> HRESULT info_of(DIEFFECTINFO<T> *out, const GUID &kind) {
-        for (size_t i = 0; forces && i < effect_kind_count; i++) if (effect_kinds[i].id == kind) return effect_info(effect_kinds[i], out) ? S_OK : E_INVALIDARG;
+        for (size_t i = 0; forces && i < effect_kind_count; i++) if (effect_kinds[i].id == kind && forces->plays(effect_kinds[i])) return effect_info(effect_kinds[i], out) ? S_OK : E_INVALIDARG;
         return DIERR_DEVICENOTREG;
     }
     HRESULT GetEffectInfo(mbi::io<DIEFFECTINFO<char>> out, const GUID &kind) override { return info_of(out.to, kind); }
@@ -685,7 +686,7 @@ bool wanted(const Source &s, DWORD kind, bool old) {
 template <class T> HRESULT list_devices(DWORD kind, EnumDevicesCallback<T> callback, void *context, DWORD flags, bool old) {
     if (!callback) return E_INVALIDARG;
     for (auto &s : sources()) {
-        if (flags & 0x100 && !s->rumbles) continue;     // DIEDFL_FORCEFEEDBACK
+        if (flags & 0x100 && !s->has_forces()) continue;     // DIEDFL_FORCEFEEDBACK
         if (!wanted(*s, kind, old)) continue;
         DIDEVICEINSTANCE<T> i = {};
         i.dwSize = sizeof i;
@@ -732,7 +733,7 @@ public:
         auto all = sources();
         std::stable_partition(all.begin(), all.end(), [](auto &s) { return s->kind != Source::mouse && s->kind != Source::keyboard; });
         for (auto &s : all) {
-            if (flags & 0x100 && !s->rumbles) continue;             // DIEDBSFL_FORCEFEEDBACK
+            if (flags & 0x100 && !s->has_forces()) continue;             // DIEDBSFL_FORCEFEEDBACK
             if (flags & 0x4000 && s->kind != Source::other) continue;       // DIEDBSFL_NONGAMINGDEVICES
             DWORD how = 0;
             auto of = map_actions(*s, f);

@@ -762,6 +762,127 @@ static void forces() {
     put(pads, "");
 }
 
+// Force feedback of a wheel that plays the effects itself, by the USB standard for that (PID 1.0): what it is told is in a file.
+static const char *const wheel =
+    "05 01 09 04 a1 01 85 01 09 30 16 00 80 26 ff 7f 75 10 95 01 81 02 09 31 09 32 09 35 15 00 26 ff 00 75 08 95 03 81 02 05 09 19 01 29 10 15 00 25 01 75 01 95 10 81 02 "      // a wheel: its turn, three pedals and 16 buttons
+    "05 0f 09 21 a1 02 85 11 09 22 15 01 25 28 75 08 95 01 91 02 09 25 a1 02 09 26 09 27 09 30 09 31 09 32 09 33 09 34 09 40 09 41 09 42 09 43 15 01 25 0b 75 08 95 01 91 00 c0 09 50 09 54 09 a7 15 00 26 ff 7f 66 03 10 55 fd 75 10 95 03 91 02 65 00 55 00 09 52 15 00 26 ff 00 75 08 95 01 91 02 09 53 15 01 25 08 75 08 95 01 91 02 09 55 a1 02 05 01 09 30 09 31 15 00 25 01 75 01 95 02 91 02 c0 05 0f 09 56 75 01 95 01 91 02 75 01 95 05 91 03 09 57 a1 02 0b 01 00 0a 00 0b 02 00 0a 00 15 00 26 ff 00 35 00 46 68 01 66 14 00 75 08 95 02 91 02 45 00 65 00 55 00 c0 c0 "      // Set Effect
+    "09 5a a1 02 85 12 09 22 15 01 25 28 75 08 95 01 91 02 09 5b 09 5d 15 00 26 ff 00 75 08 95 02 91 02 09 5c 09 5e 15 00 26 ff 7f 66 03 10 55 fd 75 10 95 02 91 02 65 00 55 00 c0 "      // Set Envelope
+    "09 5f a1 02 85 13 09 22 15 01 25 28 75 08 95 01 91 02 09 23 15 00 25 01 75 08 95 01 91 02 09 60 09 61 09 62 16 f0 d8 26 10 27 75 10 95 03 91 02 09 63 09 64 09 65 15 00 26 10 27 75 10 95 03 91 02 c0 "      // Set Condition
+    "09 6e a1 02 85 14 09 22 15 01 25 28 75 08 95 01 91 02 09 70 15 00 26 10 27 75 10 95 01 91 02 09 6f 16 f0 d8 26 10 27 75 10 95 01 91 02 09 71 15 00 26 ff 00 75 08 95 01 91 02 09 72 15 00 26 ff 7f 66 03 10 55 fd 75 10 95 01 91 02 65 00 55 00 c0 "      // Set Periodic
+    "09 73 a1 02 85 15 09 22 15 01 25 28 75 08 95 01 91 02 09 70 16 f0 d8 26 10 27 75 10 95 01 91 02 c0 "      // Set Constant Force
+    "09 74 a1 02 85 16 09 22 15 01 25 28 75 08 95 01 91 02 09 75 09 76 15 81 25 7f 75 08 95 02 91 02 c0 "      // Set Ramp Force
+    "09 77 a1 02 85 1a 09 22 15 01 25 28 75 08 95 01 91 02 09 78 a1 02 09 79 09 7a 09 7b 15 01 25 03 75 08 95 01 91 00 c0 09 7c 15 00 26 ff 00 75 08 95 01 91 02 c0 "      // Effect Operation
+    "09 90 a1 02 85 1b 09 22 15 01 25 28 75 08 95 01 91 02 c0 09 95 a1 02 85 1c 09 96 a1 02 09 97 09 98 09 99 09 9a 09 9b 09 9c 15 01 25 06 75 08 95 01 91 00 c0 c0 09 7d a1 02 85 1d 09 7e 15 00 26 ff 00 75 08 95 01 91 02 c0 "      // Block Free, Device Control and Device Gain
+    "09 ab a1 02 85 05 09 25 a1 02 09 26 09 27 09 30 09 31 09 32 09 33 09 34 09 40 09 41 09 42 09 43 15 01 25 0b 75 08 95 01 b1 00 c0 05 01 09 3b 15 00 26 ff 01 75 10 95 01 b1 02 c0 05 0f 09 89 a1 02 85 06 09 22 15 00 25 28 75 08 95 01 b1 02 09 8b a1 02 09 8c 09 8d 09 8e 15 01 25 03 75 08 95 01 b1 00 c0 09 ac 15 00 27 ff ff 00 00 75 10 95 01 b1 02 c0 c0 ";      // Create New Effect and Block Load
+static std::vector<std::string> reports() {    // since the last look, as soon as nothing more comes
+    static size_t seen;
+    std::string t = get(hid + ".out");
+    for (;;) { Sleep(40); auto more = get(hid + ".out"); if (more == t) break; t = more; }
+    std::vector<std::string> v;
+    while (seen < t.size()) { size_t end = t.find('\n', seen); if (end == std::string::npos) break; v.push_back(t.substr(seen, end - seen)); seen = end + 1; }
+    return v;
+}
+static void hears(const char *what, std::vector<std::string> want) {
+    auto got = reports();
+    if (got == want) { CHECK(true); return; }
+    CHECK(!"what the wheel is told");
+    printf("  %s\n", what);
+    for (auto &s : want) printf("    should be %s\n", s.c_str());
+    for (auto &s : got) printf("    is        %s\n", s.c_str());
+}
+static void wheels() {
+    // Three places for effects.
+    put(hid, std::string("1234 beef 0100 Mast Test Wheel\n") + wheel + "\n01 00 00 ff ff ff 00 00\n06 3\n");
+    IDirectInput8W *d; IDirectInputDevice8W *j; IDirectInputEffect *e, *s, *w, *u;
+    OK(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, IID_IDirectInput8W, (void **)&d, NULL));
+    Seen seen;
+    OK(d->EnumDevices(DI8DEVCLASS_GAMECTRL, device, &seen, DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK));
+    IS(seen.all.size(), 1); if (seen.all.size() != 1) return;
+    CHECK(seen.all[0].guidFFDriver != GUID_NULL);
+    OK(d->CreateDevice(seen.all[0].guidInstance, &j, NULL));
+    std::vector<DIDEVICEOBJECTINSTANCEW> objects;
+    OK(j->EnumObjects(object, &objects, DIDFT_FFACTUATOR)); IS(objects.size(), 2); if (objects.size() == 2) CHECK(objects[0].guidType == GUID_XAxis && objects[1].guidType == GUID_YAxis);
+    DIDEVCAPS caps = { sizeof caps };
+    OK(j->GetCapabilities(&caps)); CHECK(caps.dwFlags & DIDC_FORCEFEEDBACK && caps.dwFlags & DIDC_FFATTACK && caps.dwFlags & DIDC_POSNEGCOEFFICIENTS && caps.dwFlags & DIDC_SATURATION && caps.dwFlags & DIDC_DEADBAND && caps.dwFlags & DIDC_STARTDELAY);
+    std::vector<GUID> kinds;
+    OK(j->EnumEffects(effect_kind, &kinds, DIEFT_ALL)); IS(kinds.size(), 11);
+    kinds.clear(); OK(j->EnumEffects(effect_kind, &kinds, DIEFT_CONDITION)); IS(kinds.size(), 4);
+    DIEFFECTINFOW info = { sizeof info };
+    OK(j->GetEffectInfo(&info, GUID_Damper)); CHECK(DIEFT_GETTYPE(info.dwEffType) == DIEFT_CONDITION && info.dwEffType & DIEFT_DEADBAND && !(info.dwEffType & DIEFT_FFATTACK));
+    IS(j->GetEffectInfo(&info, GUID_CustomForce), DIERR_DEVICENOTREG);
+    OK(j->SetDataFormat(&c_dfDIJoystick2));
+    HWND h = window(plain, false);
+    OK(j->SetCooperativeLevel(h, DISCL_BACKGROUND | DISCL_EXCLUSIVE));
+    DIPROPDWORD v = { { sizeof v, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 5000 };
+    OK(j->SetProperty(DIPROP_FFGAIN, &v.diph));
+    reports();
+    OK(j->Acquire());
+    hears("as it is acquired: a reset, the motors on, and half of all force", { "1 1c 04", "1 1c 01", "1 1d 80" });
+
+    // A constant force to the left, for 1.5 s from 20 ms on, with half of its strength and an envelope.
+    DWORD axis = DIJOFS_X; LONG way = 1;
+    DICONSTANTFORCE constant = { -5000 };
+    DIENVELOPE rise = { sizeof rise, 0, 200000, 10000, 100000 };
+    DIEFFECT f = { sizeof f, DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS, 1500000, 0, 5000, DIEB_NOTRIGGER, 0, 1, &axis, &way, &rise, sizeof constant, &constant, 20000 };
+    OK(j->CreateEffect(GUID_ConstantForce, &f, &e, NULL)); if (!e) return;
+    hears("a constant force", { "2 05 01 00 00", "1 11 01 01 dc 05 ff ff 14 00 80 ff 05 40 00", "1 15 01 78 ec", "1 12 01 00 ff c8 00 64 00" });
+    OK(e->Start(2, 0)); hears("its start, twice", { "1 1a 01 01 02" });
+    DWORD state = 0;
+    OK(e->GetEffectStatus(&state)); CHECK(state & DIEGES_PLAYING);
+    // As a game does in each of its frames.
+    constant.lMagnitude = 10000; OK(e->SetParameters(&f, DIEP_TYPESPECIFICPARAMS)); hears("another strength alone", { "1 15 01 10 27" });
+    way = -1; f.dwDuration = INFINITE; OK(e->SetParameters(&f, DIEP_DIRECTION | DIEP_DURATION | DIEP_START)); hears("the other way, without an end", { "1 11 01 01 ff ff ff ff 14 00 80 ff 05 c0 00", "1 1a 01 01 01" });
+    for (int i = 0; i < 2000; i++) { constant.lMagnitude = i; OK(e->SetParameters(&f, DIEP_TYPESPECIFICPARAMS)); }
+    auto many = reports(); CHECK(!many.empty() && many.back() == "1 15 01 cf 07");       // the last one counts, however many were left out
+
+    // A spring of one axis, in the middle and softer to the left; then a damper of both axes with numbers of their own.
+    DICONDITION soft = { 0, 8000, 4000, 10000, 5000, 200 };
+    f = { sizeof f, DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS, INFINITE, 0, DI_FFNOMINALMAX, DIEB_NOTRIGGER, 0, 1, &axis, &way, NULL, sizeof soft, &soft, 0 }; way = 1;
+    OK(j->CreateEffect(GUID_Spring, &f, &s, NULL)); if (!s) return;
+    hears("a spring", { "2 05 08 00 00", "1 11 02 08 ff ff ff ff 00 00 ff ff 05 40 00", "1 13 02 00 00 00 40 1f a0 0f 10 27 88 13 c8 00" });
+    DICONDITION back[2] = {}; DIEFFECT q = { sizeof q }; q.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
+    IS(s->GetParameters(&q, DIEP_TYPESPECIFICPARAMS), DIERR_MOREDATA); IS(q.cbTypeSpecificParams, sizeof soft);
+    q.lpvTypeSpecificParams = back; OK(s->GetParameters(&q, DIEP_TYPESPECIFICPARAMS)); CHECK(!memcmp(back, &soft, sizeof soft));
+    DWORD axes[2] = { DIJOFS_X, DIJOFS_Y }; LONG ways[2] = { 0, 0 };
+    DICONDITION two[2] = { { 0, 1000, 1000, 10000, 10000, 0 }, { -100, 2000, -2000, 10000, 10000, 0 } };
+    f.cAxes = 2; f.rgdwAxes = axes; f.rglDirection = ways; f.cbTypeSpecificParams = sizeof two; f.lpvTypeSpecificParams = two;
+    OK(j->CreateEffect(GUID_Damper, &f, &w, NULL)); if (!w) return;
+    hears("a damper of two axes, which isn't turned", { "2 05 09 00 00", "1 11 03 09 ff ff ff ff 00 00 ff ff 03 40 00", "1 13 03 00 00 00 e8 03 e8 03 10 27 10 27 00 00", "1 13 03 01 9c ff d0 07 30 f8 10 27 10 27 00 00" });
+    IS(j->CreateEffect(GUID_Friction, &f, &u, NULL), DIERR_DEVICEFULL);
+    reports();
+    OK(s->Start(INFINITE, DIES_SOLO)); hears("the spring alone, for good", { "1 1a 02 02 ff" });
+    OK(e->GetEffectStatus(&state)); IS(state, 0); OK(s->GetEffectStatus(&state)); CHECK(state & DIEGES_PLAYING);
+    OK(s->Stop()); hears("its end", { "1 1a 02 03 00" });
+    IS(w->Release(), 0); hears("its place is given back", { "1 1a 03 03 00", "1 1b 03" });
+    soft.dwPositiveSaturation = 10001; f.cAxes = 1; f.cbTypeSpecificParams = sizeof soft; f.lpvTypeSpecificParams = &soft; IS(s->SetParameters(&f, DIEP_TYPESPECIFICPARAMS), DIERR_INVALIDPARAM);
+
+    // All of the device.
+    OK(j->SendForceFeedbackCommand(DISFFC_PAUSE)); OK(j->SendForceFeedbackCommand(DISFFC_CONTINUE)); OK(j->SendForceFeedbackCommand(DISFFC_SETACTUATORSOFF)); OK(j->SendForceFeedbackCommand(DISFFC_SETACTUATORSON)); OK(j->SendForceFeedbackCommand(DISFFC_STOPALL));
+    v.dwData = 10000; OK(j->SetProperty(DIPROP_FFGAIN, &v.diph));
+    hears("commands", { "1 1c 05", "1 1c 06", "1 1c 02", "1 1c 01", "1 1c 03", "1 1d ff" });
+    OK(j->Unacquire());
+    hears("letting go of it", { "1 1a 01 03 00", "1 1b 01", "1 1a 02 03 00", "1 1b 02", "1 1c 03", "1 1c 04" });
+    IS(e->Start(1, 0), DIERR_NOTEXCLUSIVEACQUIRED);
+    IS(e->Release(), 0); IS(s->Release(), 0); IS(j->Release(), 0); hears("nothing more", {});
+
+    // The same wheel again, with room again: a wave and a ramp, made before it is acquired. By a button, which the wheel isn't told of.
+    put(hid, ""); Sleep(150);
+    put(hid, std::string("1234 beef 0100 Mast Test Wheel\n") + wheel + "\n01 00 00 ff ff ff 00 00\n06 3\n"); Sleep(150);
+    OK(d->CreateDevice(seen.all[0].guidInstance, &j, NULL)); OK(j->SetDataFormat(&c_dfDIJoystick2)); OK(j->SetCooperativeLevel(h, DISCL_BACKGROUND | DISCL_EXCLUSIVE));
+    DIPERIODIC wave = { 8000, -1000, 9000, 100000 }; DIRAMPFORCE ramp = { -10000, 10000 }; LONG polar[2] = { 4500, 0 };
+    f = { sizeof f, DIEFF_POLAR | DIEFF_OBJECTOFFSETS, INFINITE, 0, DI_FFNOMINALMAX, DIJOFS_BUTTON(1), INFINITE, 2, axes, polar, NULL, sizeof wave, &wave, 0 };
+    OK(j->CreateEffect(GUID_Sine, &f, &w, NULL)); if (!w) return;
+    f.dwDuration = 1000000; f.dwTriggerButton = DIEB_NOTRIGGER; f.cbTypeSpecificParams = sizeof ramp; f.lpvTypeSpecificParams = &ramp; OK(j->CreateEffect(GUID_RampForce, &f, &u, NULL)); if (!u) return;
+    reports(); OK(j->Acquire()); hears("nothing of them yet", { "1 1c 04", "1 1c 01", "1 1d ff" });
+    OK(w->Download()); hears("a wave to the upper right", { "2 05 04 00 00", "1 11 01 04 ff ff ff ff 00 00 ff ff 07 20 00", "1 14 01 40 1f 18 fc 40 64 00" });
+    OK(u->Start(1, 0)); hears("a ramp", { "2 05 02 00 00", "1 11 02 02 e8 03 ff ff 00 00 ff ff 07 20 00", "1 16 02 81 7f", "1 1a 02 01 01" });
+    put(hid, std::string("1234 beef 0100 Mast Test Wheel\n") + wheel + "\n01 00 00 ff ff ff 02 00\n"); hears("a button is pressed", { "1 1a 01 01 01" });
+    put(hid, std::string("1234 beef 0100 Mast Test Wheel\n") + wheel + "\n01 00 00 ff ff ff 00 00\n"); hears("and let go", { "1 1a 01 03 00" });
+    IS(w->Release(), 0); IS(u->Release(), 0); IS(j->Release(), 0); IS(d->Release(), 0);
+    DestroyWindow(h);
+    put(hid, "");
+}
+
 // Action maps, with the semantics of a racing game, of any device, and of the keyboard and the mouse.
 struct Mapped { DIACTIONFORMATW *f; IDirectInputDevice8W *pad; std::vector<DWORD> kinds, flags, left; };
 static BOOL CALLBACK by_semantics(const DIDEVICEINSTANCEW *i, IDirectInputDevice8W *j, DWORD flags, DWORD left, void *p) {
@@ -906,7 +1027,7 @@ static void stuck() { quit_it(true); }
 
 int main(int count, char **a) {
     static const struct { const char *name; void (*run)(); } all[] = { { "xinput", xinput }, { "controllers", controllers }, { "dinput", dinput }, { "rawinput", rawinput }, { "hid", hid_device }, { "devices", devices }, { "olddinput", olddinput },
-        { "forces", forces }, { "actions", actions }, { "pointer", pointer }, { "quit", quit }, { "finish", finish }, { "stuck", stuck }, { "keeper", keeper }, { "turns", turns } };
+        { "forces", forces }, { "wheels", wheels }, { "actions", actions }, { "pointer", pointer }, { "quit", quit }, { "finish", finish }, { "stuck", stuck }, { "keeper", keeper }, { "turns", turns } };
     if (count < 3) return 2;
     if (!strcmp(a[1], "opens")) return !opens(std::wstring(a[2], a[2] + strlen(a[2])).c_str());
     pads = std::string(a[2]) + "\\pads";

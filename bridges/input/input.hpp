@@ -23,6 +23,7 @@ struct Control {
     LONG min = 0, max = 0;              // what it gives
     std::string name;
 };
+class Wheel;
 class Source {
 public:
     enum Kind { mouse, keyboard, pad, stick, wheel, other } kind = other;
@@ -34,8 +35,13 @@ public:
     std::vector<Control> controls;
     bool rumbles = false;               // it has motors, which take 0 to 0xFFFF: the heavy one and the light one
     virtual void rumble(uint16_t, uint16_t) {}
-    // For DirectInput, the forces of such a pad are on its first two axes, as a joystick's are.
-    bool takes_force(uint32_t control) const { return rumbles && control < 2; }
+    // A wheel or a stick that plays forces itself has this. It is another one once the device was away and is back.
+    std::shared_ptr<Wheel> driver() { std::lock_guard g(lock); return motors; }
+    void driver(std::shared_ptr<Wheel> w) { std::lock_guard g(lock); motors = std::move(w); }
+    bool has_forces() { return rumbles || driver(); }
+    // For DirectInput, the forces of a pad with motors are on its first two axes, as a joystick's are.
+    bool takes_force(uint32_t control) { return motor_of(control) >= 0; }
+    int motor_of(uint32_t control);     // its place among the axes with a motor, or -1
     virtual ~Source() = default;
 
     // A change of a control: for a relative one, by how much. Changes of one `turn` came together.
@@ -54,6 +60,7 @@ protected:
     std::map<uint64_t, Listener> listeners;
     uint64_t last = 0;
     std::vector<LONG> state;
+    std::shared_ptr<Wheel> motors;
     std::atomic<bool> present{true};
 };
 // For a controller that has just come: the source of the same one from before it went, if a program still has that open, and

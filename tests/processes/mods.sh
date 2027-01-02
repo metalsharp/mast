@@ -48,6 +48,21 @@ drive type 3, the mod was asked 1 times"
     asked=$(grep -c 'downloading Microsoft Visual C++ 2015-2022' "$out/errors")
     if [ $code = 7 ] && [ "$asked" = $get ]; then echo "mods, $bits bits: what an add-on needs is $([ $get = 1 ] && echo 'asked for' || echo 'left alone'), and the game starts"; else echo "mods, $bits bits: an add-on's package, $get: code $code, asked $asked times"; tail -3 "$out/errors"; bad=1; fi
   done
+  # A mod whose setup would have renamed Windows' DLL asks for that by its new name, and gets Mast's, unless there is a file of that name.
+  r="$out/real$bits"; mkdir -p "$r"; $machine-w64-mingw32-gcc -O2 -x c - -o "$r/game.exe" <<'C' || exit 1
+#include <windows.h>
+#include <stdio.h>
+int main(void) {
+    HMODULE m = LoadLibraryA("dinput8_real.dll"); char at[MAX_PATH] = "";
+    if (m) GetModuleFileNameA(m, at, sizeof at);
+    printf("%s %d %d %d\n", at, GetProcAddress(m, "DirectInput8Create") != 0, LoadLibraryA("XInput1_3_real.dll") == GetModuleHandleA("xinput1_3.dll"), LoadLibraryA("other_real.dll") != 0);
+    return 0;
+}
+C
+  got=$("$mast" run "$r/game.exe" 2> /dev/null | tr -d '\r'); cp "$g/plugin.asi" "$r/dinput8_real.dll"; got="$got
+$("$mast" run "$r/game.exe" 2> /dev/null | tr -d '\r')"
+  if [ "$(tr 'A-Z' 'a-z' <<< "$got")" = 'c:\windows\system32\dinput8.dll 1 1 0
+d:\dinput8_real.dll 0 1 0' ]; then echo "mods, $bits bits: a mod that looks for a renamed DLL gets Mast's"; else echo "mods, $bits bits: a renamed DLL: $got"; bad=1; fi
   # The orders count for a program that another starts.
   $machine-w64-mingw32-gcc -O2 -static tests/processes/options.c -o "$out/start.exe" || exit 1; out=$(realpath "$out")
   for order in n n,b b b,n; do

@@ -5,6 +5,7 @@
 #include <dispatch/dispatch.h>
 #include <time.h>
 #include "sources.hpp"
+#include "wheel.hpp"
 
 DWORD tick_count() { return static_cast<DWORD>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000); }
 
@@ -129,6 +130,13 @@ std::shared_ptr<Pad> new_pad(uint32_t i, const pads::Info &info) { return std::s
 
 GUID source_product(WORD vendor, WORD model) { return product_of(vendor, model); }
 
+int Source::motor_of(uint32_t c) {
+    if (c >= controls.size() || controls[c].kind != Control::axis) return -1;
+    if (rumbles) return c < 2 ? static_cast<int>(c) : -1;
+    auto w = driver();
+    return w ? w->axis(controls[c].page, controls[c].usage) : -1;
+}
+
 std::shared_ptr<Source> returned(std::shared_ptr<Source> made) {
     static std::mutex m;
     static std::vector<std::weak_ptr<Source>> all;
@@ -138,7 +146,7 @@ std::shared_ptr<Source> returned(std::shared_ptr<Source> made) {
         return !s.there() && s.instance == made->instance && s.product == made->product && s.kind == made->kind && s.rumbles == made->rumbles &&
             std::equal(s.controls.begin(), s.controls.end(), made->controls.begin(), made->controls.end(), [](const Control &a, const Control &b) { return a.kind == b.kind && a.usage == b.usage && a.page == b.page && a.min == b.min && a.max == b.max; });
     };
-    for (auto &w : all) if (auto s = w.lock(); s && same(*s)) { s->back(); return s; }
+    for (auto &w : all) if (auto s = w.lock(); s && same(*s)) { s->driver(made->driver()); s->back(); return s; }
     all.push_back(made);
     return made;
 }

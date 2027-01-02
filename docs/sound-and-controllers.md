@@ -26,10 +26,26 @@ Sound is heard 32 ms after a program writes it.
 | --- | --- |
 | **Pads** | Up to four: Xbox, PlayStation and others that the Mac knows, and Steam and 8BitDo controllers |
 | **Rumble** | In XInput and DirectInput |
-| **Wheels and sticks** | Buttons and axes. No force feedback |
+| **Wheels and sticks** | Buttons and axes, and force feedback for those that follow [USB's standard for it](#force-feedback-of-wheels) |
 
 > [!NOTE]
 > Tested with virtual controllers. Of real ones, a person has played with an Xbox One controller on a cable.
+
+### Force feedback of wheels
+
+**Wheels that follow USB's standard** for force feedback (PID 1.0) work by themselves: a game finds the forces in DirectInput, and the wheel
+plays them, with springs, dampers, inertia and friction.
+
+**Other wheels**, such as Logitech's G29, have a language of their own, which Mast doesn't speak. [Torqer](https://torqer.app) does, a Mac app
+of another maker with a free trial. Its own installer doesn't know Mast, so its DLL goes beside the game by hand:
+
+1. Put Torqer into Applications. In the Finder, click it with the Control key, choose **Show Package Contents**, and open `Contents/Resources`.
+2. Copy `dinput8_64.dll` into the folder of the game's program and name it `dinput8.dll`. For a 32-bit game it is `dinput8_32.dll`.
+3. Start Torqer and connect the wheel, then start the game. To undo it, delete the DLL.
+
+> [!NOTE]
+> No real wheel was tried with either. Mast's part was tested with a wheel that exists as a file, and Torqer's DLL 8.1 with a program that
+> plays forces: what it sends to its app was right. The app itself wasn't tried.
 
 **Mast's app works with a controller, too.** Press its menu button while the app is in front, and [Big Picture](../app/README.md#big-picture) shows your games
 over the whole screen.

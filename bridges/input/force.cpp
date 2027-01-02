@@ -14,7 +14,7 @@ namespace {
 constexpr DWORD INFINITE = 0xFFFFFFFF, NO_BUTTON = 0xFFFFFFFF;
 constexpr DWORD OBJECT_IDS = 1, OBJECT_OFFSETS = 2, CARTESIAN = 0x10, POLAR = 0x20, SPHERICAL = 0x40;
 constexpr DWORD DURATION = 1, SAMPLE_PERIOD = 2, GAIN = 4, TRIGGER = 8, TRIGGER_REPEAT = 0x10, AXES = 0x20, DIRECTION = 0x40, ENVELOPE = 0x80, SPECIFIC = 0x100, START_DELAY = 0x200, START = 0x20000000, NO_RESTART = 0x40000000, NO_DOWNLOAD = 0x80000000;
-constexpr DWORD CONSTANT = 1, RAMP = 2, PERIODIC = 3, CUSTOM = 5;
+constexpr DWORD CONSTANT = 1, RAMP = 2, PERIODIC = 3, CONDITION = 4, CUSTOM = 5;
 constexpr GUID force(uint32_t n) { GUID g = mbi::guid_of("13541C20-8E33-11D0-9AD0-00A0C9A06E35"); g.a = 0x13541C20 + n; return g; }
 
 // The program's DIEFFECT, where it is: its pointers have 4 or 8 bytes. The one of version 5 ends before dwStartDelay.
@@ -45,7 +45,8 @@ struct View {
 } // namespace
 
 const EffectKind effect_kinds[] = { { force(0), "Constant Force", CONSTANT }, { force(1), "Ramp Force", RAMP }, { force(2), "Square Wave", PERIODIC }, { force(3), "Sine Wave", PERIODIC }, { force(4), "Triangle Wave", PERIODIC },
-    { force(5), "Sawtooth Up Wave", PERIODIC }, { force(6), "Sawtooth Down Wave", PERIODIC }, { force(11), "Custom Force", CUSTOM } };
+    { force(5), "Sawtooth Up Wave", PERIODIC }, { force(6), "Sawtooth Down Wave", PERIODIC },
+    { force(7), "Spring", CONDITION }, { force(8), "Damper", CONDITION }, { force(9), "Inertia", CONDITION }, { force(10), "Friction", CONDITION }, { force(11), "Custom Force", CUSTOM } };
 const size_t effect_kind_count = std::size(effect_kinds);
 
 class Effect final : public Object<IDirectInputEffect> {
@@ -60,18 +61,43 @@ public:
     bool shaped = false;
     DWORD envelope[4] = {};             // attack's level and time, fade's level and time
     LONG value[4] = {};                 // the type's own numbers
-    std::vector<LONG> samples;
+    std::vector<LONG> samples, conditions;
     DWORD channels = 1;
     // Playing: since when, by the clock of `on`.
     bool loaded = false, playing = false, pressed = false;
+    uint32_t block = 0;                 // its place on a wheel, or 0
     uint64_t began = 0, again = 0;
     DWORD iterations = 1;
 
     Effect(std::shared_ptr<Forces> f, const EffectKind &k) : on(std::move(f)), id(k.id), type(k.type), wave(k.id.a - 0x13541C22) {}
-    ~Effect() override { std::lock_guard g(on->lock); std::erase(on->effects, this); }
+    ~Effect() override { std::lock_guard g(on->lock); unload(); std::erase(on->effects, this); }
+
+    // What a wheel is told. The lock is held.
+    Play play() const {
+        Play p;
+        p.kind = id.a - 0x13541C20;
+        p.duration = duration; p.sample = sample; p.gain = gain; p.delay = delay;
+        for (auto a : axes) if (int m = on->source->motor_of(a); m >= 0) p.axes.push_back(static_cast<uint32_t>(m));
+        // One axis has no angle to another: it is pushed up or down. The second of a stick's points at the person.
+        p.angle = direction.size() == 1 ? (direction[0] < 0 ? 18000 : 0) + (p.axes.size() == 1 && p.axes[0] == 1 ? 9000 : 0) : direction.size() > 1 ? angle() : 0;
+        p.shaped = shaped;
+        memcpy(p.envelope, envelope, sizeof envelope);
+        memcpy(p.value, value, sizeof value);
+        p.conditions = conditions;
+        return p;
+    }
+    // `parts` of it have changed. False if the device is full.
+    bool load(int parts) {
+        loaded = true;
+        if (!on->wheel) return true;
+        if (block) on->wheel->set(block, play(), parts); else block = on->wheel->create(play());
+        return loaded = block != 0;
+    }
+    void unload() { halt(); if (block && on->wheel) { on->wheel->stop(block); on->wheel->free(block); } block = 0; loaded = false; }
+    void halt() { if (playing && block && on->wheel) on->wheel->stop(block); playing = false; }
 
     bool whole() const { return (known & (AXES | DIRECTION | SPECIFIC)) == (AXES | DIRECTION | SPECIFIC) && (type != RAMP || duration != INFINITE); }
-    void go(DWORD n, uint64_t time) { playing = true; iterations = n; began = time; }
+    void go(DWORD n, uint64_t time, bool alone = false) { playing = true; iterations = n; began = time; if (block && on->wheel) on->wheel->start(block, n, alone); }
     // What the motors do at a time, 0 to 1 each, and false when it is over.
     bool at(uint64_t time, double out[2]) {
         out[0] = out[1] = 0;
@@ -146,11 +172,12 @@ public:
         }
         if (what & ENVELOPE && e.envelope()) { if (e.envelope()[0] != 20) return E_INVALIDARG; if (shaped) memcpy(e.envelope() + 1, envelope, 16); else { DWORD level = type == PERIODIC || type == CONSTANT ? static_cast<DWORD>(std::abs(value[0])) : 10000; DWORD none[4] = { level, 0, level, 0 }; memcpy(e.envelope() + 1, none, 16); } }
         if (what & SPECIFIC) {
-            DWORD n = type == CUSTOM ? static_cast<DWORD>(View::p() == 4 ? 16 : 24) : type == CONSTANT ? 4 : type == RAMP ? 8 : 16;
+            DWORD n = type == CUSTOM ? static_cast<DWORD>(View::p() == 4 ? 16 : 24) : type == CONDITION ? static_cast<DWORD>(conditions.size() * 4) : type == CONSTANT ? 4 : type == RAMP ? 8 : 16;
             if (e.bytes() < n) { e.bytes() = n; return DIERR_MOREDATA; }
             if (!e.specific()) return E_POINTER;
             e.bytes() = n;
-            if (type != CUSTOM) memcpy(e.specific(), value, n);
+            if (type == CONDITION) memcpy(e.specific(), conditions.data(), n);
+            else if (type != CUSTOM) memcpy(e.specific(), value, n);
             else {
                 auto *k = reinterpret_cast<DWORD *>(e.specific());
                 auto have = static_cast<DWORD>(samples.size()), room = k[2];
@@ -197,7 +224,13 @@ public:
             auto *k = reinterpret_cast<const LONG *>(e.specific());
             auto far = [](LONG v) { return v < -10000 || v > 10000; };
             DWORD n = type == CUSTOM ? static_cast<DWORD>(View::p() == 4 ? 16 : 24) : type == CONSTANT ? 4 : type == RAMP ? 8 : 16;
-            if (!k || e.bytes() != n || (type != CUSTOM && far(k[0])) || (type == RAMP && far(k[1])) || (type == PERIODIC && (k[0] < 0 || far(k[1]) || static_cast<DWORD>(k[2]) >= 36000 || !k[3]))) return E_INVALIDARG;
+            if (type == CONDITION) {
+                // DICONDITIONs: one for all of the axes, or one for each.
+                size_t many = e.bytes() / 24, all = what & AXES ? new_axes.size() : axes.size();
+                if (!k || !many || e.bytes() % 24 || (many != 1 && many != all)) return E_INVALIDARG;
+                for (size_t i = 0; i < many * 6; i++) if (far(k[i]) || (i % 6 > 2 && k[i] < 0)) return E_INVALIDARG;
+                conditions.assign(k, k + many * 6);
+            } else if (!k || e.bytes() != n || (type != CUSTOM && far(k[0])) || (type == RAMP && far(k[1])) || (type == PERIODIC && (k[0] < 0 || far(k[1]) || static_cast<DWORD>(k[2]) >= 36000 || !k[3]))) return E_INVALIDARG;
             if (type == CUSTOM) {
                 uint64_t from = 0;
                 memcpy(&from, e.specific() + (View::p() == 4 ? 12 : 16), View::p());
@@ -207,7 +240,7 @@ public:
                 channels = c;
                 value[0] = k[1];
                 samples = std::move(new_samples);
-            } else memcpy(value, k, n);
+            } else if (type != CONDITION) memcpy(value, k, n);
         }
         if (what & DURATION) duration = e.duration();
         if (what & SAMPLE_PERIOD) sample = e.sample();
@@ -222,7 +255,7 @@ public:
         // What plays hears of it at the next turn.
         if (what & NO_DOWNLOAD || !on->held) return DI_DOWNLOADSKIPPED;
         if (!whole()) return what & START ? DIERR_INCOMPLETEEFFECT : S_OK;
-        loaded = true;
+        if (!load((what & (DURATION | SAMPLE_PERIOD | GAIN | AXES | DIRECTION | START_DELAY) ? Wheel::EFFECT : 0) | (what & SPECIFIC ? Wheel::LEVELS : 0) | (what & ENVELOPE ? Wheel::SHAPE : 0))) return DIERR_DEVICEFULL;
         if (what & START && !(what & NO_RESTART && playing)) go(1, on->time());
         if (playing || button != NO_BUTTON) on->begin();
         return S_OK;
@@ -233,29 +266,29 @@ public:
         if (!on->held) return DIERR_NOTEXCLUSIVEACQUIRED;
         if (!whole()) return DIERR_INCOMPLETEEFFECT;
         if (!loaded && flags & 0x80000000) return DIERR_NOTDOWNLOADED;
+        if (!loaded && !load(Wheel::ALL)) return DIERR_DEVICEFULL;
         if (flags & 1) for (auto *e : on->effects) e->playing = false;
-        loaded = true;
-        playing = false;
-        if (n) go(n, on->time());
+        if (n) go(n, on->time(), flags & 1); else halt();
         on->begin();
         return S_OK;
     }
-    HRESULT Stop() override { std::lock_guard g(on->lock); if (!on->held) return DIERR_NOTEXCLUSIVEACQUIRED; playing = false; on->turn(); return S_OK; }
+    HRESULT Stop() override { std::lock_guard g(on->lock); if (!on->held) return DIERR_NOTEXCLUSIVEACQUIRED; halt(); on->turn(); return S_OK; }
     HRESULT GetEffectStatus(DWORD *out) override { if (!out) return E_INVALIDARG; std::lock_guard g(on->lock); *out = 0; if (!on->held) return DIERR_NOTEXCLUSIVEACQUIRED; on->turn(); *out = playing; return S_OK; }
     HRESULT Download() override {
         std::lock_guard g(on->lock);
         if (!on->held) return DIERR_NOTEXCLUSIVEACQUIRED;
         if (!whole()) return DIERR_INCOMPLETEEFFECT;
-        loaded = true;
+        if (!loaded && !load(Wheel::ALL)) return DIERR_DEVICEFULL;
         if (button != NO_BUTTON) on->begin();
         return S_OK;
     }
-    HRESULT Unload() override { std::lock_guard g(on->lock); if (!on->held) return DIERR_NOTEXCLUSIVEACQUIRED; loaded = playing = false; on->turn(); return S_OK; }
+    HRESULT Unload() override { std::lock_guard g(on->lock); if (!on->held) return DIERR_NOTEXCLUSIVEACQUIRED; unload(); on->turn(); return S_OK; }
     HRESULT Escape(void *) override { return E_NOTIMPL; }
 };
 
+bool Forces::plays(const EffectKind &kind) const { return with ? with->plays(kind.id.a - 0x13541C20) : kind.type != CONDITION; }
 HRESULT Forces::create(const GUID &kind, const void *effect, IDirectInputEffect **out) {
-    for (auto &k : effect_kinds) if (k.id == kind) {
+    for (auto &k : effect_kinds) if (k.id == kind && plays(k)) {
         auto *e = new Effect(shared_from_this(), k);
         View v{const_cast<uint8_t *>(static_cast<const uint8_t *>(effect))};
         // The device's defaults stay for what a structure of version 5 lacks.
@@ -279,7 +312,14 @@ void Forces::hold(bool on) {
     std::lock_guard g(lock);
     if (held == on) return;
     held = on;
-    if (on) paused = off = false; else for (auto *e : effects) e->loaded = e->playing = e->pressed = false;
+    // A wheel begins with nothing, and is left so.
+    if (on) {
+        paused = off = false;
+        if (with && (wheel = source->driver())) { wheel->command(Wheel::RESET); wheel->command(Wheel::ON); wheel->gain(strength); }
+    } else {
+        for (auto *e : effects) { e->unload(); e->pressed = false; }
+        if (wheel) { wheel->command(Wheel::STOP_ALL); wheel->command(Wheel::RESET); wheel = nullptr; }
+    }
     turn();
 }
 void Forces::close() { hold(false); std::lock_guard g(lock); control = nullptr; name = nullptr; }
@@ -288,13 +328,17 @@ HRESULT Forces::command(DWORD what) {
     if (!held) return DIERR_NOTEXCLUSIVEACQUIRED;
     time();
     switch (what) {
-        case 1: for (auto *e : effects) e->loaded = e->playing = false; paused = off = false; break;    // DISFFC_RESET
+        case 1: for (auto *e : effects) { e->loaded = e->playing = false; e->block = 0; } paused = off = false; break;    // DISFFC_RESET
         case 2: for (auto *e : effects) e->playing = false; paused = false; break;
         case 4: paused = true; break;
         case 8: paused = false; break;
         case 0x10: off = false; break;
         case 0x20: off = true; break;
         default: return E_INVALIDARG;
+    }
+    if (wheel) {
+        wheel->command(what == 1 ? Wheel::RESET : what == 2 ? Wheel::STOP_ALL : what == 4 ? Wheel::PAUSE : what == 8 ? Wheel::GO_ON : what == 0x10 ? Wheel::ON : Wheel::OFF);
+        if (what == 1) { wheel->command(Wheel::ON); wheel->gain(strength); }
     }
     turn();
     return S_OK;
@@ -322,17 +366,18 @@ bool Forces::turn() {
             if (buttons.empty()) buttons = source->values();
             bool down = e->button < buttons.size() && buttons[e->button];
             if (down && !e->pressed) e->go(1, t);
-            if (!down && e->pressed) e->playing = false;
+            if (!down && e->pressed) e->halt();
             if (down && e->pressed && !e->playing && e->repeat != INFINITE && t >= e->again) e->go(1, t);
             e->pressed = down;
         }
         if (!e->playing) continue;
         double v[2];
         if (!e->at(t, v)) { e->playing = false; e->again = t + e->repeat; continue; }
-        any = true;
+        any |= !with;                   // a wheel ends them itself
         sum[0] += v[0];
         sum[1] += v[1];
     }
+    if (with) return any;
     uint16_t to[2];
     for (int i = 0; i < 2; i++) to[i] = paused || off ? 0 : static_cast<uint16_t>(std::lround(std::min(sum[i] * strength / 10000, 1.0) * 65535));
     if (to[0] != now[0] || to[1] != now[1]) { now[0] = to[0]; now[1] = to[1]; source->rumble(to[0], to[1]); }

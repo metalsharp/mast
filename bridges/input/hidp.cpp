@@ -29,7 +29,7 @@ static void put(uint8_t *r, size_t size, uint32_t at, uint32_t count, uint32_t v
     }
 }
 
-std::vector<uint8_t> parse(const uint8_t *d, size_t size, WORD want_page, WORD want_usage) {
+std::vector<uint8_t> parse(const uint8_t *d, size_t size, WORD want_page, WORD want_usage, Sizes *sizes) {
     struct Global { WORD page = 0; int32_t low = 0, high = 0, plow = 0, phigh = 0; uint32_t exponent = 0, units = 0, size = 0, count = 0; uint8_t id = 0; };
     struct Usages { std::vector<uint32_t> list; uint32_t min = 0, max = 0; bool range = false; WORD smin = 0, smax = 0, dmin = 0, dmax = 0; bool ignore = false; };
     Global g;
@@ -141,6 +141,7 @@ std::vector<uint8_t> parse(const uint8_t *d, size_t size, WORD want_page, WORD w
         }
         }
     }
+    if (sizes) *sizes = used;
     if (nodes.empty()) return {};
     Preparsed p = {};
     memcpy(p.magic, "MastHID", 8);

@@ -14,6 +14,7 @@ public:
     std::string maker, name, serial;
     WORD vendor = 0, model = 0, version = 0;
     std::vector<uint8_t> preparsed;
+    Sizes sizes;
     std::atomic<bool> there{true};
     std::shared_ptr<Source> source;     // for DirectInput, or none
     uint64_t raw = 0;                   // its handle for raw input

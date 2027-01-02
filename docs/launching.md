@@ -170,6 +170,7 @@ game**: no setting is needed. These names are taken from the game's folder:
 - An override of a mod's DLL, `n` or `n,b`, still leaves it Mast's own by the path in `C:\Windows\System32`. The DLLs that Windows
   itself is made of, such as `kernelbase` and `ntdll`, take none: no program works without Mast's.
 
+- A mod that looks for the DLL it stands before as `dinput8_real.dll` or the like gets Mast's own, so nothing has to be renamed.
 - **ReShade's add-ons** (`.addon32`, `.addon64`) may need a Microsoft package that the game itself doesn't. For a game that the app starts,
   Mast gets it before the game does, as a program goes on without an add-on that can't load.
 
