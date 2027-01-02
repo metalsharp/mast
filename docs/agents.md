@@ -36,7 +36,8 @@ the lines of the `.rt` files.
 
 | Command | What it makes | How long |
 | --- | --- | --- |
-| `build quick` | `build/dev/quick`, with the core compiled by rustc. **For tests alone, never to give away** | 1 to 3 minutes |
+| `build quick` | `build/dev/quick`, with the core compiled by rustc. For tests | 1 to 3 minutes |
+| `build release` | `build/mast.framework` with that same core, for [a release](releasing.md) | 2 to 4 minutes |
 | `build host` | `build/mast.framework`, from the last full build with `host/`, `bridges/` and `resources/` as they are now | 1 to 2 minutes |
 | `build full` | The same, with the core compiled by Rattle. A job | About 50 minutes |
 | `build resume` | Goes on with a full build that was stopped | The rest |
@@ -45,7 +46,8 @@ the lines of the `.rt` files.
 A [developer archive](../CONTRIBUTING.md#start-in-minutes) brings what all but `build full` need, so that a new checkout is ready in minutes.
 
 Rattle is stricter than rustc: what the quick build takes, the full one may refuse. So a change to `runtime/` or `cpu/` is finished only
-after a full build and the suites with it, `tools/dev test --all --with main`.
+after a full build and the suites with it, `tools/dev test --all --with main`. Releases since 1.1.0 may have rustc's core, so a change can be in
+one before Rattle took it: the next full build may ask for changes then.
 
 A full build works on a copy of the sources, so editing goes on meanwhile. It is stopped when under 8 % of the Mac's memory is
 free, because a Mac without memory restarts. Do nothing else that is heavy beside it.

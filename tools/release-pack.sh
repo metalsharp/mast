@@ -9,7 +9,7 @@
 #   Mast-VERSION-dev-x86_64.tar.gz                 an hour of compiling. Unpacked in the checkout's folder
 #   SHA256SUMS                                     of the four
 #
-# arm64 is the main build, build/mast.framework by `tools/dev build full`. x86_64 is the build for Rosetta 2 as host/build-intel.sh makes it
+# arm64 is the main build, build/mast.framework by `tools/dev build release` or `build full`. x86_64 is the build for Rosetta 2 as host/build-intel.sh makes it
 # with MAST_SIGN_RELEASE, which this runs. MAST_IDENTITY names the certificate for both. Nothing is sent anywhere.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,12 +28,12 @@ mkdir -p "$out"
 stage=$(mktemp -d "$root/build/dist/stage.XXXXXX")
 trap 'rm -rf "${stage:?}"' EXIT
 
-# The core of what is given to others is Rattle's own, from the sources of this commit; tools/quick.py's is for tests alone.
+# The core has to be from the sources of this commit, whichever compiler made it.
 whole() {
   local tree=build/tree part
-  [ -f "$tree/build/runtime.o" ] || fail "no full build: tools/dev build full"
+  [ -f "$tree/build/runtime.o" ] || fail "no build: tools/dev build release, or full"
   for part in runtime/src runtime/imports runtime/exports cpu/src signatures; do
-    diff -rq --exclude .blood "$part" "$tree/$part" > /dev/null || fail "$part changed since the full build: tools/dev build full"
+    diff -rq --exclude .blood "$part" "$tree/$part" > /dev/null || fail "$part changed since the build: tools/dev build release, or full"
   done
 }
 app() { # ARCH FRAMEWORK APP

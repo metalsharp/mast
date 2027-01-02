@@ -17,7 +17,7 @@ tests in it, and Steam signs in and shows its pages.
 | **Runs on** | Meant for macOS 15 and later on Apple silicon. Tried on macOS 27.4 only |
 | **Needs to build** | No certificate, no entitlement, no provisioning profile, nothing of the Keychain |
 | **A call of the API** | About 45 ns in a 64-bit program, 380 ns where [gs changes](#two-ways-to-cross), 110 ns in a 32-bit one. The main build: 22 and 45 ns |
-| **Compiled by** | rustc, for tests. A build for others has to be [Rattle's own](#rattles-own-compiler) |
+| **Compiled by** | rustc. [Rattle's own compiler](#rattles-own-compiler) can't make it yet |
 
 **On this page:** [Build it](#build-it) · [Libraries and engines](#libraries-and-engines) · [How it differs](#how-it-differs) · [Two ways to cross](#two-ways-to-cross) · [What a call costs](#what-a-call-costs) · [Tests](#tests) · [What Rosetta doesn't do](#what-rosetta-doesnt-do) · [Not there yet](#not-there-yet) · [Rattle's own compiler](#rattles-own-compiler)
 
@@ -256,7 +256,7 @@ Found by tests of its behaviour, `tests/intel/facts.c` among them:
 
 ## Rattle's own compiler
 
-rustc compiles the runtime here, which is for tests: what others get has to be built by Rattle. This is the plan, from reading
+rustc compiles the runtime here. For Rattle to do it, this is the plan, from reading
 `src/mast-rattle/rattle`. Nothing of it is written.
 
 **The way.** `bootstrap/arm64` compiles Rattle to arm64 instructions, `optimize.py` reads those and writes what they do as LLVM's IR, and clang

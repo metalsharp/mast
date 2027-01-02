@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2026 MetalSharp
 # SPDX-License-Identifier: AGPL-3.0-only
-"""quick.py runtime|cpu ROOT WORK OUT|check: compiles runtime/src or cpu/src with rustc, for tests only.
+"""quick.py runtime|cpu ROOT WORK OUT|check: compiles runtime/src or cpu/src with rustc.
 
 Rattle's front end takes most of an hour for the runtime. Rattle is close enough to Rust that rustc takes the same sources in under
-a minute, once the few names that are Rattle's own have a stand-in. What it makes is for trying a change: a package that anybody else
-gets is built by Rattle, which refuses things that rustc takes. ROOT has the sources, WORK is a folder for the copies, OUT the object.
+a minute, once the few names that are Rattle's own have a stand-in. What it makes is for trying a change, for the build for
+Rosetta 2, and for releases by `tools/dev build release`. Rattle refuses things that rustc takes. ROOT has the sources, WORK is a folder for the copies, OUT the object.
 QUICK_TARGET is another processor and macOS than arm64-apple-macos27.0, see tools/intel.py."""
 import glob, os, re, shutil, subprocess, sys
 

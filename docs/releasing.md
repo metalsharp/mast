@@ -21,10 +21,13 @@ Each has a `.sha256` beside it. Mast's own updates look for these names.
   <img src="../assets/docs/releasing-light.svg" width="100%" alt="From the sources to a release, in four steps. Build: the main build, the build for Rosetta 2 from the same commit, and all tests on both. Pack: two apps, two archives for developers, and a number of what is in them. Sign, on GitHub after the owner's yes: check against the number, sign each part, notarize, make the disk images. Try both images on a Mac without Mast, publish the draft, and updates follow.">
 </picture>
 
-1. **Build.** `tools/dev build full` for the main build, then its suites: `tools/dev test --all --with main`. The other one, from the same
-   commit: `tools/dev build rosetta` and `tools/dev test --with rosetta intel`.
+1. **Build.** `tools/dev build release` for the main build, then its suites: `tools/dev test --all --with main`. Its core is compiled by rustc, in
+   minutes, as the build for Rosetta 2 always was. `tools/dev build full` has Rattle compile it, in most of an hour. Either will do, which the
+   owner decided for 1.1.0: both were as fast in `tests/speed` on 1 January 2027. The other one, from the same commit: `tools/dev build rosetta`
+   and `tools/dev test --with rosetta intel`. An engine that changed since the last release has to be built for it first, by
+   `tools/engines-intel.sh`.
 2. **Pack.** It takes the version and `MAST_IDENTITY`, makes the four files in `build/dist/VERSION`, and prints the number for step 4. It stops if a
-   change isn't committed or the full build is older than the core's sources:
+   change isn't committed or the build is older than the core's sources:
 
    ```sh
    tools/release-pack.sh 0.2.0
