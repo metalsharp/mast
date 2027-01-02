@@ -9,6 +9,10 @@ JetTerm i32(u64) implemented -
 JetBeginSessionW i32(u64,ptr,wstr,wstr) implemented -
 JetAttachDatabase2W i32(u64,wstr,u32,u32) partial -
 JetOpenDatabaseW i32(u64,wstr,wstr,ptr,u32) partial -
+JetCloseDatabase i32(u64,u32,u32) implemented -
+JetDetachDatabase2W i32(u64,wstr,u32) implemented -
+JetEndSession i32(u64,u32) implemented -
+JetGetSystemParameterW i32(u64,u64,u32,ptr,ptr,u32) stub 0xFFFFFC15 -
 JetOpenTableW i32(u64,u32,wstr,ptr,u32,u32,ptr) stub 0xFFFFFC0E -
 JetCloseTable i32(u64,u64) stub 0xFFFFFAE2 -
 JetMove i32(u64,u64,i32,u32) stub 0xFFFFFAE2 -

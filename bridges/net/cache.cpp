@@ -22,6 +22,7 @@ BOOL FindNextUrlCacheEntry(HANDLE, void *, DWORD *) { return nothing(BAD_HANDLE)
 BOOL FindNextUrlCacheEntryEx(HANDLE, void *, DWORD *, void *, DWORD *, void *) { return nothing(BAD_HANDLE); }
 BOOL FindCloseUrlCache(HANDLE) { return nothing(BAD_HANDLE); }
 BOOL DeleteUrlCacheEntry(ptr) { return nothing(FILE_NOT_FOUND); }
+BOOL DeleteUrlCacheContainer(ptr, DWORD) { return nothing(FILE_NOT_FOUND); }
 BOOL CreateUrlCacheEntry(ptr, DWORD, ptr, void *, DWORD) { return nothing(NOT_SUPPORTED); }
 BOOL CommitUrlCacheEntry(ptr, ptr, FILETIME, FILETIME, DWORD, void *, DWORD, ptr, ptr) { return nothing(FILE_NOT_FOUND); }
 BOOL RetrieveUrlCacheEntryFile(ptr, void *, DWORD *, DWORD) { return nothing(FILE_NOT_FOUND); }
@@ -82,7 +83,7 @@ std::vector<mbi_export> cache_exports() {
 #define ONE(name) mbi::row(#name, name)
     return {
         BOTH(GetUrlCacheEntryInfo), BOTH(GetUrlCacheEntryInfoEx), BOTH(SetUrlCacheEntryInfo), BOTH(FindFirstUrlCacheEntry), BOTH(FindFirstUrlCacheEntryEx), BOTH(FindNextUrlCacheEntry), BOTH(FindNextUrlCacheEntryEx),
-        ONE(FindCloseUrlCache), ALSO(DeleteUrlCacheEntry), BOTH(CreateUrlCacheEntry), BOTH(CommitUrlCacheEntry), BOTH(RetrieveUrlCacheEntryFile), BOTH(RetrieveUrlCacheEntryStream), ONE(ReadUrlCacheEntryStream),
+        ONE(FindCloseUrlCache), ALSO(DeleteUrlCacheEntry), BOTH(DeleteUrlCacheContainer), BOTH(CreateUrlCacheEntry), BOTH(CommitUrlCacheEntry), BOTH(RetrieveUrlCacheEntryFile), BOTH(RetrieveUrlCacheEntryStream), ONE(ReadUrlCacheEntryStream),
         ONE(UnlockUrlCacheEntryStream), ALSO(UnlockUrlCacheEntryFile), ONE(CreateUrlCacheGroup), ONE(DeleteUrlCacheGroup), ONE(FindFirstUrlCacheGroup), ONE(FindNextUrlCacheGroup),
         BOTH(GetUrlCacheGroupAttribute), BOTH(SetUrlCacheGroupAttribute), ALSO(SetUrlCacheEntryGroup), ONE(InternetLockRequestFile), ONE(InternetUnlockRequestFile),
         BOTH(GopherCreateLocator), BOTH(GopherGetLocatorType), BOTH(GopherFindFirstFile), BOTH(GopherOpenFile), BOTH(GopherGetAttribute),

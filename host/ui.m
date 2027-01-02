@@ -91,6 +91,7 @@ typedef struct {
     int full, moving, leaving, left, low;   // it is so; the Mac is changing it, for the program out of it; the person left it; the program minimized it
     int small, shrinks;             // the program wants it in the Dock; the Mac is putting it there because of that, see `shrink`
     BOOL docked;                    // it is shown and one that a program is in the Dock for, see `enter_dock`
+    BOOL backdrop, away;            // it only lies behind a game's window; it is off the screen for that, see `backdrops`
 } Slot;
 static Slot slots[SLOTS];
 
@@ -952,9 +953,27 @@ void mast_log_display(const char *format, ...) {
     }
     pthread_mutex_unlock(&lock);
 }
+// A game lays a black window over the whole screen behind its own: a disabled tool window, which a person never sees on Windows. In full screen
+// the game has a space of its own and that window doesn't: it lay black over the desktop, and the Mac went to it in the middle of the game.
+// So it is off the Mac's screen for as long as another of the program's windows is in full screen, and the program doesn't hear of it.
+static BOOL behind_a_game(int i) {
+    if (!slots[i].backdrop) return NO;
+    for (int k = 0; k < SLOTS; k++) if (k != i && slots[k].used && slots[k].window && (slots[k].full_width || slots[k].full || slots[k].moving)) return YES;
+    return NO;
+}
+static void backdrops(void) {
+    for (int i = 0; i < SLOTS; i++) {
+        Slot *s = &slots[i];
+        if (!s->used || !s->window || !(s->backdrop || s->away)) continue;
+        BOOL off = behind_a_game(i);
+        if (off && !s->away && [s->window isVisible]) { mast_log_display("window %d lies behind the game and is off the screen", i + 1); s->away = YES; [s->window orderOut:nil]; }
+        else if (!off && s->away) { s->away = NO; if (!s->hidden) [s->window orderBack:nil]; }
+    }
+}
 static void full_step(int i) {
     Slot *s = &slots[i];
     NSWindow *w = s->window;
+    backdrops();
     if (!w || s->moving) return;
     BOOL want = s->full_width != 0 && [w isVisible] && !s->left;
     if (want == (s->full != 0)) { lay_out(i); return; }
@@ -2428,6 +2447,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             if (how != 0 && how != 3 && !(kind & (W_TOOL | W_QUIET)) && (!(kind & W_POPUP) || how != 2)) { slots[i].docked = YES; enter_dock(); }
             if (how == 0) { slots[i].docked = NO; window_gone(); }
             slots[i].hidden = how == 0;
+            if (how != 0 && behind_a_game(i)) { slots[i].away = YES; [w orderOut:nil]; return; }
             switch (how) {
             case 0: slots[i].small = 0; let_go(i); [w orderOut:nil]; script_key_gone(i); break;
             case 1: take_key(i); full_step(i); break;
@@ -2516,6 +2536,8 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             uint64_t now = d << 32 | (e & 0xFFFFFFFF);
             if (told[i] != now) mast_log_display("window %d lies over the screen and doesn't fill it: style %08x, extended %08x", i + 1, (unsigned)d, (unsigned)e);
             told[i] = now;
+            BOOL only_behind = (d & 0x08000000) && (e & 0x80);      // WS_DISABLED and WS_EX_TOOLWINDOW
+            on_main(^{ slots[i].backdrop = only_behind; backdrops(); });
             return 1;
         }
         on_main(^{
@@ -2652,6 +2674,7 @@ uint64_t mast_ui(uint64_t what, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             pthread_mutex_lock(&slots_lock);
             s->used = 0;
             pthread_mutex_unlock(&slots_lock);
+            backdrops();
         });
         return 1;
     }

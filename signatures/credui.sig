@@ -7,3 +7,6 @@ CredUIPromptForWindowsCredentialsW u32(ptr,u32,ptr,ptr,u32,ptr,ptr,ptr,u32) part
 
 module small wincred
 CredUIParseUserNameW u32(wstr,ptr,u32,ptr,u32) implemented
+
+module small sspi
+SspiPromptForCredentialsW u32(wstr,ptr,u32,wstr,ptr,ptr,ptr,u32) stub 1223 -

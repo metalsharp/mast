@@ -312,8 +312,8 @@ SHRegQueryInfoUSKeyW i32(ptr,ptr,ptr,ptr,ptr,u32) partial
 SHRegQueryInfoUSKeyA i32(ptr,ptr,ptr,ptr,ptr,u32) partial
 AssocGetPerceivedType i32(wstr,ptr,ptr,ptr) partial
 AssocIsDangerous bool(wstr) implemented
-GetAcceptLanguagesW i32(ptr,ptr) implemented
-GetAcceptLanguagesA i32(ptr,ptr) implemented
+GetAcceptLanguagesW i32(ptr,ptr) @15 implemented
+GetAcceptLanguagesA i32(ptr,ptr) @14 implemented
 SHLoadIndirectString i32(wstr,ptr,u32,ptr) @487 partial
 SHStripMneumonicW u16(ptr) implemented -
 SHStripMneumonicA u16(ptr) implemented -

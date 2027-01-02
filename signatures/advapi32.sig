@@ -551,20 +551,22 @@ CloseThreadWaitChainSession void(ptr) stub 0 -
 GetThreadWaitChain bool(ptr,ptr,u32,u32,ptr,ptr,ptr) stub 0 6
 RegisterWaitChainCOMCallback void(ptr,ptr) stub 0 -
 
+module perflib perflib
+PerfStartProvider u32(ptr,ptr,ptr) partial
+PerfStartProviderEx u32(ptr,ptr,ptr) partial
+PerfStopProvider u32(handle) implemented
+PerfSetCounterSetInfo u32(handle,ptr,u32) implemented
+PerfCreateInstance ptr(handle,ptr,wstr,u32) implemented
+PerfDeleteInstance u32(handle,ptr) implemented
+PerfSetULongCounterValue u32(handle,ptr,u32,u32) implemented
+PerfSetULongLongCounterValue u32(handle,ptr,u32,u64) implemented
+PerfIncrementULongCounterValue u32(handle,ptr,u32,u32) implemented
+PerfIncrementULongLongCounterValue u32(handle,ptr,u32,u64) implemented
+PerfDecrementULongCounterValue u32(handle,ptr,u32,u32) implemented
+PerfDecrementULongLongCounterValue u32(handle,ptr,u32,u64) implemented
+PerfSetCounterRefValue u32(handle,ptr,u32,ptr) implemented
+
 module advapi_rest perflib
-PerfStartProvider u32(ptr,ptr,ptr) stub 50 -
-PerfStartProviderEx u32(ptr,ptr,ptr) stub 50 -
-PerfStopProvider u32(handle) stub 6 -
-PerfSetCounterSetInfo u32(handle,ptr,u32) stub 6 -
-PerfCreateInstance ptr(handle,ptr,wstr,u32) stub 0 6
-PerfDeleteInstance u32(handle,ptr) stub 6 -
-PerfSetULongCounterValue u32(handle,ptr,u32,u32) stub 6 -
-PerfSetULongLongCounterValue u32(handle,ptr,u32,u64) stub 6 -
-PerfIncrementULongCounterValue u32(handle,ptr,u32,u32) stub 6 -
-PerfIncrementULongLongCounterValue u32(handle,ptr,u32,u64) stub 6 -
-PerfDecrementULongCounterValue u32(handle,ptr,u32,u32) stub 6 -
-PerfDecrementULongLongCounterValue u32(handle,ptr,u32,u64) stub 6 -
-PerfSetCounterRefValue u32(handle,ptr,u32,ptr) stub 6 -
 PerfOpenQueryHandle u32(wstr,ptr) stub 50 -
 PerfCloseQueryHandle u32(handle) stub 6 -
 PerfEnumerateCounterSet u32(wstr,ptr,u32,ptr) stub 50 -

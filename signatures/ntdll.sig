@@ -185,6 +185,7 @@ RtlZeroMemory               void(ptr,u64) implemented wdm
 RtlCompareMemory            u64(ptr,ptr,u64) implemented wdm
 RtlRandomEx                 u32(ptr) implemented ntifs
 RtlGetFullPathName_U        u32(wstr,u32,ptr,ptr) implemented -
+RtlGetCurrentDirectory_U    u32(u32,ptr) implemented -
 RtlDosPathNameToNtPathName_U u8(wstr,ptr,ptr,ptr) implemented -
 RtlDosPathNameToNtPathName_U_WithStatus status(wstr,ptr,ptr,ptr) implemented -
 RtlGetCurrentPeb            ptr() implemented -

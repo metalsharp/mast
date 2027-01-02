@@ -777,6 +777,8 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `ShowCursor` | user32.dll | implemented | `runtime/src/icons.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showcursor) | – | Waits | Waits |
 | `ShowHideMenuCtl` | comctl32.dll | implemented | `runtime/src/common.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-showhidemenuctl) | – | Waits | Waits |
 | `ShowOwnedPopups` | user32.dll | partial | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showownedpopups) | – | Waits | Waits |
+| `ShowPlayerPickerUI` | gamingtcui.dll | stub | `runtime/src/everyday.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/gamingtcui/nf-gamingtcui-showplayerpickerui) | – | Waits | Waits |
+| `ShowProfileCardUI` | gamingtcui.dll | stub | `runtime/src/everyday.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/gamingtcui/nf-gamingtcui-showprofilecardui) | – | Waits | Waits |
 | `ShowScrollBar` | user32.dll | implemented | `runtime/src/scroll.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showscrollbar) | – | Waits | Waits |
 | `ShowWindow` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow) | – | Waits | Waits |
 | `ShowWindowAsync` | user32.dll | implemented | `runtime/src/window.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindowasync) | – | Waits | Waits |
@@ -1006,6 +1008,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `SspiMarshalAuthIdentity` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspimarshalauthidentity) | – | Waits | Waits |
 | `SspiPrepareForCredRead` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspiprepareforcredread) | – | Waits | Waits |
 | `SspiPrepareForCredWrite` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspiprepareforcredwrite) | – | Waits | Waits |
+| `SspiPromptForCredentialsW` | credui.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspipromptforcredentialsw) | – | Waits | Waits |
 | `SspiUnmarshalAuthIdentity` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspiunmarshalauthidentity) | – | Waits | Waits |
 | `SspiValidateAuthIdentity` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspivalidateauthidentity) | – | Waits | Waits |
 | `SspiZeroAuthIdentity` | secur32.dll | stub | `runtime/src/sys_rest.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-sspizeroauthidentity) | – | Waits | Waits |

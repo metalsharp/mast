@@ -12,7 +12,7 @@ were confirmed by people who play them, on their own Macs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/docs/games-state-dark.svg">
-  <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far 37 games came. Tested, and they work: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM (2016), Dead Cells, Combat Master, Overwatch 2, DREDGE, Goat Simulator, Rain World, Nidhogg 2, CONTROL Resonant, BeamNG.drive, PEAK, Ori and the Blind Forest, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste, DOOM Eternal, GTA V Enhanced, God of War Ragnarök, Marvel Rivals, Diablo II: Resurrected, ULTRAKILL, Transformers: Fall of Cybertron, Hogwarts Legacy, Age of Empires IV, Diablo IV, FINAL FANTASY VII REMAKE, NieR:Automata, Hearts of Iron IV, Red Dead Redemption 2, Team Fortress 2, Limbus Company. Doesn't start yet: Portal with RTX.">
+  <img src="../assets/docs/games-state-light.svg" width="100%" alt="How far 38 games came. Tested, and they work: Counter-Strike 2, Subnautica 2, Deadlock, Geometry Dash, DOOM (2016), Dead Cells, Combat Master, Overwatch 2, DREDGE, Goat Simulator, Rain World, Nidhogg 2, CONTROL Resonant, BeamNG.drive, PEAK, Ori and the Blind Forest, Portal 2, Mirror's Edge, Phantom Blade Zero, Celeste, DOOM Eternal, GTA V Enhanced, God of War Ragnarök, Marvel Rivals, Diablo II: Resurrected, ULTRAKILL, Transformers: Fall of Cybertron, Hogwarts Legacy, Age of Empires IV, Diablo IV, FINAL FANTASY VII REMAKE, NieR:Automata, Hearts of Iron IV, Red Dead Redemption 2, Team Fortress 2, Limbus Company, Forza Horizon 5. Doesn't start yet: Portal with RTX.">
 </picture>
 
 | Sign | Means |
@@ -57,6 +57,7 @@ were confirmed by people who play them, on their own Macs.
 | Red Dead Redemption 2 | Vulkan or Direct3D 12 | ● | Played, started from Steam through the Rockstar Games Launcher, which signs in first | |
 | Team Fortress 2 | Direct3D 9 | ● | Played, on Mullion and on DXVK | |
 | Limbus Company | Direct3D 12, Unity | ● | Starts from Steam, and gets past its opening video | |
+| Forza Horizon 5 | Direct3D 12 | ● | Played, on Mullion, with the sign-in to Xbox. The first start makes its shaders: it stalls and stutters for some minutes, and later ones don't | |
 | Age of Empires IV | Direct3D 12 | ● | Played, as players reported | |
 | Diablo IV | Direct3D 12 | ● | Played through Battle.net, as players reported: on an M4 Max, 24 minutes without a crash, about 28–30 frames a second on D3DMetal and 10–20 on Mullion | Mullion stalls for seconds after portals |
 | FINAL FANTASY VII REMAKE INTERGRADE | Direct3D 12 | ● | Played, as players reported | |

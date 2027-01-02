@@ -18,6 +18,8 @@ static void databases() {
     IS(JetBeginSessionW(a, &s, NULL, NULL), JET_errSuccess); IS(JetAttachDatabase2W(s, L"nothing.edb", 0, JET_bitDbReadOnly), JET_errFileNotFound); IS(JetAttachDatabase2W(s, self, 0, JET_bitDbReadOnly), JET_errFeatureNotAvailable);
     IS(JetAttachDatabase2W(0, self, 0, 0), JET_errInvalidSesid); IS(JetOpenDatabaseW(s, self, NULL, &d, 0), JET_errDatabaseNotFound); IS(JetOpenTableW(s, d, L"t", NULL, 0, 0, &t), JET_errInvalidDatabaseId);
     IS(JetMove(s, t, JET_MoveFirst, 0), JET_errInvalidTableId); IS(JetRetrieveColumn(s, t, 1, NULL, 0, NULL, 0, NULL), JET_errInvalidTableId); IS(column_info(s, t, L"c", NULL, 0, 0), JET_errInvalidTableId); IS(JetCloseTable(s, t), JET_errInvalidTableId);
+    IS(JetCloseDatabase(s, d, 0), JET_errInvalidDatabaseId); IS(JetCloseDatabase(0, d, 0), JET_errInvalidSesid); IS(JetDetachDatabase2W(s, self, 0), JET_errDatabaseNotFound); IS(JetDetachDatabase2W(s, NULL, 0), JET_errSuccess);
+    IS(JetEndSession(s, 0), JET_errSuccess); IS(JetEndSession(0, 0), JET_errInvalidSesid);
     IS(JetTerm(a), JET_errSuccess); IS(JetTerm(a), JET_errInvalidInstance); IS(JetCreateInstanceW(&b, L"one"), JET_errSuccess); IS(JetTerm(b), JET_errSuccess);
 }
 static void *__cdecl take(size_t n) { return malloc(n); }

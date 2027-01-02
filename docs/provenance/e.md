@@ -205,6 +205,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `EvtNext` | wevtapi.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtnext) | – | Waits | Waits |
 | `EvtQuery` | wevtapi.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtquery) | – | Waits | Waits |
 | `EvtRender` | wevtapi.dll | implemented | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtrender) | – | Waits | Waits |
+| `EvtSubscribe` | wevtapi.dll | stub | `runtime/src/small.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/winevt/nf-winevt-evtsubscribe) | – | Waits | Waits |
 | `exception_assign` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxlib.rt` | no page of its own | – | Waits | Waits |
 | `exception_copy` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxlib.rt` | no page of its own | – | Waits | Waits |
 | `exception_delete` | msvcrt.dll, msvcr100.dll, msvcr110.dll, msvcr120.dll, msvcr80.dll, msvcr90.dll, vcruntime140.dll | implemented | `runtime/src/cxxlib.rt` | no page of its own | – | Waits | Waits |

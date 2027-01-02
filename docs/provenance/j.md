@@ -10,8 +10,12 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `JetAttachDatabase2W` | esent.dll | partial | `runtime/src/esent.rt` | no page of its own | – | Waits | Waits |
 | `JetBeginSessionW` | esent.dll | implemented | `runtime/src/esent.rt` | no page of its own | – | Waits | Waits |
+| `JetCloseDatabase` | esent.dll | implemented | `runtime/src/esent.rt` | no page of its own | – | Waits | Waits |
 | `JetCloseTable` | esent.dll | stub | `runtime/src/esent.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/esent/nf-esent-jetclosetable) | – | Waits | Waits |
 | `JetCreateInstanceW` | esent.dll | implemented | `runtime/src/esent.rt` | no page of its own | – | Waits | Waits |
+| `JetDetachDatabase2W` | esent.dll | implemented | `runtime/src/esent.rt` | no page of its own | – | Waits | Waits |
+| `JetEndSession` | esent.dll | implemented | `runtime/src/esent.rt` | no page of its own | – | Waits | Waits |
+| `JetGetSystemParameterW` | esent.dll | stub | `runtime/src/esent.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/esent/nf-esent-jetgetsystemparameterw) | – | Waits | Waits |
 | `JetGetTableColumnInfoW` | esent.dll | stub | `runtime/src/esent.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/esent/nf-esent-jetgettablecolumninfow) | – | Waits | Waits |
 | `JetInit` | esent.dll | partial | `runtime/src/esent.rt` | no page of its own | – | Waits | Waits |
 | `JetMove` | esent.dll | stub | `runtime/src/esent.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/esent/nf-esent-jetmove) | – | Waits | Waits |

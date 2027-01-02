@@ -762,7 +762,7 @@ through one interface, `Sys`, so tests can run it on a Mac that isn't there: wit
 | **.NET Framework** | Mono, by a `mscoree.dll` of Mast's own | ● |
 | **WinRT** | Strings, classes that a program brings, and 40 of Windows' own: controllers, boxes and maps, addresses, facts of the system, buffers, dispatcher queues, XML and notifications | ◐ |
 | **.NET 5 and later** | On Microsoft's runtime, once that is installed | ● |
-| **WebView2** | Its runtime installs and its engine starts. No program with a page in it was tried | ◐ |
+| **WebView2** | Its runtime installs and its engine starts. Forza Horizon 5 shows the sign-in to Xbox in it; no other program with a page in it was tried | ◐ |
 
 ---
 
@@ -818,6 +818,7 @@ the value a setting has now; later changes aren't told. `tests/gui/dock.c`.
 | The pointer, when it is seen in full screen | The Mac itself confines it to the window |
 | Another resolution, chosen in the game | Letting go of the screen for a moment isn't leaving it: the window stays in full screen |
 | Another program in front of a game in full screen | The window stays in its space with its last picture, though most games give the screen back and minimize it then. DARK SOULS III was white there |
+| A game lays a black window over the screen behind its own | It is off the Mac's screen while the game is in full screen, and the game doesn't hear of it. Forza Horizon 5's lay over the desktop, and the Mac went to it in the middle of the game. `tests/graphics/backdrop.sh` |
 | A game hides its window in full screen | It leaves full screen with its last picture and is gone then. ELDEN RING does so as it ends, 11 seconds before it destroys the window, which lay white over the desktop |
 | Spotlight or a question of the Mac's over a game in full screen | The game doesn't hear of it, and only the keys that are held are let go: nobody has gone to another program |
 | A window without a border, as wide as the screen | Fills the display, without the menu bar and the Dock |
@@ -1157,8 +1158,10 @@ No game was tried with them yet.
 ### WebView2
 
 Microsoft's small installer fetches the runtime from its servers and sets it up, 1.5 GB, with nobody at the screen. The engine inside
-starts and ends by itself in a test without a window. **No program that shows a page in it was tried yet.**
+starts and ends by itself in a test without a window. Forza Horizon 5 brings version 91 in its own folder, and shows the sign-in to Xbox in it.
 
+- That version shows what it draws without the GPU through DirectComposition, which Mast doesn't have, and goes on as if it were seen: the window stayed
+  black. `resources/registry.txt` has the switch against that where Microsoft's page says that every WebView2 looks for more of them.
 - Microsoft's update servers end at a root certificate of its own, which every Windows trusts and the Mac doesn't have. In Mast, web
   connections accept the ones of 2010 and 2011. The server's name, dates and signatures are checked as before.
 - The updater looks at the command lines of its other processes. A program can read those of any process of its container, whoever

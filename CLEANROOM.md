@@ -63,6 +63,12 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
   the layout of AFD_POLL_INFO and the bits of its events, as the open source of wepoll (BSD) and libuv (MIT) has them and as programs
   that use them were seen to call it (the Glyph launcher's libzmq). wepoll and libuv are neither Wine nor ReactOS, though their
   definitions may first have been worked out from ReactOS's. The owner allowed it on 31 December 2026 (`winsock::afd_poll`).
+- What two programs of Microsoft's need of Windows, which the language model that wrote the code found by reading parts of their machine code: Edge's WebView2
+  91 (`msedge.dll`), as Forza Horizon 5 brings it, and Forza Horizon 5, whose studio is Microsoft's. That was against the rule below, and it
+  told Avery so before any of it was kept. What came of it is why three things are there: the providers of performance counters
+  (`runtime/src/perflib.rt`), the size of a large page (`k_base::GetLargePageMinimum` and the same number in the memory that Windows shares with programs)
+  and `rtl::RtlGetCurrentDirectory_U`. No code of either program is in Mast, and what the functions do is written from Microsoft's pages where there are
+  any. The owner let these three in on 1 January 2027. It is no leave to read more: the rule stands.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

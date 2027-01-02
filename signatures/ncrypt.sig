@@ -7,6 +7,7 @@ NCryptIsAlgSupported i32(handle,wstr,u32) implemented
 NCryptCreatePersistedKey i32(handle,ptr,wstr,wstr,u32,u32) partial
 NCryptFinalizeKey i32(handle,u32) partial
 NCryptOpenKey i32(handle,ptr,wstr,u32,u32) partial
+NCryptEnumKeys i32(handle,wstr,ptr,ptr,u32) partial
 NCryptDeleteKey i32(handle,u32) implemented
 NCryptFreeObject i32(handle) implemented
 NCryptFreeBuffer i32(ptr) implemented

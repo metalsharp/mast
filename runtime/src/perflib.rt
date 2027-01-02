@@ -1,0 +1,142 @@
+// Copyright 2026 MetalSharp
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The providers of performance counters, of advapi32's perflib: a program says which counters it has and keeps their values up to
+//! date in blocks that it reads and writes itself. Nothing else reads them: Windows' Task Manager and Performance Monitor aren't there.
+//! Microsoft Edge's WebView2 makes them for Task Manager, and goes on as if it had them when it is refused.
+
+use crate::effects::*;
+use crate::k_base::fail;
+use crate::k_memory::free_guest;
+use crate::own::{copy, give_back, keep};
+use crate::process::guest_keep;
+use crate::state::*;
+
+const BAD_HANDLE: u64 = 6;
+const NO_MEMORY: u64 = 8;
+const BAD_PARAMETER: u64 = 87;
+const NOT_FOUND: u64 = 1168;
+const ALREADY_THERE: u64 = 183;
+
+/// A provider: what says that it is one, and its counter sets, each with the next one's address, its template's size and the template.
+const MAGIC: u64 = 0x4D41535450455246;
+const P_SETS: u64 = 8;
+const PROVIDER: u64 = 16;
+const SET_SIZE: u64 = 8;
+const SET: u64 = 16;
+/// PERF_COUNTERSET_INFO: two GUIDs, how many counters, and the kind. PERF_COUNTERSET_INSTANCE: the set's GUID, the block's size, the
+/// instance's number, and where its name is and how long. PERF_COUNTER_INFO: number, type, attributes, size, detail, scale, offset.
+const COUNT: u64 = 32;
+const TEMPLATE: u64 = 40;
+const I_SIZE: u64 = 16;
+const I_ID: u64 = 20;
+const I_NAME: u64 = 24;
+const I_NAME_SIZE: u64 = 28;
+const INSTANCE: u64 = 32;
+const COUNTER: u64 = 32;
+const C_ATTRIBUTES: u64 = 8;
+const C_OFFSET: u64 = 28;
+const BY_REFERENCE: u64 = 1;
+
+fn is_provider(h: u64) -> bool { h > 0xFFFF && h & 7 == 0 && peek(h) == MAGIC }
+
+/// PerfStartProviderEx. Partial: the context's callback isn't called, as nothing collects, and its memory routines aren't used.
+pub fn PerfStartProviderEx<S: Sys>(s: &S, guid: u64, _context: u64, to: u64) -> Answer {
+    if guid == 0 || to == 0 { return Ok(BAD_PARAMETER); }
+    s.span(guid, 16, READ)?;
+    s.span(to, s.word(to), WRITE)?;
+    let p = keep(PROVIDER);
+    poke(p, MAGIC);
+    crate::layout::set_handle(s, to, p)?;
+    Ok(0)
+}
+/// PerfStartProvider: the same with the callback by itself.
+pub fn PerfStartProvider<S: Sys>(s: &S, guid: u64, callback: u64, to: u64) -> Answer { PerfStartProviderEx(s, guid, callback, to) }
+pub fn PerfStopProvider<S: Sys>(_s: &S, h: u64) -> Answer {
+    if !is_provider(h) { return Ok(BAD_HANDLE); }
+    let mut set = peek(h + P_SETS);
+    while set != 0 { let next = peek(set); give_back(set); set = next; }
+    poke(h, 0);
+    give_back(h);
+    Ok(0)
+}
+fn find(h: u64, guid: u64) -> u64 {
+    let mut set = peek(h + P_SETS);
+    while set != 0 && (peek(set + SET) != peek(guid) || peek(set + SET + 8) != peek(guid + 8)) { set = peek(set); }
+    set
+}
+pub fn PerfSetCounterSetInfo<S: Sys>(s: &S, h: u64, template: u64, size: u64) -> Answer {
+    if !is_provider(h) { return Ok(BAD_HANDLE); }
+    let size = size & 0xFFFFFFFF;
+    if template == 0 || size < TEMPLATE { return Ok(BAD_PARAMETER); }
+    let from = s.span(template, size, READ)?;
+    let count = peek32(from + COUNT);
+    if count == 0 || TEMPLATE + COUNTER * count > size { return Ok(BAD_PARAMETER); }
+    if find(h, from) != 0 { return Ok(ALREADY_THERE); }
+    let set = keep(SET + size);
+    poke(set, peek(h + P_SETS));
+    poke(set + SET_SIZE, size);
+    copy(set + SET, from, size);
+    poke(h + P_SETS, set);
+    Ok(0)
+}
+/// PerfCreateInstance: the block has the instance, its counters, their values at 0, 8 bytes each, and the name.
+pub fn PerfCreateInstance<S: Sys>(s: &S, h: u64, guid: u64, name: u64, id: u64) -> Answer {
+    if !is_provider(h) { return fail(s, BAD_HANDLE); }
+    if guid == 0 || name == 0 { return fail(s, BAD_PARAMETER); }
+    let set = find(h, s.span(guid, 16, READ)?);
+    if set == 0 { return fail(s, NOT_FOUND); }
+    let (name, count) = (s.wide(name)?, peek32(set + SET + COUNT));
+    let values = INSTANCE + COUNTER * count;
+    let text = values + 8 * count;
+    let size = (text + 2 * name.count + 2 + 7) & !7;
+    let at = guest_keep(s, size);
+    if at == 0 { return fail(s, NO_MEMORY); }
+    let b = s.span(at, size, WRITE)?;
+    copy(b, set + SET, 16);
+    poke32(b + I_SIZE, size);
+    poke32(b + I_ID, id);
+    poke32(b + I_NAME, text);
+    poke32(b + I_NAME_SIZE, 2 * name.count + 2);
+    copy(b + INSTANCE, set + SET + TEMPLATE, COUNTER * count);
+    for i in 0..count { poke32(b + INSTANCE + COUNTER * i + C_OFFSET, values + 8 * i); }
+    copy(b + text, name.at, 2 * name.count);
+    Ok(at)
+}
+pub fn PerfDeleteInstance<S: Sys>(s: &S, h: u64, at: u64) -> Answer {
+    if !is_provider(h) { return Ok(BAD_HANDLE); }
+    if at == 0 { return Ok(BAD_PARAMETER); }
+    free_guest(s, at);
+    Ok(0)
+}
+/// Where a counter's value is, and whether it is the address of one; or the error.
+fn value<S: Sys>(s: &S, h: u64, at: u64, id: u64) -> Result<Result<(u64, bool), u64>, Fault> {
+    if !is_provider(h) { return Ok(Err(BAD_HANDLE)); }
+    if at == 0 { return Ok(Err(BAD_PARAMETER)); }
+    let b = s.span(at, INSTANCE, READ)?;
+    let set = find(h, b);
+    if set == 0 { return Ok(Err(NOT_FOUND)); }
+    for i in 0..peek32(set + SET + COUNT) {
+        let c = s.span(at + INSTANCE + COUNTER * i, COUNTER, READ)?;
+        if peek32(c) == id & 0xFFFFFFFF { return Ok(Ok((s.span(at + peek32(c + C_OFFSET), 8, WRITE)?, peek(c + C_ATTRIBUTES) & BY_REFERENCE != 0))); }
+    }
+    Ok(Err(NOT_FOUND))
+}
+/// Changes a value of 4 or 8 bytes: 0 sets it, 1 adds and 2 takes away. One by reference belongs to the program.
+fn change<S: Sys>(s: &S, h: u64, at: u64, id: u64, by: u64, how: u64, wide: bool) -> Answer {
+    let v = match value(s, h, at, id)? { Ok((_, true)) => return Ok(BAD_PARAMETER), Ok((v, false)) => v, Err(e) => return Ok(e) };
+    let was = if wide { peek(v) } else { peek32(v) };
+    let now = match how { 0 => by, 1 => was.wrapping_add(by), _ => was.wrapping_sub(by) };
+    if wide { poke(v, now); } else { poke32(v, now); }
+    Ok(0)
+}
+pub fn PerfSetULongCounterValue<S: Sys>(s: &S, h: u64, at: u64, id: u64, v: u64) -> Answer { change(s, h, at, id, v, 0, false) }
+pub fn PerfSetULongLongCounterValue<S: Sys>(s: &S, h: u64, at: u64, id: u64, v: u64) -> Answer { change(s, h, at, id, v, 0, true) }
+pub fn PerfIncrementULongCounterValue<S: Sys>(s: &S, h: u64, at: u64, id: u64, v: u64) -> Answer { change(s, h, at, id, v, 1, false) }
+pub fn PerfIncrementULongLongCounterValue<S: Sys>(s: &S, h: u64, at: u64, id: u64, v: u64) -> Answer { change(s, h, at, id, v, 1, true) }
+pub fn PerfDecrementULongCounterValue<S: Sys>(s: &S, h: u64, at: u64, id: u64, v: u64) -> Answer { change(s, h, at, id, v, 2, false) }
+pub fn PerfDecrementULongLongCounterValue<S: Sys>(s: &S, h: u64, at: u64, id: u64, v: u64) -> Answer { change(s, h, at, id, v, 2, true) }
+/// PerfSetCounterRefValue: the address of a value that the program keeps.
+pub fn PerfSetCounterRefValue<S: Sys>(s: &S, h: u64, at: u64, id: u64, address: u64) -> Answer {
+    match value(s, h, at, id)? { Ok((v, true)) => { poke(v, address); Ok(0) } Ok(_) => Ok(BAD_PARAMETER), Err(e) => Ok(e) }
+}

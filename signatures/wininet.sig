@@ -104,5 +104,7 @@ HttpWebSocketReceive bool(handle,ptr,u32,ptr,ptr) stub 0 6
 HttpWebSocketSend bool(handle,i32,ptr,u32) stub 0 6
 HttpWebSocketShutdown bool(handle,u16,ptr,u32) stub 0 6
 HttpIsHostHstsEnabled u32(wstr,ptr) stub 50 -
+DeleteUrlCacheContainerW bool(wstr,u32) stub 0 2 winineti
+DeleteUrlCacheContainerA bool(str,u32) stub 0 2 winineti
 ReadUrlCacheEntryStreamEx bool(handle,u64,ptr,ptr) stub 0 6
 IsHostInProxyBypassList bool(i32,str,u32) stub 0 -

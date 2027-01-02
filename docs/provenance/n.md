@@ -14,6 +14,7 @@ Made by `tools/signatures.py provenance`. [PROVENANCE.md](../../PROVENANCE.md) s
 | `NCryptDecrypt` | ncrypt.dll | partial | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptdecrypt) | – | Waits | Waits |
 | `NCryptDeleteKey` | ncrypt.dll | implemented | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptdeletekey) | – | Waits | Waits |
 | `NCryptEncrypt` | ncrypt.dll | partial | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptencrypt) | – | Waits | Waits |
+| `NCryptEnumKeys` | ncrypt.dll | partial | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptenumkeys) | – | Waits | Waits |
 | `NCryptExportKey` | ncrypt.dll | partial | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptexportkey) | – | Waits | Waits |
 | `NCryptFinalizeKey` | ncrypt.dll | partial | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptfinalizekey) | – | Waits | Waits |
 | `NCryptFreeBuffer` | ncrypt.dll | implemented | `runtime/src/cng.rt` | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptfreebuffer) | – | Waits | Waits |

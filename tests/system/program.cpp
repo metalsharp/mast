@@ -385,6 +385,89 @@ static void placeholders() {
     CloseHandle(section);
 }
 
+// Performance counters that a program gives, as WebView2 does for Task Manager: one by value, one by reference and one of 64 bits.
+static void counters() {
+    HMODULE m = LoadLibraryA("advapi32.dll");
+#define GIVES(name, result, ...) auto name = (result (WINAPI *)(__VA_ARGS__))GetProcAddress(m, #name); CHECK(name); if (!name) return
+    GIVES(PerfStartProviderEx, ULONG, const GUID *, void *, HANDLE *); GIVES(PerfStopProvider, ULONG, HANDLE);
+    GIVES(PerfSetCounterSetInfo, ULONG, HANDLE, void *, ULONG); GIVES(PerfCreateInstance, BYTE *, HANDLE, const GUID *, const WCHAR *, ULONG);
+    GIVES(PerfDeleteInstance, ULONG, HANDLE, void *); GIVES(PerfSetCounterRefValue, ULONG, HANDLE, void *, ULONG, void *);
+    GIVES(PerfSetULongCounterValue, ULONG, HANDLE, void *, ULONG, ULONG); GIVES(PerfIncrementULongCounterValue, ULONG, HANDLE, void *, ULONG, ULONG);
+    GIVES(PerfSetULongLongCounterValue, ULONG, HANDLE, void *, ULONG, ULONGLONG); GIVES(PerfDecrementULongLongCounterValue, ULONG, HANDLE, void *, ULONG, ULONGLONG);
+#undef GIVES
+    struct Counter { ULONG id, type; ULONGLONG attributes; ULONG size, detail; LONG scale; ULONG offset; };
+    struct { GUID set, provider; ULONG count, kind; Counter c[3]; } t = { { 1, 2, 3, { 4 } }, { 5, 6, 7, { 8 } }, 3, 2,
+        { { 1, 0x10000, 0, sizeof(Counter), 100, 0, 0 }, { 2, 0x10000, 1, sizeof(Counter), 100, 0, 0 }, { 3, 0x10100, 0, sizeof(Counter), 100, 0, 0 } } };
+    HANDLE h = NULL;
+    IS(PerfStartProviderEx(&t.provider, NULL, &h), 0); CHECK(h);
+    CHECK(!PerfCreateInstance(h, &t.set, L"none", 1)); IS(PerfSetCounterSetInfo(h, &t, 60), ERROR_INVALID_PARAMETER);
+    IS(PerfSetCounterSetInfo(h, &t, sizeof t), 0); IS(PerfSetCounterSetInfo(h, &t, sizeof t), ERROR_ALREADY_EXISTS);
+    BYTE *b = PerfCreateInstance(h, &t.set, L"a tab", 77);
+    CHECK(b);
+    if (b) {
+        ULONG *at = (ULONG *)(b + 16), ours = 5;
+        Counter *c = (Counter *)(b + 32);
+        CHECK(!memcmp(b, &t.set, 16)); IS(at[1], 77); CHECK(!wcscmp((WCHAR *)(b + at[2]), L"a tab")); IS(at[3], 12); CHECK(at[2] + at[3] <= at[0]);
+        IS(PerfSetULongCounterValue(h, b, 1, 40), 0); IS(PerfIncrementULongCounterValue(h, b, 1, 2), 0); IS(*(ULONG *)(b + c[0].offset), 42);
+        IS(PerfSetCounterRefValue(h, b, 2, &ours), 0); CHECK(*(ULONG **)(b + c[1].offset) == &ours); IS(PerfSetULongCounterValue(h, b, 2, 1), ERROR_INVALID_PARAMETER);
+        IS(PerfSetULongLongCounterValue(h, b, 3, 1ull << 40), 0); IS(PerfDecrementULongLongCounterValue(h, b, 3, 1), 0); CHECK(*(ULONGLONG *)(b + c[2].offset) == (1ull << 40) - 1);
+        IS(PerfSetULongCounterValue(h, b, 9, 1), ERROR_NOT_FOUND); IS(PerfDeleteInstance(h, b), 0);
+    }
+    IS(PerfStopProvider(h), 0); IS(PerfStopProvider(NULL), ERROR_INVALID_HANDLE);
+}
+
+// What Forza Horizon 5 doesn't start without: memory by VirtualAllocFromApp, Xbox's windows over a game, and a function of ntdll's.
+static void from_app() {
+    HMODULE memory = LoadLibraryA("api-ms-win-core-memory-l1-1-3.dll"), game = LoadLibraryA("api-ms-win-gaming-tcui-l1-1-0.dll");
+    CHECK(memory && game);
+    auto alloc = (void *(WINAPI *)(void *, SIZE_T, ULONG, ULONG))GetProcAddress(memory, "VirtualAllocFromApp");
+    auto protect = (BOOL (WINAPI *)(void *, SIZE_T, ULONG, ULONG *))GetProcAddress(memory, "VirtualProtectFromApp");
+    auto pending = (HRESULT (WINAPI *)(BOOL))GetProcAddress(game, "ProcessPendingGameUI");
+    CHECK(GetProcAddress(game, "ShowPlayerPickerUI") && GetProcAddress(game, "ShowProfileCardUI"));
+    CHECK(alloc && protect && pending);
+    if (!alloc || !protect || !pending) return;
+    IS(pending(TRUE), S_OK);
+    // The current folder, with sizes in bytes.
+    auto folder = (ULONG (NTAPI *)(ULONG, WCHAR *))GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetCurrentDirectory_U");
+    CHECK(folder);
+    WCHAR ours[MAX_PATH], theirs[MAX_PATH] = L"?";
+    DWORD length = GetCurrentDirectoryW(MAX_PATH, ours);
+    if (folder) { IS(folder(2 * length, theirs), 2 * length + 2); CHECK(theirs[0] == '?'); IS(folder(2 * length + 2, theirs), 2 * length); CHECK(!wcscmp(ours, theirs)); }
+    char *p = (char *)alloc(NULL, 0x3000, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(p && alloc(p + 0x1000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == p + 0x1000);
+    if (!p) return;
+    IS(p[0x1000], 0);
+    p[0x1000] = (char)0xC3;     // ret
+    // Memory of a large page's size, of ordinary pages. Large ones need a privilege that a user doesn't have.
+    SIZE_T large = GetLargePageMinimum();
+    IS(large, 0x200000); IS(*(volatile ULONG *)0x7FFE0244, 0x200000);
+    char *whole = (char *)alloc(NULL, large, MEM_COMMIT, PAGE_READWRITE);
+    CHECK(whole);
+    if (whole) { whole[0] = whole[large - 1] = 1; CHECK(VirtualFree(whole, 0, MEM_RELEASE)); }
+    CHECK(!VirtualAlloc(NULL, large, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE)); IS(GetLastError(), ERROR_PRIVILEGE_NOT_HELD);
+    // The keys that the browser in its folder asks for as it loads.
+    HMODULE keys = LoadLibraryA("ncrypt.dll");
+    auto provider = (LONG (WINAPI *)(ULONG_PTR *, const WCHAR *, DWORD))GetProcAddress(keys, "NCryptOpenStorageProvider");
+    auto next = (LONG (WINAPI *)(ULONG_PTR, const WCHAR *, void **, void **, DWORD))GetProcAddress(keys, "NCryptEnumKeys");
+    CHECK(provider && next);
+    ULONG_PTR store = 0; void *name = &store, *state = NULL;
+    if (provider && next) { IS(provider(&store, NULL, 0), 0); IS(next(store, NULL, &name, &state, 0), (LONG)0x8009002A); CHECK(!name); IS(next(0, NULL, &name, &state, 0), (LONG)0x80090026); }
+    HMODULE shell = LoadLibraryA("shlwapi.dll");
+    CHECK(GetProcAddress(shell, MAKEINTRESOURCEA(14)) && GetProcAddress(shell, MAKEINTRESOURCEA(14)) == GetProcAddress(shell, "GetAcceptLanguagesA"));
+    CHECK(GetProcAddress(shell, MAKEINTRESOURCEA(15)) && GetProcAddress(shell, MAKEINTRESOURCEA(15)) == GetProcAddress(shell, "GetAcceptLanguagesW"));
+    // A WebView2 shows its page without DirectComposition only with this.
+    char switches[100] = ""; DWORD room = sizeof switches;
+    IS(RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments", "*", RRF_RT_REG_SZ, NULL, switches, &room), 0);
+    CHECK(strstr(switches, "UseSwapChainsInSoftware"));
+    // None that runs, and none that is written and runs.
+    for (ULONG runs = PAGE_EXECUTE; runs <= PAGE_EXECUTE_WRITECOPY; runs <<= 1) { CHECK(!alloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, runs)); IS(GetLastError(), ERROR_INVALID_PARAMETER); }
+    ULONG was = 0;
+    CHECK(!protect(p + 0x1000, 0x1000, PAGE_EXECUTE_READWRITE, &was)); IS(GetLastError(), ERROR_INVALID_PARAMETER);
+    CHECK(protect(p + 0x1000, 0x1000, PAGE_EXECUTE_READ, &was)); IS(was, PAGE_READWRITE);
+    ((void (*)())(p + 0x1000))();
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+}
+
 // ntdll's bitmaps, and what a program says to a debugger.
 struct Bits { ULONG count; ULONG *words; };
 static void bitmaps() {
@@ -519,6 +602,8 @@ static void memory() {
     }
 #endif
     placeholders();
+    from_app();
+    counters();
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     DWORD page = si.dwPageSize;
