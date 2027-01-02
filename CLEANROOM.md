@@ -69,6 +69,10 @@ The same goes for Microsoft's source, leaked or licensed. Whoever has read that 
   (`runtime/src/perflib.rt`), the size of a large page (`k_base::GetLargePageMinimum` and the same number in the memory that Windows shares with programs)
   and `rtl::RtlGetCurrentDirectory_U`. No code of either program is in Mast, and what the functions do is written from Microsoft's pages where there are
   any. The owner let these three in on 1 January 2027. It is no leave to read more: the rule stands.
+- Logitech's published descriptions of its wheels, for force feedback on them (`bridges/input/logitech.cpp`): "Logitech Force Feedback Protocol
+  V1.6" of 17 December 2020 (opensource.logitech.com), written for open source drivers, and what its repository Logitech/cpg-docs has on HID++ 2.0,
+  with the product numbers of two newer wheels from the public list of USB IDs (linux-usb.org). The owner allowed Logitech's document on
+  1 January 2027. No driver for these wheels was read, Linux' and SDL's among them. The documents aren't in the repository.
 - What other programs do when they run, without decompiling them beyond what the law on interoperability permits
   where the developer is.
 

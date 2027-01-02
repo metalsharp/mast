@@ -53,7 +53,7 @@ class Effect final : public Object<IDirectInputEffect> {
 public:
     std::shared_ptr<Forces> on;
     GUID id;
-    DWORD type, wave;
+    DWORD type, wave;                   // wave: the last digits of its GUID
     // What the program set, and which of it: `known` has DIEP_'s bits.
     DWORD known = 0, duration = INFINITE, sample = 0, gain = 10000, button = NO_BUTTON, repeat = 0, delay = 0, system = CARTESIAN;
     std::vector<uint32_t> axes;
@@ -69,7 +69,7 @@ public:
     uint64_t began = 0, again = 0;
     DWORD iterations = 1;
 
-    Effect(std::shared_ptr<Forces> f, const EffectKind &k) : on(std::move(f)), id(k.id), type(k.type), wave(k.id.a - 0x13541C22) {}
+    Effect(std::shared_ptr<Forces> f, const EffectKind &k) : on(std::move(f)), id(k.id), type(k.type), wave(k.id.a - 0x13541C20) {}
     ~Effect() override { std::lock_guard g(on->lock); unload(); std::erase(on->effects, this); }
 
     // What a wheel is told. The lock is held.
@@ -107,9 +107,7 @@ public:
             if (!duration || (iterations != INFINITE && t / duration >= iterations)) return false;
             t %= duration;
         }
-        double most = type == CONSTANT ? std::abs(value[0]) : type == RAMP ? std::max(std::abs(value[0]), std::abs(value[1])) : type == PERIODIC ? value[0] : 10000, level = most;
-        if (shaped && envelope[1] && t < envelope[1]) level = envelope[0] + (most - envelope[0]) * static_cast<double>(t) / envelope[1];
-        else if (shaped && envelope[3] && duration != INFINITE && duration - t < envelope[3]) level = envelope[2] + (most - envelope[2]) * static_cast<double>(duration - t) / envelope[3];
+        double most = type == CONSTANT ? std::abs(value[0]) : type == RAMP ? std::max(std::abs(value[0]), std::abs(value[1])) : type == PERIODIC ? value[0] : 10000, level = enveloped(most, static_cast<double>(t), duration, shaped, envelope);
         double v = level, heavy = 1, light = 1;
         if (type == RAMP) v = most > 0 ? std::fabs(value[0] + (static_cast<double>(value[1]) - value[0]) * static_cast<double>(t) / duration) * level / most : 0;
         if (type == PERIODIC) {
@@ -117,10 +115,7 @@ public:
             heavy = std::clamp((period - 20000) / 60000, 0.0, 1.0);
             light = 1 - heavy;
             if (period >= 120000) {
-                double p = static_cast<double>(t) / period + value[2] / 36000.0;
-                p -= std::floor(p);
-                double w = wave == 0 ? (p < 0.5 ? 1 : -1) : wave == 1 ? std::sin(2 * M_PI * p) : wave == 2 ? 1 - 4 * std::fabs(p - 0.5) : wave == 3 ? 2 * p - 1 : 1 - 2 * p;
-                v = std::fabs(value[1] + level * w);
+                v = std::fabs(value[1] + level * wave_at(wave, static_cast<double>(t) / period + value[2] / 36000.0));
             } else v = level + std::abs(value[1]);
         }
         if (type == CUSTOM) {
@@ -315,10 +310,10 @@ void Forces::hold(bool on) {
     // A wheel begins with nothing, and is left so.
     if (on) {
         paused = off = false;
-        if (with && (wheel = source->driver())) { wheel->command(Wheel::RESET); wheel->command(Wheel::ON); wheel->gain(strength); }
+        if (with && (wheel = source->driver())) { wheel->held = true; wheel->center(centered); wheel->command(Wheel::RESET); wheel->command(Wheel::ON); wheel->gain(strength); }
     } else {
         for (auto *e : effects) { e->unload(); e->pressed = false; }
-        if (wheel) { wheel->command(Wheel::STOP_ALL); wheel->command(Wheel::RESET); wheel = nullptr; }
+        if (wheel) { wheel->center(true); wheel->command(Wheel::STOP_ALL); wheel->command(Wheel::RESET); wheel->held = false; wheel = nullptr; }
     }
     turn();
 }

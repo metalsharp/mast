@@ -229,6 +229,8 @@ void run() {
         { SDL_HINT_JOYSTICK_HIDAPI_STEAM, is_steam() ? "0" : "1" }, { SDL_HINT_JOYSTICK_HIDAPI_STEAMDECK, is_steam() ? "0" : "1" },
         { SDL_HINT_JOYSTICK_HIDAPI_PS4, "0" }, { SDL_HINT_JOYSTICK_HIDAPI_PS5, "0" }, { SDL_HINT_JOYSTICK_HIDAPI_SWITCH, "0" }, { SDL_HINT_JOYSTICK_HIDAPI_JOY_CONS, "0" } };
     for (auto &[name, value] : hints) the.SDL_SetHint(name, value);
+    // It would switch Logitech's wheels and set forces of its own beside logitech.cpp's.
+    the.SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_LG4FF, "0");
     turn::start(shared_file(), in_front);
     turn_to(turn::ours());
     if (!the.SDL_Init(SDL_INIT_GAMEPAD)) { say(MBI_LOG_WARNING, "SDL doesn't start: %s", the.SDL_GetError()); dispatch_semaphore_signal(ready); dispatch_semaphore_signal(over); return; }

@@ -18,6 +18,7 @@ public:
     std::atomic<bool> there{true};
     std::shared_ptr<Source> source;     // for DirectInput, or none
     uint64_t raw = 0;                   // its handle for raw input
+    std::function<void(const uint8_t *report, size_t size)> hears;      // each input report as it came, for the wheel's driver. Set before it is added
     const Preparsed *info() const { return check(preparsed.data()); }
     virtual ~Device() = default;
     // Reports as Windows has them, with the number first, 0 without one.

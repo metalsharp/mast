@@ -9,6 +9,7 @@
 // MAST_HID=FILE is a device for tests: its first line has the vendor, the product and the version in hexadecimal and a
 // name, the second the report descriptor, and the third, which may change, its input report. What is sent to it is
 // written to FILE.out. A fourth line makes it a wheel, which gives places to effects: the number of the report that it answers with, and how many it has.
+// With 8123 for that number it answers as Logitech's do by HID++.
 // Core Foundation's own HRESULT and its like stay out: Windows' are here.
 #define __COREFOUNDATION_CFPLUGINCOM__ 1
 #define IUNKNOWN_C_GUTS void *unused
@@ -19,6 +20,7 @@
 #include <deque>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
+#include <set>
 #include "hid.hpp"
 #include "sdl.hpp"
 #include "sources.hpp"
@@ -95,7 +97,19 @@ public:
     }
 };
 
-std::shared_ptr<Source> stick_of(const std::shared_ptr<Device> &d) { auto s = std::make_shared<Stick>(*d); s->driver(open_wheel(d)); return returned(s); }
+std::shared_ptr<Source> stick_of(const std::shared_ptr<Device> &d) { auto s = std::make_shared<Stick>(*d); if (logitech::is_wheel(*d)) s->kind = Source::wheel; s->driver(open_wheel(d)); return returned(s); }
+// Whether this device is a wheel that has now been told to come back as what it is, see logitech.cpp. Each is told once, so one that
+// doesn't obey is taken as it is.
+std::atomic<int> waking{0};
+dispatch_semaphore_t awake = dispatch_semaphore_create(0);
+bool wakes(Device &d) {
+    static std::set<std::string> told;
+    auto r = logitech::waking(d);
+    if (r.empty() || !told.insert(d.path).second || !d.send(OUTPUT, r.data(), r.size())) return false;
+    say(MBI_LOG_INFO, "%04x:%04x %s is told to show what it is", d.vendor, d.model, d.name.c_str());
+    waking++;
+    return true;
+}
 
 constexpr uint64_t NO_HANDLE = ~0ull;
 constexpr DWORD PENDING = 997, FOREVER = 0xFFFFFFFF;
@@ -286,6 +300,7 @@ void add(std::shared_ptr<Device> d) {
     { std::lock_guard g(lock); all.push_back(d); }
     if (pipe != NO_HANDLE) accept(d, pipe); else say(MBI_LOG_WARNING, "no pipe for %s: error %u", d->path.c_str(), host->get_last_error());
     say(MBI_LOG_INFO, "device %04x:%04x %s", d->vendor, d->model, d->name.c_str());
+    if (waking && logitech::is_wheel(*d)) { waking--; dispatch_semaphore_signal(awake); }
     if (started) { announce(); device_told(d->path, true); }
 }
 void remove(const std::shared_ptr<Device> &d) {
@@ -359,25 +374,27 @@ void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
     uint32_t page = number(r, CFSTR(kIOHIDPrimaryUsagePageKey)), usage = number(r, CFSTR(kIOHIDPrimaryUsageKey));
     if (transport != "USB" && transport.compare(0, 9, "Bluetooth")) return;
     if (page == 1 && (usage == 1 || usage == 2 || usage == 6 || usage == 7)) return;
-    if (pads::handles(r)) return;
     { std::lock_guard g(lock); for (auto &d : all) if (auto *x = dynamic_cast<Real *>(d.get()); x && x->seen == r) return; }
     auto *descriptor = static_cast<CFDataRef>(IOHIDDeviceGetProperty(r, CFSTR(kIOHIDReportDescriptorKey)));
     if (!descriptor || CFGetTypeID(descriptor) != CFDataGetTypeID()) return;
     auto d = std::make_shared<Real>(r);
     if (!d->ref) return;
-    d->preparsed = parse(CFDataGetBytePtr(descriptor), static_cast<size_t>(CFDataGetLength(descriptor)), 0, 0, &d->sizes);
-    if (d->preparsed.empty()) return;
     d->vendor = static_cast<WORD>(number(r, CFSTR(kIOHIDVendorIDKey)));
     d->model = static_cast<WORD>(number(r, CFSTR(kIOHIDProductIDKey)));
+    d->name = text(r, CFSTR(kIOHIDProductKey));
+    // The framework may know a wheel, but its controllers have no such forces.
+    if (!logitech::is_wheel(*d) && pads::handles(r)) return;
+    d->preparsed = parse(CFDataGetBytePtr(descriptor), static_cast<size_t>(CFDataGetLength(descriptor)), 0, 0, &d->sizes);
+    if (d->preparsed.empty()) return;
     d->version = static_cast<WORD>(number(r, CFSTR(kIOHIDVersionNumberKey)));
     d->maker = text(r, CFSTR(kIOHIDManufacturerKey));
-    d->name = text(r, CFSTR(kIOHIDProductKey));
     d->serial = text(r, CFSTR(kIOHIDSerialNumberKey));
     // The same place and serial number give the same path each time.
     d->path = path_of(*d, "", d->serial + "/" + std::to_string(number(r, CFSTR(kIOHIDLocationIDKey))));
     auto *p = d->info();
     for (WORD k = 0; k < p->items; k++) d->ids |= p->item()[k].id != 0;
     if (IOHIDDeviceOpen(d->ref, kIOHIDOptionsTypeNone) != kIOReturnSuccess) { say(MBI_LOG_WARNING, "the Mac doesn't let %s be opened", d->name.c_str()); return; }
+    if (wakes(*d)) return;
     if (p->page == 1 && (p->usage == 4 || p->usage == 5 || p->usage == 8)) d->source = stick_of(d);
     d->buffer.resize(std::max<size_t>(number(r, CFSTR(kIOHIDMaxInputReportSizeKey)), 1) + 1);
     add(d);
@@ -389,6 +406,7 @@ void appeared(void *, IOReturn, void *, IOHIDDeviceRef r) {
         std::vector<uint8_t> v;
         if (!me->ids) v.push_back(0);
         v.insert(v.end(), data, data + n);
+        if (d->hears) d->hears(v.data(), v.size());
         reported(d, std::move(v));
     });
 }
@@ -441,6 +459,17 @@ public:
     unsigned answer = 0, room = 0, given = 0;
     bool send(int type, const uint8_t *r, size_t n) override {
         if (FILE *f = fopen((file + ".out").c_str(), "a")) { fprintf(f, "%d", type); for (size_t i = 0; i < n; i++) fprintf(f, " %02x", r[i]); fputc('\n', f); fclose(f); }
+        if (answer == 0x8123 && n >= 20 && (r[0] == 0x11 || r[0] == 0x12)) {
+            std::vector<uint8_t> a(r, r + 20);
+            a[0] = 0x11;
+            int method = r[3] >> 4;
+            auto give = [&](std::initializer_list<uint8_t> v) { std::copy(v.begin(), v.end(), a.begin() + 4); };
+            if (r[2] == 0) give({ 0x0C, 0, 0 });
+            else if (method == 0) give({ static_cast<uint8_t>(room), 1 });
+            else if (method == 2 && !r[4]) give({ static_cast<uint8_t>(given < room ? ++given : 0) });
+            else if (method == 7) give({ 0xC0, 0, 0x12, 0x34 });
+            dispatch_async(queue, ^{ if (hears) hears(a.data(), a.size()); });
+        }
         return true;
     }
     bool get(int type, uint8_t *r, size_t n) override {
@@ -469,6 +498,7 @@ void test_device(const char *path) {
         d->preparsed = parse(bytes.data(), bytes.size(), 0, 0, &d->sizes);
         if (d->preparsed.empty()) { d = nullptr; return; }
         d->path = path_of(*d, "", "test");
+        if (wakes(*d)) return;
         d->source = stick_of(d);
         add(d);
     }
@@ -506,6 +536,8 @@ void start() {
             IOHIDManagerRegisterDeviceRemovalCallback(manager, vanished, nullptr);
             IOHIDManagerSetDispatchQueue(manager, queue);
             IOHIDManagerActivate(manager);
+            // Most games look for a wheel once, as they start.
+            if (waking) dispatch_semaphore_wait(awake, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
         }
         started = true;
     });
@@ -529,7 +561,13 @@ std::shared_ptr<Device> by_path(const std::string &path) {
 }
 uint64_t listen(std::function<void(Device &, const uint8_t *, size_t)> l) { std::lock_guard g(lock); listeners[++last_listener] = std::move(l); return last_listener; }
 void unlisten(uint64_t n) { std::lock_guard g(lock); listeners.erase(n); }
-void leave() {}
+// A wheel keeps what it was told last, so it mustn't go on pushing when the program ends in the middle of a curve.
+void leave() {
+    std::vector<std::shared_ptr<Wheel>> held;
+    if (std::unique_lock g(lock, std::try_to_lock); g) for (auto &d : all) if (auto w = d->source ? d->source->unasked_driver() : nullptr; w && w->held) held.push_back(w);
+    for (auto &w : held) { w->center(true); w->command(Wheel::STOP_ALL); w->command(Wheel::RESET); }
+    for (auto &w : held) w->finish();
+}
 
 namespace {
 

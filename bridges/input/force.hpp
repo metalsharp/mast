@@ -43,6 +43,7 @@ public:
     HRESULT create(const GUID &kind, const void *effect, IDirectInputEffect **out);
     // Whether the program has the device for itself alone, without which nothing plays.
     void hold(bool on);
+    void center(bool on) { std::lock_guard g(lock); centered = on; }     // for when it is held
     void close();                       // the device is let go of; effects that are left do nothing
     HRESULT command(DWORD what);
     HRESULT state(DWORD &out);
@@ -61,7 +62,7 @@ private:
     std::mutex lock;
     std::vector<Effect *> effects;
     DWORD strength = 10000;
-    bool held = false, paused = false, off = false, running = false;
+    bool centered = true, held = false, paused = false, off = false, running = false;
     uint64_t clock = 0, last = 0;       // us that weren't paused
     uint16_t now[2] = {};
     uint64_t time();

@@ -424,7 +424,7 @@ public:
         case 5: if (static_cast<DWORD>(*d) > 10000) return E_INVALIDARG; return each([&](Range &r) { r.dead = static_cast<DWORD>(*d); });
         case 6: if (static_cast<DWORD>(*d) > 10000) return E_INVALIDARG; return each([&](Range &r) { r.full = static_cast<DWORD>(*d); });
         case 7: if (!all || static_cast<DWORD>(*d) > 10000) return E_INVALIDARG; if (!forces) return DI_NOEFFECT; forces->gain(static_cast<DWORD>(*d)); return S_OK;
-        case 9: if (!forces) return E_NOTIMPL; if (!all || (*d != 0 && *d != 1)) return E_INVALIDARG; if (acquired) return DIERR_ACQUIRED; centered = *d; return S_OK;      // no motor turns the sticks
+        case 9: if (!forces) return E_NOTIMPL; if (!all || (*d != 0 && *d != 1)) return E_INVALIDARG; if (acquired) return DIERR_ACQUIRED; centered = *d; return S_OK;      // for a wheel; no motor turns a pad's sticks
         case 10: case 11: case 21: return S_OK;     // calibration: these controls come calibrated
         case 13: case 14: return S_OK;
         case 22: { if (h->dwSize < 16 + word) return E_INVALIDARG; uint64_t v = 0; memcpy(&v, d, word); for (uint32_t i = 0; i < ranges.size(); i++) if (all || i == c) ranges[i].data = v; return S_OK; }
@@ -446,7 +446,7 @@ public:
             overflow = false;
             acquired = true;
             lost = false;
-            if (forces && level & EXCLUSIVE) forces->hold(true);
+            if (forces && level & EXCLUSIVE) { forces->center(centered); forces->hold(true); }
         }
         hold_mouse(true);
         return S_OK;

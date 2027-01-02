@@ -26,17 +26,25 @@ Sound is heard 32 ms after a program writes it.
 | --- | --- |
 | **Pads** | Up to four: Xbox, PlayStation and others that the Mac knows, and Steam and 8BitDo controllers |
 | **Rumble** | In XInput and DirectInput |
-| **Wheels and sticks** | Buttons and axes, and force feedback for those that follow [USB's standard for it](#force-feedback-of-wheels) |
+| **Wheels and sticks** | Buttons and axes, and [force feedback](#force-feedback-of-wheels) for Logitech's wheels and those that follow USB's standard |
 
 > [!NOTE]
 > Tested with virtual controllers. Of real ones, a person has played with an Xbox One controller on a cable.
 
 ### Force feedback of wheels
 
-**Wheels that follow USB's standard** for force feedback (PID 1.0) work by themselves: a game finds the forces in DirectInput, and the wheel
-plays them, with springs, dampers, inertia and friction.
+Plug the wheel in before you start the game. Nothing has to be installed.
 
-**Other wheels**, such as Logitech's G29, have a language of their own, which Mast doesn't speak. [Torqer](https://torqer.app) does, a Mac app
+| Wheel | Force feedback |
+| --- | --- |
+| **Logitech G25, G27, G29, Driving Force GT and Pro, G923 for PlayStation** | Forces, springs and dampers. Friction on all but the G29 and the G923 |
+| **Logitech G920, G923 for Xbox** | The same, and inertia. Only once the wheel is in its PC mode, which Mast can't switch it to |
+| **Wheels that follow USB's standard** (PID 1.0) | What the wheel has |
+
+Older Logitech wheels start as a simpler one, and the G29 and G923 may wait for a PlayStation. Mast tells them to show what they are, so a wheel
+may turn up a moment after the game. The wheel's rotation stays as it is set.
+
+**Other wheels** have a language of their own, which Mast doesn't speak. [Torqer](https://torqer.app) speaks some of them, a Mac app
 of another maker with a free trial. Its own installer doesn't know Mast, so its DLL goes beside the game by hand:
 
 1. Put Torqer into Applications. In the Finder, click it with the Control key, choose **Show Package Contents**, and open `Contents/Resources`.
@@ -44,8 +52,9 @@ of another maker with a free trial. Its own installer doesn't know Mast, so its 
 3. Start Torqer and connect the wheel, then start the game. To undo it, delete the DLL.
 
 > [!NOTE]
-> No real wheel was tried with either. Mast's part was tested with a wheel that exists as a file, and Torqer's DLL 8.1 with a program that
-> plays forces: what it sends to its app was right. The app itself wasn't tried.
+> No real wheel was tried with any of this. Mast's part was tested with wheels that exist as files, byte by byte against Logitech's and USB's
+> documents, and Torqer's DLL 8.1 with a program that plays forces: what it sends to its app was right. The app itself wasn't tried. If a wheel
+> pulls the wrong way, switch the game's own option for inverted force feedback, and please open an issue.
 
 **Mast's app works with a controller, too.** Press its menu button while the app is in front, and [Big Picture](../app/README.md#big-picture) shows your games
 over the whole screen.

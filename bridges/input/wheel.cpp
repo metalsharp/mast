@@ -227,12 +227,14 @@ public:
     void stop(uint32_t block) override { operate(block, STOP, 0); }
     void free(uint32_t block) override { Report r(*this, FREE_REPORT); r.number(BLOCK, block); send(std::move(r), block); }
     void gain(DWORD g) override { Report r(*this, GAIN_REPORT); r.level(DEVICE_GAIN, static_cast<LONG>(g)); send(std::move(r), 0, 1); }
+    void finish() override { auto done = dispatch_semaphore_create(0); dispatch_async(queue, ^{ dispatch_semaphore_signal(done); }); dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC)); dispatch_release(done); }
     void command(Command c) override { Report r(*this, CONTROL_REPORT); if (find(CONTROL_REPORT, c)) { r.choose(c); send(std::move(r), 0); } }
 };
 
 } // namespace
 
 std::shared_ptr<Wheel> open_wheel(const std::shared_ptr<hid::Device> &d) {
+    if (auto l = logitech::open(d)) return l;
     auto w = std::make_shared<Pid>(d);
     return w->usable() ? w : nullptr;
 }

@@ -36,7 +36,8 @@ public:
     bool rumbles = false;               // it has motors, which take 0 to 0xFFFF: the heavy one and the light one
     virtual void rumble(uint16_t, uint16_t) {}
     // A wheel or a stick that plays forces itself has this. It is another one once the device was away and is back.
-    std::shared_ptr<Wheel> driver() { std::lock_guard g(lock); return motors; }
+    std::shared_ptr<Wheel> driver();
+    std::shared_ptr<Wheel> unasked_driver() { std::lock_guard g(lock); return motors; }     // which may turn out to be none
     void driver(std::shared_ptr<Wheel> w) { std::lock_guard g(lock); motors = std::move(w); }
     bool has_forces() { return rumbles || driver(); }
     // For DirectInput, the forces of a pad with motors are on its first two axes, as a joystick's are.

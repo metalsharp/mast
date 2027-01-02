@@ -1582,8 +1582,20 @@ Wheels and sticks play the effects themselves if they follow the USB Implementer
 Devices 1.0 (`wheel.cpp`). Their report descriptor says which effects they have and how each number is given. A device gives every effect a
 place, is told its parameters, and starts and stops it. Mast sends only what changed, and of a level that a game sets in each frame the newest,
 so that a game never waits for the wheel. Buttons that start an effect are watched by Mast. A wheel that wants its memory managed by the
-computer, a program's own samples, and wheels with a maker's own protocol have no forces. The `wheels` part of `tests/input` has such a device
+computer, and a program's own samples, have no forces. The `wheels` part of `tests/input` has such a device
 from a file, and compares each byte that it is sent. No real one was tried.
+
+Logitech's wheels have protocols of their own (`logitech.cpp`), from Logitech's Force Feedback Protocol V1.6:
+
+- **Classic** (G25, G27, G29, Driving Force): four places for forces, without time or envelopes. Mast adds up constant forces, ramps and waves 250 times
+  a second and plays the sum in the first place, but sends only what differs. Springs, dampers and friction are in the other three. A fourth waits for a place.
+- **HID++** (G920, G923 for Xbox): the wheel is asked for its feature 8123 as a program first looks for force feedback, and plays the effects itself.
+  A wheel that doesn't answer has none. The gain that the person set is put back at the end.
+- A wheel that shows itself as an older model, by its version number, or that waits for a PlayStation, is told to show what it is, once in each process. The
+  first look for devices waits up to 4 s for it to come back. The G920's Xbox mode is no HID device, so it isn't switched.
+
+When a program ends, whatever wheel it had is told to stop, as a wheel keeps the last force. One that crashes can't do that. SDL's own driver for these
+wheels is switched off. The `logitech` and `left` parts of `tests/input` have them from files.
 
 A mod's DLL that asks for `dinput8_real.dll`, or for another of the [names that mods take](launching.md#reshade-and-other-mod-loaders) with
 `_real` after it, gets Mast's own if there is no such file: the setup of Torqer gives Windows' DLL that name.
@@ -1592,7 +1604,7 @@ Action maps (`actions.cpp`) match a genre's semantics to a pad, the keyboard and
 `actions` parts of `tests/input` read what the motors were told from a file.
 
 > [!NOTE]
-> **Not there**: forces on wheels with a maker's own protocol; effects in files and `ConfigureDevices`' dialog in DirectInput;
+> **Not there**: forces on wheels with a protocol of another maker's than Logitech's; effects in files and `ConfigureDevices`' dialog in DirectInput;
 > HidP's scan codes; installing drivers through setupapi.
 
 ### Shaders

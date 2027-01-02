@@ -4,7 +4,7 @@
 #
 # tests/input/run.sh [PART...]: controllers, the keyboard, the mouse, HID devices and the lists of devices, without any of
 # them: see program.cpp. `host/build.sh` comes first; MAST is the package's command, if it is another one. BITS=32 builds the
-# program for 32-bit Windows. The parts are xinput, controllers, turns (two programs that want one controller), dinput, rawinput, hid, devices, olddinput, forces, wheels, actions,
+# program for 32-bit Windows. The parts are xinput, controllers, turns (two programs that want one controller), dinput, rawinput, hid, devices, olddinput, forces, wheels, logitech, left (a program that ends while a wheel pushes), actions,
 # pointer (the mouse as a pointer), quit, finish and stuck (the Mac's Quit, which `stuck` takes 25 s to end), of which dinput,
 # rawinput and the last four show a window.
 set -euo pipefail
@@ -33,7 +33,7 @@ one() { # NAME ENVIRONMENT...
   if env "$@" timeout 60 "$mast" run "$out/program.exe" "$name" . | tee "$out/$name.txt" && grep -q "^$name: done, 0 failed" "$out/$name.txt"; then echo "  ok"; else echo "  FAILED"; failed=$((failed + 1)); fi
 }
 : > "$out/pads"
-[ $# != 0 ] || set -- xinput controllers turns dinput rawinput hid devices olddinput forces wheels actions pointer quit finish stuck
+[ $# != 0 ] || set -- xinput controllers turns dinput rawinput hid devices olddinput forces wheels logitech left actions pointer quit finish stuck
 for part in "$@"; do
   case $part in
     dinput|rawinput) one $part MAST_PADS="$out/pads" MAST_INPUT_SCRIPT="$out/script" ;;
@@ -44,7 +44,11 @@ for part in "$@"; do
       env MAST_INPUT_SCRIPT="$out/quits" timeout 60 "$mast" run "$out/program.exe" stuck . > "$out/stuck.txt" 2>&1 || true
       took=$((SECONDS - began))
       if grep -q '^quit: closed' "$out/stuck.txt" && ! grep -q '^quit: asked' "$out/stuck.txt" && [ $took -ge 18 ] && [ $took -le 32 ]; then echo "  ok, ended after $took s"; else echo "  FAILED after $took s"; failed=$((failed + 1)); fi ;;
-    hid|wheels) rm -f "$out/hid" "$out/hid.out"; one $part MAST_HID="$out/hid" MAST_PADS="$out/pads" ;;
+    hid|wheels|logitech) rm -f "$out/hid" "$out/hid.out"; one $part MAST_HID="$out/hid" MAST_PADS="$out/pads" ;;
+    left)
+      rm -f "$out/hid" "$out/hid.out"; one left MAST_HID="$out/hid" MAST_PADS="$out/pads"
+      # The program is gone: the wheel stands still, and its own spring is on.
+      if [ "$(tail -2 "$out/hid.out" | tr '\n' ,)" = "1 00 f3 00 00 00 00 00 00,1 00 f4 00 00 00 00 00 00," ]; then echo "  the wheel was let go of"; else echo "  FAILED: the wheel goes on pushing"; failed=$((failed + 1)); fi ;;
     controllers)
       # A Steam Controller, an Xbox 360 controller and an 8BitDo SN30 Pro.
       printf '%s\n' "28de 1102 2041 32767 -32768 -5000 5000 32767 0" "045e 028e 302 0 0 0 0 0 16384" "2dc8 6001 41c 0 0 0 0 0 0" > "$out/pads-sdl"
